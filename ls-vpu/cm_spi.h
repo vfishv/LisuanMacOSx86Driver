@@ -92,6 +92,36 @@ typedef struct {
     const LsVTDecoderClass *decoderClass;
 } LsVTDecoderVTable;
 
+/* ---- VideoToolbox Encoder SPI (aligned with nvencvt.c / macOS 15 x86_64) ---- */
+typedef CMBaseObjectRef VTVideoEncoderRef;
+typedef void *VTEncoderSessionRef;
+typedef void *VTEncoderFrameRef;
+
+extern CMBaseClassID VTVideoEncoderGetClassID(void);
+extern OSStatus VTRegisterVideoEncoderWithInfo(FourCharCode codecType, CFDictionaryRef info, void *createInstance);
+extern OSStatus VTEncoderSessionEmitEncodedFrame(
+    VTEncoderSessionRef session, VTEncoderFrameRef frame,
+    OSStatus status, VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer);
+extern OSStatus VTEncoderSessionSetPixelBufferAttributes(
+    VTEncoderSessionRef session, CFDictionaryRef attrs);
+
+#pragma pack(push, 4)
+typedef struct {
+    uint32_t version;
+    OSStatus (*startSession)(VTVideoEncoderRef, VTEncoderSessionRef, CMVideoDimensions);
+    OSStatus (*encodeFrame)(VTVideoEncoderRef, VTEncoderFrameRef, CVImageBufferRef,
+                            CMTime, CMTime, CFDictionaryRef, VTEncodeInfoFlags *);
+    OSStatus (*completeFrames)(VTVideoEncoderRef, CMTime);
+    OSStatus (*copySupportedPropertyDictionary)(VTVideoEncoderRef, CFDictionaryRef *);
+    void *reserved[8];
+} LsVTEncoderClass;
+#pragma pack(pop)
+
+typedef struct {
+    CMBaseVTable base;
+    const LsVTEncoderClass *encoderClass;
+} LsVTEncoderVTable;
+
 #ifdef __cplusplus
 }
 #endif
