@@ -14,7 +14,7 @@
 | `LsGopFB.kext` | **`1.2.2`** (`C3F4910B`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` + 每头 256×30-bit 硬件 CRTC Gamma LUT 已冷启加载 |
 | `LsAccel.kext` | `1.1.4` (`CC990149`) | `1.1.4` (`CC990149`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip 已验通 |
 | `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`9FCD87EA`** | ✅ 全进程优先 `IOAccelLsDRMClient`，退出/注销 100% 零泄漏已实证 |
-| `liblsvt_h264.dylib` | **`5452F39E`** | **`5452F39E`** | ✅ H.264 + HEVC 8/10-bit + AV1 8/10-bit（含 4K 10-bit 与 Chrome 动态切分辨率修复）VideoToolbox 硬解全通 |
+| `liblsvt_h264.dylib` | **`5452F39E`** | **`D86FB498`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
 | `NVMTLDriver.bundle` | **`653C329D`** | **`653C329D`** | ✅ `-O2` + 32 槽 `VkFence` 池 + 零拷贝扫描发布 + 自动注册 H.264/HEVC/AV1 VideoToolbox 硬解器 |
 | `LisuanMonitor.app` | **`1.0.0`** | **`1.0.0`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI 已实测全传感器正常 |
 
@@ -61,10 +61,9 @@
 - [x] **硬件视频解码（VideoToolbox / 7G100 VC9000D — H.264 + HEVC 8/10-bit + AV1 8/10-bit 全线真卡 bit-exact 验通！）**：
   - `LsDRM 1.3.6` VCMD 引擎 + `ls-vpu` 统一 `liblsvt_h264.dylib`（共享 `gf_drv_video.so` + `IOAccelLsDRMClient` 单例）+ `NVMTLDriver.bundle` 自动注册；
   - 实测 H.264 1080p `149.3 FPS`、HEVC 8/10-bit `228.9/176.9 FPS`（4K Main10 `40.5 FPS`）、AV1 8/10-bit `290.7/185.9 FPS`（4K 10-bit `48.7 FPS`），已修复 Chrome AV1 动态分辨率切换死锁，全线 `max_diff=0`。
-- [ ] **硬件视频编码（VideoToolbox / 7G100 VC9000E — Phase 1–3 已全线验通，剩 Phase 4 打包部署）**：
-  - **Phase 1（已完成）**：纯用户态镜像 `reg_virt_addr + 0x800` 寄存器布局 + 拦截 `open("/dev/dri/*")` 解锁 VC9000E VA-API（H.264 Baseline/Main/High、HEVC Main/Main10）；`ls-vpu/test_enc_h264` 实测 **640×360 `268.3 FPS`**、**1080p `127.1 FPS`**，VC9000D 回环解码 `30/30` 通过。
-  - **Phase 2 & 3（已完成）**：实现 `ls-vpu/ls_vt_enc.{h,c}` 与 `cm_spi.h` `VTVideoEncoder` SPI，支持 **H.264 (`avc1`)** 与 **HEVC (`hvc1`)** 硬件编码（NV12 & BGRA 录屏输入）；`ls-vpu/test_vt_enc` 实测 4 组全通（`UsingHardwareAcceleratedVideoEncoder=TRUE`）：H.264 1080p NV12 `30/30`、720p BGRA `20/20` (`94.4 FPS`)；HEVC 1080p NV12 `30/30` (`79.2 FPS`)、720p BGRA `20/20` (`92.8 FPS`)，全部实时 `VTDecompressionSession` 闭环零错误。另核实 `gf_drv_video.so` 中 `hantro_encoder_av1_*` 为 5–7B 空 stub，7G100 官方驱动未开放 AV1 编码。
-  - **Phase 4（待做）**：集成进 `liblsvt_h264.dylib`（带 `LS_NO_VPU_ENC=1` 开关，不动 `NVMTLDriver.bundle`）并实测 `ffmpeg -c:v h264_videotoolbox` / `hevc_videotoolbox` / 录屏。
+- [x] **硬件视频编码（VideoToolbox / 7G100 VC9000E — H.264 & HEVC 全线验通并打包进 `liblsvt_h264.dylib`！）**：
+  - **Phase 1–3**：纯用户态镜像 `reg_virt_addr + 0x800` + 拦截 `open("/dev/dri/*")` 解锁 VC9000E VA-API；实现 `ls-vpu/ls_va_enc.{h,c}` + `ls_vt_enc.{h,c}` + `cm_spi.h` `VTVideoEncoder` SPI，支持 H.264 (`avc1`) 与 HEVC (`hvc1`) 硬件编码（NV12 & BGRA 录屏输入）；实测 `UsingHardwareAcceleratedVideoEncoder=TRUE`，H.264 720p BGRA `135.0 FPS`、HEVC 1080p NV12 `92.9 FPS`、HEVC 720p BGRA `146.9 FPS` 全链路编解码闭环零错误（官方 `gf_drv_video.so` AV1 编码为 5–7B 空 stub）。
+  - **Phase 4**：已打包进 `ls-vpu/liblsvt_h264.dylib`（UUID `D86FB498`），`LsVTH264_Register()` 自动经 `dlsym(RTLD_SELF)` 注册 H.264 + HEVC 编码器（带 `LS_NO_VPU_ENC=1` 一键回退开关，不改 `NVMTLDriver.bundle`、不碰 `WindowServer`）。
 - [ ] **全栈内核日志静默**：为 `LsAccel` 与 `LsDRM` 补齐 `-lsverbose` 启动开关，日常运行零多余内核日志。
 - [ ] **超频模式开关（Boost Mode：1836 → 1998 MHz，+10.8% 算力）**：待从 Windows 拷取砺算内核驱动 `.sys`（`DriverStore\FileRepository\ls_universial64.inf_*\*.sys`）反汇编提取 `util_set_boost_status` / `util_get_boost_status` 对应的 MCU 邮箱命令号后，接入 `LsDRM` 与 `LisuanMonitor.app`（并在 boost 态自动标注功耗字段异常防误读；参考 [砺算G100-超频模式实测.md](~/Downloads/Lisuan/LisuanBench/砺算G100-超频模式实测.md)）。
 

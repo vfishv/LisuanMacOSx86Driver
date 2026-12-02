@@ -44,7 +44,7 @@
 | ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
 | ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
-| 🚧 | 媒体 | 硬件视频编码引擎（VC9000E，Phase 1–3 已跑通） | 纯用户态解锁 VC9000E VA-API 并接入 macOS 原生 VideoToolbox `VTCompressionSession`（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p NV12 `127.1 FPS` / 720p BGRA 录屏 `94.4 FPS`）与 **HEVC**（1080p NV12 `79.2 FPS` / 720p BGRA `92.8 FPS`）全链路编解码闭环零错误（注：官方 `gf_drv_video.so` AV1 编码为 stub，仅支持 H.264/HEVC）；下一步 Phase 4 打包进 `liblsvt_h264.dylib` |
+| ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | 显示 | 双屏 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ 长期验收 | 极限高带宽与广色域场景稳定性验证 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |

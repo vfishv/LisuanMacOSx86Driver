@@ -464,5 +464,18 @@ OSStatus LsVTH264_Register(void) {
     OSStatus err = reg(kCMVideoCodecType_H264, info, (void *)LsVTH264_CreateInstance);
     CFRelease(info);
     CFRelease(cf_rating);
+
+    /* Also register VC9000E hardware encoders (H.264 + HEVC) unless disabled via LS_NO_VPU_ENC=1 */
+    if (!getenv("LS_NO_VPU_ENC")) {
+        static bool enc_registered = false;
+        if (!enc_registered) {
+            enc_registered = true;
+            typedef OSStatus (*EncRegFn)(void);
+            EncRegFn enc264 = (EncRegFn)dlsym(RTLD_SELF, "LsVTEncH264_Register");
+            EncRegFn enc265 = (EncRegFn)dlsym(RTLD_SELF, "LsVTEncHEVC_Register");
+            if (enc264) (void)enc264();
+            if (enc265) (void)enc265();
+        }
+    }
     return err;
 }
