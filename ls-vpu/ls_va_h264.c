@@ -14,6 +14,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -383,18 +384,52 @@ static int my_drmIoctl(int fd, unsigned long req, void *arg) {
         if ((ci[10] & 0x1fu) == 2u) ci[10] = (ci[10] & ~0x1fu) | 1u;
     }
     if (nr == 0x46 && sz == 144 && arg) {
-        /* GF_CS (0x06): redirect VCMD decode submissions to HANTRO_VCMD_IOCH_LINK_RUN_CMDBUF (0x28) */
+        /* GF_CS (0x06): redirect VCMD decode/encode submissions directly to VCMD LINK_RUN_CMDBUF */
         uint32_t dma_count = ((uint32_t *)arg)[1];
-        uint8_t *dec_para = (uint8_t *)arg + 96;
-        uint16_t cmdbuf_size = *(uint16_t *)(dec_para + 10);
-        if (dma_count == 0 && cmdbuf_size > 0) {
-            unsigned long link_req = 0xc0000000UL | (24UL << 16) | ((unsigned long)'d' << 8) | (0x40UL + 0x28UL);
-            int lrc = vpu_darwin_ioctl(link_req, dec_para);
-            return lrc < 0 ? -errno : 0;
+        if (dma_count == 0) {
+            uint8_t *dec_para = (uint8_t *)arg + 96;
+            uint16_t dec_sz = *(uint16_t *)(dec_para + 10);
+            if (dec_sz > 0) {
+                unsigned long link_req = 0xc0000000UL | (24UL << 16) | ((unsigned long)'d' << 8) | (0x40UL + 0x28UL);
+                int lrc = vpu_darwin_ioctl(link_req, dec_para);
+                return lrc < 0 ? -errno : 0;
+            }
+            uint8_t *enc_para = (uint8_t *)arg + 120;
+            uint16_t enc_sz = *(uint16_t *)(enc_para + 6);
+            if (enc_sz > 0) {
+                unsigned long link_req = 0xc0000000UL | (20UL << 16) | ((unsigned long)'d' << 8) | (0x40UL + 0x43UL);
+                int lrc = vpu_darwin_ioctl(link_req, enc_para);
+                return lrc < 0 ? -errno : 0;
+            }
         }
     }
 
     int rc = vpu_darwin_ioctl(mac_req, arg);
+    if (rc == 0 && nr == (0x40u + 0x40u) && sz == 104 && arg) {
+        /* LsDRM ls_vpu_vcmd.c stores init MAIN regs at reg_pool + c*64K + 0x004,
+         * while gf_drv_video.so EWLGetVcmdParameters reads reg_virt_addr + submodule_main_addr (0x800).
+         * Mirror the read-only init register snapshot into a user shadow buffer with both layouts. */
+        static uint8_t g_enc_reg_shadow[4u * 65536u];
+        static int g_enc_reg_shadow_ready = 0;
+        uint64_t *q = (uint64_t *)arg;
+        const uint8_t *hw_reg = (const uint8_t *)(uintptr_t)q[9];
+        if (hw_reg) {
+            if (!g_enc_reg_shadow_ready) {
+                memset(g_enc_reg_shadow, 0, sizeof(g_enc_reg_shadow));
+                for (unsigned c = 0; c < 2u; c++) {
+                    const uint8_t *src = hw_reg + c * 65536u;
+                    uint8_t *dst = g_enc_reg_shadow + c * 65536u;
+                    /* Preserve +0x000..+0x7ff (status_main_addr=4) and mirror MAIN 512 dwords to +0x800 */
+                    memcpy(dst, src, 2048u);
+                    memcpy(dst + 0x800u, src + 4u, 2048u);
+                    /* AXIFE0 dword at src + 4 + 2048 -> dst + 0x1000 */
+                    memcpy(dst + 0x1000u, src + 4u + 2048u, 4u);
+                }
+                g_enc_reg_shadow_ready = 1;
+            }
+            q[9] = (uint64_t)(uintptr_t)g_enc_reg_shadow;
+        }
+    }
     if (rc < 0) return -errno;
     return 0;
 }
@@ -431,6 +466,35 @@ static void *my_memalign(size_t align, size_t size) {
     return posix_memalign(&p, align, size) == 0 ? p : NULL;
 }
 
+static int my_open(const char *path, int flags, ...) {
+    if (getenv("LS_VPU_VERBOSE")) {
+        fprintf(stderr, "[ls-vpu-open] path=%s flags=0x%x g_drm_fd=%d\n", path ? path : "(null)", flags, g_drm_fd);
+    }
+    if (path && strncmp(path, "/dev/dri/", 9) == 0 && g_drm_fd >= 0) {
+        return g_drm_fd;
+    }
+    int mode = 0;
+    if (flags & 0x40) { /* Linux O_CREAT */
+        va_list ap;
+        va_start(ap, flags);
+        mode = va_arg(ap, int);
+        va_end(ap);
+    }
+    int m = flags & 3;
+    if (flags & 0x40)  m |= O_CREAT;
+    if (flags & 0x80)  m |= O_EXCL;
+    if (flags & 0x200) m |= O_TRUNC;
+    if (flags & 0x400) m |= O_APPEND;
+    if (flags & 0x800) m |= O_NONBLOCK;
+    if (flags & 0x80000) m |= O_CLOEXEC;
+    return open(path, m, mode);
+}
+
+static int my_close(int fd) {
+    if (fd >= 0 && fd == g_drm_fd) return 0;
+    return close(fd);
+}
+
 static int my_clock_nanosleep(int cid, int fl, const struct timespec *req, struct timespec *rem) {
     (void)cid; (void)fl;
     return nanosleep(req, rem);
@@ -450,6 +514,8 @@ static void *vpu_resolve(void *ctx, const char *name) {
     if (strcmp(name, "drmHashInsert") == 0)       return (void *)my_drmHashInsert;
     if (strcmp(name, "drmHashDelete") == 0)       return (void *)my_drmHashDelete;
     if (strcmp(name, "drmHashLookup") == 0)       return (void *)my_drmHashLookup;
+    if (strcmp(name, "open") == 0 || strcmp(name, "open64") == 0) return (void *)my_open;
+    if (strcmp(name, "close") == 0)               return (void *)my_close;
     if (strcmp(name, "mmap") == 0 || strcmp(name, "mmap64") == 0) return (void *)my_mmap;
     if (strcmp(name, "munmap") == 0)              return (void *)my_munmap;
     if (strcmp(name, "memalign") == 0)            return (void *)my_memalign;

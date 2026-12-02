@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-02 07:09  
-> **当前分支 / 提交**：`main`（最新里程碑 TAG：**`v1.2.9-zerocopy-sensors-pass`**，主线已推进至 `LsDRM 1.3.0`）  
+> **最后更新**：2026-12-02 16:46  
+> **当前分支 / 提交**：`main`（`LsDRM 1.3.6` + `LsGopFB 1.2.2` + `LsAccel 1.1.4` + VC9000D 全通 + VC9000E Phase 1 跑通）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -10,11 +10,11 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | `1.3.5` (`C7886152`) | **`1.3.6`** (`EA55941D`) | ✅ GPU 软复位 + MCU 邮箱传感器 + VC9000D VCMD；`1.3.6` 将 Blit 超时放宽至 2000ms 防并发误触发复位并在软复位后自动恢复 VPU VCMD |
+| `LsDRM.kext` | **`1.3.6`** (`EA55941D`) | **`1.3.6`** (`EA55941D`) | ✅ GPU 软复位 + MCU 邮箱传感器 + VC9000D/VC9000E VCMD；`1.3.6` 将 Blit 超时放宽至 2000ms 并在软复位后自动恢复 VPU VCMD |
 | `LsGopFB.kext` | **`1.2.2`** (`C3F4910B`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` + 每头 256×30-bit 硬件 CRTC Gamma LUT 已冷启加载 |
 | `LsAccel.kext` | `1.1.4` (`CC990149`) | `1.1.4` (`CC990149`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip 已验通 |
 | `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`9FCD87EA`** | ✅ 全进程优先 `IOAccelLsDRMClient`，退出/注销 100% 零泄漏已实证 |
-| `liblsvt_h264.dylib` | **`8F43F115`** | **`8F43F115`** | ✅ H.264 + HEVC 8/10-bit + AV1 8/10-bit（含 4K 10-bit）VideoToolbox 硬解全通，NV12/P010 与 FFmpeg 0 误差 |
+| `liblsvt_h264.dylib` | **`5452F39E`** | **`5452F39E`** | ✅ H.264 + HEVC 8/10-bit + AV1 8/10-bit（含 4K 10-bit 与 Chrome 动态切分辨率修复）VideoToolbox 硬解全通 |
 | `NVMTLDriver.bundle` | **`653C329D`** | **`653C329D`** | ✅ `-O2` + 32 槽 `VkFence` 池 + 零拷贝扫描发布 + 自动注册 H.264/HEVC/AV1 VideoToolbox 硬解器 |
 | `LisuanMonitor.app` | **`1.0.0`** | **`1.0.0`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI 已实测全传感器正常 |
 
@@ -44,8 +44,8 @@
 - [x] **零拷贝扫描输出 + 内核去自旋 + `VkFence` 复用池（`v1.2.9-zerocopy-sensors-pass` 全线验通）**
   - **阶段 A（`527e42c`）**：`NVMTLDriver` 32 槽 `VkFence` 池 + 紧致行 `image_read` 整块复制，实测 `[WS-5]` `209.8 → 290.5 FPS (+38.5%)`。
   - **阶段 B（`6cf585b`）**：`LsDRM 1.2.9` 去自旋 + 片上 VRAM→BAR0 零拷贝直出（修复 `pfn<<2` + GL2 屏障），实测 **3,081+ 帧 0 花屏 0 错帧**，显示 PCIe 搬运清零（支持热开关 `debug.lsdrm_zerocopy=0/1`）。
-- [ ] **进一步压低 `WindowServer` 合成 CPU（热点已定位：每帧 ~20 次窗口合成提交）**
-  - A/B 实测表明剩余 CPU 主要来自 `WindowServer` 每帧 ~20 次窗口合成提交（而非最后 1 次扫描输出）；后续可评估 `WindowServer` 异步 `surface-in` 上传与提交合批。
+- [ ] **进一步压低 `WindowServer` 合成 CPU（热点已定位：`nvmtl_keep_verdict` 38% + `surface-in/out` 47%）**
+  - **负结果记录（2026-12-02）**：尝试在 7G100 上跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `stage2_metal_test --ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚至 `653C329D`）。证明 7G100 上 `vkWaitForFences` 返回早于管线完全排空，witness barrier 不可绕过；后续应改为将 `nvmtl_keep_verdict` 的 `sched_yield()` 忙等替换为短暂休眠，或排查 `vkWaitForFences` 提前返回根因。
 - [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
   - **已实机验通**：`sudo sysctl -w debug.lsdrm_gpu_reset=1` 触发 `GPU soft-reset #1 complete (reason=sysctl)`，`debug.lsdrm_reset_count=1`，复位后桌面零卡死零花屏，`debug.lsdrm_zc_blits` 从 `7156` 平滑继续增至 `11097`。
@@ -59,8 +59,11 @@
   - `-VTDecoderXPCService` / `-WallpaperVideoExtension`：优化 101 KB `VTMTSComputeFunction` 首次 SPIR-V 编译耗时（当前 6.2s）及磁盘缓存复用。
 - [ ] **双屏 4K@60Hz HiDPI / 10-bit HDR (`RGhA`) / 高刷新率（120Hz+）长期验收**
 - [x] **硬件视频解码（VideoToolbox / 7G100 VC9000D — H.264 + HEVC 8/10-bit + AV1 8/10-bit 全线真卡 bit-exact 验通！）**：
-  - `LsDRM 1.3.5` VCMD 引擎 + `ls-vpu` 统一 `liblsvt_h264.dylib`（共享 `gf_drv_video.so` + `IOAccelLsDRMClient` 单例）+ `NVMTLDriver.bundle` 自动注册；
-  - 实测 H.264 1080p `149.3 FPS`、HEVC 8/10-bit `228.9/176.9 FPS`（4K Main10 `40.5 FPS`）、AV1 8/10-bit `290.7/185.9 FPS`（4K 10-bit `48.7 FPS`），全线 `max_diff=0`；后续可扩展 VC9000E 硬件编码（H.264/HEVC/AV1）。
+  - `LsDRM 1.3.6` VCMD 引擎 + `ls-vpu` 统一 `liblsvt_h264.dylib`（共享 `gf_drv_video.so` + `IOAccelLsDRMClient` 单例）+ `NVMTLDriver.bundle` 自动注册；
+  - 实测 H.264 1080p `149.3 FPS`、HEVC 8/10-bit `228.9/176.9 FPS`（4K Main10 `40.5 FPS`）、AV1 8/10-bit `290.7/185.9 FPS`（4K 10-bit `48.7 FPS`），已修复 Chrome AV1 动态分辨率切换死锁，全线 `max_diff=0`。
+- [ ] **硬件视频编码（VideoToolbox / 7G100 VC9000E — Phase 1 H.264 硬编已验通，Phase 2–4 进行中）**：
+  - **Phase 1（已完成）**：纯用户态镜像 `reg_virt_addr + 0x800` 寄存器布局 + 拦截 `open("/dev/dri/*")` 解锁 VC9000E VA-API（H.264 Baseline/Main/High、HEVC Main/Main10）；`ls-vpu/test_enc_h264` 实测 **640×360 `268.3 FPS`（`3.73 ms/frame`）**、**1080p `127.1 FPS`（`7.87 ms/frame`）**，硬件自动输出 SPS+PPS+IDR（NAL 7/8/5），VC9000D 回环解码 `30/30` 帧通过（`debug.lsdrm_vpu_enc_jobs` 实测计数正确）。
+  - **Phase 2–4（待做）**：接入 VideoToolbox `VTVideoEncoder`（`VTRegisterVideoEncoderWithInfo`）→ 扩展 HEVC / AV1 编码 → 集成进 `liblsvt_h264.dylib`（带 `LS_NO_VPU_ENC=1` 开关）。
 - [ ] **全栈内核日志静默**：为 `LsAccel` 与 `LsDRM` 补齐 `-lsverbose` 启动开关，日常运行零多余内核日志。
 - [ ] **超频模式开关（Boost Mode：1836 → 1998 MHz，+10.8% 算力）**：待从 Windows 拷取砺算内核驱动 `.sys`（`DriverStore\FileRepository\ls_universial64.inf_*\*.sys`）反汇编提取 `util_set_boost_status` / `util_get_boost_status` 对应的 MCU 邮箱命令号后，接入 `LsDRM` 与 `LisuanMonitor.app`（并在 boost 态自动标注功耗字段异常防误读；参考 [砺算G100-超频模式实测.md](~/Downloads/Lisuan/LisuanBench/砺算G100-超频模式实测.md)）。
 

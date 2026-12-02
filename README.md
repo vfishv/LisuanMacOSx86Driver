@@ -43,7 +43,8 @@
 | ⬜ | 性能 | 进一步降低 `WindowServer` 合成 CPU 占用 | 优化每帧 ~20 次窗口合成提交（异步 `surface-in` 上传与提交合批） |
 | ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
 | ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
-| ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
+| ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
+| 🚧 | 媒体 | 硬件视频编码引擎（VC9000E，Phase 1 已跑通） | 纯用户态解锁 VC9000E VA-API 编码（H.264/HEVC 8&10-bit），实测 **1080p H.264 硬件编码 `127.1 FPS`（`7.87 ms/frame`）** 且 VC9000D 回环解码 `30/30` 帧通过；下一步接入 VideoToolbox 编码器及扩展 HEVC / AV1 |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | 显示 | 双屏 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ 长期验收 | 极限高带宽与广色域场景稳定性验证 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
@@ -85,7 +86,9 @@
 | `ls-accel/` | `LsAccel.kext`（`IOAccelerator` 沙箱代理与硬件 DMA Blit 呈现管线） |
 | `ls-vk-bridge/` | `libvulkan_lisuan.dylib` Vulkan 1.3 桥接层、ELF 宿主加载器与 IOKit DRM 传输层 |
 | `ls-metal-plugin/` | `NVMTLDriver.bundle` Metal 3 插件、`stage2_metal_test` 回归测试与部署脚本 |
+| `ls-vpu/` | `liblsvt_h264.dylib` VideoToolbox 硬件视频解码（VC9000D）与硬件视频编码（VC9000E） |
 | `ls-gpu-monitor/` | `LisuanMonitor.app` 原生 macOS GPU 实时监控应用（Cocoa + IOKit + Metal） |
+| [LICENSE](LICENSE) | PolyForm Noncommercial License 1.0.0 完整许可协议文本 |
 | [how2Build.md](how2Build.md) | 完整环境配置、AMFI 参数说明、编译构建、安装部署与排障指南 |
 | [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) | 当前基线快照、已完成里程碑与后续 P1/P2 优化清单 |
 | [Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) | 项目架构演进与阶段性实测记录 |
