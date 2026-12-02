@@ -163,6 +163,18 @@ static void vcmd_reset_core(const ls_vpu_state *v, uint32_t vcmd_off) {
     if (v->env.udelay) v->env.udelay(50);
 }
 
+void ls_vpu_reinit_hw(ls_vpu_state *v) {
+    if (!v || !v->inited || !v->env.mmio_base) return;
+    if (v->dec_core_num > 0 && v->dec_mmio_off) {
+        vcmd_reset_core(v, v->dec_mmio_off);
+    }
+    for (uint32_t i = 0; i < v->enc_core_num && i < 2u; i++) {
+        if (v->enc_mmio_off[i]) {
+            vcmd_reset_core(v, v->enc_mmio_off[i]);
+        }
+    }
+}
+
 /* Execute one VCMD command buffer synchronously on `vcmd_off` with polling (no IRQ needed).
  * Matches hantro_vcmd.c:4118-4285 (vcmd_start). */
 static int vcmd_exec_sync(const ls_vpu_state *v, uint32_t vcmd_off,

@@ -322,10 +322,15 @@ static OSStatus hevc_copy_serializable_props(VTVideoDecoderRef dec, CFAllocatorR
     return noErr;
 }
 
+#ifndef kLsCodecType_HEV1
+#define kLsCodecType_HEV1 ((CMVideoCodecType)'hev1')
+#endif
+
 static Boolean hevc_can_accept_fmt(VTVideoDecoderRef dec, CMFormatDescriptionRef fmt_desc) {
     (void)dec;
     if (!fmt_desc) return false;
-    return CMFormatDescriptionGetMediaSubType(fmt_desc) == kCMVideoCodecType_HEVC;
+    CMVideoCodecType st = CMFormatDescriptionGetMediaSubType(fmt_desc);
+    return st == kCMVideoCodecType_HEVC || st == kLsCodecType_HEV1;
 }
 
 static OSStatus hevc_finish_delayed(VTVideoDecoderRef dec) {
@@ -375,7 +380,8 @@ OSStatus LsVTHEVC_CreateInstance(
     (void)decoderSpec;
     if (!decoderOut) return kVTParameterErr;
     *decoderOut = NULL;
-    if (codecType != kCMVideoCodecType_HEVC) return kVTCouldNotFindVideoDecoderErr;
+    if (codecType != kCMVideoCodecType_HEVC && codecType != kLsCodecType_HEV1)
+        return kVTCouldNotFindVideoDecoderErr;
     if (!ls_va_hevc_available()) return kVTVideoDecoderNotAvailableNowErr;
 
     CMBaseObjectRef obj = NULL;
@@ -418,6 +424,19 @@ OSStatus LsVTHEVC_Register(void) {
 
     OSStatus err = reg(kCMVideoCodecType_HEVC, info, (void *)LsVTHEVC_CreateInstance);
     CFRelease(info);
+
+    /* Also register 'hev1' (in-band parameter sets, commonly used by Bilibili / MSE / FFmpeg MP4) */
+    const void *vals_hev1[4] = {
+        CFSTR("com.lisuan.videodecoder.hev1.vc9000d"),
+        CFSTR("Lisuan 7G100 VC9000D HEVC (hev1) Decoder"),
+        cf_rating,
+        kCFBooleanTrue,
+    };
+    CFDictionaryRef info_hev1 = CFDictionaryCreate(
+        kCFAllocatorDefault, keys, vals_hev1, 4,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    (void)reg(kLsCodecType_HEV1, info_hev1, (void *)LsVTHEVC_CreateInstance);
+    CFRelease(info_hev1);
     CFRelease(cf_rating);
     return err;
 }

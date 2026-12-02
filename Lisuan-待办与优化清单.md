@@ -10,8 +10,8 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.5`** | **`1.3.5`** | ✅ GPU 软复位 + MCU 邮箱传感器 + Hantro VC9000D VCMD 硬解引擎全通；S3 睡眠/唤醒待实测 |
-| `LsGopFB.kext` | `1.2.1` (`1153844D`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` WSAA 修复已验通；`1.2.2` 新增每头 256×30-bit 硬件 CRTC Gamma LUT（ColorSync/Night Shift，待冷启验收） |
+| `LsDRM.kext` | `1.3.5` (`C7886152`) | **`1.3.6`** (`EA55941D`) | ✅ GPU 软复位 + MCU 邮箱传感器 + VC9000D VCMD；`1.3.6` 将 Blit 超时放宽至 2000ms 防并发误触发复位并在软复位后自动恢复 VPU VCMD |
+| `LsGopFB.kext` | **`1.2.2`** (`C3F4910B`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` + 每头 256×30-bit 硬件 CRTC Gamma LUT 已冷启加载 |
 | `LsAccel.kext` | `1.1.4` (`CC990149`) | `1.1.4` (`CC990149`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip 已验通 |
 | `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`9FCD87EA`** | ✅ 全进程优先 `IOAccelLsDRMClient`，退出/注销 100% 零泄漏已实证 |
 | `liblsvt_h264.dylib` | **`8F43F115`** | **`8F43F115`** | ✅ H.264 + HEVC 8/10-bit + AV1 8/10-bit（含 4K 10-bit）VideoToolbox 硬解全通，NV12/P010 与 FFmpeg 0 误差 |

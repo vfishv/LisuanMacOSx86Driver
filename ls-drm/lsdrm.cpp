@@ -238,8 +238,10 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason) {
     } else {
         rc = ls_render_recover_gpu(sl.rdev, 1);
         if (rc == 0) {
+            if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
             gResetCount++;
-            LSDRM_LOG("GPU soft-reset #%u complete (reason=%s)", gResetCount, reason ? reason : "manual");
+            LSDRM_LOG("GPU soft-reset #%u complete (reason=%s, vpu=%d)",
+                      gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0);
         }
     }
     IOLockUnlock(gLock);
@@ -1096,7 +1098,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         for (uint32_t tries = 0; tries < 4 && *fencePtr < targetFence; tries++) {
             IODelay(25);
         }
-        for (uint32_t ms = 0; ms < 200 && *fencePtr < targetFence; ms++) {
+        for (uint32_t ms = 0; ms < 2000 && *fencePtr < targetFence; ms++) {
             IOSleep(1);
         }
         bool done = (*fencePtr >= targetFence);

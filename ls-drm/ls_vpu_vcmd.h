@@ -98,6 +98,7 @@ typedef struct ls_vpu_state {
 } ls_vpu_state;
 
 int  ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env);
+void ls_vpu_reinit_hw(ls_vpu_state *v);
 int  ls_vpu_is_vcmd_cmd(uint32_t gf_cmd);
 int  ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id);
 void ls_vpu_cleanup_owner(ls_vpu_state *v, uint64_t owner_id);

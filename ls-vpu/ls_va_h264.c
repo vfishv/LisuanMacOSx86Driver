@@ -590,10 +590,12 @@ int ls_va_h264_open(LsVaH264Dec *d, unsigned coded_w, unsigned coded_h, int prof
     d->cur_surf = -1;
     d->verbose = (getenv("LS_VPU_VERBOSE") != NULL);
 
-    coded_w = (coded_w + 15u) & ~15u;
-    coded_h = (coded_h + 15u) & ~15u;
-    if (coded_w < 16u) coded_w = 16u;
-    if (coded_h < 16u) coded_h = 16u;
+    /* Align to 64 (VC9000D PP stride headroom) to avoid gf_drv_video.so
+     * hantro_decoder_ensure_pp_data (0x4a6a8) BO realloc deadlock on odd widths. */
+    coded_w = (coded_w + 63u) & ~63u;
+    coded_h = (coded_h + 63u) & ~63u;
+    if (coded_w < 64u) coded_w = 64u;
+    if (coded_h < 64u) coded_h = 64u;
     d->coded_w = coded_w;
     d->coded_h = coded_h;
     d->profile = profile_idc;
