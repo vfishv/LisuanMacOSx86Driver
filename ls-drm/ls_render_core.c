@@ -1,0 +1,1781 @@
+/*
+ * ls_render_core.c - Stage 1B kernel-safe render engine for Lisuan 7G100 (4c54:5006).
+ *
+ * Ported from lisuangpu-dkms-262.2.0.56 (Dual MIT/GPLv2):
+ *   - lisuan_device.c:580-650 (bypass range, VRAM domains)
+ *   - lisuan_vm.c:576-578, 776-858 & lisuan_vm_cpu.c:17-224 (3-level 40-bit PT: 8/10/10/12)
+ *   - gf_ringbuffer.c:17-255 & gf_job.c:181-350 (GFX Ring0 packet build & tail push)
+ *   - lisuan_sync.c:155-350 (monitor fence BO + signal DMA + wait)
+ */
+#include "ls_render_core.h"
+#include "ls_hw_primitives.h"
+
+#include <string.h>
+
+#ifndef EEXIST
+#define ENOMEM   12
+#define EFAULT   14
+#define EINVAL   22
+#define ENOENT   2
+#define ETIMEDOUT 60
+#define ENOTSUP  45
+#endif
+
+#define LS_PAGE_SIZE       4096ULL
+#define LS_PAGE_SHIFT      12u
+#define LS_RING_SIZE       (64u * 1024u)
+#define LS_HW_PROCID_MAX   13   /* Hardware procid 1..13 (lisuan_procid.h:13 GFGPU_NUM_PROCID=14, 0=KMD) */
+#define LS_MAX_VMS         128  /* Software per-process VMs multiplexed onto 13 hw procids via LRU */
+#define LS_PT_ARENA_BYTES  (32ULL * 1024ULL * 1024ULL) /* Dedicated [128..160 MiB) kernel/PT arena (8192 pages = 32 GiB live VA) */
+#define LS_PT_MAX_FREE     8192
+
+#define LS_MAX_VRAM_SPANS  16384
+#define LS_MAX_VM_VA_SPANS 16384
+#define LS_VM_BO_INIT_CAP  2048u  /* Per-VM initial BO table (2048 slots; grows dynamically up to 65536) */
+#define LS_VM_BO_MAX_CAP   65536u /* Per-VM compact handle range [1..65536] matching Linux drm_file idr */
+#define LS_MAX_CTXS        512
+#define LS_MAX_SYNCS       4096
+#define LS_MAX_PT_L1       2048
+#define LS_MAX_PT_L2       8192
+#define LS_MAX_DMA_PER_CS  64
+
+#define LS_BLIT_OWNER_ID     0x4C53424C4954ULL /* "LSBLIT" dedicated kernel Blit VM */
+#define LS_BLIT_SLOTS        8
+#define LS_BLIT_SLOT_STRIDE  (64ULL << 20)     /* 64 MiB VA stride per cached IOSurface */
+#define LS_BLIT_SRC_BASE_VA  0x1000000000ULL   /* [64 GiB .. 64.5 GiB) cached IOSurface sysmem pages */
+#define LS_BLIT_DST_BASE_VA  0x2000000000ULL   /* [128 GiB .. 128.125 GiB) BAR0 GOP scanout reserve */
+
+/* Global ops copy from ls_hw_primitives (we keep a local helper pointer via env/ops) */
+static ls_hw_ops g_core_ops;
+
+void ls_render_bind_ops(const ls_hw_ops *ops) {
+    if (ops) {
+        g_core_ops = *ops;
+        ls_hw_set_ops(ops);
+    }
+}
+
+/* ---- Free-list VRAM allocator inside CPU-visible BAR0 ---- */
+typedef struct vram_span {
+    uint64_t off;
+    uint64_t size;
+    int      free;
+} vram_span;
+
+typedef struct ls_bo {
+    int      used;
+    uint32_t handle;
+    uint64_t owner_id;
+    uint64_t vram_off;
+    uint64_t size;
+    uint64_t gpu_va;
+    uint64_t mapped_size;
+    int      is_bypass;
+    int      is_sysmem;
+    int      is_invis;
+    int      va_from_pool;
+    uint8_t  vm_idx;
+    void    *sys_handle;
+    void    *sys_cpu_ptr;
+} ls_bo;
+
+typedef struct ls_ctx {
+    int      used;
+    uint32_t handle;
+    uint64_t owner_id;
+    uint32_t rb_index;
+} ls_ctx;
+
+typedef struct ls_sync {
+    int      used;
+    uint32_t handle;
+    uint64_t owner_id;
+    uint32_t bo_handle;
+    uint64_t vram_off;
+    uint64_t bypass_va;
+    uint32_t rb_index;
+    uint64_t last_signaled_val;
+} ls_sync;
+
+typedef struct ls_pt_l2 {
+    int      used;
+    uint8_t  vm_idx;
+    uint16_t l0_idx;
+    uint16_t l1_idx;
+    uint16_t live_ptes;
+    uint64_t vram_off;
+} ls_pt_l2;
+
+typedef struct ls_pt_l1 {
+    int      used;
+    uint8_t  vm_idx;
+    uint16_t l0_idx;
+    uint64_t vram_off;
+} ls_pt_l1;
+
+/* Cached IOSurface sysmem mapping slot inside the dedicated Blit VM */
+typedef struct ls_blit_slot {
+    int      used;
+    uint32_t surf_id;
+    uint64_t bytes;
+    uint64_t first_pa;
+    uint64_t last_pa;
+    uint64_t last_fence;
+    uint64_t lru_tick;
+} ls_blit_slot;
+
+/* Per-process software VM (up to 128 active, multiplexed onto hw procid 1..13 via LRU) */
+typedef struct ls_vm {
+    int        used;
+    int        procid;          /* 0 = unbound, 1..LS_HW_PROCID_MAX = bound hw procid */
+    uint64_t   owner_id;
+    uint64_t   pt_l0_vram_off;
+    vram_span *va_spans;        /* dynamically allocated [LS_MAX_VM_VA_SPANS] per active VM */
+    uint32_t   va_nspans;
+    uint64_t   va_used;
+    uint64_t   next_gpuva;
+    ls_bo     *bos;             /* per-VM dynamically grown BO table [2048 .. 65536] */
+    uint32_t   bo_cap;
+    uint32_t   bo_count;
+    uint32_t   bo_alloc_cursor;
+    uint8_t    dirty_l0, dirty_l1, dirty_l2, dirty_bypass;
+} ls_vm;
+
+struct ls_render_dev {
+    ls_render_env env;
+    uint64_t      bypass_start;
+    uint64_t      bypass_end;
+
+    /* Dedicated kernel/PT arena [vram_reserve_low .. +16 MiB) + recyclable 4KB page stack */
+    uint64_t      pt_arena_cur;
+    uint64_t      pt_arena_end;
+    uint64_t      pt_free_pages[LS_PT_MAX_FREE];
+    uint32_t      pt_free_count;
+    uint64_t      cur_owner_id;
+
+    /* VRAM free-list (BAR0 CPU-visible BO pool above PT arena) */
+    vram_span     spans[LS_MAX_VRAM_SPANS];
+    uint32_t      nspans;
+    uint64_t      vram_used;
+
+    /* Invisible VRAM free-list [visual_vram_size .. cf_vram_off) for dom_invisual_vram (dom=2) */
+    vram_span     invis_spans[LS_MAX_VRAM_SPANS];
+    uint32_t      invis_nspans;
+    uint64_t      invis_vram_size;
+    uint64_t      invis_vram_used;
+
+    /* Hardware compression table (CF/CL) reserved at top of VRAM (lisuan_vm.c:710-750) */
+    uint64_t      cf_vram_off;
+    uint64_t      cf_vram_size;
+    uint32_t      cf_cl_base;
+    uint32_t      cf_cl_size;
+
+    /* Context & Sync handles (BO handles are per-VM inside d->vms[i].bos) */
+    uint32_t      bo_gen;
+    ls_ctx        ctxs[LS_MAX_CTXS];
+    uint32_t      next_ctx_handle;
+    ls_sync       syncs[LS_MAX_SYNCS];
+    uint32_t      next_sync_handle;
+
+    /* Per-process VMs (0..127) + 13 hardware procid LRU state + shared L1/L2 PT pools */
+    ls_vm         vms[LS_MAX_VMS];
+    int           hw_pid_vm[LS_HW_PROCID_MAX + 1];
+    uint64_t      hw_pid_fence[LS_HW_PROCID_MAX + 1];
+    uint64_t      hw_pid_lru[LS_HW_PROCID_MAX + 1];
+    uint64_t      hw_pid_tick;
+    ls_pt_l1      pt_l1[LS_MAX_PT_L1];
+    ls_pt_l2     *pt_l2;
+    uint32_t      mapped_pages;
+
+    /* Dedicated kernel Blit VM surface cache + 16x256B command ring */
+    int           blit_vm_ready;
+    uint8_t       blit_vm_idx;
+    ls_blit_slot  blit_slots[LS_BLIT_SLOTS];
+    uint64_t      blit_lru_tick;
+    uint64_t      blit_cmd_vram_off;
+    uint64_t      blit_cmd_bypass_va;
+    uint32_t      blit_cmd_slot;
+
+    /* GFX Ring0 & hardware command state */
+    void         *cmd_tmpl;
+    uint64_t      ring0_vram_off;
+    uint64_t      ring0_bypass_va;
+    uint32_t      ring0_tail; /* in bytes, 0..LS_RING_SIZE */
+    uint8_t      *ring0_mmio_start;
+    uint8_t      *ring0_mmio_size;
+    uint8_t      *ring0_mmio_head;
+    uint8_t      *ring0_mmio_tail;
+
+    uint64_t      fence_vram_off;
+    uint64_t      fence_bypass_va;
+    uint64_t      last_fence;
+
+    uint64_t      dummy_vram_off;
+    uint64_t      dummy_bypass_va;
+
+    uint64_t      kcmd_vram_off;
+    uint64_t      kcmd_bypass_va;
+    uint32_t      kcmd_cursor; /* rotating offset inside 4KB kcmd page */
+
+    uint64_t      submits;
+    int           hw_inited;
+};
+
+static uint64_t align_up(uint64_t v, uint64_t a) {
+    if (a <= 1) return v;
+    return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+/* ---- Generic VRAM/VA free-only sorted extent allocator (O(free holes), no cap on live BOs) ---- */
+static int span_alloc(vram_span *spans, uint32_t *nspans, uint32_t max_spans, uint64_t *used,
+                      uint64_t size, uint64_t align, uint64_t *off_out) {
+    if (size < LS_PAGE_SIZE) size = LS_PAGE_SIZE;
+    if (align < LS_PAGE_SIZE) align = LS_PAGE_SIZE;
+    size = align_up(size, LS_PAGE_SIZE);
+
+    for (uint32_t i = 0; i < *nspans; i++) {
+        uint64_t s_off = spans[i].off;
+        uint64_t s_end = s_off + spans[i].size;
+        uint64_t a_off = align_up(s_off, align);
+        if (a_off + size > s_end) continue;
+
+        uint64_t lead  = a_off - s_off;
+        uint64_t trail = s_end - (a_off + size);
+        if (lead && trail) {
+            if (*nspans >= max_spans) return -ENOMEM;
+            memmove(&spans[i + 2], &spans[i + 1], (*nspans - i - 1) * sizeof(vram_span));
+            spans[i]     = (vram_span){ s_off, lead, 1 };
+            spans[i + 1] = (vram_span){ a_off + size, trail, 1 };
+            (*nspans)++;
+        } else if (lead) {
+            spans[i] = (vram_span){ s_off, lead, 1 };
+        } else if (trail) {
+            spans[i] = (vram_span){ a_off + size, trail, 1 };
+        } else {
+            memmove(&spans[i], &spans[i + 1], (*nspans - i - 1) * sizeof(vram_span));
+            (*nspans)--;
+        }
+        *used += size;
+        *off_out = a_off;
+        return 0;
+    }
+    return -ENOMEM;
+}
+
+static void span_free(vram_span *spans, uint32_t *nspans, uint32_t max_spans,
+                      uint64_t *used, uint64_t off, uint64_t size) {
+    if (size < LS_PAGE_SIZE) size = LS_PAGE_SIZE;
+    size = align_up(size, LS_PAGE_SIZE);
+
+    /* Binary search first free span with spans[pos].off >= off */
+    uint32_t lo = 0, hi = *nspans;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (spans[mid].off < off) lo = mid + 1;
+        else hi = mid;
+    }
+    uint32_t pos = lo;
+
+    /* Guard against double-free overlap */
+    if (pos > 0 && spans[pos - 1].off + spans[pos - 1].size > off) return;
+    if (pos < *nspans && off + size > spans[pos].off) return;
+
+    *used = (*used >= size) ? (*used - size) : 0ULL;
+
+    int merge_prev = (pos > 0 && spans[pos - 1].off + spans[pos - 1].size == off);
+    int merge_next = (pos < *nspans && off + size == spans[pos].off);
+    if (merge_prev && merge_next) {
+        spans[pos - 1].size += size + spans[pos].size;
+        memmove(&spans[pos], &spans[pos + 1], (*nspans - pos - 1) * sizeof(vram_span));
+        (*nspans)--;
+    } else if (merge_prev) {
+        spans[pos - 1].size += size;
+    } else if (merge_next) {
+        spans[pos].off   = off;
+        spans[pos].size += size;
+    } else if (*nspans < max_spans) {
+        memmove(&spans[pos + 1], &spans[pos], (*nspans - pos) * sizeof(vram_span));
+        spans[pos] = (vram_span){ off, size, 1 };
+        (*nspans)++;
+    }
+}
+
+static int vram_alloc(ls_render_dev *d, uint64_t size, uint64_t align, uint64_t *off_out) {
+    return span_alloc(d->spans, &d->nspans, LS_MAX_VRAM_SPANS, &d->vram_used, size, align, off_out);
+}
+static void vram_free(ls_render_dev *d, uint64_t off, uint64_t size) {
+    span_free(d->spans, &d->nspans, LS_MAX_VRAM_SPANS, &d->vram_used, off, size);
+}
+static int invis_vram_alloc(ls_render_dev *d, uint64_t size, uint64_t align, uint64_t *off_out) {
+    return span_alloc(d->invis_spans, &d->invis_nspans, LS_MAX_VRAM_SPANS, &d->invis_vram_used, size, align, off_out);
+}
+static void invis_vram_free(ls_render_dev *d, uint64_t off, uint64_t size) {
+    span_free(d->invis_spans, &d->invis_nspans, LS_MAX_VRAM_SPANS, &d->invis_vram_used, off, size);
+}
+static int va_alloc_vm(ls_vm *vm, uint64_t size, uint64_t align, uint64_t *va_out) {
+    return span_alloc(vm->va_spans, &vm->va_nspans, LS_MAX_VM_VA_SPANS, &vm->va_used, size, align, va_out);
+}
+static void va_free_vm(ls_vm *vm, uint64_t va, uint64_t size) {
+    span_free(vm->va_spans, &vm->va_nspans, LS_MAX_VM_VA_SPANS, &vm->va_used, va, size);
+}
+
+/* ---- Dedicated kernel/PT arena allocator [32..48 MiB) + 4KB page recycling ---- */
+static int pt_arena_alloc(ls_render_dev *d, uint64_t size, uint64_t align, uint64_t *off_out) {
+    if (size < LS_PAGE_SIZE) size = LS_PAGE_SIZE;
+    if (align < LS_PAGE_SIZE) align = LS_PAGE_SIZE;
+    size = align_up(size, LS_PAGE_SIZE);
+    uint64_t a = align_up(d->pt_arena_cur, align);
+    if (a + size > d->pt_arena_end) return -ENOMEM;
+    d->pt_arena_cur = a + size;
+    *off_out = a;
+    return 0;
+}
+
+static int pt_page_alloc(ls_render_dev *d, uint64_t *off_out) {
+    if (d->pt_free_count > 0) {
+        *off_out = d->pt_free_pages[--d->pt_free_count];
+        return 0;
+    }
+    return pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, off_out);
+}
+
+static void pt_page_free(ls_render_dev *d, uint64_t off) {
+    if (d->pt_free_count < LS_PT_MAX_FREE) {
+        d->pt_free_pages[d->pt_free_count++] = off;
+    }
+}
+
+/* ---- Per-process hardware VM (procid 1..13) management ---- */
+static const ls_vm *vm_find_const(const ls_render_dev *d, uint64_t owner_id, uint8_t *idx_out) {
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        if (d->vms[i].used && d->vms[i].owner_id == owner_id) {
+            if (idx_out) *idx_out = i;
+            return &d->vms[i];
+        }
+    }
+    return NULL;
+}
+
+static void wait_ring0_fence(ls_render_dev *d, uint64_t target) {
+    if (!d || !d->hw_inited || target == 0 || !d->env.udelay_fn || !d->env.vram_cpu_base) return;
+    volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
+    for (uint32_t tries = 0; tries < 5000 && *fp < target; tries++) {
+        d->env.udelay_fn(100);
+    }
+}
+
+static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
+    if (vm->procid >= 1 && vm->procid <= LS_HW_PROCID_MAX &&
+        d->hw_pid_vm[vm->procid] == (int)vm_idx) {
+        d->hw_pid_lru[vm->procid] = ++d->hw_pid_tick;
+        return vm->procid;
+    }
+    int chosen = -1;
+    for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
+        if (d->hw_pid_vm[pid] < 0) { chosen = pid; break; }
+    }
+    if (chosen < 0) {
+        /* Evict least-recently-used hardware procid (lisuan_procid.c:159-190) */
+        chosen = 1;
+        uint64_t best_lru = d->hw_pid_lru[1];
+        for (int pid = 2; pid <= LS_HW_PROCID_MAX; pid++) {
+            if (d->hw_pid_lru[pid] < best_lru) {
+                best_lru = d->hw_pid_lru[pid];
+                chosen = pid;
+            }
+        }
+        int old_vm = d->hw_pid_vm[chosen];
+        wait_ring0_fence(d, d->hw_pid_fence[chosen]);
+        if (old_vm >= 0 && old_vm < LS_MAX_VMS && d->vms[old_vm].used && d->vms[old_vm].procid == chosen) {
+            d->vms[old_vm].procid = 0;
+        }
+    }
+    d->hw_pid_vm[chosen]    = (int)vm_idx;
+    d->hw_pid_fence[chosen] = 0;
+    d->hw_pid_lru[chosen]   = ++d->hw_pid_tick;
+    vm->procid              = chosen;
+    /* Rebinding a hw procid to a different L0 root MUST flush L0/L1/L2 TLB */
+    vm->dirty_l0            = 1;
+    vm->dirty_l1            = 1;
+    vm->dirty_l2            = 1;
+    return chosen;
+}
+
+static ls_vm *vm_get_or_alloc(ls_render_dev *d, uint64_t owner_id, uint8_t *idx_out) {
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        if (d->vms[i].used && d->vms[i].owner_id == owner_id) {
+            if (idx_out) *idx_out = i;
+            return &d->vms[i];
+        }
+    }
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        if (!d->vms[i].used) {
+            vram_span *va_sp = (vram_span *)g_core_ops.zalloc(sizeof(vram_span) * LS_MAX_VM_VA_SPANS);
+            if (!va_sp) return NULL;
+            uint64_t l0_off = 0;
+            if (pt_page_alloc(d, &l0_off) != 0) {
+                g_core_ops.zfree(va_sp);
+                return NULL;
+            }
+            memset(d->env.vram_cpu_base + l0_off, 0, LS_PAGE_SIZE);
+            ls_vm *vm = &d->vms[i];
+            memset(vm, 0, sizeof *vm);
+            vm->used           = 1;
+            vm->procid         = 0; /* bound lazily or immediately if a hw procid is free */
+            vm->owner_id       = owner_id;
+            vm->pt_l0_vram_off = l0_off;
+            vm->va_spans       = va_sp;
+            vm->va_spans[0]    = (vram_span){ 0x1000000000ULL, 64ULL << 30, 1 };
+            vm->va_nspans      = 1;
+            vm->va_used        = 0;
+            vm->next_gpuva     = 0x2000000000ULL;
+            /* First submit on this procid loads L0 base & flushes any stale TLB from prior tenant */
+            vm->dirty_l0       = 1;
+            vm->dirty_l1       = 1;
+            vm->dirty_l2       = 1;
+            vm->dirty_bypass   = 1;
+            for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
+                if (d->hw_pid_vm[pid] < 0) {
+                    d->hw_pid_vm[pid]  = (int)i;
+                    d->hw_pid_lru[pid] = ++d->hw_pid_tick;
+                    vm->procid         = pid;
+                    break;
+                }
+            }
+            if (idx_out) *idx_out = i;
+            return vm;
+        }
+    }
+    return NULL;
+}
+
+/* ---- 3-level CPU Page Table management (8/10/10/12 = 40-bit VA, per-VM) ---- */
+static uint32_t *vram_u32_ptr(const ls_render_dev *d, uint64_t vram_off) {
+    return (uint32_t *)(d->env.vram_cpu_base + vram_off);
+}
+
+static ls_pt_l1 *get_or_alloc_l1(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, uint16_t l0_idx) {
+    for (uint32_t i = 0; i < LS_MAX_PT_L1; i++) {
+        if (d->pt_l1[i].used && d->pt_l1[i].vm_idx == vm_idx && d->pt_l1[i].l0_idx == l0_idx)
+            return &d->pt_l1[i];
+    }
+    for (uint32_t i = 0; i < LS_MAX_PT_L1; i++) {
+        if (!d->pt_l1[i].used) {
+            uint64_t off = 0;
+            if (pt_page_alloc(d, &off) != 0) return NULL;
+            memset(d->env.vram_cpu_base + off, 0, LS_PAGE_SIZE);
+            d->pt_l1[i].used     = 1;
+            d->pt_l1[i].vm_idx   = vm_idx;
+            d->pt_l1[i].l0_idx   = l0_idx;
+            d->pt_l1[i].vram_off = off;
+
+            /* Write L0 PDE pointing to this L1 table (lisuan_vm_cpu.c:52) */
+            uint32_t pte = 0;
+            ls_gf_hw_init_tlb_level0_pte(&pte, 1, 0, 0, 0, (uint32_t)(off >> LS_PAGE_SHIFT));
+            vram_u32_ptr(d, vm->pt_l0_vram_off)[l0_idx] = pte;
+            vm->dirty_l0 = 1;
+            return &d->pt_l1[i];
+        }
+    }
+    return NULL;
+}
+
+static ls_pt_l1 *find_l1(ls_render_dev *d, uint8_t vm_idx, uint16_t l0_idx) {
+    for (uint32_t i = 0; i < LS_MAX_PT_L1; i++) {
+        if (d->pt_l1[i].used && d->pt_l1[i].vm_idx == vm_idx && d->pt_l1[i].l0_idx == l0_idx)
+            return &d->pt_l1[i];
+    }
+    return NULL;
+}
+
+static ls_pt_l2 *find_l2(ls_render_dev *d, uint8_t vm_idx, uint16_t l0_idx, uint16_t l1_idx) {
+    for (uint32_t i = 0; i < LS_MAX_PT_L2; i++) {
+        if (d->pt_l2[i].used && d->pt_l2[i].vm_idx == vm_idx &&
+            d->pt_l2[i].l0_idx == l0_idx && d->pt_l2[i].l1_idx == l1_idx)
+            return &d->pt_l2[i];
+    }
+    return NULL;
+}
+
+static void maybe_reclaim_l2(ls_render_dev *d, ls_vm *vm, ls_pt_l2 *pt2) {
+    if (!pt2 || !pt2->used || pt2->live_ptes > 0) return;
+    if (vm->owner_id == LS_BLIT_OWNER_ID) return; /* kernel blit VM keeps static L2 pages */
+    ls_pt_l1 *l1 = find_l1(d, pt2->vm_idx, pt2->l0_idx);
+    if (l1) {
+        vram_u32_ptr(d, l1->vram_off)[pt2->l1_idx] = 0;
+        vm->dirty_l1 = 1;
+    }
+    pt_page_free(d, pt2->vram_off);
+    pt2->used = 0;
+    pt2->live_ptes = 0;
+}
+
+static ls_pt_l2 *get_or_alloc_l2(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, uint16_t l0_idx, uint16_t l1_idx) {
+    ls_pt_l2 *existing = find_l2(d, vm_idx, l0_idx, l1_idx);
+    if (existing) return existing;
+    ls_pt_l1 *l1 = get_or_alloc_l1(d, vm, vm_idx, l0_idx);
+    if (!l1) return NULL;
+    for (uint32_t i = 0; i < LS_MAX_PT_L2; i++) {
+        if (!d->pt_l2[i].used) {
+            uint64_t off = 0;
+            if (pt_page_alloc(d, &off) != 0) return NULL;
+            memset(d->env.vram_cpu_base + off, 0, LS_PAGE_SIZE);
+            d->pt_l2[i].used      = 1;
+            d->pt_l2[i].vm_idx    = vm_idx;
+            d->pt_l2[i].l0_idx    = l0_idx;
+            d->pt_l2[i].l1_idx    = l1_idx;
+            d->pt_l2[i].live_ptes = 0;
+            d->pt_l2[i].vram_off  = off;
+
+            /* Write L1 PDE pointing to this L2 table (lisuan_vm_cpu.c:61) */
+            uint32_t pte = 0;
+            ls_gf_hw_init_tlb_level1_pte(&pte, 1, 0, 0, 0, 0, 0, (uint32_t)(off >> LS_PAGE_SHIFT));
+            vram_u32_ptr(d, l1->vram_off)[l1_idx] = pte;
+            vm->dirty_l1 = 1;
+            return &d->pt_l2[i];
+        }
+    }
+    return NULL;
+}
+
+static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
+                           uint64_t gpu_va, const ls_bo *b, uint64_t size, int unmap) {
+    uint64_t npages = (size + LS_PAGE_SIZE - 1ULL) / LS_PAGE_SIZE;
+    uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+    ls_pt_l2 *pt2 = NULL;
+    for (uint64_t p = 0; p < npages; p++) {
+        uint64_t va = gpu_va + p * LS_PAGE_SIZE;
+        uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+        uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+        uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+        if (l0 != prev_l0 || l1 != prev_l1) {
+            if (unmap && pt2) maybe_reclaim_l2(d, vm, pt2);
+            pt2 = unmap ? find_l2(d, vm_idx, l0, l1) : get_or_alloc_l2(d, vm, vm_idx, l0, l1);
+            prev_l0 = l0;
+            prev_l1 = l1;
+            if (!pt2) {
+                if (unmap) continue;
+                return -ENOMEM;
+            }
+        }
+        if (!pt2) continue;
+
+        uint32_t *slot = &vram_u32_ptr(d, pt2->vram_off)[l2];
+        uint32_t old_pte = *slot;
+        uint32_t pte = 0;
+        if (!unmap) {
+            if (b->is_sysmem) {
+                /* Exact host system-RAM L2 encoding from lisuan_vm_cpu.c:201-211 */
+                uint64_t pa = d->env.sysmem_page_pa_fn(b->sys_handle, p);
+                if (!pa) return -EFAULT;
+                uint64_t pfn = pa >> LS_PAGE_SHIFT;
+                ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 1 /* sysmem */, 1 /* snoop */,
+                                             (uint32_t)(pfn & 0xFFFFFFFu));
+            } else {
+                /* Exact VRAM L2 shift from lisuan_vm_cpu.c:202-210 */
+                uint64_t pfn = (b->vram_off + p * LS_PAGE_SIZE) >> LS_PAGE_SHIFT;
+                uint32_t pa_enc = (uint32_t)((pfn << 2) & 0x7FFFFFCu);
+                ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* vram */, 0 /* snoop */, pa_enc);
+            }
+            if (!(old_pte & 1u)) {
+                d->mapped_pages++;
+                if (pt2->live_ptes < 1024u) pt2->live_ptes++;
+            }
+        } else {
+            if (old_pte & 1u) {
+                if (d->mapped_pages) d->mapped_pages--;
+                if (pt2->live_ptes)  pt2->live_ptes--;
+            }
+        }
+        *slot = pte;
+        vm->dirty_l2 = 1;
+    }
+    if (unmap && pt2) maybe_reclaim_l2(d, vm, pt2);
+    return 0;
+}
+
+int ls_render_walk_pt_owner(const ls_render_dev *d, uint64_t owner_id, uint64_t gpu_va,
+                            uint64_t *vram_pa_out, uint32_t *pte_out) {
+    if (!d || !d->env.vram_cpu_base) return -EINVAL;
+    const ls_vm *vm = vm_find_const(d, owner_id, NULL);
+    if (!vm) return -ENOENT;
+    uint16_t l0 = (uint16_t)((gpu_va >> 32) & 0xffu);
+    uint16_t l1 = (uint16_t)((gpu_va >> 22) & 0x3ffu);
+    uint16_t l2 = (uint16_t)((gpu_va >> 12) & 0x3ffu);
+
+    uint32_t e0 = vram_u32_ptr(d, vm->pt_l0_vram_off)[l0];
+    if (!(e0 & 1u)) return -ENOENT;
+    uint64_t l1_off = (uint64_t)(e0 >> 6) << LS_PAGE_SHIFT;
+
+    uint32_t e1 = vram_u32_ptr(d, l1_off)[l1];
+    if (!(e1 & 1u)) return -ENOENT;
+    uint64_t l2_off = (uint64_t)(e1 >> 6) << LS_PAGE_SHIFT;
+
+    uint32_t e2 = vram_u32_ptr(d, l2_off)[l2];
+    if (!(e2 & 1u)) return -ENOENT;
+    /* Reverse L2 encoding: bit2=sysmem (0=VRAM pfn<<2, 1=sysmem raw pfn) */
+    uint64_t pfn = (e2 & 4u) ? (uint64_t)(e2 >> 4) : (uint64_t)((e2 >> 4) >> 2);
+    if (vram_pa_out) *vram_pa_out = (pfn << LS_PAGE_SHIFT) | (gpu_va & (LS_PAGE_SIZE - 1ULL));
+    if (pte_out)     *pte_out     = e2;
+    return 0;
+}
+
+int ls_render_walk_pt(const ls_render_dev *d, uint64_t gpu_va, uint64_t *vram_pa_out, uint32_t *pte_out) {
+    if (!d) return -EINVAL;
+    return ls_render_walk_pt_owner(d, d->cur_owner_id, gpu_va, vram_pa_out, pte_out);
+}
+
+int ls_render_owner_procid(const ls_render_dev *d, uint64_t owner_id) {
+    if (!d) return -EINVAL;
+    const ls_vm *vm = vm_find_const(d, owner_id, NULL);
+    return vm ? vm->procid : -ENOENT;
+}
+
+/* ---- Ring0 write & tail push ---- */
+static void ring0_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t bytes) {
+    if (bytes > LS_RING_SIZE - 64) return;
+    /* Simple wrap-to-zero if packet won't fit before ring end */
+    if (d->ring0_tail + bytes > LS_RING_SIZE) {
+        uint32_t rem = LS_RING_SIZE - d->ring0_tail;
+        if (rem >= 4) {
+            uint32_t *p = (uint32_t *)(d->env.vram_cpu_base + d->ring0_vram_off + d->ring0_tail);
+            for (uint32_t i = 0; i < rem / 4; i++) p[i] = 0x00000001u; /* NOP */
+        }
+        d->ring0_tail = 0;
+    }
+    memcpy(d->env.vram_cpu_base + d->ring0_vram_off + d->ring0_tail, pkt, bytes);
+    d->ring0_tail += bytes;
+    if (d->ring0_tail == LS_RING_SIZE) d->ring0_tail = 0;
+    /* Full multi-channel MHB write-flush barrier (barrier_rw_local in lisuan_ring.h:76-89, gf_job.c:343) */
+    uint32_t mhb = d->env.mhb_num ? d->env.mhb_num : 1u;
+    if (mhb > 16u) mhb = 16u; /* 16 * 0x100 = 4096 B fits inside dummy_vram_off 4KB page */
+    uint64_t wait_val = d->last_fence ? d->last_fence : 0xFFULL;
+    for (uint32_t ch = 0; ch < mhb; ch++) {
+        volatile uint64_t *p = (volatile uint64_t *)(d->env.vram_cpu_base + d->dummy_vram_off + (uint64_t)ch * 0x100ULL);
+        __sync_synchronize();
+        *p = wait_val;
+        for (uint32_t sp = 0; sp < 1000000u && *p != wait_val; sp++) {}
+        __sync_synchronize();
+    }
+    /* Clear any latched fence IRQ before ringing doorbell (gf_irq.c:411, misc.dis:0x18f0) */
+    if (d->env.mmio_base) ls_gf_clear_fence_irq(d->env.mmio_base);
+    /* Push hardware tail register in BYTES (gf_job.c:340-345) */
+    if (d->ring0_mmio_tail) g_core_ops.mmio_w32(d->ring0_mmio_tail, d->ring0_tail);
+}
+
+static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
+                             const ls_dma_info_uapi *dmas, uint32_t dma_count) {
+    if (!vm) return -EINVAL;
+    int pid = vm_acquire_hw_procid(d, vm, vm_idx);
+    uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(dma_count, false, LS_GF_CMD_TYPE_GFX);
+    uint32_t rb_bytes  = rb_dwords * 4u;
+    uint8_t *buf = (uint8_t *)g_core_ops.zalloc(rb_bytes);
+    if (!buf) return -ENOMEM;
+
+    uint8_t *p = buf;
+    ls_gf_hw_get_job_run_begin_cmds(&p, pid, d->cmd_tmpl, LS_GF_CMD_TYPE_GFX);
+
+    if (vm->dirty_l0 || vm->dirty_l1 || vm->dirty_l2 || vm->dirty_bypass) {
+        uint32_t *dp = (uint32_t *)p;
+        ls_gf_get_tlb_inv_cmd(&dp, 0, pid,
+                              vm->pt_l0_vram_off, d->dummy_bypass_va,
+                              vm->dirty_l0, vm->dirty_l1, vm->dirty_l2, vm->dirty_bypass);
+        p = (uint8_t *)dp;
+        vm->dirty_l0 = vm->dirty_l1 = vm->dirty_l2 = vm->dirty_bypass = 0;
+    }
+
+    for (uint32_t i = 0; i < dma_count; i++) {
+        ls_gf_hw_get_job_run_dma_cmds(&p, (int)dmas[i].idb1_index, dmas[i].idb_type,
+                                      dmas[i].dma_size_in_byte, dmas[i].dma_gpu_va,
+                                      false, d->cmd_tmpl);
+    }
+
+    d->last_fence++;
+    ls_gf_hw_get_job_run_fence_cmds(&p, false, d->fence_bypass_va, d->last_fence,
+                                    d->cmd_tmpl, LS_GF_CMD_TYPE_GFX);
+    ls_gf_hw_get_job_run_end_cmds(&p, pid, buf, rb_dwords, d->cmd_tmpl);
+
+    ring0_push_bytes(d, buf, rb_bytes);
+    g_core_ops.zfree(buf);
+    d->hw_pid_fence[pid] = d->last_fence;
+    d->submits++;
+    return 0;
+}
+
+/* ---- Per-VM BO handle helpers (O(1) direct slot indexing, compact 1..65536 per process,
+ * matching Linux drm_file->object_idr).
+ * CRITICAL: libvulkan_gf.so:0x17ab50 (_Z19handle_table_insertP12handle_tablejPv) indexes a flat void*
+ * array directly by GEM handle and calls realloc(table, align_up(handle + 1, 512) * 8), and
+ * os_create_sync_object (0x17accd) passes ((uint64_t)handle << 32) as signed off_t to mmap.
+ * Keeping per-VM handles starting at 1..65536 eliminates the global 65,536 BO ceiling across
+ * 128 processes AND keeps each process's userspace handle_table tiny (~16 KiB). */
+static ls_vm *find_vm_by_owner(ls_render_dev *d, uint64_t owner_id) {
+    if (!d) return NULL;
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        if (d->vms[i].used && d->vms[i].owner_id == owner_id) return &d->vms[i];
+    }
+    return NULL;
+}
+
+static int vm_grow_bos(ls_vm *vm) {
+    if (!vm || !g_core_ops.zalloc || !g_core_ops.zfree) return -ENOMEM;
+    uint32_t new_cap = vm->bo_cap ? (vm->bo_cap * 2u) : LS_VM_BO_INIT_CAP;
+    if (new_cap > LS_VM_BO_MAX_CAP) new_cap = LS_VM_BO_MAX_CAP;
+    if (new_cap <= vm->bo_cap) return -ENOMEM;
+    ls_bo *nb = (ls_bo *)g_core_ops.zalloc(sizeof(ls_bo) * (size_t)new_cap);
+    if (!nb) return -ENOMEM;
+    if (vm->bos && vm->bo_cap > 0) {
+        memcpy(nb, vm->bos, sizeof(ls_bo) * (size_t)vm->bo_cap);
+        g_core_ops.zfree(vm->bos);
+    }
+    vm->bo_alloc_cursor = vm->bo_cap;
+    vm->bos             = nb;
+    vm->bo_cap          = new_cap;
+    return 0;
+}
+
+static ls_bo *find_bo(ls_render_dev *d, uint32_t h) {
+    if (!d || !h) return NULL;
+    ls_vm *vm = find_vm_by_owner(d, d->cur_owner_id);
+    if (!vm || !vm->bos || h > vm->bo_cap) return NULL;
+    ls_bo *b = &vm->bos[h - 1u];
+    return b->used ? b : NULL;
+}
+
+/* want_dom: 0=BAR0 visual VRAM, 1=sysmem, 2=invisual high VRAM [256 MiB..top-CF) */
+static ls_bo *alloc_bo_slot(ls_render_dev *d, uint64_t size, uint64_t align, int is_bypass, int want_dom) {
+    uint8_t vm_idx = 0;
+    ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
+    if (!vm) return NULL;
+    if (!vm->bos && vm_grow_bos(vm) != 0) return NULL;
+
+    if (size < LS_PAGE_SIZE) size = LS_PAGE_SIZE;
+    size = align_up(size, LS_PAGE_SIZE);
+
+    uint32_t slot = vm->bo_cap;
+    uint32_t start = (vm->bo_alloc_cursor < vm->bo_cap) ? vm->bo_alloc_cursor : 0u;
+    for (uint32_t idx = start; idx < vm->bo_cap; idx++) {
+        if (!vm->bos[idx].used) { slot = idx; break; }
+    }
+    if (slot >= vm->bo_cap && start > 0u) {
+        for (uint32_t idx = 0; idx < start; idx++) {
+            if (!vm->bos[idx].used) { slot = idx; break; }
+        }
+    }
+    if (slot >= vm->bo_cap) {
+        uint32_t old_cap = vm->bo_cap;
+        if (vm_grow_bos(vm) != 0) return NULL;
+        slot = old_cap;
+    }
+    vm->bo_alloc_cursor = (slot + 1u < vm->bo_cap) ? (slot + 1u) : 0u;
+    ls_bo *b = &vm->bos[slot];
+    memset(b, 0, sizeof *b);
+
+    /* Reserve 8 MiB (2,048 4KB pages) of BAR0 visible pool exclusively for is_bypass=1
+     * (LS_GF_SYNC_CREATE), spilling normal user BOs to sysmem before BAR0 runs dry. */
+    uint64_t bar0_pool = (d->env.visual_vram_size > d->pt_arena_end)
+                       ? (d->env.visual_vram_size - d->pt_arena_end) : 0;
+    uint64_t bar0_bypass_reserve = (bar0_pool > (16ULL << 20)) ? (8ULL << 20) : 0;
+    int bar0_ok_for_user = (d->vram_used + size + bar0_bypass_reserve <= bar0_pool);
+
+    int use_sys = (!is_bypass && want_dom == 1 && d->env.sysmem_alloc_fn && d->env.sysmem_page_pa_fn);
+    if (use_sys) {
+        void *cpu_ptr = NULL;
+        void *sh = d->env.sysmem_alloc_fn(size, &cpu_ptr);
+        if (!sh) return NULL;
+        b->is_sysmem   = 1;
+        b->sys_handle  = sh;
+        b->sys_cpu_ptr = cpu_ptr;
+    } else if (!is_bypass && want_dom == 2 && d->invis_vram_size > 0) {
+        uint64_t off = 0;
+        if (invis_vram_alloc(d, size, align ? align : LS_PAGE_SIZE, &off) == 0) {
+            b->vram_off = off;
+            b->is_invis = 1;
+        } else if (bar0_ok_for_user && vram_alloc(d, size, align ? align : LS_PAGE_SIZE, &off) == 0) {
+            b->vram_off = off;
+            memset(d->env.vram_cpu_base + off, 0, (size_t)size);
+        } else if (d->env.sysmem_alloc_fn && d->env.sysmem_page_pa_fn) {
+            void *cpu_ptr = NULL;
+            void *sh = d->env.sysmem_alloc_fn(size, &cpu_ptr);
+            if (!sh) return NULL;
+            b->is_sysmem   = 1;
+            b->sys_handle  = sh;
+            b->sys_cpu_ptr = cpu_ptr;
+        } else {
+            return NULL;
+        }
+    } else {
+        uint64_t off = 0;
+        int got_bar0 = (is_bypass || bar0_ok_for_user) &&
+                       (vram_alloc(d, size, align ? align : LS_PAGE_SIZE, &off) == 0);
+        if (!got_bar0) {
+            /* Graceful fallback to system RAM for non-bypass user BOs when BAR0 is full */
+            if (!is_bypass && d->env.sysmem_alloc_fn && d->env.sysmem_page_pa_fn) {
+                void *cpu_ptr = NULL;
+                void *sh = d->env.sysmem_alloc_fn(size, &cpu_ptr);
+                if (!sh) return NULL;
+                b->is_sysmem   = 1;
+                b->sys_handle  = sh;
+                b->sys_cpu_ptr = cpu_ptr;
+            } else {
+                return NULL;
+            }
+        } else {
+            b->vram_off = off;
+            if (is_bypass) b->gpu_va = d->bypass_start + off;
+            memset(d->env.vram_cpu_base + off, 0, (size_t)size);
+        }
+    }
+
+    b->used      = 1;
+    b->handle    = slot + 1u;
+    b->owner_id  = d->cur_owner_id;
+    b->size      = size;
+    b->is_bypass = is_bypass;
+    b->vm_idx    = vm_idx;
+    vm->bo_count++;
+    return b;
+}
+
+/* ---- Lifecycle ---- */
+ls_render_dev *ls_render_create(const ls_render_env *env) {
+    if (!env || !env->vram_cpu_base || !g_core_ops.zalloc) return NULL;
+    ls_render_dev *d = (ls_render_dev *)g_core_ops.zalloc(sizeof(ls_render_dev));
+    if (!d) return NULL;
+    d->pt_l2 = (ls_pt_l2 *)g_core_ops.zalloc(sizeof(ls_pt_l2) * LS_MAX_PT_L2);
+    if (!d->pt_l2) {
+        g_core_ops.zfree(d);
+        return NULL;
+    }
+    d->env = *env;
+
+    /* Compute bypass window exactly as lisuan_device.c:582-585 */
+    uint64_t vram_total = env->total_vram_size ? env->total_vram_size : (12ULL << 30);
+    d->bypass_start = align_up(vram_total, 0x100000000ULL) - vram_total;
+    d->bypass_end   = d->bypass_start + vram_total + (12ULL << 30);
+
+    /* Layout:
+     *   [0 .. low)              EFI GOP scanout reserve (32 MiB, NEVER touched)
+     *   [low .. low+4 MiB)      Dedicated PT/kernel arena
+     *   [low+4 MiB .. visual)   BAR0 CPU-visible VRAM BO pool (dom=1)
+     *   [visual .. vram-CF)     Invisible GPU-only VRAM BO pool (dom=2, ~11.68 GiB)
+     *   [vram-CF .. vram)       Hardware CF/CL compression table (64 MiB for mhb=6, 8 MiB aligned)
+     */
+    uint64_t low = align_up(env->vram_reserve_low, 65536ULL);
+    if (low + LS_PT_ARENA_BYTES >= env->visual_vram_size) low = 0;
+    d->pt_arena_cur = low;
+    d->pt_arena_end = low + LS_PT_ARENA_BYTES;
+    uint64_t bo_base = d->pt_arena_end;
+    d->spans[0] = (vram_span){ bo_base, env->visual_vram_size - bo_base, 1 };
+    d->nspans = 1;
+
+    uint32_t mhb = env->mhb_num ? env->mhb_num : 6u;
+    uint64_t cf_sz = (mhb >= 5u) ? (64ULL << 20) : (mhb == 4u) ? (32ULL << 20)
+                   : (mhb == 3u) ? (16ULL << 20) : (8ULL << 20);
+    uint32_t cl_sz_code = (mhb >= 5u) ? 4u : (mhb == 4u) ? 3u : (mhb == 3u) ? 2u : 1u;
+    if (vram_total > env->visual_vram_size + cf_sz) {
+        uint64_t cf_off = (vram_total - cf_sz) & ~((8ULL << 20) - 1ULL); /* 8 MiB align (lisuan_vm.c:714) */
+        d->cf_vram_off     = cf_off;
+        d->cf_vram_size    = cf_sz;
+        d->cf_cl_base      = (uint32_t)(cf_off >> 17); /* 128 KiB units (lisuan_device.c:673) */
+        d->cf_cl_size      = cl_sz_code;
+        d->invis_vram_size = cf_off - env->visual_vram_size;
+        d->invis_spans[0]  = (vram_span){ env->visual_vram_size, d->invis_vram_size, 1 };
+        d->invis_nspans    = 1;
+    } else {
+        d->cf_vram_off     = 0;
+        d->cf_vram_size    = 0;
+        d->cf_cl_base      = 0;
+        d->cf_cl_size      = env->cl_size ? env->cl_size : 3u;
+        d->invis_vram_size = 0;
+        d->invis_nspans    = 0;
+    }
+
+    d->bo_gen           = 1;
+    d->next_ctx_handle  = 1;
+    d->next_sync_handle = 1;
+    for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
+        d->hw_pid_vm[pid]    = -1;
+        d->hw_pid_fence[pid] = 0;
+        d->hw_pid_lru[pid]   = 0;
+    }
+    return d;
+}
+
+void ls_render_destroy(ls_render_dev *d) {
+    if (!d) return;
+    if (d->pt_l2) {
+        g_core_ops.zfree(d->pt_l2);
+        d->pt_l2 = NULL;
+    }
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        if (d->vms[i].bos) {
+            for (uint32_t j = 0; j < d->vms[i].bo_cap; j++) {
+                if (d->vms[i].bos[j].used && d->vms[i].bos[j].is_sysmem &&
+                    d->vms[i].bos[j].sys_handle && d->env.sysmem_free_fn) {
+                    d->env.sysmem_free_fn(d->vms[i].bos[j].sys_handle);
+                }
+            }
+            g_core_ops.zfree(d->vms[i].bos);
+            d->vms[i].bos = NULL;
+            d->vms[i].bo_cap = 0;
+            d->vms[i].bo_count = 0;
+        }
+        if (d->vms[i].va_spans) {
+            g_core_ops.zfree(d->vms[i].va_spans);
+            d->vms[i].va_spans = NULL;
+        }
+    }
+    if (d->cmd_tmpl) ls_gf_deinit_cmd_template(&d->cmd_tmpl);
+    g_core_ops.zfree(d);
+}
+
+int ls_render_alloc_vram_fixed(ls_render_dev *d, uint64_t size, uint64_t align,
+                               uint64_t *vram_off_out, uint64_t *bypass_va_out) {
+    if (!d || !vram_off_out) return -EINVAL;
+    uint64_t off = 0;
+    int rc = vram_alloc(d, size, align ? align : 65536ULL, &off);
+    if (rc != 0) return rc;
+    *vram_off_out = off;
+    if (bypass_va_out) *bypass_va_out = d->bypass_start + off;
+    return 0;
+}
+
+int ls_render_get_owner_vm_mmu(ls_render_dev *d, uint64_t owner_id,
+                               int *proc_id_out, uint32_t *l0_off_shr9_out) {
+    if (!d || !proc_id_out || !l0_off_shr9_out) return -EINVAL;
+    uint8_t vm_idx = 0;
+    ls_vm *vm = vm_get_or_alloc(d, owner_id, &vm_idx);
+    if (!vm) return -ENOMEM;
+    int pid = vm_acquire_hw_procid(d, vm, vm_idx);
+    *proc_id_out     = pid;
+    *l0_off_shr9_out = (uint32_t)(vm->pt_l0_vram_off >> 9);
+    return 0;
+}
+
+int ls_render_hw_init(ls_render_dev *d) {
+    if (!d || d->hw_inited) return 0;
+
+    /* 1. Allocate fixed internal kernel pages from dedicated PT arena [32..48 MiB) */
+    if (pt_arena_alloc(d, LS_RING_SIZE, 65536ULL,     &d->ring0_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->fence_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->dummy_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->kcmd_vram_off)  != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->blit_cmd_vram_off) != 0) return -ENOMEM;
+
+    memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
+    memset(d->env.vram_cpu_base + d->fence_vram_off, 0, LS_PAGE_SIZE);
+    memset(d->env.vram_cpu_base + d->dummy_vram_off, 0, LS_PAGE_SIZE);
+    memset(d->env.vram_cpu_base + d->kcmd_vram_off,  0, LS_PAGE_SIZE);
+    memset(d->env.vram_cpu_base + d->blit_cmd_vram_off, 0, LS_PAGE_SIZE);
+
+    d->ring0_bypass_va    = d->bypass_start + d->ring0_vram_off;
+    d->fence_bypass_va    = d->bypass_start + d->fence_vram_off;
+    d->dummy_bypass_va    = d->bypass_start + d->dummy_vram_off;
+    d->kcmd_bypass_va     = d->bypass_start + d->kcmd_vram_off;
+    d->blit_cmd_bypass_va = d->bypass_start + d->blit_cmd_vram_off;
+
+    /* 2. Build 100-byte command template (cmds.dis:0x3d0) */
+    ls_gf_init_cmd_template(&d->cmd_tmpl, d->env.slc_mask ? d->env.slc_mask : 0x00FFFFFFu);
+    if (!d->cmd_tmpl) return -ENOMEM;
+
+    /* 3. MHB + PCIe memory controller init (lisuan_device.c:635-643, 673-674)
+     *    CRITICAL: cl_base MUST point to dedicated CF pool at top of VRAM (0x2FC000000 >> 17 = 0x17E00),
+     *    NEVER 0 (which collides directly with [0..32 MiB) live EFI GOP scanout at 0xb0000000!). */
+    if (d->env.init_mhb_pci) {
+        ls_gf_hw_mhb_init(d->env.mmio_base,
+                          (uint32_t)(d->env.total_vram_size >> 20),
+                          d->cf_cl_base, d->cf_cl_size,
+                          d->env.mhu_disable_mask,
+                          (int)(d->env.mhb_num ? d->env.mhb_num : 6),
+                          false);
+        ls_gf_pci_mem_config_init(d->env.mmio_base, false, false);
+    }
+
+    /* 4. Program bypass window & VF0 FB limit (lisuan_vm.c:843-855) — ZERO display touches! */
+    ls_gf_set_mmu_bypass_begin(d->env.mmio_base, (uint32_t)(d->bypass_start >> 20));
+    ls_gf_set_mmu_bypass_end(d->env.mmio_base, (uint32_t)((d->bypass_end >> 20) - 1ULL));
+    ls_gf_mmu_bypass_inv(d->env.mmio_base);
+    ls_gf_set_mhb_fb_vf(d->env.mmio_base, 0, (uint32_t)(d->env.total_vram_size >> 20));
+
+    /* 4. Initialize GFX Ring0 hardware registers (gf_ringbuffer.c:249) */
+    ls_gf_init_rb_hw(0, d->env.mmio_base, false,
+                     d->ring0_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
+                     &d->ring0_mmio_start, &d->ring0_mmio_size,
+                     &d->ring0_mmio_head, &d->ring0_mmio_tail);
+
+    /* 5. Emit initial GPU state packet into Ring0 padded to 48 dwords = 192 B (gf_ringbuffer.c:318-333) */
+    uint32_t init_buf[48];
+    memset(init_buf, 0, sizeof init_buf);
+    uint32_t *ip = init_buf;
+    ls_gf_hw_get_init_gpu_state_cmds(&ip, d->cmd_tmpl, false, false);
+    ring0_push_bytes(d, (const uint8_t *)init_buf, (uint32_t)sizeof(init_buf));
+
+    d->hw_inited = 1;
+    return 0;
+}
+
+/* ---- GF_* ioctl dispatcher ---- */
+int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
+    if (!d) return -EINVAL;
+    switch (cmd_idx) {
+    case LS_GF_QUERY_CARD_INFO:
+        memcpy(data, &d->env.card_info, sizeof(struct ls_adapter_info));
+        return 0;
+
+    case LS_GF_GEM_CREATE: {
+        ls_gem_create_uapi *ci = (ls_gem_create_uapi *)data;
+        uint32_t dom0 = ci->preferredDomain & 0x1fu;
+        /* dom_visual_vram=1 -> BAR0 (0), dom_invisual_vram=2 -> high VRAM (2), dom_system=3/4 -> sysmem (1).
+         * Note: preferredDomain packs 6-bit fallback domains (e.g. 0x42 = dom0:2, dom1:1); never force 0x40 into BAR0! */
+        int want_dom = (dom0 == 3u || dom0 == 4u) ? 1 : (dom0 == 2u ? 2 : 0);
+        ls_bo *b = alloc_bo_slot(d, ci->sizeInByte, ci->align, 0, want_dom);
+        if (!b) return -ENOMEM;
+        ci->buffer = b->handle;
+        return 0;
+    }
+
+    case LS_GF_GEM_MAP_VA: {
+        ls_gem_map_gpuva_uapi *mi = (ls_gem_map_gpuva_uapi *)data;
+        ls_bo *b = find_bo(d, mi->buffer);
+        if (!b) return -ENOENT;
+        /* lisuan_gem.c:462-483: remapping an already-mapped BO returns existing GPUVA */
+        if (b->gpu_va) {
+            mi->gpu_va = b->gpu_va;
+            return 0;
+        }
+        uint8_t vm_idx = 0;
+        ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
+        if (!vm) return -ENOMEM;
+
+        /* lisuan_gem.c:126,528: map full BO size aligned to >=64KB from per-VM recyclable GPUVA pool */
+        uint64_t sz = align_up(b->size, 65536ULL);
+        uint64_t va = 0;
+        int from_pool = 0;
+        if (mi->min_addr_hint < 0x1000000000ULL && va_alloc_vm(vm, sz, 65536ULL, &va) == 0) {
+            from_pool = 1;
+        } else {
+            va = mi->min_addr_hint ? align_up(mi->min_addr_hint, 65536ULL) : vm->next_gpuva;
+            if (va < vm->next_gpuva) va = vm->next_gpuva;
+            vm->next_gpuva = align_up(va + sz, 65536ULL);
+        }
+
+        int rc = pt_map_bo_range(d, vm, vm_idx, va, b, align_up(b->size, LS_PAGE_SIZE), 0);
+        if (rc != 0) {
+            if (from_pool) va_free_vm(vm, va, sz);
+            return rc;
+        }
+        b->gpu_va       = va;
+        b->mapped_size  = sz;
+        b->va_from_pool = from_pool;
+        b->vm_idx       = vm_idx;
+        mi->gpu_va      = va;
+        return 0;
+    }
+
+    case LS_GF_GEM_FREE_VA: {
+        ls_gem_free_gpuva_uapi *fi = (ls_gem_free_gpuva_uapi *)data;
+        ls_bo *b = find_bo(d, fi->map_buffer);
+        if (b && b->gpu_va && b->mapped_size && b->vm_idx < LS_MAX_VMS && d->vms[b->vm_idx].used) {
+            ls_vm *vm = &d->vms[b->vm_idx];
+            pt_map_bo_range(d, vm, b->vm_idx, b->gpu_va, b, align_up(b->size, LS_PAGE_SIZE), 1);
+            if (b->va_from_pool) va_free_vm(vm, b->gpu_va, b->mapped_size);
+            b->gpu_va       = 0;
+            b->mapped_size  = 0;
+            b->va_from_pool = 0;
+        }
+        return 0;
+    }
+
+    case LS_GF_GEM_MAKE_RESIDENT:
+        return 0; /* vram_only=1: all BOs are already resident in BAR0 VRAM */
+
+    case LS_GF_GEM_MAP_OFFSET: {
+        ls_gem_map_offset_uapi *mo = (ls_gem_map_offset_uapi *)data;
+        ls_bo *b = find_bo(d, mo->buffer);
+        if (!b) return -ENOENT;
+        /* Cookie encodes BO handle + 1-page-aligned offset */
+        mo->offset = ((uint64_t)b->handle << 32);
+        return 0;
+    }
+
+    case LS_GF_CTX_ALLOC: {
+        ls_ctx_alloc_uapi *ca = (ls_ctx_alloc_uapi *)data;
+        for (uint32_t i = 0; i < LS_MAX_CTXS; i++) {
+            if (!d->ctxs[i].used) {
+                d->ctxs[i].used = 1;
+                d->ctxs[i].handle = d->next_ctx_handle++;
+                d->ctxs[i].owner_id = d->cur_owner_id;
+                d->ctxs[i].rb_index = ca->ring_buffer;
+                ca->context = d->ctxs[i].handle;
+                return 0;
+            }
+        }
+        return -ENOMEM;
+    }
+
+    case LS_GF_CTX_FREE: {
+        ls_ctx_free_uapi *cf = (ls_ctx_free_uapi *)data;
+        for (uint32_t i = 0; i < LS_MAX_CTXS; i++) {
+            if (d->ctxs[i].used && d->ctxs[i].handle == cf->context) d->ctxs[i].used = 0;
+        }
+        return 0;
+    }
+
+    case LS_GF_SYNC_CREATE: {
+        ls_sync_create_uapi *sc = (ls_sync_create_uapi *)data;
+        ls_bo *b = alloc_bo_slot(d, LS_PAGE_SIZE, LS_PAGE_SIZE, 1, 0);
+        if (!b) return -ENOMEM;
+        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+            if (!d->syncs[i].used) {
+                d->syncs[i].used = 1;
+                d->syncs[i].handle = d->next_sync_handle++;
+                d->syncs[i].owner_id = d->cur_owner_id;
+                d->syncs[i].bo_handle = b->handle;
+                d->syncs[i].vram_off = b->vram_off;
+                d->syncs[i].bypass_va = b->gpu_va;
+                d->syncs[i].rb_index = sc->ring_buffer;
+                d->syncs[i].last_signaled_val = 0;
+                sc->sync_object_handle = d->syncs[i].handle;
+                sc->buffer_handle = b->handle;
+                sc->gpu_va = b->gpu_va;
+                sc->virtual_address = 0;
+                return 0;
+            }
+        }
+        ls_render_gem_close(d, b->handle);
+        return -ENOMEM;
+    }
+
+    case LS_GF_SYNC_SIGNAL: {
+        ls_sync_signal_uapi *si = (ls_sync_signal_uapi *)data;
+        ls_sync *sy = NULL;
+        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+            if (d->syncs[i].used && d->syncs[i].handle == si->sync_object_handle) { sy = &d->syncs[i]; break; }
+        }
+        if (!sy) return -ENOENT;
+        if (si->fence_value > sy->last_signaled_val) sy->last_signaled_val = si->fence_value;
+        /* Emit 20-byte monitor-fence write packet into kcmd page and submit on Ring0 (lisuan_sync.c:248-291) */
+        if (d->kcmd_cursor + 32 > LS_PAGE_SIZE) d->kcmd_cursor = 0;
+        uint8_t *kptr = d->env.vram_cpu_base + d->kcmd_vram_off + d->kcmd_cursor;
+        uint8_t *kp = kptr;
+        ls_gf_hw_get_job_run_fence_cmds(&kp, true, sy->bypass_va, si->fence_value,
+                                        d->cmd_tmpl, LS_GF_CMD_TYPE_GFX);
+        ls_dma_info_uapi dma;
+        memset(&dma, 0, sizeof dma);
+        dma.dma_gpu_va = d->kcmd_bypass_va + d->kcmd_cursor;
+        dma.dma_size_in_byte = 20;
+        dma.idb_type = 0;
+        dma.idb1_index = (uint32_t)-1;
+        d->kcmd_cursor += 32;
+        uint8_t vm_idx = 0;
+        ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
+        if (!vm) return -ENOMEM;
+        return ring0_submit_dmas(d, vm, vm_idx, &dma, 1);
+    }
+
+    case LS_GF_SYNC_WAIT: {
+        ls_sync_signal_uapi *wi = (ls_sync_signal_uapi *)data;
+        ls_sync *sy = NULL;
+        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+            if (d->syncs[i].used && d->syncs[i].handle == wi->sync_object_handle) { sy = &d->syncs[i]; break; }
+        }
+        if (!sy) return -ENOENT;
+        volatile uint64_t *fv = (volatile uint64_t *)(d->env.vram_cpu_base + sy->vram_off);
+        for (uint32_t tries = 0; tries < 50000; tries++) {
+            if (*fv >= wi->fence_value) return 0;
+            if (d->env.udelay_fn) d->env.udelay_fn(100);
+            else break; /* offline harness without GPU hardware */
+        }
+        return (*fv >= wi->fence_value) ? 0 : -ETIMEDOUT;
+    }
+
+    case LS_GF_SYNC_DESTROY: {
+        ls_sync_destroy_uapi *sd = (ls_sync_destroy_uapi *)data;
+        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+            if (d->syncs[i].used && d->syncs[i].handle == sd->sync_object_handle) {
+                uint32_t bh = d->syncs[i].bo_handle;
+                d->syncs[i].used = 0;
+                ls_render_gem_close(d, bh);
+                break;
+            }
+        }
+        return 0;
+    }
+
+    case LS_GF_CS: {
+        ls_submit_cmd_uapi *cs = (ls_submit_cmd_uapi *)data;
+        if (cs->dma_count == 0) return 0;
+        if (cs->dma_count > LS_MAX_DMA_PER_CS) return -EINVAL;
+        ls_dma_info_uapi dmas[LS_MAX_DMA_PER_CS];
+        size_t bytes = (size_t)cs->dma_count * sizeof(ls_dma_info_uapi);
+        if (d->env.copyin_fn) {
+            if (d->env.copyin_fn(cs->dma_info, dmas, bytes) != 0) return -EFAULT;
+        } else {
+            memcpy(dmas, (const void *)(uintptr_t)cs->dma_info, bytes);
+        }
+        uint8_t vm_idx = 0;
+        ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
+        if (!vm) return -ENOMEM;
+        return ring0_submit_dmas(d, vm, vm_idx, dmas, cs->dma_count);
+    }
+
+    case LS_GF_RESERVE_GPUVA: {
+        ls_reserve_gpuva_uapi *rv = (ls_reserve_gpuva_uapi *)data;
+        ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, NULL);
+        if (!vm) return -ENOMEM;
+        uint64_t sz = align_up(rv->size_in_bytes ? rv->size_in_bytes : LS_PAGE_SIZE, 65536ULL);
+        uint64_t va = rv->base ? rv->base : (rv->min > vm->next_gpuva ? align_up(rv->min, 65536ULL) : vm->next_gpuva);
+        if (!rv->base) vm->next_gpuva = align_up(va + sz, 65536ULL);
+        rv->virtual_address = va;
+        rv->paging_fence_value = 1;
+        return 0;
+    }
+
+    case LS_GF_QUERY_VRAM_INFO: {
+        ls_query_vram_uapi *vi = (ls_query_vram_uapi *)data;
+        vi->current_usage = d->vram_used + d->invis_vram_used;
+        uint64_t vis_avail = (d->env.visual_vram_size > d->pt_arena_end)
+                           ? (d->env.visual_vram_size - d->pt_arena_end) : 0;
+        vi->budget = d->invis_vram_size + vis_avail;
+        return 0;
+    }
+
+    case LS_GF_QUERY_CLOCK_CALIBRATION: {
+        uint64_t *p = (uint64_t *)data;
+        uint32_t hi = 0, lo = 0;
+        ls_gf_get_time_stamp(d->env.mmio_base, &hi, &lo);
+        p[1] = ((uint64_t)hi << 32) | lo;
+        uint64_t now = d->env.now_ns_fn ? d->env.now_ns_fn() : 0;
+        p[2] = now;
+        p[3] = now;
+        return 0;
+    }
+
+    case LS_GF_GET_CELLINDEX: {
+        /* lisuan_drm.h:235-241 + libvulkan_gf.so:0x193c4c-0x193c51:
+         * Returning 0xFFFFFFFF tells libvulkan_gf.so no CF slot is assigned -> compress_fmt = 0
+         * instead of all compressed textures colliding on CF slot #0! */
+        typedef struct { uint32_t buffer, cellindex, should_map, pad; uint64_t umd_cpu_va; } ls_get_cell_uapi;
+        ls_get_cell_uapi *ci = (ls_get_cell_uapi *)data;
+        ci->cellindex  = 0xFFFFFFFFu;
+        ci->pad        = 0;
+        ci->umd_cpu_va = 0;
+        return 0;
+    }
+
+    case LS_GF_ALLOC_CELL_INDEX: {
+        /* lisuan_gem.c:886-887 + lisuan_drm.h:248-253 */
+        typedef struct { uint32_t buffer, size, compress_fmt, cell_index; } ls_alloc_cell_uapi;
+        ls_alloc_cell_uapi *ai = (ls_alloc_cell_uapi *)data;
+        ai->cell_index = 0xFFFFFFFFu;
+        return 0;
+    }
+
+    case LS_GF_GET_KMDFMT: {
+        /* lisuan_gem.c:861 + lisuan_drm.h:243-246 */
+        typedef struct { uint32_t buffer, kmd_fmt; } ls_get_kmdfmt_uapi;
+        ls_get_kmdfmt_uapi *fi = (ls_get_kmdfmt_uapi *)data;
+        fi->kmd_fmt = 0;
+        return 0;
+    }
+
+    case LS_GF_GEM_QUERY_INFOS:
+    case LS_GF_UPDATE_GPUVA:
+    case LS_GF_GEM_IS_BUSY:
+        return 0;
+
+    default:
+        return -ENOTSUP;
+    }
+}
+
+void ls_render_set_owner(ls_render_dev *d, uint64_t owner_id) {
+    if (d) d->cur_owner_id = owner_id;
+}
+
+static void gem_close_bo_in_vm(ls_render_dev *d, ls_vm *vm, uint32_t handle) {
+    if (!d || !vm || !vm->bos || !handle || handle > vm->bo_cap) return;
+    ls_bo *b = &vm->bos[handle - 1u];
+    if (!b->used) return;
+    if (!b->is_bypass && b->gpu_va && b->mapped_size && b->vm_idx < LS_MAX_VMS && d->vms[b->vm_idx].used) {
+        ls_vm *mvm = &d->vms[b->vm_idx];
+        pt_map_bo_range(d, mvm, b->vm_idx, b->gpu_va, b, align_up(b->size, LS_PAGE_SIZE), 1);
+        if (b->va_from_pool) va_free_vm(mvm, b->gpu_va, b->mapped_size);
+        b->gpu_va       = 0;
+        b->mapped_size  = 0;
+        b->va_from_pool = 0;
+    }
+    if (b->is_sysmem) {
+        if (b->sys_handle && d->env.sysmem_free_fn) d->env.sysmem_free_fn(b->sys_handle);
+    } else if (b->is_invis) {
+        invis_vram_free(d, b->vram_off, b->size);
+    } else {
+        vram_free(d, b->vram_off, b->size);
+    }
+    b->used = 0;
+    if (vm->bo_count > 0) vm->bo_count--;
+    if ((handle - 1u) < vm->bo_alloc_cursor) {
+        vm->bo_alloc_cursor = handle - 1u;
+    }
+}
+
+void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
+    if (!d) return;
+    for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+        if (d->syncs[i].used && d->syncs[i].owner_id == owner_id) {
+            d->syncs[i].used = 0;
+        }
+    }
+    for (uint32_t i = 0; i < LS_MAX_CTXS; i++) {
+        if (d->ctxs[i].used && d->ctxs[i].owner_id == owner_id) {
+            d->ctxs[i].used = 0;
+        }
+    }
+    /* Reclaim per-process BO table, hardware VM (procid 1..13), and all its L0/L1/L2 PT pages */
+    for (uint8_t idx = 0; idx < LS_MAX_VMS; idx++) {
+        ls_vm *vm = &d->vms[idx];
+        if (!vm->used || vm->owner_id != owner_id) continue;
+        /* Drain any in-flight Ring0 jobs before recycling BOs & PT pages */
+        if (d->hw_inited && d->last_fence > 0 && d->env.udelay_fn && d->env.vram_cpu_base) {
+            volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
+            for (uint32_t tries = 0; tries < 2000 && *fp < d->last_fence; tries++) {
+                d->env.udelay_fn(100);
+            }
+        }
+        if (vm->bos) {
+            for (uint32_t i = 0; i < vm->bo_cap; i++) {
+                if (vm->bos[i].used) gem_close_bo_in_vm(d, vm, i + 1u);
+            }
+            g_core_ops.zfree(vm->bos);
+            vm->bos             = NULL;
+            vm->bo_cap          = 0;
+            vm->bo_count        = 0;
+            vm->bo_alloc_cursor = 0;
+        }
+        for (uint32_t i = 0; i < LS_MAX_PT_L2; i++) {
+            if (d->pt_l2[i].used && d->pt_l2[i].vm_idx == idx) {
+                pt_page_free(d, d->pt_l2[i].vram_off);
+                d->pt_l2[i].used = 0;
+            }
+        }
+        for (uint32_t i = 0; i < LS_MAX_PT_L1; i++) {
+            if (d->pt_l1[i].used && d->pt_l1[i].vm_idx == idx) {
+                pt_page_free(d, d->pt_l1[i].vram_off);
+                d->pt_l1[i].used = 0;
+            }
+        }
+        pt_page_free(d, vm->pt_l0_vram_off);
+        if (vm->va_spans) {
+            g_core_ops.zfree(vm->va_spans);
+            vm->va_spans = NULL;
+        }
+        if (vm->procid >= 1 && vm->procid <= LS_HW_PROCID_MAX && d->hw_pid_vm[vm->procid] == (int)idx) {
+            d->hw_pid_vm[vm->procid]    = -1;
+            d->hw_pid_fence[vm->procid] = 0;
+        }
+        vm->procid   = 0;
+        vm->used     = 0;
+        vm->owner_id = 0;
+        break;
+    }
+}
+
+int ls_render_gem_close(ls_render_dev *d, uint32_t handle) {
+    if (!d || !handle) return 0;
+    ls_vm *vm = find_vm_by_owner(d, d->cur_owner_id);
+    if (!vm) return 0;
+    gem_close_bo_in_vm(d, vm, handle);
+    return 0;
+}
+
+int ls_render_sync_vram_off(const ls_render_dev *d, uint32_t sync_handle, uint64_t *vram_off_out) {
+    if (!d || !vram_off_out) return -EINVAL;
+    for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+        if (d->syncs[i].used && d->syncs[i].handle == sync_handle) {
+            *vram_off_out = d->syncs[i].vram_off;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+int ls_render_lookup_mmap(ls_render_dev *d, uint64_t cookie, uint64_t *vram_off_out,
+                          uint64_t *size_out, int *is_sysmem_out, void **sys_handle_out) {
+    uint32_t h = (uint32_t)(cookie >> 32);
+    ls_bo *b = find_bo(d, h);
+    if (!b) return -ENOENT;
+    if (vram_off_out)   *vram_off_out   = b->vram_off;
+    if (size_out)       *size_out       = b->size;
+    if (is_sysmem_out)  *is_sysmem_out  = b->is_sysmem;
+    if (sys_handle_out) *sys_handle_out = b->sys_handle;
+    return 0;
+}
+
+void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
+    if (!d || !out) return;
+    memset(out, 0, sizeof *out);
+    for (uint32_t i = 0; i < LS_MAX_CTXS; i++)  if (d->ctxs[i].used)  out->ctx_count++;
+    for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) if (d->syncs[i].used) out->sync_count++;
+    for (uint32_t i = 0; i < LS_MAX_PT_L1; i++) if (d->pt_l1[i].used) out->pt_l1_count++;
+    for (uint32_t i = 0; i < LS_MAX_PT_L2; i++) if (d->pt_l2[i].used) out->pt_l2_count++;
+    for (uint32_t i = 0; i < LS_MAX_VMS; i++) {
+        if (d->vms[i].used) {
+            out->active_vms++;
+            out->bo_count += d->vms[i].bo_count;
+            if (!out->pt_l0_vram_off) out->pt_l0_vram_off = d->vms[i].pt_l0_vram_off;
+        }
+    }
+    out->pt_free_pages       = d->pt_free_count;
+    out->mapped_pages        = d->mapped_pages;
+    out->vram_nspans         = d->nspans;
+    out->invis_nspans        = d->invis_nspans;
+    out->pt_arena_used_pages = (d->pt_arena_cur > d->env.vram_reserve_low)
+                             ? (uint32_t)((d->pt_arena_cur - d->env.vram_reserve_low) >> LS_PAGE_SHIFT) : 0u;
+    out->vram_used_bytes     = d->vram_used;
+    out->invis_vram_used_bytes = d->invis_vram_used;
+    out->submits             = d->submits;
+    out->last_fence       = d->last_fence;
+    out->ring0_tail_bytes = d->ring0_tail;
+    out->ring0_bypass_va  = d->ring0_bypass_va;
+}
+
+uint32_t ls_render_is_busy(const ls_render_dev *d) {
+    if (!d || !d->hw_inited || !d->env.vram_cpu_base || d->last_fence == 0) return 0u;
+    volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
+    return (*fp < d->last_fence) ? 1u : 0u;
+}
+
+void ls_render_drain_idle(ls_render_dev *d, uint32_t max_ms) {
+    if (!d || !d->hw_inited || !d->env.vram_cpu_base || d->last_fence == 0) return;
+    volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
+    for (uint32_t ms = 0; ms < max_ms && *fp < d->last_fence; ms++) {
+        if (g_core_ops.msleep) g_core_ops.msleep(1u);
+        else if (d->env.udelay_fn) d->env.udelay_fn(1000u);
+        else break;
+    }
+}
+
+/*
+ * GPU Hang Soft-Reset & S3 Wake Hardware Re-Initialization.
+ * Grounded directly in Linux KMD:
+ *   - lisuan_ring.c:209-264 (lisuan_sched_recover_gpu: gf_reset_hw -> mhb -> bypass -> ring -> init_state)
+ *   - lisuan_drv.c:1086-1145 (lisuan_pm_resume: mhb -> cf -> pci_mem_config -> bypass -> ring -> init_state -> dirty VMs)
+ */
+int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
+    if (!d || !d->hw_inited || !d->env.mmio_base || !d->env.vram_cpu_base) return 0;
+
+    /* 0. Drain any in-flight Ring0 jobs cleanly before resetting (avoids stranding live fences) */
+    ls_render_drain_idle(d, 200u);
+
+    if (do_hw_reset) {
+        /* 0xff skips CRTC vblank poll so reset never hangs if display is off */
+        ls_gf_reset_hw(d->env.mmio_base, 0u, 0u, 0xffu);
+    }
+
+    uint32_t vram_mb = (uint32_t)((d->env.total_vram_size ? d->env.total_vram_size : (12ULL << 30)) >> 20);
+    ls_gf_hw_mhb_init(d->env.mmio_base, vram_mb,
+                      d->cf_cl_base, d->cf_cl_size,
+                      d->env.mhu_disable_mask,
+                      d->env.mhb_num ? (int)d->env.mhb_num : 6, false);
+    ls_gf_map_cf_buffer(d->env.mmio_base);
+    if (!do_hw_reset || d->env.init_mhb_pci) {
+        ls_gf_pci_mem_config_init(d->env.mmio_base, false, false);
+    }
+
+    /* Program bypass window & VF0 FB limit — EXACT match to ls_render_hw_init:972-975 */
+    ls_gf_set_mmu_bypass_begin(d->env.mmio_base, (uint32_t)(d->bypass_start >> 20));
+    ls_gf_set_mmu_bypass_end(d->env.mmio_base, (uint32_t)((d->bypass_end >> 20) - 1ULL));
+    ls_gf_mmu_bypass_inv(d->env.mmio_base);
+    ls_gf_set_mhb_fb_vf(d->env.mmio_base, 0, vram_mb);
+
+    /* Unbind all hw_pid_vm slots so next submit cleanly re-binds L0 PTE + full TLB invalidate */
+    for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
+        int vm_idx = d->hw_pid_vm[pid];
+        if (vm_idx >= 0 && vm_idx < LS_MAX_VMS && d->vms[vm_idx].used) {
+            d->vms[vm_idx].procid = 0;
+        }
+        d->hw_pid_vm[pid]    = -1;
+        d->hw_pid_fence[pid] = 0;
+        d->hw_pid_lru[pid]   = 0;
+    }
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        if (d->vms[i].used) {
+            d->vms[i].dirty_l0     = 1;
+            d->vms[i].dirty_l1     = 1;
+            d->vms[i].dirty_l2     = 1;
+            d->vms[i].dirty_bypass = 1;
+        }
+    }
+
+    /* Re-init GFX Ring0 — EXACT match to ls_render_hw_init:978-988 (bypass_va >> 12, 48-dword pad!) */
+    memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
+    d->ring0_tail = 0;
+    ls_gf_reset_tlb_seq();
+    ls_gf_reset_ifence_seq();
+    ls_gf_init_rb_hw(0, d->env.mmio_base, false,
+                     d->ring0_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
+                     &d->ring0_mmio_start, &d->ring0_mmio_size,
+                     &d->ring0_mmio_head,  &d->ring0_mmio_tail);
+
+    if (d->cmd_tmpl) {
+        uint32_t init_buf[48];
+        memset(init_buf, 0, sizeof init_buf);
+        uint32_t *ip = init_buf;
+        ls_gf_hw_get_init_gpu_state_cmds(&ip, d->cmd_tmpl, false, false);
+        ring0_push_bytes(d, (const uint8_t *)init_buf, (uint32_t)sizeof(init_buf));
+    }
+
+    /* Mark Ring0 fence caught up so subsequent waits/blits proceed cleanly */
+    *(volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off) = d->last_fence;
+
+    /* Advance all pending user sync objects so waiters (e.g. WindowServer / Vulkan)
+     * unblock immediately after GPU soft-reset instead of hitting a 40s watchdog timeout. */
+    for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+        if (d->syncs[i].used && d->syncs[i].last_signaled_val > 0) {
+            volatile uint64_t *fv = (volatile uint64_t *)(d->env.vram_cpu_base + d->syncs[i].vram_off);
+            if (*fv < d->syncs[i].last_signaled_val) {
+                *fv = d->syncs[i].last_signaled_val;
+            }
+        }
+    }
+    __sync_synchronize();
+    return 0;
+}
+
+/* ---- Stage 5 Hardware DMA Blit Engine (IOSurface host RAM -> BAR0 GOP scanout) ---- */
+static int blit_ensure_vm(ls_render_dev *d) {
+    if (d->blit_vm_ready) return 0;
+    uint8_t vm_idx = 0;
+    ls_vm *vm = vm_get_or_alloc(d, LS_BLIT_OWNER_ID, &vm_idx);
+    if (!vm) return -ENOMEM;
+
+    /* Map entire BAR0 GOP scanout reserve [0 .. vram_reserve_low) ONCE at LS_BLIT_DST_BASE_VA */
+    uint64_t dst_bytes = align_up(d->env.vram_reserve_low, LS_PAGE_SIZE);
+    if (dst_bytes == 0 || dst_bytes > d->env.visual_vram_size) dst_bytes = d->env.visual_vram_size;
+    ls_bo dst_bo;
+    memset(&dst_bo, 0, sizeof dst_bo);
+    dst_bo.vram_off = 0;
+    dst_bo.size     = dst_bytes;
+    int rc = pt_map_bo_range(d, vm, vm_idx, LS_BLIT_DST_BASE_VA, &dst_bo, dst_bytes, 0);
+    if (rc != 0) return rc;
+
+    d->blit_vm_idx   = vm_idx;
+    d->blit_vm_ready = 1;
+    return 0;
+}
+
+int ls_render_blit_submit(ls_render_dev *d, uint32_t surf_id, uint64_t bytes, uint64_t dst_vram_off,
+                          ls_page_pa_cb page_pa_fn, void *page_ctx,
+                          uint64_t *target_fence_out, uint64_t *fence_vram_off_out) {
+    if (!d || !d->hw_inited || !bytes || (bytes & 3u) || bytes > LS_BLIT_SLOT_STRIDE || !page_pa_fn)
+        return -EINVAL;
+    uint64_t dst_limit = d->env.vram_reserve_low ? d->env.vram_reserve_low : d->env.visual_vram_size;
+    if (dst_vram_off + bytes > dst_limit) return -EINVAL;
+
+    int rc = blit_ensure_vm(d);
+    if (rc != 0) return rc;
+
+    uint64_t npages = (bytes + LS_PAGE_SIZE - 1ULL) / LS_PAGE_SIZE;
+    uint64_t first_pa = page_pa_fn(page_ctx, 0);
+    uint64_t last_pa  = page_pa_fn(page_ctx, npages - 1ULL);
+    if (!first_pa || !last_pa || (first_pa >> 40) || (last_pa >> 40)) return -EFAULT;
+
+    ls_vm *vm = &d->vms[d->blit_vm_idx];
+    int hit = -1;
+    for (int i = 0; i < LS_BLIT_SLOTS; i++) {
+        ls_blit_slot *s = &d->blit_slots[i];
+        if (s->used && s->surf_id == surf_id && s->bytes == bytes &&
+            s->first_pa == first_pa && s->last_pa == last_pa) {
+            hit = i;
+            break;
+        }
+    }
+
+    int slot_idx = hit;
+    if (slot_idx < 0) {
+        /* Prefer unused slot, else LRU slot (wait for its last_fence before remapping) */
+        for (int i = 0; i < LS_BLIT_SLOTS; i++) {
+            if (!d->blit_slots[i].used) { slot_idx = i; break; }
+        }
+        if (slot_idx < 0) {
+            slot_idx = 0;
+            uint64_t best = d->blit_slots[0].lru_tick;
+            for (int i = 1; i < LS_BLIT_SLOTS; i++) {
+                if (d->blit_slots[i].lru_tick < best) {
+                    best = d->blit_slots[i].lru_tick;
+                    slot_idx = i;
+                }
+            }
+            wait_ring0_fence(d, d->blit_slots[slot_idx].last_fence);
+        }
+
+        uint64_t slot_va = LS_BLIT_SRC_BASE_VA + (uint64_t)slot_idx * LS_BLIT_SLOT_STRIDE;
+        uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+        ls_pt_l2 *pt2 = NULL;
+        for (uint64_t p = 0; p < npages; p++) {
+            uint64_t pa = page_pa_fn(page_ctx, p);
+            if (!pa || (pa >> 40)) {
+                d->blit_slots[slot_idx].used = 0;
+                return -EFAULT;
+            }
+            uint64_t va = slot_va + p * LS_PAGE_SIZE;
+            uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+            uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+            uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+            if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+                pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1);
+                if (!pt2) {
+                    d->blit_slots[slot_idx].used = 0;
+                    return -ENOMEM;
+                }
+                prev_l0 = l0;
+                prev_l1 = l1;
+            }
+            uint32_t pte = 0;
+            ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 1 /* sysmem */, 1 /* snoop */,
+                                         (uint32_t)((pa >> LS_PAGE_SHIFT) & 0xFFFFFFFu));
+            vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+        }
+        vm->dirty_l2 = 1;
+        d->blit_slots[slot_idx].used     = 1;
+        d->blit_slots[slot_idx].surf_id  = surf_id;
+        d->blit_slots[slot_idx].bytes    = bytes;
+        d->blit_slots[slot_idx].first_pa = first_pa;
+        d->blit_slots[slot_idx].last_pa  = last_pa;
+    }
+
+    d->blit_slots[slot_idx].lru_tick = ++d->blit_lru_tick;
+    uint64_t src_va = LS_BLIT_SRC_BASE_VA + (uint64_t)slot_idx * LS_BLIT_SLOT_STRIDE;
+    uint64_t dst_va = LS_BLIT_DST_BASE_VA + dst_vram_off;
+
+    /* Emit 20..40 B raw_blit + 56 B ifence_wait into rotating 256 B slot in blit_cmd_vram_off */
+    uint32_t cmd_off = (d->blit_cmd_slot & 15u) * 256u;
+    d->blit_cmd_slot = (d->blit_cmd_slot + 1u) & 15u;
+    uint32_t *cp  = (uint32_t *)(d->env.vram_cpu_base + d->blit_cmd_vram_off + cmd_off);
+    uint32_t *cp0 = cp;
+    ls_gf_hw_get_raw_blit_cmds(&cp, 0, src_va, dst_va, (uint32_t)bytes, NULL, false);
+    ls_gf_hw_get_ifence_wait_cmds(&cp, 0, d->dummy_bypass_va, false);
+    uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+
+    ls_dma_info_uapi dma;
+    memset(&dma, 0, sizeof dma);
+    dma.dma_gpu_va       = d->blit_cmd_bypass_va + cmd_off;
+    dma.dma_size_in_byte = cmd_bytes;
+    dma.idb_type         = 0;
+    dma.idb1_index       = (uint32_t)-1;
+
+    rc = ring0_submit_dmas(d, vm, d->blit_vm_idx, &dma, 1);
+    if (rc != 0) return rc;
+
+    d->blit_slots[slot_idx].last_fence = d->last_fence;
+    if (target_fence_out)   *target_fence_out   = d->last_fence;
+    if (fence_vram_off_out) *fence_vram_off_out = d->fence_vram_off;
+    return 0;
+}
+
+int ls_render_blit_vram_submit(ls_render_dev *d, uint32_t surf_id, uint64_t src_vram_off,
+                               uint64_t bytes, uint64_t dst_vram_off,
+                               uint64_t *target_fence_out, uint64_t *fence_vram_off_out) {
+    if (!d || !d->hw_inited || bytes == 0 || bytes > LS_BLIT_SLOT_STRIDE) return -EINVAL;
+    if ((src_vram_off & (LS_PAGE_SIZE - 1u)) != 0) return -EINVAL;
+    uint64_t total_vram = d->env.total_vram_size ? d->env.total_vram_size : (12ULL << 30);
+    if (src_vram_off + bytes > total_vram) return -EINVAL;
+    if (dst_vram_off + bytes > d->env.vram_reserve_low) return -EINVAL;
+
+    int rc = blit_ensure_vm(d);
+    if (rc != 0) return rc;
+    ls_vm *vm = &d->vms[d->blit_vm_idx];
+
+    uint64_t npages   = (bytes + LS_PAGE_SIZE - 1u) >> LS_PAGE_SHIFT;
+    uint64_t first_pa = src_vram_off;
+    uint64_t last_pa  = src_vram_off + (npages - 1u) * LS_PAGE_SIZE;
+    uint32_t vkey     = surf_id | 0x80000000u; /* distinct from sysmem surf_id key */
+
+    int slot_idx = -1;
+    for (int i = 0; i < LS_BLIT_SLOTS; i++) {
+        if (d->blit_slots[i].used &&
+            d->blit_slots[i].surf_id == vkey &&
+            d->blit_slots[i].bytes == bytes &&
+            d->blit_slots[i].first_pa == first_pa &&
+            d->blit_slots[i].last_pa == last_pa) {
+            slot_idx = i;
+            break;
+        }
+    }
+
+    if (slot_idx < 0) {
+        for (int i = 0; i < LS_BLIT_SLOTS; i++) {
+            if (!d->blit_slots[i].used) { slot_idx = i; break; }
+        }
+        if (slot_idx < 0) {
+            slot_idx = 0;
+            uint64_t best = d->blit_slots[0].lru_tick;
+            for (int i = 1; i < LS_BLIT_SLOTS; i++) {
+                if (d->blit_slots[i].lru_tick < best) {
+                    best = d->blit_slots[i].lru_tick;
+                    slot_idx = i;
+                }
+            }
+            wait_ring0_fence(d, d->blit_slots[slot_idx].last_fence);
+        }
+
+        uint64_t slot_va = LS_BLIT_SRC_BASE_VA + (uint64_t)slot_idx * LS_BLIT_SLOT_STRIDE;
+        uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+        ls_pt_l2 *pt2 = NULL;
+        for (uint64_t p = 0; p < npages; p++) {
+            uint64_t pa = src_vram_off + p * LS_PAGE_SIZE;
+            uint64_t va = slot_va + p * LS_PAGE_SIZE;
+            uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+            uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+            uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+            if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+                pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1);
+                if (!pt2) {
+                    d->blit_slots[slot_idx].used = 0;
+                    return -ENOMEM;
+                }
+                prev_l0 = l0;
+                prev_l1 = l1;
+            }
+            uint32_t pte = 0;
+            uint64_t pfn = pa >> LS_PAGE_SHIFT;
+            uint32_t pa_enc = (uint32_t)((pfn << 2) & 0x7FFFFFCu); /* VRAM L2 PTE encoding (line 576) */
+            ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
+            vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+        }
+        vm->dirty_l2 = 1;
+        d->blit_slots[slot_idx].used     = 1;
+        d->blit_slots[slot_idx].surf_id  = vkey;
+        d->blit_slots[slot_idx].bytes    = bytes;
+        d->blit_slots[slot_idx].first_pa = first_pa;
+        d->blit_slots[slot_idx].last_pa  = last_pa;
+    }
+
+    d->blit_slots[slot_idx].lru_tick = ++d->blit_lru_tick;
+    uint64_t src_va = LS_BLIT_SRC_BASE_VA + (uint64_t)slot_idx * LS_BLIT_SLOT_STRIDE;
+    uint64_t dst_va = LS_BLIT_DST_BASE_VA + dst_vram_off;
+
+    uint32_t cmd_off = (d->blit_cmd_slot & 15u) * 256u;
+    d->blit_cmd_slot = (d->blit_cmd_slot + 1u) & 15u;
+    uint32_t *cp  = (uint32_t *)(d->env.vram_cpu_base + d->blit_cmd_vram_off + cmd_off);
+    uint32_t *cp0 = cp;
+    ls_gf_hw_get_raw_blit_cmds(&cp, 0, src_va, dst_va, (uint32_t)bytes, NULL, true);
+    ls_gf_hw_get_ifence_wait_cmds(&cp, 0, d->dummy_bypass_va, true);
+    uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+
+    ls_dma_info_uapi dma;
+    memset(&dma, 0, sizeof dma);
+    dma.dma_gpu_va       = d->blit_cmd_bypass_va + cmd_off;
+    dma.dma_size_in_byte = cmd_bytes;
+    dma.idb_type         = 0;
+    dma.idb1_index       = (uint32_t)-1;
+
+    rc = ring0_submit_dmas(d, vm, d->blit_vm_idx, &dma, 1);
+    if (rc != 0) return rc;
+
+    d->blit_slots[slot_idx].last_fence = d->last_fence;
+    if (target_fence_out)   *target_fence_out   = d->last_fence;
+    if (fence_vram_off_out) *fence_vram_off_out = d->fence_vram_off;
+    return 0;
+}

@@ -1,0 +1,171 @@
+/*
+ * ls_drm_uapi.h - Shared macOS LsDRM.kext <-> ls-vk-bridge DRM UAPI definitions.
+ *
+ * Core DRM ioctl layouts match libdrm (MIT) and NullMoth NMDRM (nmdrm.cpp,
+ * Copyright (c) 2026 NullMoth Systems, PolyForm Noncommercial 1.0.0).
+ * Lisuan GF_* ioctl numbers & structs match lisuangpu-dkms-262.2.0.56
+ * (include/lisuan_drm.h & include/umd_kmd_share.h, Dual MIT/GPLv2).
+ */
+#pragma once
+
+#ifdef KERNEL
+#include <sys/types.h>
+#include <sys/ioccom.h>
+#else
+#include <stdint.h>
+#include <sys/ioccom.h>
+#endif
+
+/* ---- Core DRM ioctls (identical to NMDRM / OpenBSD & Darwin libdrm) ---- */
+struct ls_drm_version {
+    int32_t  version_major, version_minor, version_patchlevel;
+    uint32_t pad0;
+    uint64_t name_len, name;
+    uint64_t date_len, date;
+    uint64_t desc_len, desc;
+};
+
+struct ls_drm_unique {
+    uint64_t unique_len;
+    uint64_t unique;
+};
+
+struct ls_drm_gem_close {
+    uint32_t handle;
+    uint32_t pad;
+};
+
+struct ls_drm_get_cap {
+    uint64_t capability;
+    uint64_t value;
+};
+
+struct ls_drm_pciinfo {
+    uint16_t domain;
+    uint8_t  bus, dev, func;
+    uint16_t vendor_id, device_id, subvendor_id, subdevice_id;
+    uint8_t  revision_id;
+    uint8_t  pad;
+};
+
+/* ---- macOS-native BO mapping ioctls (via IOMemoryDescriptor::createMappingInTask) ---- */
+struct ls_drm_mmap_bo {
+    uint64_t offset;    /* [in]  cookie returned by GF_GEM_MAP_OFFSET */
+    uint64_t size;      /* [in]  requested mapping size in bytes */
+    uint32_t prot;      /* [in]  POSIX PROT_READ/PROT_WRITE */
+    uint32_t flags;     /* [in]  reserved */
+    uint64_t user_addr; /* [out] mapped VA in caller's Mach task */
+};
+
+struct ls_drm_munmap_bo {
+    uint64_t user_addr; /* [in]  VA returned by LS_DRM_IOCTL_MMAP_BO */
+    uint64_t size;      /* [in]  mapping size */
+};
+
+/* Private macOS-only ioctl: WindowServer zero-copy VRAM scanout surface publish/query */
+struct ls_drm_surf_publish {
+    uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
+    uint32_t flags;         /* [in]  0=query is_scanout, 1=publish linear VRAM gpu_va */
+    uint64_t gpu_va;        /* [in]  caller VM GPUVA of contiguous linear VRAM buffer */
+    uint64_t bytes;         /* [in]  buffer byte size */
+    uint32_t row_bytes;     /* [in]  linear bytesPerRow */
+    uint32_t is_scanout;    /* [out] 1 if surface_id is active scanout & zerocopy enabled */
+};
+
+#define LS_DRM_IOCTL_BASE         'd'
+#define LS_DRM_COMMAND_BASE       0x40
+
+#define LS_DRM_IOCTL_VERSION      _IOWR(LS_DRM_IOCTL_BASE, 0x00, struct ls_drm_version)
+#define LS_DRM_IOCTL_GET_UNIQUE   _IOWR(LS_DRM_IOCTL_BASE, 0x01, struct ls_drm_unique)
+#define LS_DRM_IOCTL_GEM_CLOSE    _IOW (LS_DRM_IOCTL_BASE, 0x09, struct ls_drm_gem_close)
+#define LS_DRM_IOCTL_GET_CAP      _IOWR(LS_DRM_IOCTL_BASE, 0x0c, struct ls_drm_get_cap)
+#define LS_DRM_IOCTL_GET_PCIINFO  _IOR (LS_DRM_IOCTL_BASE, 0x15, struct ls_drm_pciinfo)
+
+#define LS_DRM_IOCTL_SURF_PUBLISH _IOWR(LS_DRM_IOCTL_BASE, 0x3d, struct ls_drm_surf_publish)
+#define LS_DRM_IOCTL_MMAP_BO      _IOWR(LS_DRM_IOCTL_BASE, 0x3e, struct ls_drm_mmap_bo)
+#define LS_DRM_IOCTL_MUNMAP_BO    _IOW (LS_DRM_IOCTL_BASE, 0x3f, struct ls_drm_munmap_bo)
+
+/* ---- DRM capabilities ---- */
+#define LS_DRM_CAP_PRIME            0x05
+#define LS_DRM_CAP_SYNCOBJ          0x13
+#define LS_DRM_CAP_SYNCOBJ_TIMELINE 0x14
+
+/* ---- Lisuan GF_* command indices (added to LS_DRM_COMMAND_BASE = 0x40) ---- */
+#define LS_GF_GEM_CREATE              0x00
+#define LS_GF_GEM_MAP_VA              0x01
+#define LS_GF_GEM_MAKE_RESIDENT       0x02
+#define LS_GF_CTX_ALLOC               0x03
+#define LS_GF_CTX_FREE                0x04
+#define LS_GF_SYNC_CREATE             0x05
+#define LS_GF_CS                      0x06
+#define LS_GF_SYNC_SIGNAL             0x07
+#define LS_GF_GEM_FREE_VA             0x08
+#define LS_GF_SYNC_WAIT               0x09
+#define LS_GF_SYNC_DESTROY            0x0a
+#define LS_GF_GEM_MAP_OFFSET          0x0b
+#define LS_GF_QUERY_CARD_INFO         0x0c
+#define LS_GF_GET_CELLINDEX           0x0d
+#define LS_GF_GEM_QUERY_INFOS         0x0e
+#define LS_GF_RESERVE_GPUVA           0x0f
+#define LS_GF_UPDATE_GPUVA            0x10
+#define LS_GF_QUERY_CLOCK_CALIBRATION 0x11
+#define LS_GF_GET_KMDFMT              0x12
+#define LS_GF_QUERY_VRAM_INFO         0x13
+#define LS_GF_GEM_IS_BUSY             0x14
+#define LS_GF_ALLOC_CELL_INDEX        0x15
+#define LS_GF_GET_VEM_INFO            0x24
+
+/* ---- Lisuan adapter_info_s (exact layout from umd_kmd_share.h:347-385) ---- */
+struct ls_segment_desc {
+    uint64_t size;
+    uint32_t flags; /* bit0=aperture, bit1=cpu_visible, bit2=cache_coherent */
+    uint32_t pad;
+};
+
+struct ls_adapter_info {
+    uint32_t device_id;
+    uint32_t vendor_id;
+    uint32_t chip_id;
+    uint32_t driver_model;
+    uint64_t pfn_get_cmodel_info;
+    uint32_t local_heap_alignment;
+    uint32_t pcie_heap_alignment;
+    uint32_t seg_count;
+    uint32_t _pad_seg;
+    struct ls_segment_desc seg_descriptors[4];
+    uint64_t gpuva_start;
+    uint64_t gpuva_size;
+    uint64_t gpuva_bypass_start;
+    uint64_t gpuva_bypass_size;
+    uint32_t dma_buffer_private_data_size;
+    uint32_t gpc_slc_mask;
+    uint32_t mhb_num;
+    uint32_t cl_size;
+    uint32_t luid_low;
+    uint32_t luid_high;
+    uint32_t is_virtual;
+    uint32_t virtfn_id;
+    uint32_t enable_new_auto_clear;
+    uint32_t msaa_2x_enable;
+    uint32_t pcie_gen;
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_dev;
+    uint32_t pci_func;
+    uint32_t reserve[7];
+};
+
+#define LS_DRM_IOCTL_GF_QUERY_CARD_INFO \
+    _IOWR(LS_DRM_IOCTL_BASE, LS_DRM_COMMAND_BASE + LS_GF_QUERY_CARD_INFO, struct ls_adapter_info)
+
+#if defined(__cplusplus)
+static_assert(sizeof(ls_drm_version) == 64, "ls_drm_version layout");
+static_assert(sizeof(ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
+static_assert(sizeof(ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
+static_assert(sizeof(ls_adapter_info) == 224, "ls_adapter_info layout");
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct ls_drm_version) == 64, "ls_drm_version layout");
+_Static_assert(sizeof(struct ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
+_Static_assert(sizeof(struct ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
+_Static_assert(sizeof(struct ls_adapter_info) == 224, "ls_adapter_info layout");
+#endif

@@ -1,0 +1,830 @@
+/*
+ * test_render_core_offline.c - Zero-reboot end-to-end verification of Stage 1B
+ * ls_render_core.c + ls_hw_primitives.c driven directly by REAL Linux
+ * libvulkan_gf.so + libSC.so (ZERO mock stubs for GEM/VA/PT/Ring0!).
+ *
+ * Verifies:
+ *   1. Real ls_render_hw_init() MMIO programming & initial Ring0 state packet
+ *   2. Real GOP framebuffer protection: VRAM [0..32 MiB) sentinel untouched
+ *   3. Real 3-level hardware page tables (L0->L1->L2): every submitted DMA GPUVA
+ *      walks through VRAM PTEs to the exact VRAM PA containing G100 commands
+ *   4. Real Vulkan 1.3 Compute + Graphics Triangle pipeline creation & vkQueueSubmit
+ *      producing valid G100 Ring0 packets & MMIO tail doorbell writes
+ */
+#define _DARWIN_C_SOURCE
+#include "ls_render_core.h"
+#include "ls_hw_primitives.h"
+#include "../ls-vk-bridge/elfhost.h"
+#include "../ls-vk-bridge/lnxlibc.h"
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SIM_VRAM_SIZE    (256ULL * 1024ULL * 1024ULL)
+#define SIM_GOP_RESERVE  (32ULL  * 1024ULL * 1024ULL)
+#define SIM_MMIO_SIZE    (8ULL   * 1024ULL * 1024ULL)
+#define SIM_DRM_FD       777
+
+/* ---- Simulated VRAM (file-backed MAP_SHARED for exact BO mmap aliasing) + MMIO ---- */
+static int            g_vram_fd   = -1;
+static uint8_t       *g_vram_base = NULL;
+static uint8_t       *g_mmio_base = NULL;
+static ls_render_dev *g_rdev      = NULL;
+static pthread_mutex_t g_lock     = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct { uint32_t off, val; int is_w; } mmio_rec;
+static mmio_rec g_mrec[4096];
+static size_t   g_nmrec = 0;
+
+static uint32_t sim_r32(const volatile uint8_t *addr) {
+    uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
+    uint32_t v = 0;
+    if (off + 4 <= SIM_MMIO_SIZE) memcpy(&v, g_mmio_base + off, 4);
+    if (g_nmrec < 4096) g_mrec[g_nmrec++] = (mmio_rec){ off, v, 0 };
+    return v;
+}
+static void sim_w32(volatile uint8_t *addr, uint32_t val) {
+    uint32_t off = (uint32_t)((uint8_t *)addr - g_mmio_base);
+    if (off + 4 <= SIM_MMIO_SIZE) memcpy(g_mmio_base + off, &val, 4);
+    if (g_nmrec < 4096) g_mrec[g_nmrec++] = (mmio_rec){ off, val, 1 };
+}
+static void *sim_zalloc(size_t sz) { return calloc(1, sz ? sz : 1); }
+static void  sim_zfree(void *p)    { free(p); }
+static uint64_t sim_now_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/* Capture submitted DMA GPUVAs & sizes so we can walk their PTEs after submit */
+#define MAX_CAPTURED_DMAS 64
+static struct { uint64_t gpu_va; uint32_t size; } g_sub_dmas[MAX_CAPTURED_DMAS];
+static size_t g_nsub_dmas = 0;
+static uint32_t g_ioctl_counts[64] = {0};
+
+/* ---- Linux libdrm ABI shims routing straight into ls_render_core.c ---- */
+typedef struct { uint16_t domain; uint8_t bus, dev, func; } l_drmPciBusInfo;
+typedef struct { uint16_t vendor_id, device_id, subvendor_id, subdevice_id; uint8_t revision_id; } l_drmPciDeviceInfo;
+typedef struct {
+    char **nodes; int available_nodes, bustype;
+    union { l_drmPciBusInfo *pci; void *p; } businfo;
+    union { l_drmPciDeviceInfo *pci; void *p; } deviceinfo;
+} l_drmDevice;
+typedef struct {
+    int version_major, version_minor, version_patchlevel;
+    int name_len; char *name; int date_len; char *date; int desc_len; char *desc;
+} l_drmVersion;
+typedef struct {
+    uint64_t dev, ino, nlink; uint32_t mode, uid, gid, pad0; uint64_t rdev;
+    int64_t size, blksize, blocks; struct timespec atim, mtim, ctim; int64_t reserved[3];
+} l_stat_t;
+
+static l_drmDevice *alloc_dev(void) {
+    l_drmDevice *d = calloc(1, sizeof *d);
+    d->nodes = calloc(3, sizeof(char *));
+    d->nodes[0] = strdup("/dev/dri/card0");
+    d->nodes[2] = strdup("/dev/dri/renderD128");
+    d->available_nodes = (1 << 0) | (1 << 2);
+    d->bustype = 0;
+    d->businfo.pci = calloc(1, sizeof(l_drmPciBusInfo));
+    d->businfo.pci->bus = 1;
+    d->deviceinfo.pci = calloc(1, sizeof(l_drmPciDeviceInfo));
+    d->deviceinfo.pci->vendor_id = 0x4c54;
+    d->deviceinfo.pci->device_id = 0x5006;
+    d->deviceinfo.pci->subvendor_id = 0x4c54;
+    d->deviceinfo.pci->subdevice_id = 0x5006;
+    return d;
+}
+static int h_drmGetDevices2(uint32_t f, l_drmDevice **devs, int max) {
+    (void)f;
+    if (!devs) return 1;
+    if (max < 1) return 0;
+    devs[0] = alloc_dev();
+    return 1;
+}
+static int h_drmGetDevices(l_drmDevice **devs, int max) { return h_drmGetDevices2(0, devs, max); }
+static void h_drmFreeDevice(l_drmDevice **p) {
+    if (!p || !*p) return;
+    l_drmDevice *d = *p;
+    if (d->nodes) { free(d->nodes[0]); free(d->nodes[2]); free(d->nodes); }
+    free(d->businfo.pci); free(d->deviceinfo.pci); free(d); *p = NULL;
+}
+static void h_drmFreeDevices(l_drmDevice *devs[], int n) { for (int i = 0; i < n; i++) h_drmFreeDevice(&devs[i]); }
+static int h_drmGetDevice2(int fd, uint32_t f, l_drmDevice **dev) { (void)fd; (void)f; *dev = alloc_dev(); return 0; }
+static l_drmVersion *h_drmGetVersion(int fd) {
+    (void)fd;
+    l_drmVersion *v = calloc(1, sizeof *v);
+    v->version_major = 2; v->version_minor = 62;
+    v->name = strdup("gf"); v->name_len = 2;
+    v->date = strdup("20261129"); v->date_len = 8;
+    v->desc = strdup("Lisuan 7G100 LsDRM Stage 1B"); v->desc_len = 27;
+    return v;
+}
+static void h_drmFreeVersion(l_drmVersion *v) { if (!v) return; free(v->name); free(v->date); free(v->desc); free(v); }
+static int h_drmGetCap(int fd, uint64_t cap, uint64_t *val) {
+    (void)fd; if (!val) return -1;
+    *val = (cap == 0x13 || cap == 0x14) ? 1 : 0; /* SYNCOBJ / SYNCOBJ_TIMELINE */
+    return 0;
+}
+static int h_drmSyncobjCreate(int fd, uint32_t f, uint32_t *h) { static uint32_t s = 1; (void)fd; (void)f; if (h) *h = s++; return 0; }
+static int h_drmSyncobjDestroy(int fd, uint32_t h) { (void)fd; (void)h; return 0; }
+static int h_drmSyncobjReset(int fd, const uint32_t *h, uint32_t c) { (void)fd; (void)h; (void)c; return 0; }
+static int h_drmSyncobjSignal(int fd, const uint32_t *h, uint32_t c) { (void)fd; (void)h; (void)c; return 0; }
+static int h_drmSyncobjTimelineSignal(int fd, const uint32_t *h, uint64_t *p, uint32_t c) { (void)fd; (void)h; (void)p; (void)c; return 0; }
+static int h_drmSyncobjWait(int fd, uint32_t *h, unsigned n, int64_t t, unsigned f, uint32_t *fi) { (void)fd; (void)h; (void)n; (void)t; (void)f; if (fi) *fi = 0; return 0; }
+static int h_drmSyncobjTimelineWait(int fd, uint32_t *h, uint64_t *p, unsigned n, int64_t t, unsigned f, uint32_t *fi) { (void)fd; (void)h; (void)p; (void)n; (void)t; (void)f; if (fi) *fi = 0; return 0; }
+static int h_drmSyncobjQuery(int fd, uint32_t *h, uint64_t *p, uint32_t c) { (void)fd; (void)h; for (uint32_t i = 0; i < c; i++) p[i] = 1; return 0; }
+static int h_drmSyncobjQuery2(int fd, uint32_t *h, uint64_t *p, uint32_t c, uint32_t f) { (void)f; return h_drmSyncobjQuery(fd, h, p, c); }
+static int h_drmSyncobjTransfer(int fd, uint32_t d, uint64_t dp, uint32_t s, uint64_t sp, uint32_t f) { (void)fd; (void)d; (void)dp; (void)s; (void)sp; (void)f; return 0; }
+
+static int h_drmIoctl(int fd, unsigned long req, void *arg) {
+    if (fd != SIM_DRM_FD) { errno = EBADF; return -1; }
+    uint32_t nr = (uint32_t)(req & 0xffu);
+    pthread_mutex_lock(&g_lock);
+    int rc = 0;
+    if (nr == 0x09) { /* DRM_IOCTL_GEM_CLOSE */
+        uint32_t handle = *(uint32_t *)arg;
+        rc = ls_render_gem_close(g_rdev, handle);
+    } else if (nr >= 0x40) {
+        uint32_t cmd = nr - 0x40;
+        if (cmd < 64) g_ioctl_counts[cmd]++;
+        if (cmd == LS_GF_CS && arg) {
+            const ls_submit_cmd_uapi *cs = (const ls_submit_cmd_uapi *)arg;
+            const ls_dma_info_uapi *dmas = (const ls_dma_info_uapi *)(uintptr_t)cs->dma_info;
+            for (uint32_t i = 0; i < cs->dma_count && g_nsub_dmas < MAX_CAPTURED_DMAS; i++) {
+                g_sub_dmas[g_nsub_dmas].gpu_va = dmas[i].dma_gpu_va;
+                g_sub_dmas[g_nsub_dmas].size   = dmas[i].dma_size_in_byte;
+                g_nsub_dmas++;
+            }
+        }
+        rc = ls_render_gf_ioctl(g_rdev, cmd, arg);
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (rc < 0) { errno = -rc; return -1; }
+    return 0;
+}
+
+static int h_ioctl(int fd, unsigned long req, ...) {
+    va_list ap; va_start(ap, req); void *arg = va_arg(ap, void *); va_end(ap);
+    if (fd == SIM_DRM_FD) return h_drmIoctl(fd, req, arg);
+    return -1;
+}
+static int h_open(const char *path, int flags, ...) {
+    if (path && !strncmp(path, "/dev/dri/", 9)) return SIM_DRM_FD;
+    mode_t m = 0;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); m = (mode_t)va_arg(ap, int); va_end(ap); }
+    int df = flags & 3;
+    if (flags & 0x0040) df |= O_CREAT;
+    if (flags & 0x0200) df |= O_TRUNC;
+    if (flags & 0x80000) df |= O_CLOEXEC;
+    return open(path, df, m);
+}
+static int h_close(int fd) { return (fd == SIM_DRM_FD) ? 0 : close(fd); }
+static int h_fstat(int fd, l_stat_t *st) {
+    memset(st, 0, sizeof *st);
+    if (fd == SIM_DRM_FD) {
+        st->mode = S_IFCHR | 0666;
+        st->rdev = (226ULL << 8) | 128ULL;
+        return 0;
+    }
+    struct stat ds; if (fstat(fd, &ds) != 0) return -1;
+    st->dev = ds.st_dev; st->ino = ds.st_ino; st->nlink = ds.st_nlink;
+    st->mode = ds.st_mode; st->uid = ds.st_uid; st->gid = ds.st_gid; st->size = ds.st_size;
+    return 0;
+}
+static int h_stat(const char *p, l_stat_t *st) {
+    if (p && !strncmp(p, "/dev/dri/", 9)) return h_fstat(SIM_DRM_FD, st);
+    struct stat ds; if (stat(p, &ds) != 0) return -1;
+    memset(st, 0, sizeof *st);
+    st->dev = ds.st_dev; st->ino = ds.st_ino; st->nlink = ds.st_nlink;
+    st->mode = ds.st_mode; st->uid = ds.st_uid; st->gid = ds.st_gid; st->size = ds.st_size;
+    return 0;
+}
+static int h_fxstat(int ver, int fd, l_stat_t *st) { (void)ver; return h_fstat(fd, st); }
+static int h_xstat(int ver, const char *p, l_stat_t *st) { (void)ver; return h_stat(p, st); }
+
+/* Simulated host system RAM BO backend (tests dom=3/4 1,033+ BOs & sysmem L2 PTEs!) */
+typedef struct sim_sys_bo {
+    uint64_t size;
+    uint64_t fake_pa;
+    void    *ptr;
+} sim_sys_bo;
+static uint64_t g_next_sys_pa = 0x100000000ULL; /* 4 GiB host RAM PA */
+static void *sim_sys_alloc(uint64_t size, void **cpu_ptr_out) {
+    sim_sys_bo *sb = calloc(1, sizeof *sb);
+    if (!sb) return NULL;
+    sb->size = size;
+    sb->fake_pa = g_next_sys_pa;
+    g_next_sys_pa += (size + 4095ULL) & ~4095ULL;
+    sb->ptr = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (sb->ptr == MAP_FAILED) { free(sb); return NULL; }
+    if (cpu_ptr_out) *cpu_ptr_out = sb->ptr;
+    return sb;
+}
+static void sim_sys_free(void *h) {
+    sim_sys_bo *sb = (sim_sys_bo *)h;
+    if (!sb) return;
+    if (sb->ptr) munmap(sb->ptr, (size_t)sb->size);
+    free(sb);
+}
+static uint64_t sim_sys_page_pa(void *h, uint64_t page_idx) {
+    sim_sys_bo *sb = (sim_sys_bo *)h;
+    return sb ? (sb->fake_pa + page_idx * 4096ULL) : 0;
+}
+
+static void *h_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
+    if (fd == SIM_DRM_FD) {
+        uint64_t vram_off = 0, bo_sz = 0;
+        int is_sys = 0; void *sys_h = NULL;
+        pthread_mutex_lock(&g_lock);
+        int rc = ls_render_lookup_mmap(g_rdev, (uint64_t)off, &vram_off, &bo_sz, &is_sys, &sys_h);
+        pthread_mutex_unlock(&g_lock);
+        if (rc != 0) { errno = -rc; return MAP_FAILED; }
+        if (is_sys) {
+            sim_sys_bo *sb = (sim_sys_bo *)sys_h;
+            return sb ? sb->ptr : MAP_FAILED;
+        }
+        /* Map the EXACT same backing file region as g_vram_base + vram_off! */
+        return mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, g_vram_fd, (off_t)vram_off);
+    }
+    int df = 0;
+    if (flags & 0x01) df |= MAP_SHARED;
+    if (flags & 0x02) df |= MAP_PRIVATE;
+    if (flags & 0x10) df |= MAP_FIXED;
+    if (flags & 0x20) df |= MAP_ANON;
+    return mmap(addr, len, prot, df, fd, (off_t)off);
+}
+static int h_munmap(void *addr, size_t len) { (void)addr; (void)len; return 0; }
+
+static int h_drmCommand(int fd, unsigned long cmd_idx, void *data, unsigned long sz) {
+    (void)sz;
+    return h_drmIoctl(fd, 0x40UL + cmd_idx, data);
+}
+static int h_drmCommandNone(int fd, unsigned long cmd_idx) { return h_drmCommand(fd, cmd_idx, NULL, 0); }
+static int h_fcntl(int fd, int cmd, ...) {
+    va_list ap; va_start(ap, cmd); long arg = va_arg(ap, long); va_end(ap);
+    if (fd == SIM_DRM_FD) return (cmd == 1030 || cmd == 0) ? SIM_DRM_FD : 0;
+    if (cmd == 0) return fcntl(fd, F_DUPFD, (int)arg);
+    if (cmd == 1030) return fcntl(fd, F_DUPFD_CLOEXEC, (int)arg);
+    return 0;
+}
+static intptr_t wsi_stub(void) { return 0; }
+
+static void *resolve_sym(void *ctx, const char *name) {
+    (void)ctx;
+    static const struct { const char *n; void *p; } T[] = {
+        {"drmGetDevices2", h_drmGetDevices2}, {"drmGetDevices", h_drmGetDevices},
+        {"drmFreeDevice", h_drmFreeDevice}, {"drmFreeDevices", h_drmFreeDevices},
+        {"drmGetDevice2", h_drmGetDevice2}, {"drmGetVersion", h_drmGetVersion},
+        {"drmFreeVersion", h_drmFreeVersion}, {"drmGetCap", h_drmGetCap},
+        {"drmIoctl", h_drmIoctl},
+        {"drmCommandWriteRead", h_drmCommand}, {"drmCommandWrite", h_drmCommand},
+        {"drmCommandRead", h_drmCommand}, {"drmCommandNone", h_drmCommandNone},
+        {"drmSyncobjCreate", h_drmSyncobjCreate}, {"drmSyncobjDestroy", h_drmSyncobjDestroy},
+        {"drmSyncobjReset", h_drmSyncobjReset}, {"drmSyncobjSignal", h_drmSyncobjSignal},
+        {"drmSyncobjTimelineSignal", h_drmSyncobjTimelineSignal},
+        {"drmSyncobjWait", h_drmSyncobjWait}, {"drmSyncobjTimelineWait", h_drmSyncobjTimelineWait},
+        {"drmSyncobjQuery", h_drmSyncobjQuery}, {"drmSyncobjQuery2", h_drmSyncobjQuery2},
+        {"drmSyncobjTransfer", h_drmSyncobjTransfer},
+        {"drmSyncobjFDToHandle", wsi_stub}, {"drmSyncobjHandleToFD", wsi_stub},
+        {"drmSyncobjImportSyncFile", wsi_stub}, {"drmSyncobjExportSyncFile", wsi_stub},
+        {"drmPrimeFDToHandle", wsi_stub}, {"drmPrimeHandleToFD", wsi_stub},
+        {"drmAuthMagic", wsi_stub},
+        {"ioctl", h_ioctl}, {"open", h_open}, {"open64", h_open}, {"close", h_close},
+        {"fcntl", h_fcntl}, {"fcntl64", h_fcntl},
+        {"fstat", h_fstat}, {"fstat64", h_fstat}, {"stat", h_stat}, {"stat64", h_stat},
+        {"__fxstat", h_fxstat}, {"__fxstat64", h_fxstat}, {"__xstat", h_xstat}, {"__xstat64", h_xstat},
+        {"mmap", h_mmap}, {"mmap64", h_mmap}, {"munmap", h_munmap},
+    };
+    for (size_t i = 0; i < sizeof(T)/sizeof(T[0]); i++) if (!strcmp(T[i].n, name)) return T[i].p;
+    if (!strncmp(name, "xcb_", 4) || !strncmp(name, "wl_", 3) ||
+        !strncmp(name, "XGet", 4) || !strncmp(name, "xshmfence_", 10) ||
+        !strncmp(name, "drmMode", 7) || !strncmp(name, "drmCrtc", 7) ||
+        !strcmp(name, "drmHandleEvent")) {
+        return (void *)wsi_stub;
+    }
+    return NULL;
+}
+
+#define VK_NO_PROTOTYPES 1
+#include <vulkan/vulkan.h>
+
+/* Minimal SPIR-V 1.0 Compute Shader: void main() {} (empty valid compute kernel) */
+static const uint32_t kCompSpv[] = {
+    0x07230203, 0x00010000, 0x00080001, 0x00000006, 0x00000000,
+    0x00020011, 0x00000001, /* OpCapability Shader */
+    0x0003000e, 0x00000000, 0x00000001, /* OpMemoryModel Logical GLSL450 */
+    0x0005000f, 0x00000005, 0x00000004, 0x6e69616d, 0x00000000, /* OpEntryPoint GLCompute %4 "main" */
+    0x00060010, 0x00000004, 0x00000011, 1, 1, 1, /* LocalSize 1 1 1 */
+    0x00020013, 0x00000002, /* %2 = OpTypeVoid */
+    0x00030021, 0x00000003, 0x00000002, /* %3 = OpTypeFunction %2 */
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005,
+    0x000100fd, 0x00010038
+};
+
+/* Minimal SPIR-V 1.0 Vertex Shader: gl_Position = vec4(0,0,0,1) */
+static const uint32_t kVertSpv[] = {
+    0x07230203, 0x00010000, 0x00080001, 0x0000000d, 0x00000000,
+    0x00020011, 0x00000001,
+    0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000000, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a,
+    0x00040047, 0x0000000a, 0x0000000b, 0x00000000, /* BuiltIn Position */
+    0x00020013, 0x00000002,
+    0x00030021, 0x00000003, 0x00000002,
+    0x00030016, 0x00000006, 32,
+    0x00040017, 0x00000007, 0x00000006, 4,
+    0x00040020, 0x00000009, 3, 0x00000007, /* Output ptr vec4 */
+    0x0004003b, 0x00000009, 0x0000000a, 3, /* %10 = Output Position */
+    0x0004002b, 0x00000006, 0x0000000b, 0x3f800000, /* 1.0f */
+    0x0007002c, 0x00000007, 0x0000000c, 0x0000000b, 0x0000000b, 0x0000000b, 0x0000000b,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005,
+    0x0003003e, 0x0000000a, 0x0000000c,
+    0x000100fd, 0x00010038
+};
+
+/* Minimal SPIR-V 1.0 Fragment Shader: outColor = vec4(1,0,0,1) */
+static const uint32_t kFragSpv[] = {
+    0x07230203, 0x00010000, 0x00080001, 0x0000000e, 0x00000000,
+    0x00020011, 0x00000001,
+    0x0003000e, 0x00000000, 0x00000001,
+    0x0006000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x0000000a,
+    0x00030010, 0x00000004, 0x00000007, /* OriginUpperLeft */
+    0x00040047, 0x0000000a, 0x0000001e, 0x00000000, /* Location 0 */
+    0x00020013, 0x00000002,
+    0x00030021, 0x00000003, 0x00000002,
+    0x00030016, 0x00000006, 32,
+    0x00040017, 0x00000007, 0x00000006, 4,
+    0x00040020, 0x00000009, 3, 0x00000007,
+    0x0004003b, 0x00000009, 0x0000000a, 3,
+    0x0004002b, 0x00000006, 0x0000000b, 0x3f800000,
+    0x0004002b, 0x00000006, 0x0000000c, 0x00000000,
+    0x0007002c, 0x00000007, 0x0000000d, 0x0000000b, 0x0000000c, 0x0000000c, 0x0000000b,
+    0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003,
+    0x000200f8, 0x00000005,
+    0x0003003e, 0x0000000a, 0x0000000d,
+    0x000100fd, 0x00010038
+};
+
+static const char *get_lib_dir(void) {
+    static char buf[512];
+    if (!buf[0]) {
+        const char *env = getenv("LISUAN_LINUX_LIB_DIR");
+        if (env && env[0]) snprintf(buf, sizeof buf, "%s", env);
+        else { const char *h = getenv("HOME"); snprintf(buf, sizeof buf, "%s/Downloads/Lisuan/driver-analysis/lib/usr/lib/x86_64-linux-gnu", h ? h : "."); }
+    }
+    return buf;
+}
+#define kLibDir (get_lib_dir())
+
+static void *test_dlopen_hook(void *ctx, const char *file, int flags) {
+    (void)ctx; (void)flags;
+    if (!file) return NULL;
+    const char *base = strrchr(file, '/'); base = base ? base + 1 : file;
+    if (!strcmp(base, "libSC.so")) {
+        char path[512], err[256];
+        snprintf(path, sizeof path, "%s/libSC.so", kLibDir);
+        elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
+        if (!sc) fprintf(stderr, "FAILED loading libSC.so: %s\n", err);
+        return sc;
+    }
+    return NULL;
+}
+
+static void preload_host_cxx(void) {
+    static const char *kLibs[] = {
+        "/usr/local/opt/gcc/lib/gcc/current/libstdc++.6.dylib",
+        "/usr/local/opt/gcc/lib/gcc/current/libgcc_s.1.1.dylib",
+        "/usr/local/opt/expat/lib/libexpat.1.dylib",
+    };
+    for (size_t i = 0; i < sizeof(kLibs)/sizeof(kLibs[0]); i++) {
+        if (access(kLibs[i], R_OK) == 0) (void)dlopen(kLibs[i], RTLD_NOW | RTLD_GLOBAL);
+    }
+}
+
+static uint64_t fake_blit_pa(void *ctx, uint64_t p) {
+    return *(const uint64_t *)ctx + p * 4096ULL;
+}
+
+int main(void) {
+    printf("=== Stage 1B Offline End-to-End Test: REAL libvulkan_gf.so -> REAL ls_render_core.c ===\n");
+
+    /* 1. Create 256 MiB file-backed simulated VRAM + 8 MiB MMIO */
+    char tmpl[] = "/tmp/ls_sim_vram_XXXXXX";
+    g_vram_fd = mkstemp(tmpl);
+    if (g_vram_fd < 0) { perror("mkstemp"); return 1; }
+    unlink(tmpl);
+    if (ftruncate(g_vram_fd, (off_t)SIM_VRAM_SIZE) != 0) { perror("ftruncate"); return 1; }
+    g_vram_base = mmap(NULL, SIM_VRAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, g_vram_fd, 0);
+    g_mmio_base = mmap(NULL, SIM_MMIO_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (g_vram_base == MAP_FAILED || g_mmio_base == MAP_FAILED) { perror("mmap"); return 1; }
+
+    /* Fill GOP reserved region [0..32 MiB) with 0xA5 sentinel to verify ZERO corruption */
+    memset(g_vram_base, 0xA5, SIM_GOP_RESERVE);
+
+    /* 2. Bind ops & initialize REAL ls_render_core */
+    ls_hw_ops ops = { sim_r32, sim_w32, sim_zalloc, sim_zfree };
+    ls_render_bind_ops(&ops);
+
+    ls_render_env env;
+    memset(&env, 0, sizeof env);
+    env.mmio_base = g_mmio_base;
+    env.vram_cpu_base = g_vram_base;
+    env.visual_vram_size = SIM_VRAM_SIZE;
+    env.total_vram_size = 12ULL << 30;
+    env.vram_reserve_low = SIM_GOP_RESERVE;
+    env.slc_mask = 0x00ffffffu;
+    env.mhb_num = 6;
+    env.cl_size = 3;
+    env.init_mhb_pci = 1;
+    env.now_ns_fn = sim_now_ns;
+    env.sysmem_alloc_fn = sim_sys_alloc;
+    env.sysmem_free_fn = sim_sys_free;
+    env.sysmem_page_pa_fn = sim_sys_page_pa;
+
+    env.card_info.device_id = 0x5006;
+    env.card_info.vendor_id = 0x4c54;
+    env.card_info.chip_id = 0x5000;
+    env.card_info.local_heap_alignment = 64 * 1024;
+    env.card_info.pcie_heap_alignment = 4096;
+    env.card_info.seg_count = 3;
+    env.card_info.seg_descriptors[0].size = SIM_VRAM_SIZE - SIM_GOP_RESERVE;
+    env.card_info.seg_descriptors[0].flags = 0x2;
+    env.card_info.seg_descriptors[1].size = (12ULL * 1024 - 256ULL) * 1024 * 1024;
+    env.card_info.seg_descriptors[1].flags = 0x0;
+    env.card_info.seg_descriptors[2].size = 16ULL << 30;
+    env.card_info.seg_descriptors[2].flags = 0x7;
+    env.card_info.gpuva_start = 0;
+    env.card_info.gpuva_size = 1ULL << 40;
+    env.card_info.gpuva_bypass_start = 0;
+    env.card_info.gpuva_bypass_size = 24ULL << 30;
+    env.card_info.dma_buffer_private_data_size = 0x8000;
+    env.card_info.gpc_slc_mask = 0x00ffffffu;
+    env.card_info.mhb_num = 6;
+    env.card_info.cl_size = 3;
+    env.card_info.luid_low = 0x4c545006;
+    env.card_info.luid_high = 1;
+    env.card_info.msaa_2x_enable = 1;
+    env.card_info.pcie_gen = 4;
+    env.card_info.pci_bus = 1;
+
+    g_rdev = ls_render_create(&env);
+    if (!g_rdev) { fprintf(stderr, "ls_render_create failed\n"); return 1; }
+    if (ls_render_hw_init(g_rdev) != 0) { fprintf(stderr, "ls_render_hw_init failed\n"); return 1; }
+
+    ls_render_diag d0;
+    ls_render_get_diag(g_rdev, &d0);
+    printf("[1] ls_render_hw_init OK: mmio_ops=%zu, pt_l0=0x%llx, ring0_va=0x%llx, init_ring0_tail=%u B\n",
+           g_nmrec, (unsigned long long)d0.pt_l0_vram_off, (unsigned long long)d0.ring0_bypass_va, d0.ring0_tail_bytes);
+    for (size_t i = 0; i < g_nmrec; i++) {
+        printf("    MMIO %s +0x%05x = 0x%08x\n", g_mrec[i].is_w ? "W" : "R", g_mrec[i].off, g_mrec[i].val);
+    }
+
+    /* 3. Load REAL Linux libvulkan_gf.so + libSC.so via elfhost */
+    preload_host_cxx();
+    elfhost_resolver res = { resolve_sym, test_dlopen_hook, NULL };
+    char vk_path[512], err[256];
+    snprintf(vk_path, sizeof vk_path, "%s/libvulkan_gf.so", kLibDir);
+    elfhost_module *vklib = elfhost_load(vk_path, &res, NULL, err, sizeof err);
+    if (!vklib) { fprintf(stderr, "elfhost_load failed: %s\n", err); return 1; }
+    PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)elfhost_sym(vklib, "vk_icdGetInstanceProcAddr");
+    if (!gipa) { fprintf(stderr, "vk_icdGetInstanceProcAddr not found\n"); return 1; }
+
+    /* 4. Create Vulkan Instance -> PhysicalDevice -> Device -> Queue */
+    typedef VkResult (*PFN_CreateInstance)(const void *, const void *, VkInstance *);
+    typedef VkResult (*PFN_EnumPhys)(VkInstance, uint32_t *, VkPhysicalDevice *);
+    typedef void (*PFN_GetPhysProps)(VkPhysicalDevice, void *);
+    typedef VkResult (*PFN_CreateDevice)(VkPhysicalDevice, const void *, const void *, VkDevice *);
+    typedef void (*PFN_GetQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
+
+    PFN_CreateInstance pCreateInst = (PFN_CreateInstance)gipa(NULL, "vkCreateInstance");
+    VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "s1b-111", 1, "ls", 1, VK_API_VERSION_1_3 };
+    struct { uint32_t sType; const void *pNext; uint32_t flags; const void *pApp; uint32_t nl; const char *const *l; uint32_t ne; const char *const *e; } ici = {1, NULL, 0, &app};
+    VkInstance inst = NULL;
+    if (pCreateInst(&ici, NULL, &inst) != 0) { fprintf(stderr, "vkCreateInstance failed\n"); return 1; }
+
+    PFN_EnumPhys pEnum = (PFN_EnumPhys)gipa(inst, "vkEnumeratePhysicalDevices");
+    PFN_GetPhysProps pProps = (PFN_GetPhysProps)gipa(inst, "vkGetPhysicalDeviceProperties");
+    PFN_CreateDevice pCreateDev = (PFN_CreateDevice)gipa(inst, "vkCreateDevice");
+    PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)gipa(inst, "vkGetDeviceProcAddr");
+
+    uint32_t nphys = 1; VkPhysicalDevice phys = NULL;
+    if (pEnum(inst, &nphys, &phys) != 0 || nphys < 1) { fprintf(stderr, "vkEnumeratePhysicalDevices failed (%u)\n", nphys); return 1; }
+    struct { uint32_t api, drv, vid, did, type; char name[256]; uint8_t pad[1024]; } props;
+    memset(&props, 0, sizeof props);
+    pProps(phys, &props);
+    printf("[2] Vulkan EnumeratePhysicalDevices OK: %s (vid=0x%04x did=0x%04x api=%u.%u.%u)\n",
+           props.name, props.vid, props.did, props.api >> 22, (props.api >> 12) & 0x3ff, props.api & 0xfff);
+
+    float prio = 1.0f;
+    struct { uint32_t sType; const void *pNext; uint32_t flags, qfi, qc; const float *p; } qci = {2, NULL, 0, 0, 1, &prio};
+    struct { uint32_t sType; const void *pNext; uint32_t flags, nq; const void *q; uint32_t nl; const char *const *l; uint32_t ne; const char *const *e; const void *f; } dci = {3, NULL, 0, 1, &qci};
+    VkDevice dev = NULL;
+    if (pCreateDev(phys, &dci, NULL, &dev) != 0) { fprintf(stderr, "vkCreateDevice failed\n"); return 1; }
+
+    PFN_GetQueue pGetQ = (PFN_GetQueue)gdpa(dev, "vkGetDeviceQueue");
+    VkQueue q = NULL; pGetQ(dev, 0, 0, &q);
+    printf("[3] vkCreateDevice + vkGetDeviceQueue OK\n");
+
+    /* 5. Compile Compute + Vertex + Fragment SPIR-V via libSC.so, create Compute pipeline, record & submit */
+    typedef VkResult (*PFN_CreateSM)(VkDevice, const void *, const void *, VkShaderModule *);
+    typedef VkResult (*PFN_CreatePL)(VkDevice, const void *, const void *, VkPipelineLayout *);
+    typedef VkResult (*PFN_CreateCP)(VkDevice, uint64_t, uint32_t, const void *, const void *, VkPipeline *);
+    typedef VkResult (*PFN_CreatePool)(VkDevice, const void *, const void *, VkCommandPool *);
+    typedef VkResult (*PFN_AllocCB)(VkDevice, const void *, VkCommandBuffer *);
+    typedef VkResult (*PFN_BeginCB)(VkCommandBuffer, const void *);
+    typedef void (*PFN_BindPipe)(VkCommandBuffer, uint32_t, VkPipeline);
+    typedef void (*PFN_Dispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+    typedef VkResult (*PFN_EndCB)(VkCommandBuffer);
+    typedef VkResult (*PFN_Submit)(VkQueue, uint32_t, const void *, VkFence);
+
+    PFN_CreateSM   pCreateSM   = (PFN_CreateSM)gdpa(dev, "vkCreateShaderModule");
+    PFN_CreatePL   pCreatePL   = (PFN_CreatePL)gdpa(dev, "vkCreatePipelineLayout");
+    PFN_CreateCP   pCreateCP   = (PFN_CreateCP)gdpa(dev, "vkCreateComputePipelines");
+    PFN_CreatePool pCreatePool = (PFN_CreatePool)gdpa(dev, "vkCreateCommandPool");
+    PFN_AllocCB    pAllocCB    = (PFN_AllocCB)gdpa(dev, "vkAllocateCommandBuffers");
+    PFN_BeginCB    pBeginCB    = (PFN_BeginCB)gdpa(dev, "vkBeginCommandBuffer");
+    PFN_BindPipe   pBindPipe   = (PFN_BindPipe)gdpa(dev, "vkCmdBindPipeline");
+    PFN_Dispatch   pDispatch   = (PFN_Dispatch)gdpa(dev, "vkCmdDispatch");
+    PFN_EndCB      pEndCB      = (PFN_EndCB)gdpa(dev, "vkEndCommandBuffer");
+    PFN_Submit     pSubmit     = (PFN_Submit)gdpa(dev, "vkQueueSubmit");
+
+    struct { uint32_t sType; const void *pNext; uint32_t flags; size_t sz; const uint32_t *code; } smci = {16, NULL, 0, sizeof kCompSpv, kCompSpv};
+    VkShaderModule smComp = 0, smVert = 0, smFrag = 0;
+    if (pCreateSM(dev, &smci, NULL, &smComp) != 0) { fprintf(stderr, "CreateSM comp failed\n"); return 1; }
+    smci.sz = sizeof kVertSpv; smci.code = kVertSpv;
+    if (pCreateSM(dev, &smci, NULL, &smVert) != 0) { fprintf(stderr, "CreateSM vert failed\n"); return 1; }
+    smci.sz = sizeof kFragSpv; smci.code = kFragSpv;
+    if (pCreateSM(dev, &smci, NULL, &smFrag) != 0) { fprintf(stderr, "CreateSM frag failed\n"); return 1; }
+
+    struct { uint32_t sType; const void *pNext; uint32_t flags, nsl; const void *sl; uint32_t npc; const void *pc; } plci = {30};
+    VkPipelineLayout pl = 0;
+    if (pCreatePL(dev, &plci, NULL, &pl) != 0) { fprintf(stderr, "CreatePL failed\n"); return 1; }
+
+    struct {
+        uint32_t sType; const void *pNext; uint32_t flags;
+        struct { uint32_t sType; const void *pNext; uint32_t flags, stage; VkShaderModule mod; const char *name; const void *spec; } stage;
+        VkPipelineLayout layout; VkPipeline base; int32_t baseIdx;
+    } cpci = {29, NULL, 0, {18, NULL, 0, 0x20, smComp, "main", NULL}, pl, 0, -1};
+    VkPipeline cpipe = 0;
+    if (pCreateCP(dev, 0, 1, &cpci, NULL, &cpipe) != 0) { fprintf(stderr, "CreateComputePipelines failed\n"); return 1; }
+    printf("[4] Compute Pipeline compiled via libSC.so -> G100 ISA (handle=0x%llx)\n", (unsigned long long)cpipe);
+
+    struct { uint32_t sType; const void *pNext; uint32_t flags, qfi; } poolci = {39, NULL, 0, 0};
+    VkCommandPool pool = 0;
+    if (pCreatePool(dev, &poolci, NULL, &pool) != 0) { fprintf(stderr, "CreateCommandPool failed\n"); return 1; }
+    struct { uint32_t sType; const void *pNext; VkCommandPool pool; uint32_t level, count; } cbai = {40, NULL, pool, 0, 1};
+    VkCommandBuffer cb = NULL;
+    if (pAllocCB(dev, &cbai, &cb) != 0) { fprintf(stderr, "AllocCB failed\n"); return 1; }
+
+    struct { uint32_t sType; const void *pNext; uint32_t flags; const void *inh; } cbbi = {42, NULL, 0, NULL};
+    pBeginCB(cb, &cbbi);
+    pBindPipe(cb, 1 /* VK_PIPELINE_BIND_POINT_COMPUTE */, cpipe);
+    pDispatch(cb, 1, 1, 1);
+    pEndCB(cb);
+
+    struct { uint32_t sType; const void *pNext; uint32_t nws; const void *ws, *wm; uint32_t ncb; const VkCommandBuffer *cbs; uint32_t nss; const void *ss; } si = {4, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
+    size_t mmio_before = g_nmrec;
+    VkResult sr = pSubmit(q, 1, &si, 0);
+    printf("[5] Compute vkQueueSubmit -> %d (captured DMAs=%zu, new MMIO ops=%zu)\n", sr, g_nsub_dmas, g_nmrec - mmio_before);
+    if (sr != 0 || g_nsub_dmas == 0) { fprintf(stderr, "FAIL: compute submit failed\n"); return 1; }
+
+    /* 5b. Full 256x256 BGRA8 Graphics Triangle RenderPass + Draw + Submit! */
+    PFN_vkCreateImage             pCreateImg  = (PFN_vkCreateImage)gdpa(dev, "vkCreateImage");
+    PFN_vkGetImageMemoryRequirements pImgReq  = (PFN_vkGetImageMemoryRequirements)gdpa(dev, "vkGetImageMemoryRequirements");
+    PFN_vkAllocateMemory          pAllocMem   = (PFN_vkAllocateMemory)gdpa(dev, "vkAllocateMemory");
+    PFN_vkBindImageMemory         pBindImg    = (PFN_vkBindImageMemory)gdpa(dev, "vkBindImageMemory");
+    PFN_vkCreateImageView         pCreateIV   = (PFN_vkCreateImageView)gdpa(dev, "vkCreateImageView");
+    PFN_vkCreateRenderPass        pCreateRP   = (PFN_vkCreateRenderPass)gdpa(dev, "vkCreateRenderPass");
+    PFN_vkCreateFramebuffer       pCreateFB   = (PFN_vkCreateFramebuffer)gdpa(dev, "vkCreateFramebuffer");
+    PFN_vkCreateGraphicsPipelines pCreateGP   = (PFN_vkCreateGraphicsPipelines)gdpa(dev, "vkCreateGraphicsPipelines");
+    PFN_vkCmdBeginRenderPass      pBeginRP    = (PFN_vkCmdBeginRenderPass)gdpa(dev, "vkCmdBeginRenderPass");
+    PFN_vkCmdDraw                 pDraw       = (PFN_vkCmdDraw)gdpa(dev, "vkCmdDraw");
+    PFN_vkCmdEndRenderPass        pEndRP      = (PFN_vkCmdEndRenderPass)gdpa(dev, "vkCmdEndRenderPass");
+
+    VkImageCreateInfo ici2 = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D,
+        VK_FORMAT_B8G8R8A8_UNORM, {256, 256, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED };
+    VkImage img = 0; VkDeviceMemory imem = 0; VkImageView iv = 0;
+    if (pCreateImg(dev, &ici2, NULL, &img) != 0) { fprintf(stderr, "CreateImage failed\n"); return 1; }
+    VkMemoryRequirements mr; pImgReq(dev, img, &mr);
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, 0 };
+    if (pAllocMem(dev, &mai, NULL, &imem) != 0 || pBindImg(dev, img, imem, 0) != 0) { fprintf(stderr, "BindImageMemory failed\n"); return 1; }
+    VkImageViewCreateInfo ivci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, img, VK_IMAGE_VIEW_TYPE_2D,
+        VK_FORMAT_B8G8R8A8_UNORM, {0,0,0,0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1} };
+    if (pCreateIV(dev, &ivci, NULL, &iv) != 0) { fprintf(stderr, "CreateImageView failed\n"); return 1; }
+
+    VkAttachmentDescription att = { 0, VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkAttachmentReference cref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    VkSubpassDescription subp = { 0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, 1, &cref, NULL, NULL, 0, NULL };
+    VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 1, &att, 1, &subp, 0, NULL };
+    VkRenderPass rp = 0; VkFramebuffer fb = 0;
+    if (pCreateRP(dev, &rpci, NULL, &rp) != 0) { fprintf(stderr, "CreateRenderPass failed\n"); return 1; }
+    VkFramebufferCreateInfo fbci = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, NULL, 0, rp, 1, &iv, 256, 256, 1 };
+    if (pCreateFB(dev, &fbci, NULL, &fb) != 0) { fprintf(stderr, "CreateFramebuffer failed\n"); return 1; }
+
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, smVert, "main", NULL },
+        { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, smFrag, "main", NULL }
+    };
+    VkPipelineVertexInputStateCreateInfo vis = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ias = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0 };
+    VkViewport vp = { 0, 0, 256, 256, 0, 1 }; VkRect2D sc = { {0, 0}, {256, 256} };
+    VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &sc };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0, 0, 0, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, 0, 0, 0, 0, 1.0f };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, NULL, 0, VK_SAMPLE_COUNT_1_BIT };
+    VkPipelineColorBlendAttachmentState cba = { 0, 0, 0, 0, 0, 0, 0, 0xf };
+    VkPipelineColorBlendStateCreateInfo cbs = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, NULL, 0, 0, 0, 1, &cba, {0,0,0,0} };
+    VkGraphicsPipelineCreateInfo gpci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0, 2, stages, &vis, &ias, NULL, &vps, &rs, &ms, NULL, &cbs, NULL, pl, rp, 0, 0, -1 };
+    VkPipeline gpipe = 0;
+    if (pCreateGP(dev, 0, 1, &gpci, NULL, &gpipe) != 0) { fprintf(stderr, "CreateGraphicsPipelines failed\n"); return 1; }
+
+    VkCommandBuffer gcb = NULL;
+    if (pAllocCB(dev, &cbai, &gcb) != 0) { fprintf(stderr, "AllocCB gfx failed\n"); return 1; }
+    pBeginCB(gcb, &cbbi);
+    VkClearValue cv = { .color = { .float32 = { 0.0f, 0.0f, 0.25f, 1.0f } } };
+    VkRenderPassBeginInfo rpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, NULL, rp, fb, {{0,0},{256,256}}, 1, &cv };
+    pBeginRP(gcb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    pBindPipe(gcb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpipe);
+    pDraw(gcb, 3, 1, 0, 0);
+    pEndRP(gcb);
+    pEndCB(gcb);
+
+    si.cbs = &gcb;
+    sr = pSubmit(q, 1, &si, 0);
+    printf("[5b] Graphics Triangle vkQueueSubmit -> %d (total captured DMAs=%zu, new MMIO ops=%zu)\n", sr, g_nsub_dmas, g_nmrec - mmio_before);
+    if (sr != 0 || g_nsub_dmas < 4) { fprintf(stderr, "FAIL: graphics submit failed\n"); return 1; }
+
+    /* 6. Hardware-level verification! */
+    int fails = 0;
+
+    /* Check A: GOP region [0..32 MiB) untouched! */
+    size_t gop_dirty = 0;
+    for (size_t i = 0; i < SIM_GOP_RESERVE; i++) if (g_vram_base[i] != 0xA5) { gop_dirty++; break; }
+    printf("  [CHECK A] GOP [0..32 MiB) untouched: %s\n", gop_dirty == 0 ? "PASS (0 bytes modified)" : "FAIL");
+    if (gop_dirty) fails++;
+
+    /* Check B: Walk REAL hardware 3-level L0->L1->L2 PTEs for every submitted DMA! */
+    for (size_t i = 0; i < g_nsub_dmas; i++) {
+        uint64_t pa = 0; uint32_t pte = 0;
+        int wrc = ls_render_walk_pt(g_rdev, g_sub_dmas[i].gpu_va, &pa, &pte);
+        int is_sys = (pte & 4u) != 0;
+        if (wrc != 0 || (!is_sys && (pa < SIM_GOP_RESERVE || pa >= SIM_VRAM_SIZE)) || (is_sys && pa < 0x100000000ULL)) {
+            printf("  [CHECK B] DMA[%zu] va=0x%llx sz=%u PT WALK FAILED (rc=%d pa=0x%llx pte=0x%08x)\n",
+                   i, (unsigned long long)g_sub_dmas[i].gpu_va, g_sub_dmas[i].size, wrc, (unsigned long long)pa, pte);
+            fails++;
+        } else {
+            printf("  [CHECK B] DMA[%zu] va=0x%llx sz=%u B -> PT WALK PASS! (%s pa=0x%llx pte=0x%08x)\n",
+                   i, (unsigned long long)g_sub_dmas[i].gpu_va, g_sub_dmas[i].size,
+                   is_sys ? "SYSMEM" : "VRAM", (unsigned long long)pa, pte);
+        }
+    }
+
+    /* Check C: Ring0 tail advanced & MMIO_TAIL doorbell (0x10008) written! */
+    ls_render_diag d1;
+    ls_render_get_diag(g_rdev, &d1);
+    int saw_doorbell = 0;
+    for (size_t i = mmio_before; i < g_nmrec; i++) {
+        if (g_mrec[i].is_w && g_mrec[i].off == 0x10008 && g_mrec[i].val == d1.ring0_tail_bytes) saw_doorbell = 1;
+    }
+    printf("  [CHECK C] Ring0 doorbell (MMIO +0x10008 == %u B, submits=%llu, fence=%llu): %s\n",
+           d1.ring0_tail_bytes, (unsigned long long)d1.submits, (unsigned long long)d1.last_fence,
+           saw_doorbell ? "PASS" : "FAIL");
+    if (!saw_doorbell || d1.submits < 1) fails++;
+
+    /* Check D (Stage 4A): Multi-process procid VM isolation + PT page recycling! */
+    {
+        const uint64_t ownerA = 0xAAAA1111ULL, ownerB = 0xBBBB2222ULL, ownerC = 0xCCCC3333ULL;
+        ls_gem_create_uapi gcA = { .sizeInByte = 65536, .align = 4096, .preferredDomain = 1 };
+        ls_gem_create_uapi gcB = { .sizeInByte = 65536, .align = 4096, .preferredDomain = 1 };
+        ls_gem_map_gpuva_uapi gmA = { 0 }, gmB = { 0 };
+
+        ls_render_set_owner(g_rdev, ownerA);
+        int rcA1 = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcA);
+        gmA.buffer = gcA.buffer;
+        int rcA2 = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmA);
+
+        ls_render_set_owner(g_rdev, ownerB);
+        int rcB1 = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcB);
+        gmB.buffer = gcB.buffer;
+        int rcB2 = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmB);
+
+        int pidA = ls_render_owner_procid(g_rdev, ownerA);
+        int pidB = ls_render_owner_procid(g_rdev, ownerB);
+        uint64_t paA = 0, paB = 0; uint32_t pteA = 0, pteB = 0;
+        int wA = ls_render_walk_pt_owner(g_rdev, ownerA, gmA.gpu_va, &paA, &pteA);
+        int wB = ls_render_walk_pt_owner(g_rdev, ownerB, gmB.gpu_va, &paB, &pteB);
+
+        /* Both VMs should get identical base GPUVA 0x1000000000 yet distinct procid & distinct VRAM PA! */
+        int iso_ok = (rcA1 == 0 && rcA2 == 0 && rcB1 == 0 && rcB2 == 0 &&
+                      pidA >= 1 && pidB >= 1 && pidA != pidB &&
+                      gmA.gpu_va == gmB.gpu_va &&
+                      wA == 0 && wB == 0 && paA != paB);
+
+        ls_render_diag d_before_rel, d_after_rel, d_after_reuse;
+        ls_render_get_diag(g_rdev, &d_before_rel);
+        ls_render_release_owner(g_rdev, ownerB);
+        ls_render_get_diag(g_rdev, &d_after_rel);
+
+        /* Verify Owner A's PT still intact after Owner B exits, and Owner B's procid + PT pages reclaimed */
+        uint64_t paA2 = 0;
+        int wA2 = ls_render_walk_pt_owner(g_rdev, ownerA, gmA.gpu_va, &paA2, NULL);
+        int pidB_after = ls_render_owner_procid(g_rdev, ownerB);
+
+        /* Owner C should reuse freed procid (pidB) and recycled PT pages! */
+        ls_gem_create_uapi gcC = { .sizeInByte = 65536, .align = 4096, .preferredDomain = 1 };
+        ls_gem_map_gpuva_uapi gmC = { 0 };
+        ls_render_set_owner(g_rdev, ownerC);
+        int rcC1 = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcC);
+        gmC.buffer = gcC.buffer;
+        int rcC2 = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmC);
+        int pidC = ls_render_owner_procid(g_rdev, ownerC);
+        ls_render_get_diag(g_rdev, &d_after_reuse);
+
+        int rec_ok = (wA2 == 0 && paA2 == paA && pidB_after < 0 &&
+                      d_after_rel.active_vms == d_before_rel.active_vms - 1 &&
+                      d_after_rel.pt_free_pages >= d_before_rel.pt_free_pages + 3 &&
+                      rcC1 == 0 && rcC2 == 0 && pidC == pidB &&
+                      d_after_reuse.pt_free_pages <= d_after_rel.pt_free_pages - 3);
+
+        ls_render_release_owner(g_rdev, ownerA);
+        ls_render_release_owner(g_rdev, ownerC);
+
+        printf("  [CHECK D] Stage 4A multi-proc VM isolation (pidA=%d pidB=%d same_va=0x%llx paA=0x%llx paB=0x%llx) & PT recycle (pidC=%d free=%u->%u->%u): %s\n",
+               pidA, pidB, (unsigned long long)gmA.gpu_va, (unsigned long long)paA, (unsigned long long)paB,
+               pidC, d_before_rel.pt_free_pages, d_after_rel.pt_free_pages, d_after_reuse.pt_free_pages,
+               (iso_ok && rec_ok) ? "PASS" : "FAIL");
+        if (!iso_ok || !rec_ok) fails++;
+    }
+
+    /* Check E (Stage 5): 20 concurrent VMs sharing 13 hardware procids via LRU */
+    {
+        int ok20 = 1;
+        for (int k = 0; k < 20; k++) {
+            uint64_t ow = 0xEE000000ULL + (uint64_t)k;
+            ls_render_set_owner(g_rdev, ow);
+            ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi gm = { 0 };
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc) != 0) { ok20 = 0; break; }
+            gm.buffer = gc.buffer;
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm) != 0) { ok20 = 0; break; }
+            /* Submit a minimal 1-DMA CS to exercise LRU procid acquisition beyond 13 */
+            ls_dma_info_uapi dm = { .dma_gpu_va = gm.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi cs = { .context = 1, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&dm };
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) { ok20 = 0; break; }
+            int pid = ls_render_owner_procid(g_rdev, ow);
+            if (pid < 1 || pid > 13) { ok20 = 0; break; }
+        }
+        ls_render_diag d20;
+        ls_render_get_diag(g_rdev, &d20);
+        if (d20.active_vms < 20) ok20 = 0;
+        for (int k = 0; k < 20; k++) ls_render_release_owner(g_rdev, 0xEE000000ULL + (uint64_t)k);
+        printf("  [CHECK E] Stage 5 20-process VM + 13-procid LRU multiplexing (peak active_VMs=%u): %s\n",
+               d20.active_vms, ok20 ? "PASS" : "FAIL");
+        if (!ok20) fails++;
+    }
+
+    /* Check F (Stage 5): Hardware DMA Blit (IOSurface sysmem -> BAR0 scanout) + surface cache hit */
+    {
+        uint64_t base_pa = 0x200000000ULL;
+        uint64_t f1 = 0, f2 = 0, foff1 = 0, foff2 = 0;
+        /* Blit 256 KiB (64 pages) to BAR0 offset 0x0 twice (miss -> hit) */
+        int b1 = ls_render_blit_submit(g_rdev, 0x1234u, 256u * 1024u, 0x0ULL, fake_blit_pa, &base_pa, &f1, &foff1);
+        int b2 = ls_render_blit_submit(g_rdev, 0x1234u, 256u * 1024u, 0x100000ULL, fake_blit_pa, &base_pa, &f2, &foff2);
+        uint64_t src_pa = 0, dst_pa = 0;
+        int ws = ls_render_walk_pt_owner(g_rdev, 0x4C53424C4954ULL, 0x1000000000ULL + 4096ULL, &src_pa, NULL);
+        int wd = ls_render_walk_pt_owner(g_rdev, 0x4C53424C4954ULL, 0x2000000000ULL + 0x100000ULL, &dst_pa, NULL);
+        int blit_ok = (b1 == 0 && b2 == 0 && f2 == f1 + 1 && foff1 == foff2 &&
+                       ws == 0 && src_pa == base_pa + 4096ULL &&
+                       wd == 0 && dst_pa == 0x100000ULL);
+        printf("  [CHECK F] Stage 5 HW raw_blit submit+cache (f=%llu->%llu src_pa=0x%llx dst_pa=0x%llx): %s\n",
+               (unsigned long long)f1, (unsigned long long)f2,
+               (unsigned long long)src_pa, (unsigned long long)dst_pa,
+               blit_ok ? "PASS" : "FAIL");
+        if (!blit_ok) fails++;
+    }
+
+    printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
+    printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u, PT_free=%u, mapped_4KB_pages=%u, ctxs=%u, syncs=%u\n",
+           d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),
+           d1.active_vms, d1.pt_l1_count, d1.pt_l2_count, d1.pt_free_pages,
+           d1.mapped_pages, d1.ctx_count, d1.sync_count);
+    printf("  GF_* ioctls invoked:");
+    for (int i = 0; i < 64; i++) if (g_ioctl_counts[i]) printf(" 0x%02x=%u", i, g_ioctl_counts[i]);
+    printf("\n");
+    printf("=== RESULT: %s (%d failures) ===\n", fails ? "FAIL" : "PASS", fails);
+    return fails ? 1 : 0;
+}

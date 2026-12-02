@@ -1,0 +1,553 @@
+/*
+ * verify_hw_primitives.c - Offline bit-for-bit differential verifier on macOS x86-64.
+ *
+ * Loads the official Linux relocatable ELF objects (gf_hw_misc.o & gf_hw_cmds.o)
+ * into executable memory, binds their 7 OS hooks to a deterministic MMIO/memory
+ * recorder, and runs EVERY ONE of our 28 pure-C ls_gf_* functions side-by-side
+ * against the official .o functions across multiple inputs & edge cases.
+ *
+ * Exit 0 ONLY if every output byte, return value, pointer delta, and (mmio_off, val)
+ * register write sequence matches 100.000% bit-for-bit!
+ */
+#include "ls_hw_primitives.h"
+
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ---- Minimal ELF64 relocatable (.o) loader for macOS x86-64 ---- */
+typedef struct {
+    unsigned char ident[16]; uint16_t type, machine; uint32_t version;
+    uint64_t entry, phoff, shoff; uint32_t flags;
+    uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+} Ehdr;
+typedef struct {
+    uint32_t name, type; uint64_t flags, addr, offset, size;
+    uint32_t link, info; uint64_t addralign, entsize;
+} Shdr;
+typedef struct { uint32_t name; unsigned char info, other; uint16_t shndx; uint64_t value, size; } Sym;
+typedef struct { uint64_t offset, info; int64_t addend; } Rela;
+
+enum { SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_RELA = 4, SHT_NOBITS = 8 };
+enum { R_X86_64_64 = 1, R_X86_64_PC32 = 2, R_X86_64_PLT32 = 4, R_X86_64_32 = 10, R_X86_64_32S = 11 };
+
+/* ---- Deterministic MMIO trace & fake register bank ---- */
+#define MAX_LOG 256
+typedef struct { int is_write; uint32_t off; uint32_t val; } mmio_ev;
+static mmio_ev  g_log_ref[MAX_LOG], g_log_c[MAX_LOG];
+static size_t   g_nlog_ref, g_nlog_c;
+static int      g_rec_c = 0;
+static uint8_t *g_mmio_base = (uint8_t *)0x10000000ULL;
+static uint32_t g_fake_read_seq = 0;
+
+static uint32_t rec_r32(const volatile uint8_t *addr) {
+    uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
+    uint32_t val = (off == 0x22e004u) ? 0u : (0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8));
+    if (g_rec_c) {
+        if (g_nlog_c < MAX_LOG) g_log_c[g_nlog_c++] = (mmio_ev){ 0, off, val };
+    } else {
+        if (g_nlog_ref < MAX_LOG) g_log_ref[g_nlog_ref++] = (mmio_ev){ 0, off, val };
+    }
+    return val;
+}
+static void rec_w32(volatile uint8_t *addr, uint32_t val) {
+    uint32_t off = (uint32_t)((uint8_t *)addr - g_mmio_base);
+    if (g_rec_c) {
+        if (g_nlog_c < MAX_LOG) g_log_c[g_nlog_c++] = (mmio_ev){ 1, off, val };
+    } else {
+        if (g_nlog_ref < MAX_LOG) g_log_ref[g_nlog_ref++] = (mmio_ev){ 1, off, val };
+    }
+}
+static void *rec_zalloc(size_t n) { return calloc(1, n); }
+static void  rec_zfree(void *p) { free(p); }
+
+/* Hooks called by Linux .o blobs */
+static void     hook_fentry(void) {}
+static uint32_t hook_gf_read_mmio32(const uint8_t *a) { return rec_r32(a); }
+static void     hook_gf_write_mmio32(uint8_t *a, uint32_t v) { rec_w32(a, v); }
+static void    *hook_gf_calloc(size_t n) { return calloc(1, n); }
+static void     hook_gf_free(void *p) { free(p); }
+static void    *hook_gf_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+static void     hook_gf_assert(int cond) { if (!cond) { fprintf(stderr, "gf_assert failed!\n"); abort(); } }
+static int      hook_gf_printk(int lvl, const char *fmt, ...) { (void)lvl; (void)fmt; return 0; }
+static void     hook_stub(void) {}
+
+typedef struct { const char *name; void *addr; } ext_sym;
+static const ext_sym g_ext[] = {
+    {"__fentry__",        (void *)hook_fentry},
+    {"gf_read_mmio32",    (void *)hook_gf_read_mmio32},
+    {"gf_write_mmio32",   (void *)hook_gf_write_mmio32},
+    {"gf_calloc",         (void *)hook_gf_calloc},
+    {"gf_free",           (void *)hook_gf_free},
+    {"gf_memcpy",         (void *)hook_gf_memcpy},
+    {"gf_assert",         (void *)hook_gf_assert},
+    {"gf_printk",         (void *)hook_gf_printk},
+    {"gf_msleep",         (void *)hook_stub},
+    {"gf_usleep_range",   (void *)hook_stub},
+    {"gf_get_ktime",      (void *)hook_stub},
+    {"gf_vsnprintf",      (void *)hook_stub},
+    {"gf_create_filp",    (void *)hook_stub},
+    {"gf_write_filp",     (void *)hook_stub},
+    {"gf_close_filp",     (void *)hook_stub},
+    {"gf_pci_msi_set_enable", (void *)hook_stub},
+    {"sscanf",            (void *)sscanf},
+    {"__x86_return_thunk",(void *)hook_fentry},
+};
+
+typedef struct {
+    uint8_t *arena;
+    size_t   arena_sz;
+    uint8_t *sec_addr[64];
+    const Sym *syms;
+    size_t     nsyms;
+    const char *strtab;
+    uint8_t *raw;
+    size_t   raw_sz;
+} rel_obj;
+
+static void *find_ext(const char *nm) {
+    for (size_t i = 0; i < sizeof g_ext / sizeof g_ext[0]; i++)
+        if (!strcmp(g_ext[i].name, nm)) return g_ext[i].addr;
+    return (void *)hook_stub;
+}
+
+static rel_obj *load_rel_obj(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { perror(path); exit(1); }
+    struct stat st; fstat(fd, &st);
+    uint8_t *raw = malloc((size_t)st.st_size);
+    if (read(fd, raw, (size_t)st.st_size) != st.st_size) { perror("read"); exit(1); }
+    close(fd);
+
+    const Ehdr *eh = (const Ehdr *)raw;
+    const Shdr *sh = (const Shdr *)(raw + eh->shoff);
+    rel_obj *o = calloc(1, sizeof *o);
+    o->raw = raw; o->raw_sz = (size_t)st.st_size;
+
+    /* Allocate single 2 MiB RWX arena below 2 GiB (with -Wl,-pagezero_size,0x1000) so R_X86_64_32S works! */
+    o->arena_sz = 2 * 1024 * 1024;
+    static uintptr_t s_hint = 0x20000000ULL;
+    o->arena = mmap((void *)s_hint, o->arena_sz, PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    s_hint += 0x400000ULL;
+    if (o->arena == MAP_FAILED) { perror("mmap arena"); exit(1); }
+    memset(o->arena, 0, o->arena_sz);
+
+    size_t cur = 0;
+    for (uint16_t i = 1; i < eh->shnum && i < 64; i++) {
+        if (sh[i].type == SHT_SYMTAB) {
+            o->syms = (const Sym *)(raw + sh[i].offset);
+            o->nsyms = (size_t)(sh[i].size / sizeof(Sym));
+            o->strtab = (const char *)(raw + sh[sh[i].link].offset);
+        }
+        if ((sh[i].flags & 2) && (sh[i].type == SHT_PROGBITS || sh[i].type == SHT_NOBITS)) {
+            size_t al = sh[i].addralign ? (size_t)sh[i].addralign : 16;
+            cur = (cur + al - 1) & ~(al - 1);
+            o->sec_addr[i] = o->arena + cur;
+            if (sh[i].type == SHT_PROGBITS && sh[i].size)
+                memcpy(o->sec_addr[i], raw + sh[i].offset, (size_t)sh[i].size);
+            cur += (size_t)sh[i].size;
+        }
+    }
+
+    /* Emit 16-byte absolute-jump stubs inside the arena for external symbols (movabs rax, addr; jmp rax) */
+    cur = (cur + 15) & ~15ULL;
+    uint8_t *stub_cur = o->arena + cur;
+    uint8_t *sym_stub[256] = {0};
+
+    /* Apply SHT_RELA relocations */
+    for (uint16_t i = 1; i < eh->shnum; i++) {
+        if (sh[i].type != SHT_RELA) continue;
+        uint32_t target_sec = sh[i].info;
+        if (!o->sec_addr[target_sec]) continue;
+        const Rela *r = (const Rela *)(raw + sh[i].offset);
+        size_t nr = (size_t)(sh[i].size / sizeof(Rela));
+        for (size_t k = 0; k < nr; k++) {
+            uint32_t type = (uint32_t)r[k].info;
+            uint32_t si = (uint32_t)(r[k].info >> 32);
+            const Sym *sym = &o->syms[si];
+            uint64_t S = 0;
+            if (sym->shndx == 0) {
+                const char *nm = o->strtab + sym->name;
+                if (!sym_stub[si]) {
+                    void *fn = find_ext(nm);
+                    uint64_t fn64 = (uint64_t)(uintptr_t)fn;
+                    stub_cur[0] = 0x48; stub_cur[1] = 0xb8;
+                    memcpy(stub_cur + 2, &fn64, 8);
+                    stub_cur[10] = 0xff; stub_cur[11] = 0xe0; /* jmp *%rax */
+                    sym_stub[si] = stub_cur;
+                    stub_cur += 16;
+                }
+                S = (uint64_t)(uintptr_t)sym_stub[si];
+            } else if (sym->shndx < 64 && o->sec_addr[sym->shndx]) {
+                S = (uint64_t)(uintptr_t)(o->sec_addr[sym->shndx] + sym->value);
+            } else {
+                continue;
+            }
+            uint8_t *P = o->sec_addr[target_sec] + r[k].offset;
+            uint64_t Pv = (uint64_t)(uintptr_t)P;
+            int64_t A = r[k].addend;
+            switch (type) {
+            case R_X86_64_64: { uint64_t v = S + (uint64_t)A; memcpy(P, &v, 8); break; }
+            case R_X86_64_PC32:
+            case R_X86_64_PLT32: { int32_t v = (int32_t)((int64_t)S + A - (int64_t)Pv); memcpy(P, &v, 4); break; }
+            case R_X86_64_32:
+            case R_X86_64_32S: { uint32_t v = (uint32_t)(S + (uint64_t)A); memcpy(P, &v, 4); break; }
+            default: fprintf(stderr, "Unhandled reloc %u\n", type); exit(1);
+            }
+        }
+    }
+    return o;
+}
+
+static void *obj_sym(const rel_obj *o, const char *name) {
+    for (size_t i = 1; i < o->nsyms; i++) {
+        const Sym *s = &o->syms[i];
+        if (s->shndx && s->shndx < 64 && o->sec_addr[s->shndx] && !strcmp(o->strtab + s->name, name))
+            return o->sec_addr[s->shndx] + s->value;
+    }
+    fprintf(stderr, "Symbol not found: %s\n", name);
+    exit(1);
+}
+
+static int g_pass = 0, g_fail = 0;
+
+static void check_mmio(const char *tag) {
+    if (g_nlog_ref != g_nlog_c || memcmp(g_log_ref, g_log_c, g_nlog_ref * sizeof(mmio_ev)) != 0) {
+        printf("  [FAIL] %s: MMIO trace mismatch (ref=%zu vs c=%zu)\n", tag, g_nlog_ref, g_nlog_c);
+        size_t n = g_nlog_ref > g_nlog_c ? g_nlog_ref : g_nlog_c;
+        for (size_t i = 0; i < n; i++) {
+            if (i >= g_nlog_ref || i >= g_nlog_c ||
+                g_log_ref[i].is_write != g_log_c[i].is_write ||
+                g_log_ref[i].off != g_log_c[i].off ||
+                g_log_ref[i].val != g_log_c[i].val) {
+                printf("    idx %zu: ref=(%s 0x%x 0x%08x) vs c=(%s 0x%x 0x%08x)\n", i,
+                       i < g_nlog_ref ? (g_log_ref[i].is_write ? "W" : "R") : "-",
+                       i < g_nlog_ref ? g_log_ref[i].off : 0, i < g_nlog_ref ? g_log_ref[i].val : 0,
+                       i < g_nlog_c ? (g_log_c[i].is_write ? "W" : "R") : "-",
+                       i < g_nlog_c ? g_log_c[i].off : 0, i < g_nlog_c ? g_log_c[i].val : 0);
+            }
+        }
+        g_fail++;
+    } else {
+        printf("  [PASS] %-42s (%zu MMIO ops bit-identical)\n", tag, g_nlog_ref);
+        g_pass++;
+    }
+}
+
+static void check_bytes(const char *tag, const void *a, size_t na, const void *b, size_t nb) {
+    if (na != nb || memcmp(a, b, na) != 0) {
+        printf("  [FAIL] %s: byte mismatch (ref=%zu B vs c=%zu B)\n", tag, na, nb);
+        const uint8_t *pa = a, *pb = b;
+        size_t m = na < nb ? na : nb;
+        for (size_t i = 0; i < m; i++) {
+            if (pa[i] != pb[i]) { printf("    first diff @+0x%zx: ref=0x%02x c=0x%02x\n", i, pa[i], pb[i]); break; }
+        }
+        g_fail++;
+    } else {
+        printf("  [PASS] %-42s (%zu B bit-identical)\n", tag, na);
+        g_pass++;
+    }
+}
+
+#define BEGIN_MMIO() do { g_nlog_ref = g_nlog_c = 0; g_rec_c = 0; g_fake_read_seq = 0; } while (0)
+#define SWITCH_C()   do { g_rec_c = 1; g_fake_read_seq = 0; } while (0)
+
+int main(void) {
+    ls_hw_ops ops = { rec_r32, rec_w32, rec_zalloc, rec_zfree, NULL, NULL };
+    ls_hw_set_ops(&ops);
+
+    const char *home = getenv("HOME");
+    char p_misc[512], p_cmds[512];
+    snprintf(p_misc, sizeof p_misc, "%s/Downloads/Lisuan/driver-analysis/proprietary/gf_hw_misc.o", home ? home : ".");
+    snprintf(p_cmds, sizeof p_cmds, "%s/Downloads/Lisuan/driver-analysis/proprietary/gf_hw_cmds.o", home ? home : ".");
+    rel_obj *misc = load_rel_obj(p_misc);
+    rel_obj *cmds = load_rel_obj(p_cmds);
+
+    printf("=== PART 1: Bit-for-bit verification of gf_hw_misc.o primitives ===\n");
+    /* 1. gf_init_pwm_setting */
+    {
+        void (*ref)(uint8_t *, bool, bool) = obj_sym(misc, "gf_init_pwm_setting");
+        BEGIN_MMIO(); ref(g_mmio_base, true, false); ref(g_mmio_base, false, false); ref(g_mmio_base, true, true);
+        SWITCH_C();   ls_gf_init_pwm_setting(g_mmio_base, true, false); ls_gf_init_pwm_setting(g_mmio_base, false, false); ls_gf_init_pwm_setting(g_mmio_base, true, true);
+        check_mmio("gf_init_pwm_setting (cg=1/0, vf=0/1)");
+    }
+    /* 2. gf_pci_mem_config_init */
+    {
+        void (*ref)(uint8_t *, bool, bool) = obj_sym(misc, "gf_pci_mem_config_init");
+        BEGIN_MMIO(); ref(g_mmio_base, true, false);
+        SWITCH_C();   ls_gf_pci_mem_config_init(g_mmio_base, true, false);
+        check_mmio("gf_pci_mem_config_init");
+    }
+    /* 3. gf_hw_mhb_init */
+    {
+        int (*ref)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, int, bool) = obj_sym(misc, "gf_hw_mhb_init");
+        BEGIN_MMIO();
+        ref(g_mmio_base, 12288, 0x12345, 3, 0x0, 6, false);
+        ref(g_mmio_base, 12288, 0x20000, 2, 0x15, 3, false);
+        ref(g_mmio_base, 12288, 0x30000, 1, 0x2a, 4, false);
+        ref(g_mmio_base, 12288, 0x40000, 3, 0x0, 6, true);
+        SWITCH_C();
+        ls_gf_hw_mhb_init(g_mmio_base, 12288, 0x12345, 3, 0x0, 6, false);
+        ls_gf_hw_mhb_init(g_mmio_base, 12288, 0x20000, 2, 0x15, 3, false);
+        ls_gf_hw_mhb_init(g_mmio_base, 12288, 0x30000, 1, 0x2a, 4, false);
+        ls_gf_hw_mhb_init(g_mmio_base, 12288, 0x40000, 3, 0x0, 6, true);
+        check_mmio("gf_hw_mhb_init (mhb=6/3/4, vf=0/1)");
+    }
+    /* 4. gf_init_rb_hw */
+    {
+        int (*ref)(int, uint8_t *, bool, uint64_t, uint64_t, uint8_t **, uint8_t **, uint8_t **, uint8_t **) = obj_sym(misc, "gf_init_rb_hw");
+        uint8_t *rs1[4], *cs1[4];
+        BEGIN_MMIO();
+        for (int rb = 0; rb < 3; rb++) ref(rb, g_mmio_base, false, 0x12345000ULL, 0x10000, &rs1[0], &rs1[1], &rs1[2], &rs1[3]);
+        SWITCH_C();
+        for (int rb = 0; rb < 3; rb++) ls_gf_init_rb_hw(rb, g_mmio_base, false, 0x12345000ULL, 0x10000, &cs1[0], &cs1[1], &cs1[2], &cs1[3]);
+        check_mmio("gf_init_rb_hw (rb=0/1/2)");
+        check_bytes("gf_init_rb_hw reg pointers", rs1, sizeof rs1, cs1, sizeof cs1);
+    }
+    /* 5. MMU bypass & pid0 */
+    {
+        void (*ref_pid)(uint8_t *, int, uint32_t) = obj_sym(misc, "gf_set_mmu_pid_0_entry");
+        void (*ref_beg)(uint8_t *, uint32_t) = obj_sym(misc, "gf_set_mmu_bypass_begin");
+        void (*ref_end)(uint8_t *, uint32_t) = obj_sym(misc, "gf_set_mmu_bypass_end");
+        void (*ref_inv)(uint8_t *) = obj_sym(misc, "gf_mmu_bypass_inv");
+        void (*ref_vf)(uint8_t *, uint32_t, uint32_t) = obj_sym(misc, "gf_set_mhb_fb_vf");
+        BEGIN_MMIO();
+        ref_pid(g_mmio_base, 0, 0xdeadbeef); ref_pid(g_mmio_base, 7, 0x12345678);
+        ref_beg(g_mmio_base, 0x30000); ref_end(g_mmio_base, 0x60000); ref_inv(g_mmio_base);
+        ref_vf(g_mmio_base, 0, 12288); ref_vf(g_mmio_base, 0x100, 0x2000);
+        SWITCH_C();
+        ls_gf_set_mmu_pid_0_entry(g_mmio_base, 0, 0xdeadbeef); ls_gf_set_mmu_pid_0_entry(g_mmio_base, 7, 0x12345678);
+        ls_gf_set_mmu_bypass_begin(g_mmio_base, 0x30000); ls_gf_set_mmu_bypass_end(g_mmio_base, 0x60000); ls_gf_mmu_bypass_inv(g_mmio_base);
+        ls_gf_set_mhb_fb_vf(g_mmio_base, 0, 12288); ls_gf_set_mhb_fb_vf(g_mmio_base, 0x100, 0x2000);
+        check_mmio("gf_set_mmu_* & gf_set_mhb_fb_vf");
+    }
+    /* 6. PTE encoders */
+    {
+        void (*r0)(uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = obj_sym(misc, "gf_hw_init_tlb_level0_pte");
+        void (*r1)(uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = obj_sym(misc, "gf_hw_init_tlb_level1_pte");
+        void (*r2)(uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = obj_sym(misc, "gf_hw_init_tlb_level2_pte");
+        uint32_t ra[3] = { 0x30, 0, 0 }, ca[3] = { 0x30, 0, 0 };
+        r0(&ra[0], 1, 0, 1, 1, 0x12345); r1(&ra[1], 1, 1, 0, 1, 1, 1, 0x23456); r2(&ra[2], 1, 0, 1, 0, 0xabcdef);
+        ls_gf_hw_init_tlb_level0_pte(&ca[0], 1, 0, 1, 1, 0x12345);
+        ls_gf_hw_init_tlb_level1_pte(&ca[1], 1, 1, 0, 1, 1, 1, 0x23456);
+        ls_gf_hw_init_tlb_level2_pte(&ca[2], 1, 0, 1, 0, 0xabcdef);
+        check_bytes("gf_hw_init_tlb_level{0,1,2}_pte", ra, sizeof ra, ca, sizeof ca);
+    }
+    /* 7. IRQ + Timestamp + CF buffer */
+    {
+        void (*r_en)(uint8_t *, uint32_t) = obj_sym(misc, "gf_interrupt_enable");
+        void (*r_dis)(uint8_t *, uint32_t) = obj_sym(misc, "gf_interrupt_disable");
+        void (*r_get)(uint8_t *, uint32_t *, uint32_t *, uint32_t *) = obj_sym(misc, "gf_get_hw_irq");
+        void (*r_clr)(uint8_t *, const uint32_t *, const uint32_t *, uint32_t) = obj_sym(misc, "gf_clear_hw_irq");
+        void (*r_cf)(uint8_t *) = obj_sym(misc, "gf_clear_fence_irq");
+        void (*r_ts)(uint8_t *, uint32_t *, uint32_t *) = obj_sym(misc, "gf_get_time_stamp");
+        void (*r_mapcf)(uint8_t *) = obj_sym(misc, "gf_map_cf_buffer");
+        uint32_t rs1=0, rr1=0, rs2=0, rhi=0, rlo=0;
+        uint32_t cs1=0, cr1=0, cs2=0, chi=0, clo=0;
+        BEGIN_MMIO();
+        r_en(g_mmio_base, 0); r_dis(g_mmio_base, 0);
+        r_get(g_mmio_base, &rs1, &rr1, &rs2); r_clr(g_mmio_base, &rs1, &rs2, 0); r_cf(g_mmio_base);
+        r_ts(g_mmio_base, &rhi, &rlo); r_mapcf(g_mmio_base);
+        SWITCH_C();
+        ls_gf_interrupt_enable(g_mmio_base, 0); ls_gf_interrupt_disable(g_mmio_base, 0);
+        ls_gf_get_hw_irq(g_mmio_base, &cs1, &cr1, &cs2); ls_gf_clear_hw_irq(g_mmio_base, &cs1, &cs2, 0); ls_gf_clear_fence_irq(g_mmio_base);
+        ls_gf_get_time_stamp(g_mmio_base, &chi, &clo); ls_gf_map_cf_buffer(g_mmio_base);
+        check_mmio("gf_interrupt/irq/timestamp/map_cf");
+        uint32_t rout[5] = {rs1, rr1, rs2, rhi, rlo}, cout[5] = {cs1, cr1, cs2, chi, clo};
+        check_bytes("gf_get_hw_irq + gf_get_time_stamp outs", rout, sizeof rout, cout, sizeof cout);
+    }
+
+    printf("\n=== PART 2: Bit-for-bit verification of gf_hw_cmds.o primitives ===\n");
+    void *rtmpl = NULL, *ctmpl = NULL;
+    {
+        void (*r_init)(void **, uint32_t) = obj_sym(cmds, "gf_init_cmd_template");
+        r_init(&rtmpl, 0x00ffffffu);
+        ls_gf_init_cmd_template(&ctmpl, 0x00ffffffu);
+        check_bytes("gf_init_cmd_template (100 B)", rtmpl, 0x64, ctmpl, 0x64);
+    }
+    {
+        int (*r_sr)(uint32_t, void **, void **, uint64_t) = obj_sym(cmds, "gf_hw_init_save_restore_cmds");
+        uint8_t rs[64] = {0}, rr[64] = {0}, cs[64] = {0}, cr[64] = {0};
+        void *rsp = rs, *rrp = rr, *csp = cs, *crp = cr;
+        r_sr(0, &rsp, &rrp, 0x1234567890ULL); r_sr(1, &rsp, &rrp, 0x1234567890ULL);
+        ls_gf_hw_init_save_restore_cmds(0, &csp, &crp, 0x1234567890ULL);
+        ls_gf_hw_init_save_restore_cmds(1, &csp, &crp, 0x1234567890ULL);
+        check_bytes("gf_hw_init_save_restore_cmds (save)", rs, (size_t)((uint8_t*)rsp - rs), cs, (size_t)((uint8_t*)csp - cs));
+        check_bytes("gf_hw_init_save_restore_cmds (restore)", rr, (size_t)((uint8_t*)rrp - rr), cr, (size_t)((uint8_t*)crp - cr));
+    }
+    {
+        void (*r_st)(uint32_t **, void *, bool, bool) = obj_sym(cmds, "gf_hw_get_init_gpu_state_cmds");
+        uint8_t rb[512] = {0}, cb[512] = {0};
+        uint32_t *rp = (uint32_t *)rb, *cp = (uint32_t *)cb;
+        r_st(&rp, rtmpl, false, false); r_st(&rp, rtmpl, false, true); r_st(&rp, rtmpl, true, true);
+        ls_gf_hw_get_init_gpu_state_cmds(&cp, ctmpl, false, false);
+        ls_gf_hw_get_init_gpu_state_cmds(&cp, ctmpl, false, true);
+        ls_gf_hw_get_init_gpu_state_cmds(&cp, ctmpl, true, true);
+        check_bytes("gf_hw_get_init_gpu_state_cmds (all modes)", rb, (size_t)((uint8_t*)rp - rb), cb, (size_t)((uint8_t*)cp - cb));
+    }
+    {
+        uint32_t (*r_sz)(uint32_t, bool, int) = obj_sym(cmds, "gf_hw_get_job_run_rb_size");
+        uint32_t rvals[12], cvals[12]; int k = 0;
+        for (int t = 0; t < 3; t++) for (int vf = 0; vf < 2; vf++) for (uint32_t cnt = 1; cnt <= 3; cnt += 2) {
+            rvals[k] = r_sz(cnt, vf != 0, t);
+            cvals[k] = ls_gf_hw_get_job_run_rb_size(cnt, vf != 0, (enum ls_gf_cmd_type)t);
+            k++;
+        }
+        check_bytes("gf_hw_get_job_run_rb_size (12 combos)", rvals, sizeof rvals, cvals, sizeof cvals);
+    }
+    {
+        void (*r_beg)(uint8_t **, int, void *, int) = obj_sym(cmds, "gf_hw_get_job_run_begin_cmds");
+        void (*r_dma)(uint8_t **, int, uint32_t, uint32_t, uint64_t, bool, void *) = obj_sym(cmds, "gf_hw_get_job_run_dma_cmds");
+        void (*r_fen)(uint8_t **, bool, uint64_t, uint64_t, void *, int) = obj_sym(cmds, "gf_hw_get_job_run_fence_cmds");
+        void (*r_end)(uint8_t **, int, uint8_t *, uint32_t, void *) = obj_sym(cmds, "gf_hw_get_job_run_end_cmds");
+        uint8_t rb[512] = {0}, cb[512] = {0};
+        uint8_t *rp = rb, *cp = cb;
+        uint32_t rbsz = ls_gf_hw_get_job_run_rb_size(3, false, LS_GF_CMD_TYPE_GFX);
+        r_beg(&rp, 5, rtmpl, 0);
+        r_dma(&rp, 2, 1, 220, 0x1001f0000ULL, false, rtmpl);
+        r_dma(&rp, -1, 0, 128, 0x2000a0000ULL, false, rtmpl);
+        r_fen(&rp, false, 0x300001000ULL, 0x000000123456789aULL, rtmpl, 0);
+        r_end(&rp, 5, rb, rbsz, rtmpl);
+
+        ls_gf_hw_get_job_run_begin_cmds(&cp, 5, ctmpl, LS_GF_CMD_TYPE_GFX);
+        ls_gf_hw_get_job_run_dma_cmds(&cp, 2, 1, 220, 0x1001f0000ULL, false, ctmpl);
+        ls_gf_hw_get_job_run_dma_cmds(&cp, -1, 0, 128, 0x2000a0000ULL, false, ctmpl);
+        ls_gf_hw_get_job_run_fence_cmds(&cp, false, 0x300001000ULL, 0x000000123456789aULL, ctmpl, LS_GF_CMD_TYPE_GFX);
+        ls_gf_hw_get_job_run_end_cmds(&cp, 5, cb, rbsz, ctmpl);
+
+        check_bytes("Full Job Packet (begin+dma+fence+end)", rb, (size_t)rbsz * 4, cb, (size_t)rbsz * 4);
+    }
+    {
+        void (*r_skip)(char **, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, void *) = obj_sym(cmds, "gf_send_skip_cmd");
+        uint8_t rb[128] = {0}, cb[128] = {0};
+        char *rp = (char *)rb, *cp = (char *)cb;
+        r_skip(&rp, 96, 0, 0x110000000ULL, 16, 0x120000000ULL, 28, rtmpl);
+        ls_gf_send_skip_cmd(&cp, 96, 0, 0x110000000ULL, 16, 0x120000000ULL, 28, ctmpl);
+        check_bytes("gf_send_skip_cmd (96 B)", rb, 96, cb, 96);
+    }
+    {
+        int (*r_tlb)(uint32_t **, uint32_t, int, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) = obj_sym(cmds, "gf_get_tlb_inv_cmd");
+        uint8_t rb[512] = {0}, cb[512] = {0};
+        uint32_t *rp = (uint32_t *)rb, *cp = (uint32_t *)cb;
+        ls_gf_reset_tlb_seq();
+        r_tlb(&rp, 0, 3, 0x12345000ULL, 0x1000ULL, 1, 1, 1, 1);
+        r_tlb(&rp, 1, 5, 0x54321000ULL, 0x1000ULL, 0, 1, 0, 0);
+        r_tlb(&rp, 2, 7, 0xabcde000ULL, 0x1000ULL, 1, 0, 1, 1);
+
+        ls_gf_get_tlb_inv_cmd(&cp, 0, 3, 0x12345000ULL, 0x1000ULL, 1, 1, 1, 1);
+        ls_gf_get_tlb_inv_cmd(&cp, 1, 5, 0x54321000ULL, 0x1000ULL, 0, 1, 0, 0);
+        ls_gf_get_tlb_inv_cmd(&cp, 2, 7, 0xabcde000ULL, 0x1000ULL, 1, 0, 1, 1);
+        check_bytes("gf_get_tlb_inv_cmd (rb=0/1/2 all dirty)", rb, (size_t)((uint8_t*)rp - rb), cb, (size_t)((uint8_t*)cp - cb));
+    }
+    {
+        void (*r_blit)(uint32_t **, uint32_t, uint64_t, uint64_t, uint32_t, void *, bool) = obj_sym(cmds, "gf_hw_get_raw_blit_cmds");
+        void (*r_ifence)(uint32_t **, uint32_t, uint64_t, bool) = obj_sym(cmds, "gf_hw_get_ifence_wait_cmds");
+        uint32_t rb[64] = {0}, cb[64] = {0};
+        uint32_t *rp = rb, *cp = cb;
+        r_blit(&rp, 0, 0x1000000000ULL, 0x2000000000ULL, 14745600u, NULL, false);
+        r_blit(&rp, 0, 0x1001234000ULL, 0x2002000000ULL, 36000000u, NULL, true);
+        ls_gf_hw_get_raw_blit_cmds(&cp, 0, 0x1000000000ULL, 0x2000000000ULL, 14745600u, NULL, false);
+        ls_gf_hw_get_raw_blit_cmds(&cp, 0, 0x1001234000ULL, 0x2002000000ULL, 36000000u, NULL, true);
+        check_bytes("gf_hw_get_raw_blit_cmds (2K + >32MiB + gl2)", rb, (size_t)((uint8_t*)rp - (uint8_t*)rb),
+                    cb, (size_t)((uint8_t*)cp - (uint8_t*)cb));
+
+        memset(rb, 0, sizeof rb); memset(cb, 0, sizeof cb);
+        rp = rb; cp = cb;
+        ls_gf_reset_ifence_seq();
+        r_ifence(&rp, 0, 0x3000002000ULL, false);
+        r_ifence(&rp, 0, 0x3000002000ULL, false);
+        ls_gf_hw_get_ifence_wait_cmds(&cp, 0, 0x3000002000ULL, false);
+        ls_gf_hw_get_ifence_wait_cmds(&cp, 0, 0x3000002000ULL, false);
+        check_bytes("gf_hw_get_ifence_wait_cmds (rb=0, 2x seq)", rb, (size_t)((uint8_t*)rp - (uint8_t*)rb),
+                    cb, (size_t)((uint8_t*)cp - (uint8_t*)cb));
+    }
+
+    /* ---- MCU Mailbox Sensor Primitives (misc.dis:0x07c0..0x0ed0) ---- */
+    {
+        uint8_t *saved_base = g_mmio_base;
+        uint8_t *fake_mmio = calloc(1, 0x80000);
+        memcpy(fake_mmio + 0x70030, "v2.7.2_80a8b7", 14);
+        g_mmio_base = fake_mmio;
+
+        /* 1. gf_get_hw_FM_version */
+        void (*r_fm)(uint8_t *, char *) = obj_sym(misc, "gf_get_hw_FM_version");
+        char rfm[32] = {0}, cfm[32] = {0};
+        r_fm(fake_mmio, rfm);
+        ls_gf_get_hw_fm_version(fake_mmio, cfm);
+        check_bytes("gf_get_hw_FM_version", rfm, 32, cfm, 32);
+
+        /* 2. gf_get_hw_clk */
+        void (*r_clk)(uint8_t *, ls_gf_module_clk *) = obj_sym(misc, "gf_get_hw_clk");
+        ls_gf_module_clk rclk = {0}, cclk = {0};
+        g_nlog_ref = g_nlog_c = 0; g_fake_read_seq = 1; g_rec_c = 0;
+        r_clk(fake_mmio, &rclk);
+        g_fake_read_seq = 1; g_rec_c = 1;
+        ls_gf_get_hw_clk(fake_mmio, &cclk);
+        check_mmio("gf_get_hw_clk (MMIO)");
+        check_bytes("gf_get_hw_clk (struct)", &rclk, sizeof rclk, &cclk, sizeof cclk);
+
+        /* 3. gf_get_hw_voltage */
+        void (*r_vol)(uint8_t *, ls_gf_voltage *) = obj_sym(misc, "gf_get_hw_voltage");
+        ls_gf_voltage rvol = {0}, cvol = {0};
+        g_nlog_ref = g_nlog_c = 0; g_fake_read_seq = 1; g_rec_c = 0;
+        r_vol(fake_mmio, &rvol);
+        g_fake_read_seq = 1; g_rec_c = 1;
+        ls_gf_get_hw_voltage(fake_mmio, &cvol);
+        check_mmio("gf_get_hw_voltage (MMIO)");
+        check_bytes("gf_get_hw_voltage (struct)", &rvol, sizeof rvol, &cvol, sizeof cvol);
+
+        /* 4. gf_get_hw_therm_fan_speed */
+        void (*r_fan)(uint8_t *, uint32_t *) = obj_sym(misc, "gf_get_hw_therm_fan_speed");
+        uint32_t rfan = 0, cfan = 0;
+        g_nlog_ref = g_nlog_c = 0; g_fake_read_seq = 1; g_rec_c = 0;
+        r_fan(fake_mmio, &rfan);
+        g_fake_read_seq = 1; g_rec_c = 1;
+        ls_gf_get_hw_therm_fan_speed(fake_mmio, &cfan);
+        check_mmio("gf_get_hw_therm_fan_speed (MMIO)");
+        check_bytes("gf_get_hw_therm_fan_speed (val)", &rfan, sizeof rfan, &cfan, sizeof cfan);
+
+        /* 5. gf_get_hw_therm */
+        void (*r_thr)(uint8_t *, ls_gf_therm *) = obj_sym(misc, "gf_get_hw_therm");
+        ls_gf_therm rthr = {0}, cthr = {0};
+        g_nlog_ref = g_nlog_c = 0; g_fake_read_seq = 1; g_rec_c = 0;
+        r_thr(fake_mmio, &rthr);
+        g_fake_read_seq = 1; g_rec_c = 1;
+        ls_gf_get_hw_therm(fake_mmio, &cthr);
+        check_mmio("gf_get_hw_therm (MMIO)");
+        check_bytes("gf_get_hw_therm (struct)", &rthr, sizeof rthr, &cthr, sizeof cthr);
+
+        /* 6. gf_reset_hw (PF crtc=0xff + VF id=0..3) */
+        void (*r_rst)(uint8_t *, uint32_t, uint32_t, uint8_t) = obj_sym(misc, "gf_reset_hw");
+        g_nlog_ref = g_nlog_c = 0; g_fake_read_seq = 1; g_rec_c = 0;
+        r_rst(fake_mmio, 0, 0, 0xff);
+        r_rst(fake_mmio, 1, 2, 0xff);
+        g_fake_read_seq = 1; g_rec_c = 1;
+        ls_gf_reset_hw(fake_mmio, 0, 0, 0xff);
+        ls_gf_reset_hw(fake_mmio, 1, 2, 0xff);
+        check_mmio("gf_reset_hw (PF + VF2, crtc=0xff)");
+
+        /* 7. gf_hw_get_vcmd_fill_indicator_and_end_cmds (cmds.o:0x1920..0x1a34) */
+        void (*r_vcmd)(uint32_t **, uint32_t, int, uint32_t, uint64_t, uint64_t) =
+            obj_sym(cmds, "gf_hw_get_vcmd_fill_indicator_and_end_cmds");
+        uint32_t rb[64], cb[64];
+        memset(rb, 0xaa, sizeof rb); memset(cb, 0xaa, sizeof cb);
+        rb[0] = cb[0] = 0x08050000u; rb[6] = cb[6] = 0x08050000u;
+        rb[12] = cb[12] = 0x08050000u; rb[58] = cb[58] = 0x08010000u;
+        uint32_t *rp = rb, *cp = cb;
+        r_vcmd(&rp, sizeof rb, 7, 0x00123456u, 0x0000000234567890ULL, 0x1122334455667788ULL);
+        ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(&cp, sizeof cb, 7, 0x00123456u, 0x0000000234567890ULL, 0x1122334455667788ULL);
+        check_bytes("gf_hw_get_vcmd_fill_indicator_and_end_cmds", rb, sizeof rb, cb, sizeof cb);
+
+        free(fake_mmio);
+        g_mmio_base = saved_base;
+    }
+
+    printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

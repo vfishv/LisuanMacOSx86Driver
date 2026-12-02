@@ -1,0 +1,830 @@
+/*
+ * LisuanMonitor.m - Native macOS GPU Monitor & Menu Bar App for Lisuan LX 7G100.
+ *
+ * Telemetry sources:
+ *   - LsDRM.kext v1.2.7+ sysctl "debug.lsdrm_sensors" (MCU mailbox: 6x temp, fan RPM,
+ *     power/voltage, 7x module clocks, firmware version, VRAM visible+high, DRM pool stats)
+ *   - LsDRM.kext v1.2.7+ sysctl "debug.lsdrm_ring_busy" (25 Hz lock-free Ring0 busy sampler)
+ *   - LsAccel.kext sysctls "debug.lsaccel_{hwblits,flips,frames_ok}" (live presentation FPS)
+ *   - Metal (MTLCreateSystemDefaultDevice) & IOKit IOPCIDevice (4c54:5006)
+ */
+#import <Cocoa/Cocoa.h>
+#import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#include <sys/sysctl.h>
+#include <stdint.h>
+#include <string.h>
+#include "ls_drm_sensors_abi.h"
+
+#define HISTORY_LEN 60
+
+/* ---- Palette ---- */
+static NSColor *colBG(void)      { return [NSColor colorWithSRGBRed:0.059 green:0.075 blue:0.102 alpha:1.0]; }
+static NSColor *colCard(void)    { return [NSColor colorWithSRGBRed:0.094 green:0.118 blue:0.161 alpha:1.0]; }
+static NSColor *colBorder(void)  { return [NSColor colorWithSRGBRed:0.161 green:0.200 blue:0.271 alpha:1.0]; }
+static NSColor *colText(void)    { return [NSColor colorWithSRGBRed:0.933 green:0.949 blue:0.976 alpha:1.0]; }
+static NSColor *colMuted(void)   { return [NSColor colorWithSRGBRed:0.541 green:0.604 blue:0.706 alpha:1.0]; }
+static NSColor *colCyan(void)    { return [NSColor colorWithSRGBRed:0.220 green:0.741 blue:0.973 alpha:1.0]; }
+static NSColor *colPurple(void)  { return [NSColor colorWithSRGBRed:0.655 green:0.545 blue:0.980 alpha:1.0]; }
+static NSColor *colGreen(void)   { return [NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:1.0]; }
+static NSColor *colAmber(void)   { return [NSColor colorWithSRGBRed:0.961 green:0.620 blue:0.043 alpha:1.0]; }
+static NSColor *colRed(void)     { return [NSColor colorWithSRGBRed:0.973 green:0.443 blue:0.443 alpha:1.0]; }
+
+static NSColor *colorForTemp(double t) {
+    if (t <= 0)  return colMuted();
+    if (t < 60)  return colGreen();
+    if (t < 78)  return colAmber();
+    return colRed();
+}
+
+/* ---- Snapshot Model ---- */
+typedef struct {
+    BOOL hasSensors;
+    ls_drm_sensors_v1 s;
+
+    /* Ring0 25 Hz busy % & submit rate */
+    double gpuUtilPct;
+    double jobsPerSec;
+    BOOL   hasUtil;
+
+    /* LsAccel presentation telemetry */
+    BOOL     hasAccel;
+    uint64_t accelBlits;
+    uint64_t accelFlips;
+    uint64_t accelFramesOk;
+    double   blitFps;
+    double   flipFps;
+
+    /* Metal & IOKit fallback / supplement */
+    char     metalName[128];
+    uint64_t metalMaxWorkingSet;
+    uint64_t metalCurAllocated;
+    char     pciPath[64];
+    uint32_t pciVendor;
+    uint32_t pciDevice;
+} GpuSnapshot;
+
+static BOOL readSysctlU32(const char *name, uint32_t *out) {
+    uint32_t v = 0;
+    size_t len = sizeof(v);
+    if (sysctlbyname(name, &v, &len, NULL, 0) == 0 && len == sizeof(v)) {
+        *out = v;
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL readSysctlU64OrU32(const char *name, uint64_t *out) {
+    uint64_t v64 = 0;
+    size_t len = sizeof(v64);
+    if (sysctlbyname(name, &v64, &len, NULL, 0) == 0) {
+        if (len == 8) { *out = v64; return YES; }
+        if (len == 4) { *out = (uint32_t)v64; return YES; }
+    }
+    uint32_t v32 = 0;
+    len = sizeof(v32);
+    if (sysctlbyname(name, &v32, &len, NULL, 0) == 0 && len == 4) {
+        *out = v32;
+        return YES;
+    }
+    return NO;
+}
+
+static void queryIOKitPCI(GpuSnapshot *snap) {
+    snap->pciVendor = 0x4c54;
+    snap->pciDevice = 0x5006;
+    strlcpy(snap->pciPath, "PCIe 4c54:5006", sizeof(snap->pciPath));
+
+    CFMutableDictionaryRef matching = IOServiceMatching("IOPCIDevice");
+    if (!matching) return;
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it) != KERN_SUCCESS) return;
+
+    io_object_t obj;
+    while ((obj = IOIteratorNext(it)) != 0) {
+        CFDataRef ven = IORegistryEntryCreateCFProperty(obj, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
+        CFDataRef dev = IORegistryEntryCreateCFProperty(obj, CFSTR("device-id"), kCFAllocatorDefault, 0);
+        uint32_t v = 0, d = 0;
+        if (ven && CFDataGetLength(ven) >= 2) memcpy(&v, CFDataGetBytePtr(ven), 2);
+        if (dev && CFDataGetLength(dev) >= 2) memcpy(&d, CFDataGetBytePtr(dev), 2);
+        if (ven) CFRelease(ven);
+        if (dev) CFRelease(dev);
+
+        if (v == 0x4c54) {
+            snap->pciVendor = v;
+            snap->pciDevice = d;
+            CFStringRef loc = IORegistryEntryCreateCFProperty(obj, CFSTR("pcidebug"), kCFAllocatorDefault, 0);
+            if (loc && CFGetTypeID(loc) == CFStringGetTypeID()) {
+                CFStringGetCString(loc, snap->pciPath, sizeof(snap->pciPath), kCFStringEncodingUTF8);
+            }
+            if (loc) CFRelease(loc);
+            IOObjectRelease(obj);
+            break;
+        }
+        IOObjectRelease(obj);
+    }
+    IOObjectRelease(it);
+}
+
+/* ---- Sparkline Graph View ---- */
+@interface SparklineView : NSView
+@property (nonatomic, strong) NSColor *strokeColor;
+@property (nonatomic, assign) double maxValue;
+- (void)pushValue:(double)val;
+@end
+
+@implementation SparklineView {
+    double _vals[HISTORY_LEN];
+    int    _count;
+}
+- (instancetype)initWithFrame:(NSRect)frame color:(NSColor *)color maxValue:(double)maxVal {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _strokeColor = color;
+        _maxValue = maxVal > 0 ? maxVal : 100.0;
+        _count = 0;
+        memset(_vals, 0, sizeof(_vals));
+    }
+    return self;
+}
+- (void)pushValue:(double)val {
+    if (_count < HISTORY_LEN) {
+        _vals[_count++] = val;
+    } else {
+        memmove(&_vals[0], &_vals[1], sizeof(double) * (HISTORY_LEN - 1));
+        _vals[HISTORY_LEN - 1] = val;
+    }
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.11 alpha:0.9] setFill];
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:5 yRadius:5];
+    [bg fill];
+
+    /* Subtle 50% horizontal guide */
+    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.06] setStroke];
+    NSBezierPath *guide = [NSBezierPath bezierPath];
+    [guide moveToPoint:NSMakePoint(2, b.size.height * 0.5)];
+    [guide lineToPoint:NSMakePoint(b.size.width - 2, b.size.height * 0.5)];
+    [guide setLineWidth:1.0];
+    [guide stroke];
+
+    if (_count < 2) return;
+    double stepX = (b.size.width - 4.0) / (double)(HISTORY_LEN - 1);
+    double startX = 2.0 + (HISTORY_LEN - _count) * stepX;
+
+    NSBezierPath *line = [NSBezierPath bezierPath];
+    NSBezierPath *area = [NSBezierPath bezierPath];
+    for (int i = 0; i < _count; i++) {
+        double ratio = _vals[i] / _maxValue;
+        if (ratio < 0.0) ratio = 0.0;
+        if (ratio > 1.0) ratio = 1.0;
+        double x = startX + i * stepX;
+        double y = 2.0 + ratio * (b.size.height - 6.0);
+        if (i == 0) {
+            [line moveToPoint:NSMakePoint(x, y)];
+            [area moveToPoint:NSMakePoint(x, 2.0)];
+            [area lineToPoint:NSMakePoint(x, y)];
+        } else {
+            [line lineToPoint:NSMakePoint(x, y)];
+            [area lineToPoint:NSMakePoint(x, y)];
+        }
+    }
+    double lastX = startX + (_count - 1) * stepX;
+    [area lineToPoint:NSMakePoint(lastX, 2.0)];
+    [area closePath];
+
+    [[_strokeColor colorWithAlphaComponent:0.18] setFill];
+    [area fill];
+
+    [_strokeColor setStroke];
+    [line setLineWidth:1.6];
+    [line setLineJoinStyle:NSLineJoinStyleRound];
+    [line stroke];
+}
+@end
+
+/* ---- Styled Card Container ---- */
+@interface CardView : NSView
+@end
+@implementation CardView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:10 yRadius:10];
+    [colCard() setFill];
+    [p fill];
+    [colBorder() setStroke];
+    [p setLineWidth:1.0];
+    [p stroke];
+}
+@end
+
+/* ---- Progress Bar ---- */
+@interface ThinBarView : NSView
+@property (nonatomic, assign) double fraction;
+@property (nonatomic, strong) NSColor *barColor;
+@end
+@implementation ThinBarView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    [[NSColor colorWithSRGBRed:0.14 green:0.18 blue:0.24 alpha:1.0] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:b xRadius:3 yRadius:3] fill];
+    double f = _fraction < 0 ? 0 : (_fraction > 1 ? 1 : _fraction);
+    if (f > 0.001) {
+        NSRect fillR = NSMakeRect(0, 0, b.size.width * f, b.size.height);
+        [(_barColor ?: colCyan()) setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:fillR xRadius:3 yRadius:3] fill];
+    }
+}
+@end
+
+/* ---- Helper Label Factory ---- */
+static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFontWeight weight, NSColor *color, NSTextAlignment align, BOOL mono) {
+    NSTextField *tf = [[NSTextField alloc] initWithFrame:frame];
+    tf.stringValue = text ?: @"";
+    tf.editable = NO;
+    tf.selectable = NO;
+    tf.bordered = NO;
+    tf.drawsBackground = NO;
+    tf.textColor = color;
+    tf.alignment = align;
+    tf.font = mono ? [NSFont monospacedDigitSystemFontOfSize:size weight:weight]
+                   : [NSFont systemFontOfSize:size weight:weight];
+    return tf;
+}
+
+/* ---- Main App Delegate ---- */
+@interface LisuanMonitorApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@end
+
+@implementation LisuanMonitorApp {
+    NSWindow      *_win;
+    NSStatusItem  *_statusItem;
+    NSMenuItem    *_floatItem;
+
+    /* Header */
+    NSTextField   *_hdrSub;
+    NSTextField   *_hdrBadge;
+    NSTextField   *_bannerLbl;
+    NSView        *_bannerBox;
+
+    /* 4 KPI cards */
+    NSTextField   *_utilVal, *_utilSub;
+    SparklineView *_utilSpark;
+
+    NSTextField   *_vramVal, *_vramSub;
+    ThinBarView   *_vramBar;
+    SparklineView *_vramSpark;
+
+    NSTextField   *_tempVal, *_tempSub;
+    SparklineView *_tempSpark;
+
+    NSTextField   *_pwrVal, *_pwrSub;
+    SparklineView *_pwrSpark;
+
+    /* 6-channel Thermal Strip */
+    NSTextField   *_tCur[6];
+    NSTextField   *_tMax[6];
+    ThinBarView   *_tBar[6];
+
+    /* Clocks card */
+    NSTextField   *_clkVal[7];
+
+    /* Power / Voltage / Display card */
+    NSTextField   *_pwrDetail[6];
+
+    /* Pool bar */
+    NSTextField   *_poolLbl;
+
+    /* Telemetry state */
+    id<MTLDevice>  _mtlDev;
+    uint64_t       _prevBlits;
+    uint64_t       _prevFlips;
+    uint64_t       _prevSubmits;
+    BOOL           _hasPrevCounters;
+    CFAbsoluteTime _prevTime;
+
+    /* 25 Hz Ring0 busy ring buffer */
+    dispatch_source_t _fastTimer;
+    NSTimer          *_uiTimer;
+    uint32_t          _busySamples[25];
+    int               _busyIdx;
+    int               _busyCount;
+    BOOL              _busyAvailable;
+}
+
+- (GpuSnapshot)collectSnapshot {
+    GpuSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+
+    /* 1. Metal */
+    if (_mtlDev) {
+        strlcpy(snap.metalName, _mtlDev.name.UTF8String ?: "Lisuan 7G100", sizeof(snap.metalName));
+        snap.metalMaxWorkingSet = _mtlDev.recommendedMaxWorkingSetSize;
+        snap.metalCurAllocated  = _mtlDev.currentAllocatedSize;
+    } else {
+        strlcpy(snap.metalName, "Lisuan LX 7G100", sizeof(snap.metalName));
+        snap.metalMaxWorkingSet = 12ULL << 30;
+    }
+
+    /* 2. IOKit PCIe */
+    queryIOKitPCI(&snap);
+
+    /* 3. LsDRM 1.2.7+ MCU & Pool Sensors */
+    size_t sz = sizeof(snap.s);
+    if (sysctlbyname("debug.lsdrm_sensors", &snap.s, &sz, NULL, 0) == 0 &&
+        sz >= sizeof(snap.s) && snap.s.version == LS_DRM_SENSORS_ABI_VERSION) {
+        snap.hasSensors = YES;
+    }
+
+    /* 4. LsAccel live presentation counters */
+    uint64_t blits = 0, flips = 0, framesOk = 0;
+    if (readSysctlU64OrU32("debug.lsaccel_hwblits", &blits)) {
+        snap.hasAccel = YES;
+        snap.accelBlits = blits;
+        readSysctlU64OrU32("debug.lsaccel_flips", &flips);
+        readSysctlU64OrU32("debug.lsaccel_frames_ok", &framesOk);
+        snap.accelFlips = flips;
+        snap.accelFramesOk = framesOk;
+    }
+
+    /* 5. Deltas (FPS & jobs/sec) */
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (_hasPrevCounters && now > _prevTime + 0.05) {
+        double dt = now - _prevTime;
+        if (snap.hasAccel && snap.accelBlits >= _prevBlits)
+            snap.blitFps = (double)(snap.accelBlits - _prevBlits) / dt;
+        if (snap.hasAccel && snap.accelFlips >= _prevFlips)
+            snap.flipFps = (double)(snap.accelFlips - _prevFlips) / dt;
+        if (snap.hasSensors && snap.s.submits >= _prevSubmits)
+            snap.jobsPerSec = (double)(snap.s.submits - _prevSubmits) / dt;
+    }
+    _prevTime = now;
+    if (snap.hasAccel)   { _prevBlits = snap.accelBlits; _prevFlips = snap.accelFlips; }
+    if (snap.hasSensors) { _prevSubmits = snap.s.submits; }
+    _hasPrevCounters = YES;
+
+    /* 6. GPU Utilization % from 25 Hz Ring0 busy ring buffer */
+    if (_busyAvailable && _busyCount > 0) {
+        int busySum = 0;
+        for (int i = 0; i < _busyCount; i++) busySum += _busySamples[i];
+        snap.gpuUtilPct = (100.0 * (double)busySum) / (double)_busyCount;
+        snap.hasUtil = YES;
+    } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
+        snap.gpuUtilPct = snap.s.ring_busy ? 100.0 : 0.0;
+        snap.hasUtil = YES;
+    }
+    return snap;
+}
+
+- (void)setupMenuBar {
+    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    _statusItem.button.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _statusItem.button.title = @"7G100 …";
+
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LisuanMonitor"];
+    [menu addItemWithTitle:@"显示监控窗口" action:@selector(showWindowAction:) keyEquivalent:@"o"];
+    _floatItem = [menu addItemWithTitle:@"窗口置顶" action:@selector(toggleFloatAction:) keyEquivalent:@"t"];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"退出 LisuanMonitor" action:@selector(terminate:) keyEquivalent:@"q"];
+    _statusItem.menu = menu;
+}
+
+- (void)showWindowAction:(id)sender {
+    (void)sender;
+    [_win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (void)toggleFloatAction:(id)sender {
+    (void)sender;
+    BOOL isFloating = (_win.level == NSFloatingWindowLevel);
+    _win.level = isFloating ? NSNormalWindowLevel : NSFloatingWindowLevel;
+    _floatItem.state = isFloating ? NSControlStateValueOff : NSControlStateValueOn;
+}
+
+- (void)buildUI {
+    const CGFloat W = 680.0, H = 696.0;
+    NSRect frame = NSMakeRect(0, 0, W, H);
+    _win = [[NSWindow alloc] initWithContentRect:frame
+                                       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
+                                         backing:NSBackingStoreBuffered
+                                           defer:NO];
+    _win.title = @"Lisuan LX 7G100 — GPU 实时监控";
+    _win.backgroundColor = colBG();
+    _win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _win.titlebarAppearsTransparent = YES;
+    _win.delegate = self;
+    [_win center];
+
+    NSView *root = _win.contentView;
+    root.wantsLayer = YES;
+    root.layer.backgroundColor = colBG().CGColor;
+
+    CGFloat y = H - 54.0;
+
+    /* ---- Header ---- */
+    [root addSubview:makeLabel(NSMakeRect(20, y + 18, 340, 24), @"Lisuan LX 7G100", 19, NSFontWeightBold, colText(), NSTextAlignmentLeft, NO)];
+    _hdrSub = makeLabel(NSMakeRect(20, y - 2, 430, 18), @"48 CU (3072 FP32) · 12 GiB GDDR6 · 1 MiB L2 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
+    [root addSubview:_hdrSub];
+
+    _hdrBadge = makeLabel(NSMakeRect(W - 220, y + 12, 200, 20), @"FW: --", 11.5, NSFontWeightMedium, colCyan(), NSTextAlignmentRight, YES);
+    [root addSubview:_hdrBadge];
+
+    /* ---- Notice Banner (visible only when LsDRM < 1.2.7) ---- */
+    y -= 34.0;
+    _bannerBox = [[NSView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 26)];
+    _bannerBox.wantsLayer = YES;
+    _bannerBox.layer.cornerRadius = 6;
+    _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.9].CGColor;
+    _bannerBox.layer.borderWidth = 1.0;
+    _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.5].CGColor;
+    _bannerLbl = makeLabel(NSMakeRect(10, 4, W - 60, 18),
+                           @"等待 LsDRM 1.2.7 传感器接口（安装 LsDRM 1.2.7 并冷启动后自动显示温度 / 风扇 / 功耗 / 频率）",
+                           11, NSFontWeightMedium, colAmber(), NSTextAlignmentLeft, NO);
+    [_bannerBox addSubview:_bannerLbl];
+    [root addSubview:_bannerBox];
+
+    /* ---- Row 1: 4 Hero KPI Cards ---- */
+    y -= 142.0;
+    CGFloat gap = 12.0;
+    CGFloat cw = (W - 40.0 - gap * 3.0) / 4.0;
+    CGFloat ch = 132.0;
+
+    /* Card 1: GPU Utilization */
+    CardView *c1 = [[CardView alloc] initWithFrame:NSMakeRect(20, y, cw, ch)];
+    [c1 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"GPU 占用率", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    _utilVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- %", 22, NSFontWeightBold, colCyan(), NSTextAlignmentLeft, YES);
+    _utilSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"Ring0: -- jobs/s", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _utilSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colCyan() maxValue:100.0];
+    [c1 addSubview:_utilVal]; [c1 addSubview:_utilSub]; [c1 addSubview:_utilSpark];
+    [root addSubview:c1];
+
+    /* Card 2: VRAM */
+    CardView *c2 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap), y, cw, ch)];
+    [c2 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"显存占用 (VRAM)", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    _vramVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- GiB", 22, NSFontWeightBold, colPurple(), NSTextAlignmentLeft, YES);
+    _vramSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"总计 12.0 GiB", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _vramBar = [[ThinBarView alloc] initWithFrame:NSMakeRect(10, 52, cw - 20, 5)];
+    _vramBar.barColor = colPurple();
+    _vramSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 36) color:colPurple() maxValue:12288.0];
+    [c2 addSubview:_vramVal]; [c2 addSubview:_vramSub]; [c2 addSubview:_vramBar]; [c2 addSubview:_vramSpark];
+    [root addSubview:c2];
+
+    /* Card 3: Core Temp */
+    CardView *c3 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap) * 2, y, cw, ch)];
+    [c3 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"核心温度 (均温)", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    _tempVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- °C", 22, NSFontWeightBold, colGreen(), NSTextAlignmentLeft, YES);
+    _tempSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"峰值: -- °C", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _tempSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colGreen() maxValue:100.0];
+    [c3 addSubview:_tempVal]; [c3 addSubview:_tempSub]; [c3 addSubview:_tempSpark];
+    [root addSubview:c3];
+
+    /* Card 4: Power & Fan */
+    CardView *c4 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap) * 3, y, cw, ch)];
+    [c4 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"功耗 & 风扇", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    _pwrVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- W", 22, NSFontWeightBold, colAmber(), NSTextAlignmentLeft, YES);
+    _pwrSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"风扇: -- RPM", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _pwrSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colAmber() maxValue:250.0];
+    [c4 addSubview:_pwrVal]; [c4 addSubview:_pwrSub]; [c4 addSubview:_pwrSpark];
+    [root addSubview:c4];
+
+    /* ---- Row 2: 6-Channel Die Thermal Heatmap ---- */
+    y -= 116.0;
+    CardView *thermCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 104)];
+    [thermCard addSubview:makeLabel(NSMakeRect(14, 78, 300, 18), @"片上 6 路温度传感器 (Die Thermal Zones T0–T5)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    CGFloat tw = (W - 40 - 28 - 5 * 10.0) / 6.0;
+    for (int i = 0; i < 6; i++) {
+        CGFloat tx = 14.0 + i * (tw + 10.0);
+        [thermCard addSubview:makeLabel(NSMakeRect(tx, 54, tw, 15), [NSString stringWithFormat:@"T%d", i], 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, YES)];
+        _tCur[i] = makeLabel(NSMakeRect(tx, 30, tw, 22), @"--°C", 15, NSFontWeightBold, colGreen(), NSTextAlignmentLeft, YES);
+        _tBar[i] = [[ThinBarView alloc] initWithFrame:NSMakeRect(tx, 22, tw, 5)];
+        _tBar[i].barColor = colGreen();
+        _tMax[i] = makeLabel(NSMakeRect(tx, 6, tw, 13), @"Max --°", 9.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+        [thermCard addSubview:_tCur[i]];
+        [thermCard addSubview:_tBar[i]];
+        [thermCard addSubview:_tMax[i]];
+    }
+    [root addSubview:thermCard];
+
+    /* ---- Row 3: Two-Column Detail Cards (Clocks | Power/Voltage/Display) ---- */
+    y -= 224.0;
+    CGFloat halfW = (W - 40.0 - 12.0) / 2.0;
+    CGFloat dH = 212.0;
+
+    CardView *clkCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, halfW, dH)];
+    [clkCard addSubview:makeLabel(NSMakeRect(14, dH - 28, halfW - 28, 18), @"模块频率 (Module Clocks)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    NSArray *clkNames = @[@"GPC (Engine 引擎)", @"CGM (全局时钟)", @"GL2 (L2 缓存)", @"MHB (显存控制器)", @"VEM (视频编码)", @"VDD0 (视频解码0)", @"VDD1 (视频解码1)"];
+    for (int i = 0; i < 7; i++) {
+        CGFloat ry = dH - 56.0 - i * 23.0;
+        [clkCard addSubview:makeLabel(NSMakeRect(14, ry, 150, 18), clkNames[i], 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO)];
+        _clkVal[i] = makeLabel(NSMakeRect(halfW - 124, ry, 110, 18), @"-- MHz", 12, NSFontWeightSemibold, (i == 0 ? colCyan() : colText()), NSTextAlignmentRight, YES);
+        [clkCard addSubview:_clkVal[i]];
+    }
+    [root addSubview:clkCard];
+
+    CardView *pwrCard = [[CardView alloc] initWithFrame:NSMakeRect(20 + halfW + 12.0, y, halfW, dH)];
+    [pwrCard addSubview:makeLabel(NSMakeRect(14, dH - 28, halfW - 28, 18), @"供电 / 电压 & 显示合成引擎", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    NSArray *pwrNames = @[@"整卡 / 核心 / 显存功耗", @"核心 / SoC 电压", @"散热风扇转速", @"LsAccel HW-BLIT 帧率", @"LsAccel Flip 帧率", @"累计合成帧数"];
+    for (int i = 0; i < 6; i++) {
+        CGFloat ry = dH - 58.0 - i * 26.0;
+        [pwrCard addSubview:makeLabel(NSMakeRect(14, ry, 145, 18), pwrNames[i], 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO)];
+        _pwrDetail[i] = makeLabel(NSMakeRect(halfW - 164, ry, 150, 18), @"--", 12, NSFontWeightSemibold, colText(), NSTextAlignmentRight, YES);
+        [pwrCard addSubview:_pwrDetail[i]];
+    }
+    [root addSubview:pwrCard];
+
+    /* ---- Row 4: LsDRM Kernel Pool Telemetry Bar ---- */
+    y -= 66.0;
+    CardView *poolCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 54)];
+    [poolCard addSubview:makeLabel(NSMakeRect(14, 30, 300, 16), @"LsDRM 内核显存与页表池水位", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    _poolLbl = makeLabel(NSMakeRect(14, 10, W - 68, 17), @"等待内核连接…", 11.5, NSFontWeightMedium, colText(), NSTextAlignmentLeft, YES);
+    [poolCard addSubview:_poolLbl];
+    [root addSubview:poolCard];
+}
+
+- (void)refreshUI {
+    GpuSnapshot snap = [self collectSnapshot];
+
+    /* Banner visibility */
+    _bannerBox.hidden = snap.hasSensors;
+
+    /* Header */
+    NSString *pciStr = snap.hasSensors && snap.s.pci_unique[0]
+                     ? [NSString stringWithUTF8String:snap.s.pci_unique]
+                     : [NSString stringWithUTF8String:snap.pciPath];
+    uint32_t mhb = (snap.hasSensors && snap.s.mhb_num) ? snap.s.mhb_num : 6;
+    _hdrSub.stringValue = [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · 12 GiB GDDR6 · %@", mhb, pciStr];
+
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FM) && snap.s.fm_version[0]) {
+        _hdrBadge.stringValue = [NSString stringWithFormat:@"● FW %s", snap.s.fm_version];
+        _hdrBadge.textColor = colGreen();
+    } else if (snap.hasAccel) {
+        _hdrBadge.stringValue = @"● Metal + LsAccel 在线";
+        _hdrBadge.textColor = colAmber();
+    } else {
+        _hdrBadge.stringValue = @"● 基础模式";
+        _hdrBadge.textColor = colMuted();
+    }
+
+    /* 1. GPU Utilization */
+    if (snap.hasUtil) {
+        _utilVal.stringValue = [NSString stringWithFormat:@"%.0f %%", snap.gpuUtilPct];
+        _utilSub.stringValue = [NSString stringWithFormat:@"Ring0: %.0f jobs/s", snap.jobsPerSec];
+        [_utilSpark pushValue:snap.gpuUtilPct];
+    } else {
+        _utilVal.stringValue = @"-- %";
+        _utilSub.stringValue = snap.hasAccel ? [NSString stringWithFormat:@"BLIT: %.0f fps", snap.blitFps] : @"需 LsDRM 1.2.7";
+    }
+
+    /* 2. VRAM */
+    double totalGiB = (snap.hasSensors && snap.s.vram_total_bytes > 0)
+                    ? ((double)snap.s.vram_total_bytes / (1024.0 * 1024.0 * 1024.0))
+                    : ((double)snap.metalMaxWorkingSet / (1024.0 * 1024.0 * 1024.0));
+    if (totalGiB < 1.0) totalGiB = 12.0;
+
+    double usedBytes = 0;
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
+        usedBytes = (double)(snap.s.vram_used_vis_bytes + snap.s.vram_used_invis_bytes);
+        double visMiB = (double)snap.s.vram_used_vis_bytes / (1024.0 * 1024.0);
+        double hiMiB  = (double)snap.s.vram_used_invis_bytes / (1024.0 * 1024.0);
+        _vramSub.stringValue = [NSString stringWithFormat:@"Vis %.0fM + Hi %.0fM / %.0fG", visMiB, hiMiB, totalGiB];
+    } else {
+        usedBytes = (double)snap.metalCurAllocated;
+        _vramSub.stringValue = [NSString stringWithFormat:@"Metal / %.1f GiB 总显存", totalGiB];
+    }
+    double usedMiB = usedBytes / (1024.0 * 1024.0);
+    double usedGiB = usedBytes / (1024.0 * 1024.0 * 1024.0);
+    if (usedMiB >= 1024.0) {
+        _vramVal.stringValue = [NSString stringWithFormat:@"%.2f GiB", usedGiB];
+    } else {
+        _vramVal.stringValue = [NSString stringWithFormat:@"%.0f MiB", usedMiB];
+    }
+    _vramBar.fraction = usedGiB / totalGiB;
+    [_vramBar setNeedsDisplay:YES];
+    _vramSpark.maxValue = totalGiB * 1024.0;
+    [_vramSpark pushValue:usedMiB];
+
+    /* 3. Temperatures (6 sensors) */
+    double avgTemp = 0.0;
+    uint32_t maxCur = 0, maxRec = 0;
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+        uint32_t sum = 0;
+        for (int i = 0; i < 6; i++) {
+            uint32_t t = snap.s.therm[i];
+            uint32_t m = snap.s.therm_max[i];
+            sum += t;
+            if (t > maxCur) maxCur = t;
+            if (m > maxRec) maxRec = m;
+
+            NSColor *tc = colorForTemp((double)t);
+            _tCur[i].stringValue = [NSString stringWithFormat:@"%u°C", t];
+            _tCur[i].textColor = tc;
+            _tBar[i].fraction = (double)t / 100.0;
+            _tBar[i].barColor = tc;
+            [_tBar[i] setNeedsDisplay:YES];
+            _tMax[i].stringValue = [NSString stringWithFormat:@"Max %u°", m];
+        }
+        avgTemp = (double)sum / 6.0;
+        NSColor *ac = colorForTemp(avgTemp);
+        _tempVal.stringValue = [NSString stringWithFormat:@"%.1f °C", avgTemp];
+        _tempVal.textColor = ac;
+        _tempSub.stringValue = [NSString stringWithFormat:@"热点 %u°C · 历史峰值 %u°C", maxCur, maxRec];
+        _tempSpark.strokeColor = ac;
+        [_tempSpark pushValue:avgTemp];
+    } else {
+        _tempVal.stringValue = @"-- °C";
+        _tempSub.stringValue = @"需 LsDRM 1.2.7";
+        for (int i = 0; i < 6; i++) {
+            _tCur[i].stringValue = @"--°C";
+            _tCur[i].textColor = colMuted();
+            _tBar[i].fraction = 0;
+            [_tBar[i] setNeedsDisplay:YES];
+            _tMax[i].stringValue = @"Max --°";
+        }
+    }
+
+    /* 4. Power & Fan */
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POWER)) {
+        _pwrVal.stringValue = [NSString stringWithFormat:@"%u W", snap.s.total_power_w];
+        [_pwrSpark pushValue:(double)snap.s.total_power_w];
+        _pwrDetail[0].stringValue = [NSString stringWithFormat:@"%u / %u / %u W",
+                                     snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w];
+        _pwrDetail[1].stringValue = [NSString stringWithFormat:@"%u / %u mV",
+                                     snap.s.engine_voltage_mv, snap.s.soc_voltage_mv];
+    } else {
+        _pwrVal.stringValue = @"-- W";
+        _pwrDetail[0].stringValue = @"--";
+        _pwrDetail[1].stringValue = @"--";
+    }
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FAN)) {
+        _pwrSub.stringValue = [NSString stringWithFormat:@"风扇: %u RPM", snap.s.fan_rpm];
+        _pwrDetail[2].stringValue = [NSString stringWithFormat:@"%u RPM", snap.s.fan_rpm];
+    } else {
+        _pwrSub.stringValue = @"风扇: -- RPM";
+        _pwrDetail[2].stringValue = @"--";
+    }
+
+    /* 5. Clocks */
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_CLK)) {
+        uint32_t clks[7] = {
+            snap.s.gpc_clk_mhz, snap.s.cgm_clk_mhz, snap.s.gl2_clk_mhz,
+            snap.s.mhb_clk_mhz, snap.s.vem_clk_mhz, snap.s.vdd0_clk_mhz, snap.s.vdd1_clk_mhz
+        };
+        for (int i = 0; i < 7; i++) {
+            _clkVal[i].stringValue = [NSString stringWithFormat:@"%u MHz", clks[i]];
+        }
+    } else {
+        for (int i = 0; i < 7; i++) _clkVal[i].stringValue = @"-- MHz";
+    }
+
+    /* 6. LsAccel Presentation */
+    if (snap.hasAccel) {
+        _pwrDetail[3].stringValue = [NSString stringWithFormat:@"%.1f fps", snap.blitFps];
+        _pwrDetail[3].textColor = colGreen();
+        _pwrDetail[4].stringValue = [NSString stringWithFormat:@"%.1f fps", snap.flipFps];
+        _pwrDetail[4].textColor = colCyan();
+        _pwrDetail[5].stringValue = [NSString stringWithFormat:@"%llu 帧", (unsigned long long)snap.accelFramesOk];
+    } else {
+        _pwrDetail[3].stringValue = @"--";
+        _pwrDetail[4].stringValue = @"--";
+        _pwrDetail[5].stringValue = @"--";
+    }
+
+    /* 7. LsDRM Pool Bar */
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
+        _poolLbl.stringValue = [NSString stringWithFormat:
+            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu",
+            snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
+            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits];
+    } else {
+        _poolLbl.stringValue = [NSString stringWithFormat:
+            @"Metal: %s  ·  总显存: %.1f GiB  ·  安装 LsDRM 1.2.7 后显示内核池水位",
+            snap.metalName, totalGiB];
+    }
+
+    /* 8. Menu Bar Title */
+    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+        _statusItem.button.title = [NSString stringWithFormat:@"7G100 %.0f°C · %.0f%% · %.1fG",
+                                    avgTemp, snap.gpuUtilPct, usedGiB];
+    } else if (snap.hasAccel) {
+        _statusItem.button.title = [NSString stringWithFormat:@"7G100 · %.0ffps", snap.blitFps];
+    } else {
+        _statusItem.button.title = @"7G100";
+    }
+}
+
+- (void)startTimers {
+    /* 25 Hz (40 ms) lock-free Ring0 busy sampler */
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+    _fastTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(_fastTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 40 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(_fastTimer, ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        uint32_t busy = 0;
+        if (readSysctlU32("debug.lsdrm_ring_busy", &busy)) {
+            s->_busyAvailable = YES;
+            s->_busySamples[s->_busyIdx] = busy ? 1u : 0u;
+            s->_busyIdx = (s->_busyIdx + 1) % 25;
+            if (s->_busyCount < 25) s->_busyCount++;
+        } else {
+            s->_busyAvailable = NO;
+        }
+    });
+    dispatch_resume(_fastTimer);
+
+    /* 1 Hz UI + MCU mailbox refresh */
+    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                target:self
+                                              selector:@selector(refreshUI)
+                                              userInfo:nil
+                                               repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:_uiTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    (void)note;
+    _mtlDev = MTLCreateSystemDefaultDevice();
+    [self setupMenuBar];
+    [self buildUI];
+    [self refreshUI];
+    [self startTimers];
+    [_win makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
+    (void)sender;
+    if (!flag) [_win makeKeyAndOrderFront:nil];
+    return YES;
+}
+@end
+
+static int runCliOnce(void) {
+    @autoreleasepool {
+        LisuanMonitorApp *app = [[LisuanMonitorApp alloc] init];
+        /* Populate Metal device directly */
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        GpuSnapshot snap = [app collectSnapshot];
+        printf("=== Lisuan LX 7G100 Monitor (CLI) ===\n");
+        printf("Metal Device : %s (workingSet=%.2f GiB, curAlloc=%.1f MiB)\n",
+               dev ? dev.name.UTF8String : "N/A",
+               dev ? (double)dev.recommendedMaxWorkingSetSize / (1024.0*1024.0*1024.0) : 0.0,
+               dev ? (double)dev.currentAllocatedSize / (1024.0*1024.0) : 0.0);
+        printf("PCIe Device  : %04x:%04x (%s)\n", snap.pciVendor, snap.pciDevice, snap.pciPath);
+        if (snap.hasAccel) {
+            printf("LsAccel      : hwblits=%llu flips=%llu frames_ok=%llu\n",
+                   (unsigned long long)snap.accelBlits,
+                   (unsigned long long)snap.accelFlips,
+                   (unsigned long long)snap.accelFramesOk);
+        }
+        if (snap.hasSensors) {
+            uint32_t avg = (snap.s.therm[0]+snap.s.therm[1]+snap.s.therm[2]+snap.s.therm[3]+snap.s.therm[4]+snap.s.therm[5])/6;
+            printf("Firmware     : %s\n", snap.s.fm_version);
+            printf("Temperature  : Avg %u C  [T0=%u T1=%u T2=%u T3=%u T4=%u T5=%u] (Max: %u/%u/%u/%u/%u/%u)\n",
+                   avg, snap.s.therm[0], snap.s.therm[1], snap.s.therm[2], snap.s.therm[3], snap.s.therm[4], snap.s.therm[5],
+                   snap.s.therm_max[0], snap.s.therm_max[1], snap.s.therm_max[2], snap.s.therm_max[3], snap.s.therm_max[4], snap.s.therm_max[5]);
+            printf("Fan Speed    : %u RPM\n", snap.s.fan_rpm);
+            printf("Power        : Total %u W (Engine %u W, Mem %u W)\n",
+                   snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w);
+            printf("Voltage      : Engine %u mV, SoC %u mV\n",
+                   snap.s.engine_voltage_mv, snap.s.soc_voltage_mv);
+            printf("Clocks (MHz) : GPC=%u CGM=%u GL2=%u MHB=%u VEM=%u VDD0=%u VDD1=%u\n",
+                   snap.s.gpc_clk_mhz, snap.s.cgm_clk_mhz, snap.s.gl2_clk_mhz,
+                   snap.s.mhb_clk_mhz, snap.s.vem_clk_mhz, snap.s.vdd0_clk_mhz, snap.s.vdd1_clk_mhz);
+            printf("VRAM         : Vis %.1f MiB + High %.1f MiB / %.2f GiB\n",
+                   (double)snap.s.vram_used_vis_bytes / (1024.0*1024.0),
+                   (double)snap.s.vram_used_invis_bytes / (1024.0*1024.0),
+                   (double)snap.s.vram_total_bytes / (1024.0*1024.0*1024.0));
+            printf("DRM Pool     : BOs=%u VMs=%u L2_PT=%u PT_Free=%u Umaps=%u Submits=%llu RingBusy=%u\n",
+                   snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
+                   snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, snap.s.ring_busy);
+        } else {
+            printf("Sensors      : debug.lsdrm_sensors not available yet (install LsDRM 1.2.7 + cold reboot)\n");
+        }
+    }
+    return 0;
+}
+
+int main(int argc, const char *argv[]) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--once") == 0 || strcmp(argv[i], "--cli") == 0) {
+            return runCliOnce();
+        }
+    }
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        LisuanMonitorApp *delegate = [[LisuanMonitorApp alloc] init];
+        app.delegate = delegate;
+        [app run];
+    }
+    return 0;
+}

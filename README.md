@@ -1,0 +1,113 @@
+# Lisuan LX 7G100 创始版 — macOS 15 (x86_64) GPU Driver Stack
+
+> 面向 **砺算科技（Lisuan Tech）LX 7G100 创始版（Founders Edition）**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，固件 `v2.7.2_80a8b7`）的 macOS 15 Sequoia x86_64 全栈开源显卡驱动、Metal 3 / Vulkan 1.3 渲染管线、VideoToolbox 硬件视频解码与原生硬件监控应用。
+>
+> **交流群（QQ）**：`1125744009`
+
+---
+
+## 实测软硬件环境
+
+| 项目 | 已验证版本 |
+|---|---|
+| **显卡型号** | **砺算科技 LX 7G100 创始版**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，FW `v2.7.2_80a8b7`） |
+| **操作系统** | **macOS 15.7.9 Sequoia**（Build `24G830`，x86_64） |
+| **黑苹果引导** | **OpenCore `1.0.8`**（`REL-108-2026-09-27`） |
+| **Xcode / SDK / KDK** | **Xcode `26.3`**（`17C529`）· **macOS SDK `26.2`**（`25C58`）· **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** |
+| **必需 `boot-args`** | `amfi=0x80 amfi_get_out_of_my_way=0x1`（见下方说明与 [how2Build.md](how2Build.md)） |
+| **官方 Ubuntu 驱动** | [砺算科技驱动下载中心（Linux / Ubuntu）](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) |
+
+---
+
+## 功能支持与待办列表
+
+| 状态 | 类别 | 功能项 | 说明 |
+| :---: |---|---|---|
+| ✅ | 显示 | 纯单卡双屏原生显示 & 硬件 10-bit Gamma LUT（`LsGopFB 1.2.2`） | 拔掉副卡独立启动，支持双屏扩展、原生 4K / HiDPI 动态切分辨率、每头 256×30-bit 硬件 CRTC Gamma LUT（ColorSync / Night Shift，支持 `-lsnogamma` 旁路） |
+| ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
+| ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲原子硬 Flip | 100% 硬件呈现，零错帧 |
+| ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
+| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.4`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃 |
+| ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
+| ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | `debug.lsdrm_zerocopy=1`，消除显示路径 PCIe 搬运，支持热开关，实测 11,000+ 帧 0 花屏 |
+| ✅ | 性能 | `NVMTLDriver` `-O2` + 32 槽 `VkFence` 池 + 内核去自旋 | `[WS-5]` 2560×1440 合成达 `290.5 FPS`（+38.5%） |
+| ✅ | 稳定性 | GPU Hang 硬件软复位（免拔电恢复） | `LsDRM 1.3.0` 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），`debug.lsdrm_gpu_reset=1` 实机热恢复零卡死 |
+| ✅ | 监控 | 原生硬件传感器 & `LisuanMonitor.app` | 6 路片上温度、风扇 RPM、整卡/核心/显存功耗、电压、7 路模块频率、固件版本、25 Hz Ring0 占用率（带防毛刺校验） |
+| ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
+| ⬜ | 性能 | 进一步降低 `WindowServer` 合成 CPU 占用 | 优化每帧 ~20 次窗口合成提交（异步 `surface-in` 上传与提交合批） |
+| ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
+| ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
+| ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
+| ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
+| ⬜ | 显示 | 双屏 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ 长期验收 | 极限高带宽与广色域场景稳定性验证 |
+| ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
+| ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
+
+---
+
+## 架构总览
+
+```text
++-------------------------------------------------------------------+
+|  macOS Apps / WindowServer / CoreAnimation / Metal 3 / OpenCL     |
++---------------------------------+---------------------------------+
+|   NVMTLDriver.bundle (Metal 3)  |       LisuanMonitor.app         |
+|   libnvmtl_translate.dylib      |  (菜单栏 + 60s 曲线 + CLI)      |
++---------------------------------+----------------+----------------+
+|   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
+|   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
++---------------------------------+----------------+                |
+|   LsAccel.kext (1.1.4)          |                                 |
+|   IOAccelerator 代理 & 显示合成 |                                 |
++----------------+----------------+----------------+----------------+
+| LsGopFB.kext   |         LsDRM.kext (1.3.0)                       |
+| (1.2.1)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · S3 PM   |
+| 显示/EDID/Flip |  MCU 传感器 · GPU 软复位 (gf_reset_hw)           |
++----------------+--------------------------------------------------+
+|         Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006)           |
++-------------------------------------------------------------------+
+```
+
+---
+
+## 目录结构
+
+| 目录 / 文件 | 说明 |
+|---|---|
+| `ls-drm/` | `LsDRM.kext` 内核渲染驱动、硬件原语校验（`verify_hw_primitives.c`）与离线回归（`test_render_core_offline.c`） |
+| `ls-gopfb/` | `LsGopFB.kext`（含 `LsAmdGopFB` 单卡 WSAA 子类、DDM 显示/热插拔/DPMS/硬 Flip） |
+| `ls-accel/` | `LsAccel.kext`（`IOAccelerator` 沙箱代理与硬件 DMA Blit 呈现管线） |
+| `ls-vk-bridge/` | `libvulkan_lisuan.dylib` Vulkan 1.3 桥接层、ELF 宿主加载器与 IOKit DRM 传输层 |
+| `ls-metal-plugin/` | `NVMTLDriver.bundle` Metal 3 插件、`stage2_metal_test` 回归测试与部署脚本 |
+| `ls-gpu-monitor/` | `LisuanMonitor.app` 原生 macOS GPU 实时监控应用（Cocoa + IOKit + Metal） |
+| [how2Build.md](how2Build.md) | 完整环境配置、AMFI 参数说明、编译构建、安装部署与排障指南 |
+| [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) | 当前基线快照、已完成里程碑与后续 P1/P2 优化清单 |
+| [Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) | 项目架构演进与阶段性实测记录 |
+
+---
+
+## 快速开始
+
+- 构建、OpenCore `boot-args` 配置与安装步骤请查阅 **[how2Build.md](how2Build.md)**。
+- **开发调试 Tips**：**强烈建议准备 2 台显示器 + 2 张显卡（保留 1 张免驱 AMD 显卡作为备用亮机卡）**，调试新版本 `.kext` 若遇单卡登录黑屏可插上备用卡直接进桌面查日志修复，稳定后再拔副卡测纯单卡。
+- 必需从官方下载 Linux/Ubuntu 驱动提取 `libvulkan_gf.so` 与 `libSC.so`：[https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2)。
+- 历史早期探索代码归档于 `legacy-archive` 分支；`main` 分支仅保留当前生产路线代码与文档。
+
+---
+
+## 开源协议（License）
+
+- 本仓库整体采用 **[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/)**（仅限非商业用途、个人学习与技术研究），以与上游参考项目保持协议兼容：
+  - `ls-metal-plugin/` 及其 `IOFramebuffer` / `IOAccelerator` / Metal 3 翻译框架参考自 [NullMoth `nvidia-macos-driver`](https://github.com/NullMoth/nvidia-macos-driver)（PolyForm Noncommercial 1.0.0）；
+  - 硬件寄存器与命令包原语依据砺算官方 Linux 驱动（`lisuangpu-dkms-262.2.0.56`，Dual MIT / GPL-2.0）的 MIT 条款移植，并通过 `verify_hw_primitives` 逐 MMIO / 逐字节离线差分校验；
+  - 本项目自研的 `ls-drm/`、`ls-gopfb/`、`ls-accel/`、`ls-vk-bridge/`、`ls-gpu-monitor/` 源码在不违反上述第三方条款的前提下亦遵循本项目协议。
+- 官方闭源用户态二进制（`libvulkan_gf.so`、`libSC.so`）**不包含在本仓库中**，请用户自行从砺算官方渠道下载并遵守砺算科技软件许可协议。
+
+---
+
+## 免责声明（Disclaimer）
+
+1. **非官方社区项目**：本项目为个人技术研究与社区实验性质，与 **砺算科技（Lisuan Tech）** 及 **Apple Inc.** 无任何官方关联、背书或技术支持关系。相关商标与专利归各自权利人所有。
+2. **无担保（AS-IS）**：本软件及文档按“现状（AS IS）”提供，不附带任何明示或默示的适销性、特定用途适用性或不侵权担保。
+3. **内核与硬件风险**：本项目包含运行于 macOS 内核态（Ring 0）的第三方 `.kext` 驱动，可能导致系统崩溃（Kernel Panic）、黑屏无法启动、数据丢失或极端情况下的硬件异常。**请务必在非生产测试机上使用，并在操作前完整备份重要数据与 EFI 引导。**
+4. **系统安全降级提示**：加载未签名内核扩展及第三方 Metal 驱动需要关闭 SIP 并配置 `amfi=0x80 amfi_get_out_of_my_way=0x1`，这会显著降低 macOS 的代码签名与库校验防护等级。请充分了解相关安全风险后自行决定是否使用，一切后果由使用者自行承担。

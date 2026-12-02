@@ -1,0 +1,185 @@
+/*
+ * ls_render_core.h - Kernel-safe, OS-agnostic Stage 1B render engine for Lisuan 7G100.
+ *
+ * Implements the core render-only KMD path (vram_only=1, CPU 3-level PT updates,
+ * GFX Ring0 submission, GEM/VA/Context/Sync management) ported from
+ * lisuangpu-dkms-262.2.0.56 (Dual MIT/GPLv2) on top of bit-for-bit verified
+ * ls_hw_primitives.{h,c}.
+ *
+ * Compiles cleanly in both macOS 15 kernel (LsDRM.kext) and macOS userspace
+ * offline end-to-end verification harness.
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "../ls-vk-bridge/ls_drm_uapi.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- UAPI ioctl parameter structs (exact match to lisuan_drm.h & umd_kmd_share.h) ---- */
+typedef struct ls_gem_create_uapi {
+    uint64_t sizeInByte, align;
+    uint32_t priority, buffer, compressFormat, is_present, is_tiled, usage_hint, preferredDomain, flags;
+} ls_gem_create_uapi;
+
+typedef struct ls_gem_map_gpuva_uapi {
+    uint64_t map_offset, map_size, min_addr_hint, max_addr_hint, driver_protection;
+    uint32_t protection_flag, buffer;
+    uint64_t gpu_va;
+} ls_gem_map_gpuva_uapi;
+
+typedef struct ls_gem_free_gpuva_uapi {
+    uint64_t map_offset, map_size;
+    uint32_t map_buffer, pad;
+} ls_gem_free_gpuva_uapi;
+
+typedef struct ls_make_resident_uapi {
+    uint32_t flags, buffer;
+} ls_make_resident_uapi;
+
+typedef struct ls_gem_map_offset_uapi {
+    uint32_t buffer, pad;
+    uint64_t offset;
+    uint32_t fault_map, premap_num;
+} ls_gem_map_offset_uapi;
+
+typedef struct ls_ctx_alloc_uapi {
+    uint32_t ring_buffer, gpu_device, priority, type, flag, context;
+} ls_ctx_alloc_uapi;
+
+typedef struct ls_ctx_free_uapi {
+    uint32_t context, pad;
+} ls_ctx_free_uapi;
+
+typedef struct ls_sync_create_uapi {
+    uint32_t ring_buffer, sync_object_handle;
+    uint64_t gpu_va, virtual_address;
+    uint32_t buffer_handle, pad;
+} ls_sync_create_uapi;
+
+typedef struct ls_sync_destroy_uapi {
+    uint32_t sync_object_handle, buffer_handle;
+} ls_sync_destroy_uapi;
+
+typedef struct ls_sync_signal_uapi {
+    uint32_t context, sync_object_handle;
+    uint64_t fence_value;
+} ls_sync_signal_uapi;
+
+typedef struct ls_dma_info_uapi {
+    uint64_t dma_gpu_va;
+    uint32_t dma_size_in_byte;
+    uint32_t idb_type;
+    uint32_t idb1_index;
+    uint32_t _pad0;
+    uint64_t preempt_chip_image_gpu_va;
+    uint32_t preempt_chip_image_size_in_byte;
+    uint32_t reserved[16];
+} ls_dma_info_uapi;
+
+typedef struct ls_submit_cmd_uapi {
+    uint32_t context, dma_count, dma_flag, pad;
+    uint64_t dma_info; /* user/kernel ptr to ls_dma_info_uapi[dma_count] */
+} ls_submit_cmd_uapi;
+
+typedef struct ls_reserve_gpuva_uapi {
+    uint64_t base, min, max, size_in_bytes, driver_protection;
+    uint64_t paging_fence_value, virtual_address;
+} ls_reserve_gpuva_uapi;
+
+typedef struct ls_query_vram_uapi {
+    uint32_t query_segment;
+    uint64_t current_usage, budget;
+} ls_query_vram_uapi;
+
+typedef struct ls_render_env {
+    uint8_t  *mmio_base;
+    uint8_t  *vram_cpu_base;    /* CPU-mapped BAR0 visible VRAM (WC) */
+    uint64_t  visual_vram_size; /* e.g., 256 MiB */
+    uint64_t  total_vram_size;  /* e.g., 12 GiB */
+    uint64_t  vram_reserve_low; /* e.g., 32 MiB reserved for GOP framebuffer! */
+    uint32_t  slc_mask;
+    uint32_t  mhb_num;
+    uint32_t  cl_size;
+    uint32_t  mhu_disable_mask;
+    uint32_t  init_mhb_pci;     /* 1 = run gf_hw_mhb_init + gf_pci_mem_config_init (lisuan_device.c:635-643) */
+    struct ls_adapter_info card_info;
+    int      (*copyin_fn)(uint64_t uaddr, void *kdst, size_t len);
+    void     (*udelay_fn)(uint32_t us);
+    uint64_t (*now_ns_fn)(void);
+    /* Optional host system-RAM BO backend (dom=3/4, lisuan_vm_cpu.c:201-211) */
+    void    *(*sysmem_alloc_fn)(uint64_t size, void **cpu_ptr_out);
+    void     (*sysmem_free_fn)(void *sys_handle);
+    uint64_t (*sysmem_page_pa_fn)(void *sys_handle, uint64_t page_index);
+} ls_render_env;
+
+typedef struct ls_render_dev ls_render_dev;
+struct ls_hw_ops;
+
+void           ls_render_bind_ops(const struct ls_hw_ops *ops);
+ls_render_dev *ls_render_create(const ls_render_env *env);
+void           ls_render_destroy(ls_render_dev *dev);
+
+/* Submit hardware init sequence (bypass MMU, MHB_FB_VF, Ring0 HW + initial GPU state) */
+int ls_render_hw_init(ls_render_dev *dev);
+int ls_render_alloc_vram_fixed(ls_render_dev *dev, uint64_t size, uint64_t align,
+                               uint64_t *vram_off_out, uint64_t *bypass_va_out);
+int ls_render_get_owner_vm_mmu(ls_render_dev *dev, uint64_t owner_id,
+                               int *proc_id_out, uint32_t *l0_off_shr9_out);
+
+/* Dispatch GF_* ioctls (cmd_idx = 0x00..0x24) */
+int ls_render_gf_ioctl(ls_render_dev *dev, uint32_t cmd_idx, void *data);
+int ls_render_gem_close(ls_render_dev *dev, uint32_t handle);
+
+/* Per-process ownership for automatic cleanup on close() */
+void ls_render_set_owner(ls_render_dev *dev, uint64_t owner_id);
+void ls_render_release_owner(ls_render_dev *dev, uint64_t owner_id);
+
+/* Lookup BO VRAM/sysmem backing & size by mmap cookie (for LS_DRM_IOCTL_MMAP_BO) */
+int ls_render_lookup_mmap(ls_render_dev *dev, uint64_t cookie, uint64_t *vram_off_out,
+                          uint64_t *size_out, int *is_sysmem_out, void **sys_handle_out);
+
+/* Lookup sync BO BAR0 VRAM offset for lock-free LS_GF_SYNC_WAIT polling */
+int ls_render_sync_vram_off(const ls_render_dev *dev, uint32_t sync_handle, uint64_t *vram_off_out);
+
+/* Stage 5 Hardware DMA Blit: copy host sysmem surface pages -> BAR0 scanout VRAM [0..reserve_low)
+ * via GFX Ring0 raw_blit + ifence_wait. Caller waits lock-free on *fence_vram_off_out >= *target_fence_out. */
+typedef uint64_t (*ls_page_pa_cb)(void *ctx, uint64_t page_index);
+int ls_render_blit_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t bytes, uint64_t dst_vram_off,
+                          ls_page_pa_cb page_pa_fn, void *page_ctx,
+                          uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
+/* Stage 5B Zero-Copy VRAM->BAR0 DMA Blit: copy contiguous high-VRAM scanout buffer -> BAR0 GOP scanout */
+int ls_render_blit_vram_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t src_vram_off,
+                               uint64_t bytes, uint64_t dst_vram_off,
+                               uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
+
+/* Diagnostic / offline verification inspection */
+typedef struct ls_render_diag {
+    uint32_t bo_count, mapped_pages, pt_l1_count, pt_l2_count;
+    uint32_t ctx_count, sync_count;
+    uint32_t active_vms, pt_free_pages;
+    uint32_t vram_nspans, invis_nspans, pt_arena_used_pages;
+    uint64_t vram_used_bytes, invis_vram_used_bytes, submits, last_fence;
+    uint32_t ring0_tail_bytes;
+    uint64_t ring0_bypass_va;
+    uint64_t pt_l0_vram_off;
+} ls_render_diag;
+
+void ls_render_get_diag(const ls_render_dev *dev, ls_render_diag *out);
+uint32_t ls_render_is_busy(const ls_render_dev *dev);
+void ls_render_drain_idle(ls_render_dev *dev, uint32_t max_ms);
+int  ls_render_recover_gpu(ls_render_dev *dev, int do_hw_reset);
+
+/* Offline helper: read back a 4KB GPUVA's translated L0->L1->L2 VRAM physical offset */
+int ls_render_walk_pt(const ls_render_dev *dev, uint64_t gpu_va, uint64_t *vram_pa_out, uint32_t *pte_out);
+int ls_render_walk_pt_owner(const ls_render_dev *dev, uint64_t owner_id, uint64_t gpu_va,
+                            uint64_t *vram_pa_out, uint32_t *pte_out);
+int ls_render_owner_procid(const ls_render_dev *dev, uint64_t owner_id);
+
+#ifdef __cplusplus
+}
+#endif

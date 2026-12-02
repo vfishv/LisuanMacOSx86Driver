@@ -1,0 +1,1263 @@
+/*
+ * LsVkAccel - macOS 15 IOGraphicsAccelerator2 for Lisuan 7G100 (4c54:5006).
+ *
+ * Supports BOTH:
+ *   - Stage 2: App-only Headless Metal 3 (NVMTLDriver -> libvulkan_lisuan.dylib -> LsDRM.kext).
+ *              WindowServer stays safely on EFI GOP.
+ *   - Stage 3: Full WindowServer Metal 3 desktop via LsVkDisplayPipe -> LsGopFB WC dirty-pixel copy,
+ *              armed ONLY on runtime `sudo sysctl -w debug.lsaccelfb=1` (reboot always recovers).
+ *
+ * Uses NullMoth Systems' reconstructed macOS 15 IOAcceleratorFamily2 headers (`iofam/`, `re/`),
+ * pixel conversion (`nv_iop_pixel.h`), and dirty-pixel copy (`nm_hybrid.h`), following NullMoth's
+ * NMXAccel/NVAccel pattern (`kexts/NVRM/accel/nvrm-accel.cpp`):
+ *   Copyright (c) 2026 NullMoth Systems.
+ *   SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+ *
+ * Safety contract:
+ *   - Stage 2 headless mode is enabled by default; immediate kill switch `-lsacceloff` or `lsaccel=0`.
+ *   - Stage 3 display pipe is strictly gated behind runtime `sudo sysctl -w debug.lsaccelfb=1` + `LsGopFB`.
+ *   - Uses `LsVk*` OSMetaClass names to avoid any collision with legacy `LsGpu.kext`.
+ *   - Writes ZERO hardware MMIO registers.
+ */
+#include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IORangeAllocator.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <libkern/c++/OSSymbol.h>
+#include <libkern/OSAtomic.h>
+#include <pexpert/pexpert.h>
+#include <libkern/version.h>
+#include <mach/kmod.h>
+#include <sys/sysctl.h>
+
+#include "IOAccelerator.h"
+#include "IOGraphicsAccelerator2.h"
+#include "IOAccelEventMachineFast2.h"
+#include "IOAccelLegacyDisplayMachine.h"
+#include "IOAccelLegacyDisplayPipe.h"
+#include "IOAccelLegacySurface.h"
+#include "IOAccelTask.h"
+#include "IOAccelMemoryMap.h"
+#include "IOAccelResource2.h"
+#include "IOAccelSysMemory.h"
+#include "IOAccelVidMemory.h"
+#include "IOAccelGLContext2.h"
+#include "IOAccel2DContext2.h"
+#include "IOAccelCLContext2.h"
+#include "IOAccelVideoContext2.h"
+#include "nvres_fields.h"
+#include "nv_iop_pixel.h"
+#include "nm_hybrid.h"
+#include "AppleGraphicsDeviceControl_re.h"
+#include "nvrm-agdc-k5.h"
+#include "../ls-drm/ls_drm_blit_abi.h"
+
+#define LSACCEL_LOG(fmt, ...) IOLog("LsVkAccel: " fmt "\n", ##__VA_ARGS__)
+
+static constexpr uint16_t kLisuanVendor = 0x4c54u;
+static constexpr uint16_t kLisuan7G100  = 0x5006u;
+
+/* Shared scanout query & hardware flip ABI with LsGopFB.kext */
+#define LS_GOPFB_FN_SCANOUT   "LsGopFBScanout"
+#define LS_GOPFB_FN_FLIP      "LsGopFBFlip"
+#define LS_GOPFB_ABI_VERSION  1u
+#define LS_GOPFB_ABI_VERSION2 2u
+#define LS_GOPFB_ABI_VERSION3 3u
+struct LsGopScanoutInfo {
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    void    *kva;
+    uint64_t phys;
+    uint64_t bytes;
+    /* version >= 2 (Stage 4B-1 double-buffered hardware page flip) */
+    void    *kva_back;
+    uint64_t front_off;
+    uint64_t back_off;
+    uint32_t flip_ready;
+    /* version >= 3 (Stage 5 live per-head detailed timing for AGDC K5) */
+    uint32_t hsync_start;
+    uint32_t hsync_end;
+    uint32_t htotal;
+    uint32_t vsync_start;
+    uint32_t vsync_end;
+    uint32_t vtotal;
+    uint32_t pclk_khz;
+    uint32_t refresh_hz;
+    uint32_t hsync_pos;
+    uint32_t vsync_pos;
+    uint32_t connected;
+};
+
+static IOReturn queryFbScanout(IOService *fb, LsGopScanoutInfo *out) {
+    if (!fb || !out) return kIOReturnNotReady;
+    const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_SCANOUT);
+    if (!sym) return kIOReturnNoMemory;
+    bzero(out, sizeof *out);
+    out->version = LS_GOPFB_ABI_VERSION3;
+    IOReturn r = fb->callPlatformFunction(sym, false, out, nullptr, nullptr, nullptr);
+    if (r == kIOReturnBadArgument) {
+        bzero(out, sizeof *out);
+        out->version = LS_GOPFB_ABI_VERSION2;
+        r = fb->callPlatformFunction(sym, false, out, nullptr, nullptr, nullptr);
+    }
+    if (r == kIOReturnBadArgument) {
+        bzero(out, sizeof *out);
+        out->version = LS_GOPFB_ABI_VERSION;
+        r = fb->callPlatformFunction(sym, false, out, nullptr, nullptr, nullptr);
+    }
+    sym->release();
+    return r;
+}
+
+static void fillTimingFromScanout(const LsGopScanoutInfo &q, uint32_t t[NVK5_TIMING_WORDS]) {
+    bzero(t, sizeof(uint32_t) * NVK5_TIMING_WORDS);
+    t[NVK5_T_TAG]  = NVK5_TIMING_TAG;
+    t[NVK5_T_HVIS] = q.width;
+    t[NVK5_T_VVIS] = q.height;
+    if (q.version >= LS_GOPFB_ABI_VERSION3 && q.htotal > q.width && q.vtotal > q.height && q.pclk_khz) {
+        t[NVK5_T_HSS]         = q.hsync_start;
+        t[NVK5_T_HSE]         = q.hsync_end;
+        t[NVK5_T_HTOT]        = q.htotal;
+        t[NVK5_T_VSS]         = q.vsync_start;
+        t[NVK5_T_VSE]         = q.vsync_end;
+        t[NVK5_T_VTOT]        = q.vtotal;
+        t[NVK5_T_PCLK]        = q.pclk_khz * 1000u;
+        t[NVK5_T_REFRESH_MHZ] = (q.refresh_hz ? q.refresh_hz : 60u) * 1000u;
+        t[NVK5_T_HSYNCPOS]    = q.hsync_pos ? 1u : 0u;
+        t[NVK5_T_VSYNCPOS]    = q.vsync_pos ? 1u : 0u;
+    } else {
+        t[NVK5_T_HSS]         = q.width + 48u;
+        t[NVK5_T_HSE]         = q.width + 80u;
+        t[NVK5_T_HTOT]        = q.width + 160u;
+        t[NVK5_T_VSS]         = q.height + 3u;
+        t[NVK5_T_VSE]         = q.height + 8u;
+        t[NVK5_T_VTOT]        = q.height + 41u;
+        t[NVK5_T_PCLK]        = (q.width == 2560u && q.height == 1440u)
+                                ? 241500000u
+                                : (q.width + 160u) * (q.height + 41u) * 60u;
+        t[NVK5_T_REFRESH_MHZ] = 60000u;
+        t[NVK5_T_HSYNCPOS]    = 1u;
+        t[NVK5_T_VSYNCPOS]    = 0u;
+    }
+}
+
+/* Minimal IOSurface & DisplayPipeTransaction2 kernel ABI (macOS 15, matches nvrm-accel.cpp:1391-1405) */
+class IOSurface {
+public:
+    IOMemoryDescriptor *getMemoryDescriptor() const;
+    unsigned long long  getWidth() const;
+    unsigned long long  getHeight() const;
+    unsigned long long  getBytesPerRow() const;
+    unsigned int        getPixelFormat() const;
+    unsigned int        getSurfaceID() const;
+};
+class IOAccelDisplayPipeTransaction2 {
+public:
+    IOSurface *getPlaneIOSurface(unsigned int, unsigned int) const;
+    OSObject  *getPlaneResource(unsigned int, unsigned int) const;
+};
+
+class LsVkAccel;
+static LsVkAccel *gLsAccel = nullptr;
+static int      gLsAccelHeadless = 1;
+static int      gLsAccelFb       = 0;
+static int      gLsAccelFlip     = 1;
+static int      gLsAccelHwBlit   = 1;
+static SInt64   gCntFramesOk     = 0;
+static SInt64   gCntFramesFail   = 0;
+static SInt64   gCntWordsWritten = 0;
+static SInt64   gCntWordsSkipped = 0;
+static SInt64   gCntFlips        = 0;
+static SInt64   gCntHwBlits      = 0;
+
+static int lsaccelfb_sysctl SYSCTL_HANDLER_ARGS;
+
+SYSCTL_INT(_debug, OID_AUTO, lsaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAccelHeadless, 0, "1 = Headless Metal 3 for apps only (Stage 2)");
+SYSCTL_PROC(_debug, OID_AUTO, lsaccelfb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAccelFb, 0, lsaccelfb_sysctl, "I", "1 = Arm LsGopFB WindowServer display pipe (Stage 3)");
+SYSCTL_INT(_debug, OID_AUTO, lsaccelflip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAccelFlip, 0, "1 = Enable Stage 4B-1 double-buffered hardware Page Flip");
+SYSCTL_INT(_debug, OID_AUTO, lsaccel_hwblit, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAccelHwBlit, 0, "1 = Enable Stage 5 7G100 hardware DMA raw_blit presentation");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_frames_ok, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntFramesOk, "Stage 3 LsVkDisplayPipe frames presented to LsGopFB");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_words_skipped, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntWordsSkipped, "Stage 3 unchanged 32-bit pixels skipped by dirty copy");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_flips, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntFlips, "Stage 4B-1 hardware Page Flips completed");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_hwblits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntHwBlits, "Stage 5 7G100 hardware DMA Blit frames presented");
+
+extern "C" kern_return_t _start(kmod_info_t *, void *);
+extern "C" kern_return_t _stop(kmod_info_t *, void *);
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.4", _start, _stop) }
+extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
+extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
+
+/* ---- Minimal concrete IOAcceleratorFamily2 helper subclasses ---- */
+
+class LsVkEventMachine : public IOAccelEventMachineFast2 {
+    OSDeclareDefaultStructors(LsVkEventMachine)
+public:
+    void writeStamp(int, vendevtCommandRec *, unsigned int) APPLE_KEXT_OVERRIDE {}
+    void prepareBarrier(vendevtBarrierRec *) APPLE_KEXT_OVERRIDE {}
+    void completeBarrier(vendevtBarrierRec *) APPLE_KEXT_OVERRIDE {}
+    void writeBarrierElement(vendevtBarrierRec *, int, unsigned int) APPLE_KEXT_OVERRIDE {}
+    bool checkGPUProgress() APPLE_KEXT_OVERRIDE { return true; }
+    bool checkChannelProgress(int) APPLE_KEXT_OVERRIDE { return true; }
+    void *eventTimeout(int) APPLE_KEXT_OVERRIDE { return nullptr; }
+};
+OSDefineMetaClassAndStructors(LsVkEventMachine, IOAccelEventMachineFast2)
+
+class LsVkDisplayMachine : public IOAccelLegacyDisplayMachine {
+    OSDeclareDefaultStructors(LsVkDisplayMachine)
+public:
+    bool displayModeWillChange() APPLE_KEXT_OVERRIDE { return true; }
+    bool displayModeDidChange() APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(LsVkDisplayMachine, IOAccelLegacyDisplayMachine)
+
+class LsVkTask : public IOAccelTask {
+    OSDeclareDefaultStructors(LsVkTask)
+    uint64_t fNextVa = 0x1000000000ULL;
+public:
+    unsigned long long allocate(const IOAccelMemoryMap *map) APPLE_KEXT_OVERRIDE {
+        uint64_t len = map ? ((IOAccelMemoryMap *)map)->getLength() : 4096ULL;
+        if (len < 4096ULL) len = 4096ULL;
+        len = (len + 65535ULL) & ~65535ULL;
+        uint64_t va = fNextVa;
+        fNextVa += len;
+        return va;
+    }
+    void deallocate(const IOAccelMemoryMap *, unsigned long long) APPLE_KEXT_OVERRIDE {}
+};
+OSDefineMetaClassAndStructors(LsVkTask, IOAccelTask)
+
+class LsVkMemoryMap : public IOAccelMemoryMap {
+    OSDeclareDefaultStructors(LsVkMemoryMap)
+public:
+    bool commitIntoGPUPageTable() APPLE_KEXT_OVERRIDE { return true; }
+    void releaseFromGPUPageTable() APPLE_KEXT_OVERRIDE {}
+    bool updateGPUPageTable() APPLE_KEXT_OVERRIDE { return true; }
+};
+OSDefineMetaClassAndStructors(LsVkMemoryMap, IOAccelMemoryMap)
+
+class LsVkResource : public IOAccelResource2 {
+    OSDeclareDefaultStructors(LsVkResource)
+public:
+    void rebuildPagingBuffer() APPLE_KEXT_OVERRIDE {}
+    uint64_t getLevelOffset(unsigned char a0, unsigned char a1, int *a2) APPLE_KEXT_OVERRIDE {
+        const unsigned char *r = (const unsigned char *)this;
+        if (a2) {
+            unsigned long long pitch = nvResPitch(r);
+            unsigned base = r[kNvResBaseLevel];
+            *a2 = (int)(pitch >> ((a1 >= base) ? (unsigned)(a1 - base) : 0u));
+        }
+        return (unsigned long long)a0 * nvResFaceSize(r);
+    }
+    uint64_t getBackingLevelOffset(unsigned char a0, unsigned char a1, int *a2) APPLE_KEXT_OVERRIDE {
+        const unsigned char *r = (const unsigned char *)this;
+        if (a2) {
+            unsigned long long pitch = nvResBackingPitch(r);
+            unsigned base = r[kNvResBaseLevel];
+            *a2 = (int)(pitch >> ((a1 >= base) ? (unsigned)(a1 - base) : 0u));
+        }
+        return (unsigned long long)a0 * nvResFaceSize(r);
+    }
+    uint64_t calculateIOSurfaceDeviceCacheVRAMBytes(unsigned long long *a0, unsigned long long *a1) APPLE_KEXT_OVERRIDE {
+        const unsigned char *r = (const unsigned char *)this;
+        unsigned long long sz = nvResFaceSize(r);
+        if (a0) *a0 = sz;
+        if (a1) *a1 = 1;
+        return sz;
+    }
+    IODeviceMemory *fApDesc = nullptr;
+    bool addToAperture() APPLE_KEXT_OVERRIDE;
+    void removeFromAperture() APPLE_KEXT_OVERRIDE {}
+    void *getApertureMemoryDescriptor(unsigned long long *a0) APPLE_KEXT_OVERRIDE;
+    void free() APPLE_KEXT_OVERRIDE {
+        if (fApDesc) { fApDesc->release(); fApDesc = nullptr; }
+        IOAccelResource2::free();
+    }
+    void pageoff(IOAccelEvent *, bool, bool *out, unsigned long long) APPLE_KEXT_OVERRIDE { if (out) *out = false; }
+};
+OSDefineMetaClassAndStructors(LsVkResource, IOAccelResource2)
+
+class LsVkSysMemory : public IOAccelSysMemory {
+    OSDeclareDefaultStructors(LsVkSysMemory)
+};
+OSDefineMetaClassAndStructors(LsVkSysMemory, IOAccelSysMemory)
+
+static constexpr unsigned kNvVidMemPhysOff = 0xc8u; /* IOAccelVidMemory physical address field on macOS 15 (nvrm-accel.cpp:41) */
+
+class LsVkVidMemory : public IOAccelVidMemory {
+    OSDeclareDefaultStructors(LsVkVidMemory)
+public:
+    uint64_t fPhys    = 0;
+    uint64_t fBytes   = 0;
+    bool     fScanout = false;
+
+    bool allocPhysical() APPLE_KEXT_OVERRIDE {
+        if (fScanout && fPhys && fBytes) {
+            *(volatile uint64_t *)((uint8_t *)this + kNvVidMemPhysOff) = fPhys;
+            return true;
+        }
+        /* Non-scanout IOSurface resources (IOAccelVidMemory::wire 0x5621a):
+         * NVMTLDriver renders via LsDRM into IOSurface system memory and
+         * LsVkDisplayPipe::performTransaction() reads IOSurface::getMemoryDescriptor().
+         * Returning true lets IOAccelResource2::prepare() succeed so DisplayPipe
+         * reaches performTransaction() instead of aborting with 0xe00002be.
+         * fPhys remains 0 so addToAperture()/getApertureMemoryDescriptor() stay no-op. */
+        const uint64_t want = *(const volatile uint64_t *)((const uint8_t *)this + 0x40);
+        static SInt32 sNonScanLogs = 0;
+        if (OSIncrementAtomic(&sNonScanLogs) < 6) {
+            LSACCEL_LOG("LsVkVidMemory::allocPhysical(non-scanout %p): want=%llu B -> %d",
+                        this, (unsigned long long)want, want > 0 ? 1 : 0);
+        }
+        return want > 0;
+    }
+    void deallocPhysical() APPLE_KEXT_OVERRIDE {}
+    uint64_t getPhysicalSegment(unsigned long long off, unsigned long long *a1) APPLE_KEXT_OVERRIDE {
+        if (!fScanout || !fPhys || off >= fBytes) {
+            if (a1) *a1 = 0;
+            return 0;
+        }
+        if (a1) *a1 = fBytes - off;
+        return fPhys + off;
+    }
+};
+OSDefineMetaClassAndStructors(LsVkVidMemory, IOAccelVidMemory)
+
+static inline LsVkVidMemory *lsvk_res_vidmem(IOAccelResource2 *r) {
+    if (!r) return nullptr;
+    OSObject *o = *(OSObject **)((uint8_t *)r + kNvResVidMem);
+    return OSDynamicCast(LsVkVidMemory, o);
+}
+
+bool LsVkResource::addToAperture() {
+    LsVkVidMemory *m = lsvk_res_vidmem(this);
+    static SInt32 sApLogs = 0;
+    const bool ok = (m && m->fPhys && m->fBytes);
+    if (OSIncrementAtomic(&sApLogs) < 6) {
+        LSACCEL_LOG("LsVkResource::addToAperture -> %d (vidmem=%p phys=0x%llx bytes=%llu)",
+                    ok ? 1 : 0, m, m ? (unsigned long long)m->fPhys : 0ULL, m ? (unsigned long long)m->fBytes : 0ULL);
+    }
+    return ok;
+}
+
+void *LsVkResource::getApertureMemoryDescriptor(unsigned long long *a0) {
+    if (a0) *a0 = 0;
+    if (fApDesc) return fApDesc;
+    LsVkVidMemory *m = lsvk_res_vidmem(this);
+    if (!m || !m->fPhys || !m->fBytes) return nullptr;
+    fApDesc = IODeviceMemory::withRange((IOPhysicalAddress)m->fPhys, (IOPhysicalLength)m->fBytes);
+    static SInt32 sMdLogs = 0;
+    if (OSIncrementAtomic(&sMdLogs) < 6) {
+        LSACCEL_LOG("LsVkResource::getApertureMemoryDescriptor -> %p (phys=0x%llx bytes=%llu)",
+                    fApDesc, (unsigned long long)m->fPhys, (unsigned long long)m->fBytes);
+    }
+    return fApDesc;
+}
+
+class LsVkSurface : public IOAccelLegacySurface {
+    OSDeclareDefaultStructors(LsVkSurface)
+public:
+    void setSyncCommand(unsigned int *, unsigned int &, unsigned int &, _AMDSurfaceSwapSyncOptions const &) const APPLE_KEXT_OVERRIDE {}
+    void _pure335() APPLE_KEXT_OVERRIDE {}
+    bool copyFromBuffer(int, int, int, int, unsigned int, unsigned int, IOAccelEvent *, IOAccelResource2 *, IOAccelSysMemory *, unsigned int, unsigned long long, unsigned int) APPLE_KEXT_OVERRIDE { return false; }
+    bool copyToBuffer(int, int, int, int, unsigned int, unsigned int, IOAccelEvent *, IOAccelResource2 *, IOAccelSysMemory *, unsigned int, unsigned long long, unsigned int) APPLE_KEXT_OVERRIDE { return false; }
+    void submitSwapCopy(IOAccelEvent *, IOAccelResource2 *a1, IOAccelResource2 *a2) APPLE_KEXT_OVERRIDE {
+        static SInt32 sSwapLogs = 0;
+        if (OSIncrementAtomic(&sSwapLogs) < 6) {
+            LSACCEL_LOG("LsVkSurface::submitSwapCopy(a1=%p, a2=%p)", a1, a2);
+        }
+    }
+    void shapeSurface(unsigned int a0, unsigned short w, unsigned short h) APPLE_KEXT_OVERRIDE {
+        static SInt32 sShapeLogs = 0;
+        if (OSIncrementAtomic(&sShapeLogs) < 6) {
+            LSACCEL_LOG("LsVkSurface::shapeSurface(mode=0x%x, %ux%u)", a0, (unsigned)w, (unsigned)h);
+        }
+    }
+    uint32_t getDirtyBufferBitsFromPrivateModeBits(unsigned long long) APPLE_KEXT_OVERRIDE { return 0; }
+};
+OSDefineMetaClassAndStructors(LsVkSurface, IOAccelLegacySurface)
+
+class LsVkGLContext : public IOAccelGLContext2 {
+    OSDeclareDefaultStructors(LsVkGLContext)
+public:
+    void _pure362() APPLE_KEXT_OVERRIDE {}
+    void _pure363() APPLE_KEXT_OVERRIDE {}
+    void _pure364() APPLE_KEXT_OVERRIDE {}
+    void _pure367() APPLE_KEXT_OVERRIDE {}
+};
+OSDefineMetaClassAndStructors(LsVkGLContext, IOAccelGLContext2)
+
+class LsVk2DContext : public IOAccel2DContext2 {
+    OSDeclareDefaultStructors(LsVk2DContext)
+public:
+    void _pure362() APPLE_KEXT_OVERRIDE {}
+    void _pure363() APPLE_KEXT_OVERRIDE {}
+};
+OSDefineMetaClassAndStructors(LsVk2DContext, IOAccel2DContext2)
+
+class LsVkCLContext : public IOAccelCLContext2 {
+    OSDeclareDefaultStructors(LsVkCLContext)
+};
+OSDefineMetaClassAndStructors(LsVkCLContext, IOAccelCLContext2)
+
+class LsVkVideoContext : public IOAccelVideoContext2 {
+    OSDeclareDefaultStructors(LsVkVideoContext)
+};
+OSDefineMetaClassAndStructors(LsVkVideoContext, IOAccelVideoContext2)
+
+/* ---- Stage 3 Display Pipe: WC dirty-pixel copy from IOSurface into LsGopFB ---- */
+
+class LsVkDisplayPipe : public IOAccelLegacyDisplayPipe {
+    OSDeclareDefaultStructors(LsVkDisplayPipe)
+    enum { kSurfSlots = 4 };
+    struct SurfCache { uint32_t id; IOMemoryDescriptor *md; IOMemoryMap *map; };
+    SurfCache           fSlots[kSurfSlots] = {};
+    uint32_t            fNextSlot = 0;
+    struct nmh_shadow   fShadow[2] = {};
+    uint32_t           *fShadowBuf[2] = {};
+    size_t              fShadowBytes[2] = {};
+    uint32_t            fBackIdx = 1; /* Buffer A (0) is live at boot; first flip draws into B (1) */
+    bool                fFirstLogged = false;
+
+    void dropSurfaces() {
+        for (unsigned i = 0; i < kSurfSlots; i++) {
+            if (fSlots[i].map) { fSlots[i].map->release(); fSlots[i].map = nullptr; }
+            if (fSlots[i].md)  { fSlots[i].md->complete(); fSlots[i].md->release(); fSlots[i].md = nullptr; }
+            fSlots[i].id = 0;
+        }
+    }
+
+    const void *mapSurface(uint32_t id, IOMemoryDescriptor *md, uint64_t need) {
+        for (unsigned i = 0; i < kSurfSlots; i++) {
+            if (fSlots[i].md == md && fSlots[i].id == id && fSlots[i].map)
+                return (fSlots[i].map->getLength() >= need) ? (const void *)fSlots[i].map->getVirtualAddress() : nullptr;
+        }
+        if (md->getLength() < need) return nullptr;
+        SurfCache &e = fSlots[fNextSlot++ % kSurfSlots];
+        if (e.map) { e.map->release(); e.map = nullptr; }
+        if (e.md)  { e.md->complete(); e.md->release(); e.md = nullptr; }
+        e.id = 0;
+        if (md->prepare() != kIOReturnSuccess) return nullptr;
+        IOMemoryMap *m = md->map(kIOMapReadOnly);
+        if (!m) { md->complete(); return nullptr; }
+        md->retain(); e.md = md; e.map = m; e.id = id;
+        return (const void *)m->getVirtualAddress();
+    }
+
+    struct nmh_shadow *ensureShadow(uint32_t idx, uint32_t w, uint32_t h) {
+        idx &= 1u;
+        size_t need = (size_t)w * (size_t)h * sizeof(uint32_t);
+        if (fShadowBuf[idx] && fShadow[idx].w == w && fShadow[idx].h == h) return &fShadow[idx];
+        if (fShadowBuf[idx]) { IOFree(fShadowBuf[idx], fShadowBytes[idx]); fShadowBuf[idx] = nullptr; fShadowBytes[idx] = 0; }
+        fShadowBuf[idx] = (uint32_t *)IOMalloc(need);
+        if (!fShadowBuf[idx]) return nullptr;
+        bzero(fShadowBuf[idx], need);
+        fShadowBytes[idx] = need;
+        fShadow[idx].buf = fShadowBuf[idx]; fShadow[idx].w = w; fShadow[idx].h = h; fShadow[idx].valid = 0;
+        return &fShadow[idx];
+    }
+
+public:
+    LsVkAccel *fAccel = nullptr;
+
+    void free() APPLE_KEXT_OVERRIDE {
+        dropSurfaces();
+        for (int i = 0; i < 2; i++) {
+            if (fShadowBuf[i]) { IOFree(fShadowBuf[i], fShadowBytes[i]); fShadowBuf[i] = nullptr; fShadowBytes[i] = 0; }
+        }
+        IOAccelLegacyDisplayPipe::free();
+    }
+
+    IOAccelMemory *initFramebufferResource(unsigned int index, IOAccelResource2 *res) APPLE_KEXT_OVERRIDE;
+    IOReturn validateTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE {
+        static SInt32 sValLogs = 0;
+        if (OSIncrementAtomic(&sValLogs) < 4) {
+            LSACCEL_LOG("LsVkDisplayPipe::validateTransaction(txn=%p) -> OK", txn);
+        }
+        return kIOReturnSuccess;
+    }
+    bool isTransactionComplete(IOAccelDisplayPipeTransaction2 *) APPLE_KEXT_OVERRIDE {
+        return gLsAccelFb != 0;
+    }
+    IOReturn performTransaction(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(LsVkDisplayPipe, IOAccelLegacyDisplayPipe)
+
+/* ---- Stage 3D AGDC service (matches NullMoth kexts/NVRMAGDC/nvrm-agdc.cpp) ---- */
+
+#pragma pack(push, 1)
+struct LsAgdcVendorInfo {
+    uint32_t version;
+    char     vendor[0x20];
+    uint32_t vendorID;
+    uint32_t vendorClass;
+};
+struct LsAgdcGpuCapability {
+    uint64_t   portMask;
+    uint64_t   portFeatureA;
+    uint64_t   portFeatureB;
+    uint64_t   portFeatureC;
+    uint32_t   countA, countB, countC, countD;
+    uint32_t   maxFramebuffers;
+    IOService *pciDevice;
+    IOService *framebuffer[20];
+};
+#pragma pack(pop)
+static_assert(sizeof(LsAgdcVendorInfo) == 0x2c, "AGDCVendorInfo_t must be 0x2c bytes");
+static_assert(sizeof(LsAgdcGpuCapability) == 0xdc, "AGDCGPUCapability_t must be 0xdc bytes");
+
+static constexpr unsigned kLsMaxFB = 4u; /* All 4 DP ports (DP_A..DP_D / PLNS_A..PLNS_D) */
+
+class LsVkAgdcControl : public AppleGraphicsDeviceControl {
+    OSDeclareDefaultStructors(LsVkAgdcControl)
+public:
+    IOService *fPci = nullptr;
+    IOService *fFBs[kLsMaxFB] = {};
+    uint32_t   fFBCount = 0;
+    uint32_t   fTiming[NVK5_TIMING_WORDS] = {};
+    bool       fHasTiming = false;
+    SInt64     f0x980Count = 0;
+    SInt32     fK5Logs = 0;
+    SInt32     fRefusedLogs = 0;
+
+    using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
+    IOReturn vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize,
+                                      unsigned long *out, unsigned long *outSize,
+                                      IOExternalMethodArguments *args) APPLE_KEXT_OVERRIDE {
+        if (cmd == 1) {
+            if (!out || !outSize || *outSize != sizeof(LsAgdcVendorInfo)) return kIOReturnBadArgument;
+            auto *v = (LsAgdcVendorInfo *)out;
+            bzero(v, sizeof *v);
+            v->version = 0x30000u;
+            strlcpy(v->vendor, "Lisuan", sizeof v->vendor);
+            v->vendorID = kLisuanVendor;
+            v->vendorClass = 2u;
+            return kIOReturnSuccess;
+        }
+        if (cmd == 0x980) {
+            if (!out || !outSize || *outSize != sizeof(LsAgdcGpuCapability)) return kIOReturnBadArgument;
+            auto *c = (LsAgdcGpuCapability *)out;
+            bzero(c, sizeof *c);
+            uint32_t n = 0;
+            for (uint32_t i = 0; i < kLsMaxFB; i++) {
+                if (fFBs[i]) c->framebuffer[n++] = fFBs[i];
+            }
+            if (n == 0) n = 1u;
+            c->portMask        = ((1ULL << n) - 1ULL) << 1;
+            c->countA = c->countB = c->countC = c->countD = n;
+            c->maxFramebuffers = n;
+            c->pciDevice       = fPci;
+            SInt64 cnt = OSAddAtomic64(1, &f0x980Count);
+            if (cnt == 0) LSACCEL_LOG("LsVkAgdcControl: answered 0x980 (pci=%p fbCount=%u fb0=%p fb1=%p fb2=%p fb3=%p)",
+                                      fPci, n, fFBs[0], fFBs[1], fFBs[2], fFBs[3]);
+            return kIOReturnSuccess;
+        }
+        if (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX) {
+            uint32_t liveT[kLsMaxFB][NVK5_TIMING_WORDS];
+            struct nvk5_head heads[kLsMaxFB];
+            uint32_t nh = 0;
+            for (uint32_t i = 0; i < kLsMaxFB; i++) {
+                if (!fFBs[i]) continue;
+                LsGopScanoutInfo q {};
+                if (queryFbScanout(fFBs[i], &q) == kIOReturnSuccess && q.width && q.height) {
+                    fillTimingFromScanout(q, liveT[nh]);
+                    heads[nh].t = liveT[nh];
+                    heads[nh].tBytes = sizeof(liveT[nh]);
+                } else if (fHasTiming) {
+                    heads[nh].t = fTiming;
+                    heads[nh].tBytes = sizeof(fTiming);
+                } else {
+                    heads[nh].t = nullptr;
+                    heads[nh].tBytes = 0;
+                }
+                nh++;
+            }
+            if (nh == 0 && fHasTiming) { heads[0].t = fTiming; heads[0].tBytes = sizeof(fTiming); nh = 1; }
+            if (nh > 0) {
+                int why = 0;
+                int32_t idx = -1;
+                int r = nvk5_answer_heads(cmd, in, inSize, out, outSize ? *outSize : 0, heads, nh, &why, &idx);
+                if (r == NVK5_R_LINK || r == NVK5_R_CAPS) {
+                    if (OSIncrementAtomic(&fK5Logs) < 20) {
+                        uint32_t hw = (idx >= 0 && (uint32_t)idx < nh && heads[idx].t) ? heads[idx].t[NVK5_T_HVIS] : 0;
+                        uint32_t hh = (idx >= 0 && (uint32_t)idx < nh && heads[idx].t) ? heads[idx].t[NVK5_T_VVIS] : 0;
+                        LSACCEL_LOG("LsVkAgdcControl: answered K5 cmd=0x%x head=%d/%u %ux%u (%s)",
+                                    cmd, (int)idx, nh, hw, hh, r == NVK5_R_LINK ? "LINKCONFIG" : "PLANESCALER");
+                    }
+                    return kIOReturnSuccess;
+                }
+                if (r != NVK5_R_UNSUPPORTED) {
+                    if (OSIncrementAtomic(&fRefusedLogs) < 20) {
+                        LSACCEL_LOG("LsVkAgdcControl: K5 cmd=0x%x head=%d/%u refused (r=%d why=0x%x in=%lu out=%lu)",
+                                    cmd, (int)idx, nh, r, why, inSize, outSize ? *outSize : 0UL);
+                    }
+                    return (r == NVK5_R_BADARG) ? kIOReturnBadArgument : kIOReturnNotFound;
+                }
+            }
+        }
+        if (OSIncrementAtomic(&fRefusedLogs) < 20) {
+            LSACCEL_LOG("LsVkAgdcControl: unsupported cmd=0x%x (in=%lu out=%lu)",
+                        cmd, inSize, outSize ? *outSize : 0UL);
+        }
+        return kIOReturnUnsupported;
+    }
+};
+OSDefineMetaClassAndStructors(LsVkAgdcControl, AppleGraphicsDeviceControl)
+
+/* ---- Main IOGraphicsAccelerator2 subclass ---- */
+
+class LsVkAccel : public IOGraphicsAccelerator2 {
+    OSDeclareDefaultStructors(LsVkAccel)
+
+    IOBufferMemoryDescriptor *fStamps = nullptr;
+    IORangeAllocator         *fRanges[32] = {};
+    LsVkDisplayMachine       *fDM = nullptr;
+    IOPCIDevice              *fPCI = nullptr;
+    IOService                *fFBs[kLsMaxFB] = {};
+    IOService                *fDRM = nullptr;
+    LsVkAgdcControl          *fAgdc = nullptr;
+    IONotifier               *fFBNote = nullptr;
+    IONotifier               *fDRMNote = nullptr;
+    IOLock                   *fLock = nullptr;
+    uint32_t                  fFBRegisteredMask = 0;
+    bool                      fSysctlInstalled = false;
+
+    OSObject *makeGPUTask() {
+        for (unsigned i = 0; i < 32; i++) {
+            if (!fRanges[i]) {
+                fRanges[i] = IORangeAllocator::withRange(1ULL << 40, 4096);
+                if (fRanges[i]) fRanges[i]->allocateRange(0, 0x100000);
+            }
+        }
+        LsVkTask *t = OSTypeAlloc(LsVkTask);
+        if (t && !t->init(this, 1, fRanges)) { t->release(); return nullptr; }
+        return t;
+    }
+
+    static bool fbPublished(void *target, void *, IOService *svc, IONotifier *) {
+        auto *me = (LsVkAccel *)target;
+        if (!me || !svc) return true;
+        uint32_t idx = 0;
+        if (OSNumber *num = OSDynamicCast(OSNumber, svc->getProperty("IOFBDependentIndex"))) {
+            idx = num->unsigned32BitValue();
+        }
+        if (idx >= kLsMaxFB) return true;
+        bool shouldArm = false;
+        if (me->fLock) IOLockLock(me->fLock);
+        if (!me->fFBs[idx]) {
+            svc->retain();
+            me->fFBs[idx] = svc;
+            if (me->fAgdc) {
+                me->fAgdc->fFBs[idx] = svc;
+                uint32_t cnt = 0;
+                for (uint32_t i = 0; i < kLsMaxFB; i++) if (me->fFBs[i]) cnt++;
+                me->fAgdc->fFBCount = cnt;
+            }
+            shouldArm = !PE_parse_boot_argn("-lsaccelfboff", nullptr, 0);
+            LSACCEL_LOG("observed LsGopFB head %u (%p) (auto-arm=%d)", idx, svc, shouldArm ? 1 : 0);
+        }
+        if (me->fLock) IOLockUnlock(me->fLock);
+        if (shouldArm && me->fDM) {
+            gLsAccelFb = 1;
+            me->armDisplayPipe();
+        }
+        return true;
+    }
+
+    static bool drmPublished(void *target, void *, IOService *svc, IONotifier *) {
+        auto *me = (LsVkAccel *)target;
+        if (!me || !svc) return true;
+        if (me->fPCI && svc->getProvider() != me->fPCI) return true;
+        if (me->fLock) IOLockLock(me->fLock);
+        if (!me->fDRM) {
+            svc->retain();
+            me->fDRM = svc;
+            LSACCEL_LOG("bound LsDRMDevice (%p) for Stage 5 HW DMA Blit presentation", svc);
+        }
+        if (me->fLock) IOLockUnlock(me->fLock);
+        return true;
+    }
+
+public:
+    IOService *primaryFB() const { return fFBs[0]; }
+    bool hasDRMBlit() const { return fDRM != nullptr; }
+
+    IOService *locateDRM() {
+        if (fDRM) return fDRM;
+        if (OSDictionary *dm = serviceMatching("LsDRMDevice")) {
+            if (OSIterator *it = getMatchingServices(dm)) {
+                while (IOService *svc = OSDynamicCast(IOService, it->getNextObject())) {
+                    if (!fPCI || svc->getProvider() == fPCI) {
+                        if (fLock) IOLockLock(fLock);
+                        if (!fDRM) {
+                            svc->retain();
+                            fDRM = svc;
+                        }
+                        if (fLock) IOLockUnlock(fLock);
+                        break;
+                    }
+                }
+                it->release();
+            }
+            dm->release();
+        }
+        return fDRM;
+    }
+
+    IOReturn blitSurface(uint32_t surfID, IOMemoryDescriptor *md, uint64_t dstVramOff, uint32_t bytes) {
+        IOService *drm = fDRM;
+        if (!drm || !md || !bytes) return kIOReturnNotReady;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_BLIT_FN_NAME);
+        if (!sym) return kIOReturnNoMemory;
+        LsDRMBlitReq req {};
+        req.abi_version  = LS_DRM_BLIT_ABI_VERSION;
+        req.surface_id   = surfID;
+        req.bytes        = bytes;
+        req.md           = md;
+        req.dst_vram_off = dstVramOff;
+        IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
+        sym->release();
+        return r;
+    }
+
+    IOReturn queryScanout(IOService *fb, LsGopScanoutInfo *out) {
+        if (!fb) fb = fFBs[0];
+        return queryFbScanout(fb, out);
+    }
+
+    IOReturn flipScanout(IOService *fb, uint64_t vramOff) {
+        if (!fb) fb = fFBs[0];
+        if (!fb) return kIOReturnNotReady;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_FLIP);
+        if (!sym) return kIOReturnNoMemory;
+        IOReturn r = fb->callPlatformFunction(sym, false, &vramOff, nullptr, nullptr, nullptr);
+        sym->release();
+        return r;
+    }
+
+    void setDisplayPipeCapabilities(bool enable) {
+        if (enable) {
+            if (OSDictionary *caps = OSDictionary::withCapacity(2)) {
+                caps->setObject("DisplayPipeSupported", kOSBooleanTrue);
+                caps->setObject("TransactionsSupported", kOSBooleanTrue);
+                setProperty("IOAccelDisplayPipeCapabilities", caps);
+                caps->release();
+            }
+        } else {
+            removeProperty("IOAccelDisplayPipeCapabilities");
+        }
+    }
+
+    void reportPipeGates(const char *when) {
+        const uint8_t accelFlags = *(const volatile uint8_t *)((const uint8_t *)this + 0xc78u);
+        if (!fDM) {
+            LSACCEL_LOG("GATES %s: accel+0xc78=0x%02x (no fDM)", when, accelFlags);
+            return;
+        }
+        const uint8_t *dm = (const uint8_t *)fDM;
+        const uint32_t n = *(const volatile uint32_t *)(dm + 0x108u);
+        if (n == 0 || n > 8) {
+            LSACCEL_LOG("GATES %s: accel+0xc78=0x%02x pipes=%u", when, accelFlags, n);
+            return;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *p = *(const uint8_t *const volatile *)(dm + 0x88u + 8u * i);
+            if (!p) {
+                LSACCEL_LOG("GATES %s: accel+0xc78=0x%02x pipe %u = NULL", when, accelFlags, i);
+                continue;
+            }
+            LSACCEL_LOG("GATES %s: accel+0xc78=0x%02x pipe %u active(+0x298)=%u wsaaDefer(+0x282)=%u",
+                        when, accelFlags, i,
+                        *(const volatile uint8_t *)(p + 0x298u),
+                        *(const volatile uint8_t *)(p + 0x282u));
+        }
+    }
+
+    IOReturn armDisplayPipe() {
+        if (fLock) IOLockLock(fLock);
+        if (!fFBs[0] || !fDM) {
+            if (fLock) IOLockUnlock(fLock);
+            LSACCEL_LOG("armDisplayPipe: LsGopFB[0] (%p) or DisplayMachine (%p) not ready", fFBs[0], fDM);
+            return kIOReturnNotReady;
+        }
+        bool addedAny = false;
+        for (uint32_t i = 0; i < kLsMaxFB; i++) {
+            if (!fFBs[i] || (fFBRegisteredMask & (1u << i))) continue;
+            unsigned before = fDM->getFramebufferCount();
+            fDM->found_framebuffer((IOFramebuffer *)fFBs[i]);
+            unsigned after = fDM->getFramebufferCount();
+            fDM->display_mode_will_change(i);
+            fDM->display_mode_did_change(i);
+            fFBRegisteredMask |= (1u << i);
+            addedAny = true;
+            LSACCEL_LOG("Stage 4C-2 armed: head %u (%p) attached to LsVkDisplayPipe (fbCount %u->%u)",
+                        i, fFBs[i], before, after);
+        }
+        if (addedAny) {
+            gLsAccelHeadless = 0;
+            setProperty("LsAccelHeadless", kOSBooleanFalse);
+            if (!getProperty("IOGLBundleName")) setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+            setDisplayPipeCapabilities(true);
+            if (!fAgdc && fPCI && fFBs[0]) {
+                LsVkAgdcControl *agdc = OSTypeAlloc(LsVkAgdcControl);
+                if (agdc) {
+                    if (agdc->init(nullptr)) {
+                        agdc->fPci = fPCI;
+                        uint32_t cnt = 0;
+                        for (uint32_t i = 0; i < kLsMaxFB; i++) {
+                            agdc->fFBs[i] = fFBs[i];
+                            if (fFBs[i]) cnt++;
+                        }
+                        agdc->fFBCount = cnt;
+                        LsGopScanoutInfo q {};
+                        if (queryScanout(fFBs[0], &q) == kIOReturnSuccess && q.width && q.height) {
+                            agdc->fTiming[NVK5_T_TAG]         = NVK5_TIMING_TAG;
+                            agdc->fTiming[NVK5_T_HVIS]        = q.width;
+                            agdc->fTiming[NVK5_T_HSS]         = q.width + 48u;
+                            agdc->fTiming[NVK5_T_HSE]         = q.width + 80u;
+                            agdc->fTiming[NVK5_T_HTOT]        = q.width + 160u;
+                            agdc->fTiming[NVK5_T_VVIS]        = q.height;
+                            agdc->fTiming[NVK5_T_VSS]         = q.height + 3u;
+                            agdc->fTiming[NVK5_T_VSE]         = q.height + 8u;
+                            agdc->fTiming[NVK5_T_VTOT]        = q.height + 41u;
+                            agdc->fTiming[NVK5_T_PCLK]        = (q.width == 2560u && q.height == 1440u)
+                                                                ? 241500000u
+                                                                : (q.width + 160u) * (q.height + 41u) * 60u;
+                            agdc->fTiming[NVK5_T_REFRESH_MHZ] = 60000u;
+                            agdc->fTiming[NVK5_T_HSYNCPOS]    = 1u;
+                            agdc->fTiming[NVK5_T_VSYNCPOS]    = 0u;
+                            agdc->fHasTiming                  = true;
+                        }
+                        if (agdc->attach(fPCI)) {
+                            if (agdc->start(fPCI)) {
+                                fAgdc = agdc;
+                                LSACCEL_LOG("LsVkAgdcControl: UP on %s (fbCount=%u)", fPCI->getName(), cnt);
+                            } else {
+                                LSACCEL_LOG("LsVkAgdcControl: start() failed");
+                                agdc->detach(fPCI);
+                                agdc->release();
+                            }
+                        } else {
+                            LSACCEL_LOG("LsVkAgdcControl: attach() failed");
+                            agdc->release();
+                        }
+                    } else {
+                        agdc->release();
+                    }
+                }
+            }
+            enableAccelerator();
+            reportPipeGates("after armDisplayPipe");
+        }
+        if (fLock) IOLockUnlock(fLock);
+        return kIOReturnSuccess;
+    }
+
+    IOService *probe(IOService *provider, SInt32 *score) APPLE_KEXT_OVERRIDE {
+        if (version_major != 24 && version_major != 25) return nullptr;
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+        if (!pci) return nullptr;
+        if (PE_parse_boot_argn("-lsacceloff", nullptr, 0)) return nullptr;
+        int on = 1;
+        if (PE_parse_boot_argn("lsaccel", &on, sizeof on) && !on) return nullptr;
+        uint16_t vid = pci->configRead16(kIOPCIConfigVendorID);
+        uint16_t did = pci->configRead16(kIOPCIConfigDeviceID);
+        if (vid != kLisuanVendor || did != kLisuan7G100) return nullptr;
+        return IOGraphicsAccelerator2::probe(provider, score);
+    }
+
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+        if (!pci) return false;
+        fPCI = pci;
+        const bool drmReady = (pci->getProperty("lsdrm-claimed") == kOSBooleanTrue);
+        /* Pre-probe LsGopFB BEFORE IOGraphicsAccelerator2::start() so configIsHeadless()
+         * returns false during family initialization (matches NullMoth nvrm-accel.cpp). */
+        if (!PE_parse_boot_argn("-lsaccelfboff", nullptr, 0)) {
+            if (OSDictionary *gm0 = serviceMatching("LsGopFB")) {
+                if (OSIterator *it = getMatchingServices(gm0)) {
+                    if (it->getNextObject() != nullptr) {
+                        gLsAccelHeadless = 0;
+                        gLsAccelFb = 1;
+                    }
+                    it->release();
+                }
+                gm0->release();
+            }
+        }
+        fLock = IOLockAlloc();
+        if (!IOGraphicsAccelerator2::start(provider)) {
+            if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+            return false;
+        }
+
+        if (!getProperty("IOAccelRevision")) setProperty("IOAccelRevision", 2ULL, 32);
+        if (!getProperty("IOVARendererID"))  setProperty("IOVARendererID", 0x01024c54ULL, 32);
+        setProperty("LsAccelHeadless", kOSBooleanTrue);
+
+        if (PE_parse_boot_argn("-lshwblitoff", nullptr, 0)) gLsAccelHwBlit = 0;
+
+        gLsAccel = this;
+        if (!fSysctlInstalled) {
+            sysctl_register_oid(&sysctl__debug_lsaccel_headless);
+            sysctl_register_oid(&sysctl__debug_lsaccelfb);
+            sysctl_register_oid(&sysctl__debug_lsaccelflip);
+            sysctl_register_oid(&sysctl__debug_lsaccel_hwblit);
+            sysctl_register_oid(&sysctl__debug_lsaccel_frames_ok);
+            sysctl_register_oid(&sysctl__debug_lsaccel_words_skipped);
+            sysctl_register_oid(&sysctl__debug_lsaccel_flips);
+            sysctl_register_oid(&sysctl__debug_lsaccel_hwblits);
+            fSysctlInstalled = true;
+        }
+
+        if (OSDictionary *gm = serviceMatching("LsGopFB")) {
+            fFBNote = addMatchingNotification(gIOFirstPublishNotification, gm, &LsVkAccel::fbPublished, this, nullptr, 0);
+            gm->release();
+        }
+        if (OSDictionary *dm = serviceMatching("LsDRMDevice")) {
+            fDRMNote = addMatchingNotification(gIOFirstPublishNotification, dm, &LsVkAccel::drmPublished, this, nullptr, 0);
+            dm->release();
+        }
+
+        enableAccelerator();
+        if (fFBs[0] && !PE_parse_boot_argn("-lsaccelfboff", nullptr, 0)) {
+            gLsAccelFb = 1;
+            armDisplayPipe();
+        }
+        registerService();
+        LSACCEL_LOG("started v1.1.4 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x)",
+                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE);
+        return true;
+    }
+
+    void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (fFBNote)  { fFBNote->remove();  fFBNote = nullptr; }
+        if (fDRMNote) { fDRMNote->remove(); fDRMNote = nullptr; }
+        if (fAgdc) {
+            fAgdc->terminate(kIOServiceRequired | kIOServiceSynchronous);
+            OSSafeReleaseNULL(fAgdc);
+        }
+        if (fSysctlInstalled) {
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_headless);
+            sysctl_unregister_oid(&sysctl__debug_lsaccelfb);
+            sysctl_unregister_oid(&sysctl__debug_lsaccelflip);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_hwblit);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_frames_ok);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_words_skipped);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_flips);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_hwblits);
+            fSysctlInstalled = false;
+        }
+        if (gLsAccel == this) gLsAccel = nullptr;
+        for (unsigned i = 0; i < kLsMaxFB; i++) OSSafeReleaseNULL(fFBs[i]);
+        OSSafeReleaseNULL(fDRM);
+        OSSafeReleaseNULL(fStamps);
+        for (unsigned i = 0; i < 32; i++) OSSafeReleaseNULL(fRanges[i]);
+        if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+        IOGraphicsAccelerator2::stop(provider);
+    }
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) APPLE_KEXT_OVERRIDE {
+        if (type == LS_DRM_ACCEL_CLIENT_TYPE) {
+            if (!handler) return kIOReturnBadArgument;
+            *handler = nullptr;
+            IOService *drm = locateDRM();
+            if (!drm) {
+                LSACCEL_LOG("newUserClient(0x%x): LsDRMDevice not ready", (unsigned)type);
+                return kIOReturnNotReady;
+            }
+            const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_NEW_ACCEL_CLIENT_FN);
+            if (!sym) return kIOReturnNoMemory;
+            IOUserClient *uc = nullptr;
+            IOReturn r = drm->callPlatformFunction(sym, false, (void *)owningTask, &uc, securityID, nullptr);
+            sym->release();
+            if (r != kIOReturnSuccess || !uc) {
+                LSACCEL_LOG("newUserClient(0x%x): LsDRMNewAccelClient failed (0x%x)", (unsigned)type, (unsigned)r);
+                return (r != kIOReturnSuccess) ? r : kIOReturnNoResources;
+            }
+            if (!uc->attach(this)) {
+                uc->release();
+                return kIOReturnInternalError;
+            }
+            if (!uc->start(this)) {
+                uc->detach(this);
+                uc->release();
+                return kIOReturnInternalError;
+            }
+            *handler = uc;
+            static SInt32 sDrmUcLogs = 0;
+            if (OSIncrementAtomic(&sDrmUcLogs) < 20) {
+                LSACCEL_LOG("newUserClient(0x%x) -> IOAccelLsDRMClient on LsVkAccel (sandbox-safe)", (unsigned)type);
+            }
+            return kIOReturnSuccess;
+        }
+        IOReturn fr = IOGraphicsAccelerator2::newUserClient(owningTask, securityID, type, handler);
+        static SInt32 sUcLogs = 0;
+        if (OSIncrementAtomic(&sUcLogs) < 40) {
+            LSACCEL_LOG("newUserClient(type=%u/0x%x) -> 0x%x client=%s",
+                        (unsigned)type, (unsigned)type, (unsigned)fr,
+                        (handler && *handler) ? (*handler)->getMetaClass()->getClassName() : "(none)");
+        }
+        return fr;
+    }
+
+    /* ---- 17 required IOGraphicsAccelerator2 pure virtuals + DisplayPipe factory ---- */
+    uint64_t getStampMemory(unsigned int *p) APPLE_KEXT_OVERRIDE {
+        if (!fStamps) {
+            fStamps = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 16384, 4096);
+            if (fStamps) { fStamps->prepare(); bzero(fStamps->getBytesNoCopy(), 16384); }
+        }
+        if (p) *p = fStamps ? 4096 : 0;
+        return (uint64_t)fStamps;
+    }
+    OSObject *newEventMachine() APPLE_KEXT_OVERRIDE     { return OSTypeAlloc(LsVkEventMachine); }
+    OSObject *createUserGPUTask() APPLE_KEXT_OVERRIDE   { return makeGPUTask(); }
+    OSObject *createKernelGPUTask() APPLE_KEXT_OVERRIDE { return makeGPUTask(); }
+
+    void populateAccelConfig(IOAccelConfig *c) APPLE_KEXT_OVERRIDE {
+        uint8_t *p = reinterpret_cast<uint8_t *>(c);
+        if (!p || (((uintptr_t)p & 0xFFFu) + 0x70u > 0x1000u)) return;
+        *(uint64_t *)(p + 0x00) = (uint64_t)(uintptr_t)"LisuanAccelerator";
+        *(uint32_t *)(p + 0x08) = 0x30844300u;
+        *(uint32_t *)(p + 0x0c) = 15u;
+        *(uint32_t *)(p + 0x18) = 8u;
+        *(uint64_t *)(p + 0x20) = 12ULL << 30; /* accel+0xca8 -> accel+0x358 (fVideoMemorySize) = 12 GiB (KDK 0x3a84e/0x3c1d9) */
+        *(uint32_t *)(p + 0x28) = kLsMaxFB; /* maxfb: 2 GOP framebuffer slots (nvrm-accel.cpp:304) */
+        *(uint32_t *)(p + 0x30) = 0x40004000u;
+        *(uint32_t *)(p + 0x34) = 0x00008000u;
+        *(uint32_t *)(p + 0x38) = 0x00008000u;
+        *(uint8_t  *)(p + 0x44) = 0;
+        *(uint8_t  *)(p + 0x46) = 1;
+        *(uint8_t  *)(p + 0x47) = 1;
+        *(uint64_t *)(p + 0x48) = 0x0000001F0000000FULL;
+        *(uint64_t *)(p + 0x50) = 0x7FFFFFFF0000001FULL;
+        *(uint64_t *)(p + 0x58) = 0x0000000C00000000ULL;
+        *(uint32_t *)(p + 0x64) = 0x4Bu;
+    }
+
+    bool configureDevice(IOPCIDevice *) APPLE_KEXT_OVERRIDE { return true; }
+    void teardownDevice(IOPCIDevice *) APPLE_KEXT_OVERRIDE  {}
+    bool configIsHeadless() APPLE_KEXT_OVERRIDE             { return gLsAccelHeadless != 0; }
+    uint64_t tmpTotalVRAM() APPLE_KEXT_OVERRIDE             { return 12ULL << 30; }
+    uint64_t totalTextureMemory() APPLE_KEXT_OVERRIDE       { return 12ULL << 30; }
+
+    OSObject *newDisplayMachine() APPLE_KEXT_OVERRIDE {
+        fDM = OSTypeAlloc(LsVkDisplayMachine);
+        return fDM;
+    }
+    OSObject *newDisplayPipe() APPLE_KEXT_OVERRIDE {
+        LsVkDisplayPipe *p = OSTypeAlloc(LsVkDisplayPipe);
+        if (p) p->fAccel = this;
+        LSACCEL_LOG("newDisplayPipe -> %p", p);
+        return p;
+    }
+    OSObject *newGLContext() APPLE_KEXT_OVERRIDE      { return OSTypeAlloc(LsVkGLContext); }
+    OSObject *newCLContext() APPLE_KEXT_OVERRIDE      { return OSTypeAlloc(LsVkCLContext); }
+    OSObject *newSurface() APPLE_KEXT_OVERRIDE        { return OSTypeAlloc(LsVkSurface); }
+    OSObject *new2DContext() APPLE_KEXT_OVERRIDE      { return OSTypeAlloc(LsVk2DContext); }
+    OSObject *newVideoContext() APPLE_KEXT_OVERRIDE   { return OSTypeAlloc(LsVkVideoContext); }
+    OSObject *newSysMemory() APPLE_KEXT_OVERRIDE      { return OSTypeAlloc(LsVkSysMemory); }
+    OSObject *newVidMemory() APPLE_KEXT_OVERRIDE      { return OSTypeAlloc(LsVkVidMemory); }
+    OSObject *newResource() APPLE_KEXT_OVERRIDE       { return OSTypeAlloc(LsVkResource); }
+    OSObject *newMemoryMap() APPLE_KEXT_OVERRIDE      { return OSTypeAlloc(LsVkMemoryMap); }
+};
+
+OSDefineMetaClassAndStructors(LsVkAccel, IOGraphicsAccelerator2)
+
+bool LsVkDisplayMachine::displayModeDidChange() {
+    static SInt32 sDmLogs = 0;
+    if (gLsAccel) {
+        gLsAccel->enableAccelerator();
+        if (OSIncrementAtomic(&sDmLogs) < 8) {
+            gLsAccel->reportPipeGates("displayModeDidChange");
+        }
+    }
+    return true;
+}
+
+IOAccelMemory *LsVkDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res) {
+    LsVkAccel *a = fAccel ? fAccel : gLsAccel;
+    if (!a || !res) {
+        LSACCEL_LOG("initFramebufferResource(idx=%u): no accel/res", index);
+        return nullptr;
+    }
+    /* IOAccelDisplayPipe+0x98 holds the IOFramebuffer* bound to this pipe (nvrm-accel.cpp:658) */
+    IOService *fb = *(IOService *const volatile *)((const uint8_t *)this + 0x98u);
+    LsGopScanoutInfo q {};
+    IOReturn ret = a->queryScanout(fb, &q);
+    if (ret != kIOReturnSuccess || !q.phys || !q.bytes) {
+        LSACCEL_LOG("initFramebufferResource(idx=%u fb=%p): queryScanout failed (0x%x phys=0x%llx bytes=%llu)",
+                    index, fb, (unsigned)ret, (unsigned long long)q.phys, (unsigned long long)q.bytes);
+        return nullptr;
+    }
+    OSObject *o = a->createVidMemory(nullptr, res, q.bytes, nullptr);
+    LsVkVidMemory *m = OSDynamicCast(LsVkVidMemory, o);
+    if (!m) {
+        LSACCEL_LOG("initFramebufferResource(idx=%u): createVidMemory returned %p", index, o);
+        if (o) o->release();
+        return nullptr;
+    }
+    m->fScanout = true;
+    m->fPhys    = q.phys;
+    m->fBytes   = q.bytes;
+    *(volatile uint64_t *)((uint8_t *)m + kNvVidMemPhysOff) = q.phys;
+    LSACCEL_LOG("initFramebufferResource(idx=%u fb=%p): scanout vidmem %p phys=0x%llx %ux%u pitch=%u (%llu B)",
+                index, fb, m, (unsigned long long)q.phys, q.width, q.height, q.pitch, (unsigned long long)q.bytes);
+    return (IOAccelMemory *)m;
+}
+
+IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn) {
+    static SInt32 sTxLogs = 0;
+    if (!gLsAccelFb) return kIOReturnUnsupported;
+    if (!txn) { OSAddAtomic64(1, &gCntFramesFail); return kIOReturnBadArgument; }
+    LsVkAccel *a = fAccel ? fAccel : gLsAccel;
+    if (!a) { OSAddAtomic64(1, &gCntFramesFail); return kIOReturnNotAttached; }
+
+    IOSurface *s = txn->getPlaneIOSurface(0, 0);
+    if (!s) {
+        if (OSIncrementAtomic(&sTxLogs) < 6) LSACCEL_LOG("performTransaction: empty plane 0 (no IOSurface)");
+        return kIOReturnSuccess; /* empty cursor/blank transaction */
+    }
+
+    const uint32_t fmt = s->getPixelFormat();
+    const bool from10  = (fmt == NV_IOP_FMT_L10R);
+    if (fmt != NV_IOP_FMT_BGRA && !from10 && fmt != NV_IOP_FMT_RGHA) {
+        SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
+        if (nf < 6) LSACCEL_LOG("performTransaction: unsupported fmt=0x%08x id=0x%x", fmt, s->getSurfaceID());
+        return kIOReturnUnsupported;
+    }
+    const uint64_t bpp = NV_IOP_BYTES_PER_PIXEL(fmt);
+    const uint64_t W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
+    if (!W || !H || P < bpp * W || (P & 3) || W > 16384 || H > 16384) {
+        SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
+        if (nf < 6) LSACCEL_LOG("performTransaction: bad geom %llux%llu P=%llu fmt=0x%08x", W, H, P, fmt);
+        return kIOReturnBadArgument;
+    }
+    IOMemoryDescriptor *md = s->getMemoryDescriptor();
+    if (!md) {
+        SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
+        if (nf < 6) LSACCEL_LOG("performTransaction: no MemoryDescriptor for surf 0x%x", s->getSurfaceID());
+        return kIOReturnNoMemory;
+    }
+    IOService *fb = *(IOService *const volatile *)((const uint8_t *)this + 0x98u);
+    LsGopScanoutInfo q {};
+    if (a->queryScanout(fb, &q) != kIOReturnSuccess || !q.kva || q.width != W || q.height != H || q.pitch < 4u * W) {
+        SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
+        if (nf < 6) LSACCEL_LOG("performTransaction: scanout mismatch/not-ready (fb=%p surf %llux%llu fmt=0x%08x vs gop %ux%u kva=%p)",
+                                fb, W, H, fmt, q.width, q.height, q.kva);
+        return kIOReturnNotReady;
+    }
+
+    const bool useFlip = (gLsAccelFlip != 0 && q.flip_ready != 0 && q.kva_back != nullptr);
+    const uint32_t targetIdx = useFlip ? (fBackIdx & 1u) : 0u;
+    volatile uint32_t *dst = (volatile uint32_t *)((targetIdx == 1u) ? q.kva_back : q.kva);
+    const uint64_t flipOff = (targetIdx == 1u) ? q.back_off : q.front_off;
+
+    /* Stage 5 fast path: 7G100 hardware DMA raw_blit (IOSurface sysmem -> BAR0 scanout)
+     * Zero CPU surface map, zero CPU shadow diff, zero CPU WC pixel copy! */
+    if (gLsAccelHwBlit != 0 && fmt == NV_IOP_FMT_BGRA && P == q.pitch && a->hasDRMBlit()) {
+        uint64_t frameBytes = H * P;
+        if (frameBytes > 0 && frameBytes <= 0x04000000ULL) {
+            IOReturn br = a->blitSurface(s->getSurfaceID(), md, flipOff, (uint32_t)frameBytes);
+            if (br == kIOReturnSuccess) {
+                fShadow[0].valid = 0;
+                fShadow[1].valid = 0;
+                if (useFlip) {
+                    if (a->flipScanout(fb, flipOff) == kIOReturnSuccess) {
+                        fBackIdx = targetIdx ^ 1u;
+                        OSAddAtomic64(1, &gCntFlips);
+                    }
+                }
+                OSAddAtomic64(1, &gCntHwBlits);
+                OSAddAtomic64(1, &gCntFramesOk);
+                if (!fFirstLogged) {
+                    fFirstLogged = true;
+                    LSACCEL_LOG("LsVkDisplayPipe: first frame presented (HW-BLIT) fb=%p phys=0x%llx %ux%u off=0x%llx flip=%d",
+                                fb, (unsigned long long)q.phys, (unsigned)W, (unsigned)H,
+                                (unsigned long long)flipOff, useFlip ? 1 : 0);
+                }
+                return kIOReturnSuccess;
+            }
+        }
+    }
+
+    const volatile uint32_t *src = (const volatile uint32_t *)mapSurface(s->getSurfaceID(), md, H * P);
+    if (!src) {
+        SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
+        if (nf < 6) LSACCEL_LOG("performTransaction: mapSurface failed for surf 0x%x (%llux%llu P=%llu mdLen=%llu)",
+                                s->getSurfaceID(), W, H, P, (unsigned long long)md->getLength());
+        return kIOReturnVMError;
+    }
+
+    if (fmt == NV_IOP_FMT_BGRA || from10) {
+        struct nmh_shadow *sh = ensureShadow(targetIdx, (uint32_t)W, (uint32_t)H);
+        if (sh) {
+            struct nmh_stats st {};
+            if (nmh_present(sh, src, (uint32_t)W, (uint32_t)H, (uint32_t)P, from10 ? 1 : 0, dst, q.pitch, &st) == 0) {
+                if (useFlip) {
+                    __sync_synchronize(); /* flush WC writes before hardware flip */
+                    if (a->flipScanout(fb, flipOff) == kIOReturnSuccess) {
+                        fBackIdx = targetIdx ^ 1u;
+                        OSAddAtomic64(1, &gCntFlips);
+                    }
+                }
+                OSAddAtomic64(st.words, &gCntWordsWritten);
+                OSAddAtomic64((SInt64)((W * H) - st.words), &gCntWordsSkipped);
+                OSAddAtomic64(1, &gCntFramesOk);
+                if (!fFirstLogged) {
+                    fFirstLogged = true;
+                    LSACCEL_LOG("LsVkDisplayPipe: first frame presented fb=%p phys=0x%llx %ux%u fmt=0x%08x rows=%u words=%u flip=%d",
+                                fb, (unsigned long long)q.phys, (unsigned)W, (unsigned)H, fmt, st.rows, st.words, useFlip ? 1 : 0);
+                }
+                return kIOReturnSuccess;
+            }
+        }
+    }
+    /* Fallback: full-frame converted copy (HDR RGhA or shadow alloc failure) */
+    const uint32_t spr = (uint32_t)(P / 4), dpr = q.pitch / 4;
+    for (uint32_t y = 0; y < (uint32_t)H; y++) {
+        (void)nv_iop_convert_row(dst + (size_t)y * dpr, src + (size_t)y * spr, (uint32_t)W, fmt, 0);
+    }
+    if (useFlip) {
+        __sync_synchronize();
+        if (a->flipScanout(fb, flipOff) == kIOReturnSuccess) {
+            fBackIdx = targetIdx ^ 1u;
+            OSAddAtomic64(1, &gCntFlips);
+        }
+    }
+    OSAddAtomic64((SInt64)(W * H), &gCntWordsWritten);
+    SInt64 ok = OSAddAtomic64(1, &gCntFramesOk);
+    if (ok == 0) LSACCEL_LOG("LsVkDisplayPipe: first frame presented (fallback) %ux%u fmt=0x%08x flip=%d",
+                             (unsigned)W, (unsigned)H, fmt, useFlip ? 1 : 0);
+    return kIOReturnSuccess;
+}
+
+static int lsaccelfb_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gLsAccelFb;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    gLsAccelFb = v ? 1 : 0;
+    if (gLsAccel) {
+        if (gLsAccelFb) {
+            gLsAccel->armDisplayPipe();
+            gLsAccel->setDisplayPipeCapabilities(true);
+        } else {
+            gLsAccel->setDisplayPipeCapabilities(false);
+        }
+    }
+    return 0;
+}

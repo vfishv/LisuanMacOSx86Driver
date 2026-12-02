@@ -1,0 +1,854 @@
+/*
+ * ls_hw_primitives.c - Verified pure-C hardware register & command-packet primitives for Lisuan 7G100.
+ *
+ * Every function cites its exact disassembly address in proprietary/{misc.dis,cmds.dis,tlb_inv.dis}
+ * and is verified bit-for-bit against gf_hw_misc.o & gf_hw_cmds.o by verify_hw_primitives.c.
+ */
+#include "ls_hw_primitives.h"
+
+#ifdef KERNEL
+#include <string.h>
+#else
+#include <string.h>
+#endif
+
+static ls_hw_ops g_ops;
+static uint32_t  g_tlb_seq[8];
+
+static inline uint32_t r32(const uint8_t *base, uint32_t off) { return g_ops.mmio_r32(base + off); }
+static inline void     w32(uint8_t *base, uint32_t off, uint32_t v) { g_ops.mmio_w32(base + off, v); }
+
+void ls_hw_set_ops(const ls_hw_ops *ops) {
+    if (ops) g_ops = *ops;
+}
+
+void ls_gf_reset_tlb_seq(void) {
+    memset(g_tlb_seq, 0, sizeof(g_tlb_seq));
+}
+
+/* ============================================================================
+ * PART 1: Hardware MMIO / MMU / MHB / RingBuffer / IRQ / PTE (misc.dis)
+ * ============================================================================ */
+
+/* misc.dis:0x0000 - clock gating registers */
+void ls_gf_init_pwm_setting(uint8_t *mmio, bool enable_hw_cg, bool is_virtfn) {
+    if (is_virtfn) return;
+    w32(mmio, 0x10768u, enable_hw_cg ? 0x01561021u : 0u);
+    w32(mmio, 0x1076cu, enable_hw_cg ? 0x00461021u : 0u);
+}
+
+/* misc.dis:0x0070 - PCIe memory controller QoS/arbitration & CG setup */
+void ls_gf_pci_mem_config_init(uint8_t *mmio, bool enable_hw_cg, bool is_virtfn) {
+    static const struct { uint32_t off, val; } kInit[] = {
+        { 0x288000u, 0x00000025u }, { 0x288004u, 0x00000000u },
+        { 0x288008u, 0x00000012u }, { 0x28800cu, 0x00000000u },
+        { 0x288018u, 0x00000025u }, { 0x28801cu, 0x00000000u },
+        { 0x288020u, 0x00000007u }, { 0x288024u, 0x00000040u },
+        { 0x288028u, 0x00000012u }, { 0x28802cu, 0x00000000u },
+        { 0x288038u, 0x00000007u }, { 0x28803cu, 0x00000040u },
+        { 0x288040u, 0x00000107u }, { 0x288044u, 0x00000040u },
+        { 0x288048u, 0x00000012u }, { 0x28804cu, 0x00000000u },
+        { 0x288058u, 0x00000107u }, { 0x28805cu, 0x00000040u },
+        { 0x288068u, 0x0000001cu }, { 0x28806cu, 0x00000000u },
+        { 0x288078u, 0x00000013u }, { 0x28807cu, 0x00000040u },
+        { 0x288080u, 0x00000025u }, { 0x288084u, 0x00000000u },
+        { 0x288088u, 0x00000002u }, { 0x28808cu, 0x00000000u },
+        { 0x288098u, 0x00000025u }, { 0x28809cu, 0x00000100u },
+        { 0x010190u, 0x34fff8f2u },
+    };
+    for (size_t i = 0; i < sizeof(kInit) / sizeof(kInit[0]); i++) {
+        w32(mmio, kInit[i].off, kInit[i].val);
+    }
+    ls_gf_init_pwm_setting(mmio, enable_hw_cg, is_virtfn);
+}
+
+/* misc.dis:0x0290 - MHB/CL base & MHU channel config (MHB_BASE = .data+0x524 = 0x18000) */
+int ls_gf_hw_mhb_init(uint8_t *mmio, uint32_t vram_mb, uint32_t cl_base, uint32_t cl_size,
+                      uint32_t mhu_disable_mask, int mhb_num, bool is_virtfn) {
+    (void)vram_mb;
+    w32(mmio, 0x18034u, ((cl_size << 24) & 0x07000000u) | (cl_base & 0x0007ffffu));
+    if (is_virtfn) return 0;
+
+    w32(mmio, 0x22cc08u, 0xffffffffu);
+    w32(mmio, 0x22cc04u, 0xffffffffu);
+    w32(mmio, 0x1803cu, 0u);
+
+    uint32_t mode = (mhb_num == 6 || mhb_num == 3) ? 0x55u : 0x01u;
+    uint32_t reg1a8 = (mode << 24) | 0x00020400u | (mhu_disable_mask & 0x3fu);
+    w32(mmio, 0x101a8u, reg1a8);
+    w32(mmio, 0x101acu, 0x00320032u);
+    return 0;
+}
+
+/* misc.dis:0x1fa0 - RingBuffer MMIO base/size/head/tail init & enable (bit29) */
+int ls_gf_init_rb_hw(int rb_index, uint8_t *mmio, bool is_virtfn,
+                     uint64_t rb_va, uint64_t rb_size,
+                     uint8_t **start_reg, uint8_t **size_reg,
+                     uint8_t **head_reg, uint8_t **tail_reg) {
+    uint32_t base_off = 0;
+    bool valid = true;
+    if (rb_index == 0)      base_off = is_virtfn ? 0x10030u : 0x10000u;
+    else if (rb_index == 1) base_off = is_virtfn ? 0x10040u : 0x10010u;
+    else if (rb_index == 2) base_off = is_virtfn ? 0x10050u : 0x10020u;
+    else valid = false;
+
+    uint8_t *r_start = NULL, *r_head = NULL, *r_tail = NULL, *r_size = NULL;
+    if (valid) {
+        r_start = mmio + base_off + 0x0u;
+        r_head  = mmio + base_off + 0x4u;
+        r_tail  = mmio + base_off + 0x8u;
+        r_size  = mmio + base_off + 0xcu;
+        uint32_t va_low = (uint32_t)(rb_va & 0x0fffffffu);
+        g_ops.mmio_w32(r_start, va_low);
+        g_ops.mmio_w32(r_size, (uint32_t)rb_size);
+        g_ops.mmio_w32(r_head, 0u);
+        g_ops.mmio_w32(r_tail, 0u);
+        g_ops.mmio_w32(r_start, va_low | 0x20000000u);
+    }
+    if (start_reg) *start_reg = r_start;
+    if (size_reg)  *size_reg  = r_size;
+    if (head_reg)  *head_reg  = r_head;
+    if (tail_reg)  *tail_reg  = r_tail;
+    return 0;
+}
+
+/* misc.dis:0x21c0 - MMU_BASE (.data+0x520 = 0x20000) + 0x40 + idx*4 */
+void ls_gf_set_mmu_pid_0_entry(uint8_t *mmio, int idx, uint32_t pid0_entry_start) {
+    w32(mmio, 0x20040u + (uint32_t)(idx * 4), pid0_entry_start);
+}
+
+/* misc.dis:0x21f0 / 0x2220 / 0x2250 - MHB_BASE (.data+0x524 = 0x18000) + 0x20/0x24/0x30 */
+void ls_gf_set_mmu_bypass_begin(uint8_t *mmio, uint32_t begin) {
+    w32(mmio, 0x18020u, begin & 0x000fffffu);
+}
+void ls_gf_set_mmu_bypass_end(uint8_t *mmio, uint32_t end) {
+    w32(mmio, 0x18024u, end & 0x000fffffu);
+}
+void ls_gf_mmu_bypass_inv(uint8_t *mmio) {
+    w32(mmio, 0x18030u, 0x9u);
+}
+/* misc.dis:0x2270 - MHB_BASE (0x18000) + 0x140 */
+void ls_gf_set_mhb_fb_vf(uint8_t *mmio, uint32_t fb_base, uint32_t fb_size) {
+    w32(mmio, 0x18140u, (fb_base << 16) | (fb_size & 0xffffu));
+}
+
+/* misc.dis:0x2390 / 0x23d0 / 0x2420 - 3-level TLB PTE bitfield encoders */
+void ls_gf_hw_init_tlb_level0_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
+                                  uint32_t fb_pcie, uint32_t cpu_snoop, uint32_t addr) {
+    *pte = (valid & 1u) | ((sec << 1) & 2u) | ((fb_pcie << 2) & 4u) |
+           ((cpu_snoop << 3) & 8u) | (*pte & 0x30u) | (addr << 6);
+}
+void ls_gf_hw_init_tlb_level1_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
+                                  uint32_t fb_pcie, uint32_t cpu_snoop, uint32_t page_block,
+                                  uint32_t page_size, uint32_t addr) {
+    *pte = (valid & 1u) | ((sec << 1) & 2u) | ((fb_pcie << 2) & 4u) |
+           ((cpu_snoop << 3) & 8u) | ((page_block << 4) & 0x10u) |
+           ((page_size << 5) & 0x20u) | (addr << 6);
+}
+void ls_gf_hw_init_tlb_level2_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
+                                  uint32_t fb_pcie, uint32_t cpu_snoop, uint32_t addr) {
+    *pte = (valid & 1u) | ((sec << 1) & 2u) | ((fb_pcie << 2) & 4u) |
+           ((cpu_snoop << 3) & 8u) | (addr << 4);
+}
+
+/* misc.dis:0x0440 / 0x03b0 / 0x17f0 / 0x1870 / 0x18f0 - IRQ control */
+void ls_gf_interrupt_enable(uint8_t *mmio, uint32_t is_virtfn) {
+    uint32_t vf_mask = is_virtfn ? 0x12u : 0u;
+    w32(mmio, 0x22f348u, 0x3u);
+    w32(mmio, 0x22c028u, 0x3c800051u);
+    w32(mmio, 0x22c02cu, vf_mask);
+    w32(mmio, 0x22c034u, 0u);
+    w32(mmio, 0x22c038u, 0u);
+    w32(mmio, 0x22c054u, 0u);
+    w32(mmio, 0x22c058u, 0u);
+    w32(mmio, 0x22c03cu, 0xffffffffu);
+    w32(mmio, 0x22c040u, 0xffffffffu);
+    w32(mmio, 0x22c00cu, r32(mmio, 0x22c00cu) | 1u);
+}
+
+void ls_gf_interrupt_disable(uint8_t *mmio, uint32_t is_virtfn) {
+    (void)is_virtfn;
+    w32(mmio, 0x22c028u, 0u);
+    w32(mmio, 0x22c02cu, 0u);
+    w32(mmio, 0x22c054u, 0u);
+    w32(mmio, 0x22c03cu, 0xffffffffu);
+    w32(mmio, 0x22c058u, 0u);
+    w32(mmio, 0x22c040u, 0xffffffffu);
+    w32(mmio, 0x22c00cu, r32(mmio, 0x22c00cu) & ~1u);
+}
+
+void ls_gf_get_hw_irq(uint8_t *mmio, uint32_t *shadow_reg1, uint32_t *reg1, uint32_t *shadow_reg2) {
+    w32(mmio, 0x22c054u, 0u);
+    *shadow_reg1 = r32(mmio, 0x22c054u);
+    *reg1        = r32(mmio, 0x22c04cu);
+    w32(mmio, 0x22c058u, 0u);
+    *shadow_reg2 = r32(mmio, 0x22c058u);
+}
+
+void ls_gf_clear_hw_irq(uint8_t *mmio, const uint32_t *shadow_reg1, const uint32_t *shadow_reg2, uint32_t is_virtfn) {
+    if (((*shadow_reg2) & 0x2u) && is_virtfn) {
+        w32(mmio, 0x22e0a0u, 0x3u);
+    }
+    w32(mmio, 0x22c044u, *shadow_reg1);
+    w32(mmio, 0x22c048u, *shadow_reg2);
+    w32(mmio, 0x22c03cu, *shadow_reg1);
+    w32(mmio, 0x22c040u, *shadow_reg2);
+}
+
+void ls_gf_clear_fence_irq(uint8_t *mmio) {
+    w32(mmio, 0x22c044u, 0x10u);
+}
+
+/* misc.dis:0x2460 - 64-bit GPU timestamp with rollover guard */
+void ls_gf_get_time_stamp(uint8_t *mmio, uint32_t *hi, uint32_t *low) {
+    uint32_t h1 = r32(mmio, 0x1026cu);
+    uint32_t lo = r32(mmio, 0x10268u);
+    uint32_t h2 = r32(mmio, 0x1026cu);
+    if (h1 != h2) {
+        lo = r32(mmio, 0x10268u);
+    }
+    if (hi)  *hi  = h2;
+    if (low) *low = lo;
+}
+
+/* misc.dis:0x1d70 - enable CF buffer bit31 across 6 MHBs (0x31801c .. 0x3b801c step 0x20000) */
+void ls_gf_map_cf_buffer(uint8_t *mmio) {
+    for (uint32_t off = 0x31801cu; off != 0x3d801cu; off += 0x20000u) {
+        w32(mmio, off, r32(mmio, off) | 0x80000000u);
+    }
+}
+
+/* ---- MCU Mailbox Telemetry / Sensors (misc.dis:0x07c0..0x0ed0) ---- */
+static int mbox_query_wait(uint8_t *mmio, uint32_t cmd) {
+    w32(mmio, 0x22e000u, cmd);
+    w32(mmio, 0x22e004u, 0xffu);
+    w32(mmio, 0x22e080u, 0x1u);
+    uint32_t tries = 0x15eu; /* 350 ms max, matching misc.dis */
+    while (r32(mmio, 0x22e004u) != 0u) {
+        if (g_ops.msleep) g_ops.msleep(1u);
+        if (--tries == 0u) return -1;
+    }
+    return 0;
+}
+
+/* misc.dis:0x0e80 */
+void ls_gf_get_hw_fm_version(uint8_t *mmio, char buf[32]) {
+    if (!mmio || !buf) return;
+    char tmp[32];
+    memcpy(tmp, mmio + 0x70030u, 32);
+    memcpy(buf, tmp, 32);
+}
+
+/* misc.dis:0x0bf0 - parses "v%u.%u.%u" from mmio + 0x70030 */
+int ls_gf_parse_fm_version(uint8_t *mmio, uint8_t *major, uint8_t *minor, uint8_t *patch) {
+    if (!mmio || !major || !minor || !patch) return -22;
+    char tmp[33];
+    memcpy(tmp, mmio + 0x70030u, 32);
+    tmp[32] = '\0';
+    if (tmp[0] != 'v') return -22;
+    const char *p = tmp + 1;
+    uint32_t vals[3] = {0, 0, 0};
+    for (int k = 0; k < 3; k++) {
+        if (*p < '0' || *p > '9') return -22;
+        uint32_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10u + (uint32_t)(*p - '0');
+            p++;
+        }
+        vals[k] = v;
+        if (k < 2) {
+            if (*p != '.') return -22;
+            p++;
+        }
+    }
+    *major = (uint8_t)vals[0];
+    *minor = (uint8_t)vals[1];
+    *patch = (uint8_t)vals[2];
+    return 0;
+}
+
+/* misc.dis:0x07c0 */
+void ls_gf_get_hw_clk(uint8_t *mmio, ls_gf_module_clk *out) {
+    if (!mmio) return;
+    ls_gf_module_clk tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (mbox_query_wait(mmio, 0x80042u) != 0) {
+        if (out) memset(out, 0, sizeof(*out));
+        return;
+    }
+    tmp.cgm_clk  = r32(mmio, 0x22e008u);
+    tmp.gl2_clk  = r32(mmio, 0x22e014u);
+    tmp.gpc_clk  = r32(mmio, 0x22e020u);
+    tmp.vdd0_clk = r32(mmio, 0x22e02cu);
+    tmp.vdd1_clk = r32(mmio, 0x22e038u);
+    tmp.vem_clk  = r32(mmio, 0x22e044u);
+    tmp.mhb_clk  = r32(mmio, 0x22e050u);
+    if (out) memcpy(out, &tmp, sizeof(tmp));
+}
+
+/* misc.dis:0x0920 */
+void ls_gf_get_hw_voltage(uint8_t *mmio, ls_gf_voltage *out) {
+    if (!mmio) return;
+    ls_gf_voltage tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (mbox_query_wait(mmio, 0x80082u) != 0) {
+        if (out) memset(out, 0, sizeof(*out));
+        return;
+    }
+    tmp.engine_voltage = r32(mmio, 0x22e008u);
+    tmp.soc_voltage    = r32(mmio, 0x22e00cu);
+    tmp.total_power    = r32(mmio, 0x22e010u);
+    tmp.engine_power   = r32(mmio, 0x22e014u);
+    tmp.mem_power      = r32(mmio, 0x22e018u);
+    if (out) memcpy(out, &tmp, sizeof(tmp));
+}
+
+/* misc.dis:0x0af0 */
+void ls_gf_get_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out) {
+    if (!mmio) return;
+    uint8_t maj = 0, min = 0, pat = 0;
+    uint32_t rpm = 0;
+    if (ls_gf_parse_fm_version(mmio, &maj, &min, &pat) == 0 && maj > 1u) {
+        if (mbox_query_wait(mmio, 0x80102u) == 0) {
+            rpm = r32(mmio, 0x22e008u);
+        }
+    }
+    if (speed_out) *speed_out = rpm;
+}
+
+/* misc.dis:0x0c80 */
+void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
+    if (!mmio) return;
+    ls_gf_therm tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    uint8_t maj = 0, min = 0, pat = 0;
+    ls_gf_parse_fm_version(mmio, &maj, &min, &pat);
+    if (mbox_query_wait(mmio, 0x80002u) == 0) {
+        for (int i = 0; i < 6; i++) {
+            tmp.therm[i] = r32(mmio, 0x22e008u + (uint32_t)i * 4u) >> 10;
+        }
+    }
+    if (maj > 1u && mbox_query_wait(mmio, 0x80402u) == 0) {
+        for (int i = 0; i < 6; i++) {
+            tmp.therm_max_recorded[i] = r32(mmio, 0x22e008u + (uint32_t)i * 4u) >> 10;
+        }
+        tmp.hit_high_temp_range = r32(mmio, 0x22e020u);
+    }
+    if (out) memcpy(out, &tmp, sizeof(tmp));
+}
+
+/* misc.dis:0x1240..0x15ab - GPU hardware soft reset (preserving display CRTC via crtc_index=0xff or vblank sync) */
+void ls_gf_reset_hw(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id, uint8_t crtc_index) {
+    if (!mmio) return;
+    /* 1. Notify MCU reset start */
+    w32(mmio, 0x22e000u, 0x81300u);
+    w32(mmio, 0x22e004u, 0xffu);
+    w32(mmio, 0x22e080u, 0x1u);
+
+    /* 2. Disable GPU interrupts */
+    ls_gf_interrupt_disable(mmio, is_virtfn);
+
+    /* 3. Compute reset masks from 0x10724 */
+    uint32_t r724 = r32(mmio, 0x10724u);
+    uint32_t bit8 = (r724 >> 8) & 1u;
+    uint32_t bit7 = (r724 >> 7) & 1u;
+    uint32_t mask0 = (bit8 << 18) | 0xdc07u;
+    if (bit7) mask0 |= 0x300u;
+
+    uint32_t mask1 = 0x8u;
+    if (!is_virtfn) {
+        mask0 |= 0x10000u;
+        mask1 = 0xfu;
+        if (virtfn_id == 0u) mask1 |= 0x1110u;
+    } else {
+        if      (virtfn_id == 0u) mask1 = 0x1118u;
+        else if (virtfn_id == 1u) mask1 = 0x2228u;
+        else if (virtfn_id == 2u) mask1 = 0x4448u;
+        else if (virtfn_id == 3u) mask1 = 0x8888u;
+    }
+
+    /* 4. Save & prepare 0x22cd64 / 0x22cd60 */
+    uint32_t orig64 = r32(mmio, 0x22cd64u);
+    uint32_t orig60 = r32(mmio, 0x22cd60u);
+    uint32_t mod64  = (orig64 & 0xfff0ffffu) | 0x00040000u;
+    uint32_t mod60  = (orig60 & 0xffff0fffu) | 0x00002000u;
+
+    /* 5. Optional VBlank sync (crtc_index 0..3; 0xff skips) */
+    if (crtc_index <= 3u) {
+        uint32_t vb_off = 0x90b0u + ((uint32_t)crtc_index << 12);
+        for (uint32_t t = 0x20000u; t > 0u; t--) {
+            if ((r32(mmio, vb_off) & 0x08000000u) == 0u) break;
+        }
+        for (uint32_t t = 0x20000u; t > 0u; t--) {
+            if ((r32(mmio, vb_off) & 0x08000000u) != 0u) break;
+        }
+    }
+
+    /* 6. Assert reset */
+    w32(mmio, 0x22cd64u, mod64);
+    w32(mmio, 0x22cd60u, mod60);
+    if (g_ops.udelay) g_ops.udelay(10u);
+
+    w32(mmio, 0x22d010u, mask0);
+    w32(mmio, 0x22d014u, mask1);
+    if (g_ops.udelay) g_ops.udelay(200u);
+
+    w32(mmio, 0x22cd04u, 0x01f80400u | (bit8 << 9) | bit7);
+    uint32_t v70 = r32(mmio, 0x22cd70u);
+    w32(mmio, 0x22cd70u, v70 & ~2u);
+    w32(mmio, 0x22cd00u, 0x8u);
+    if (g_ops.udelay) g_ops.udelay(10u);
+
+    w32(mmio, 0x22d010u, 0u);
+    w32(mmio, 0x22d014u, 0u);
+    if (g_ops.udelay) g_ops.udelay(20u);
+
+    /* 7. Deassert & restore */
+    uint32_t v08 = r32(mmio, 0x22cc08u) | 0x01f80400u;
+    if (bit8) v08 |= (1u << 9);
+    if (bit7) v08 |= 1u;
+    w32(mmio, 0x22cc08u, v08);
+
+    v70 = r32(mmio, 0x22cd70u);
+    w32(mmio, 0x22cd70u, v70 | 2u);
+    uint32_t v04 = r32(mmio, 0x22cc04u);
+    w32(mmio, 0x22cc04u, v04 | 8u);
+
+    w32(mmio, 0x22cd60u, orig60);
+    w32(mmio, 0x22cd64u, orig64);
+
+    ls_gf_interrupt_enable(mmio, is_virtfn);
+
+    /* 8. Notify MCU reset finish */
+    w32(mmio, 0x22e000u, 0x81400u);
+    w32(mmio, 0x22e004u, 0xffu);
+    w32(mmio, 0x22e080u, 0x1u);
+}
+
+/* ============================================================================
+ * PART 2: RingBuffer Command Packet Emitters (cmds.dis / tlb_inv.dis)
+ * ============================================================================ */
+
+/* cmds.dis:0x03d0 / 0x0470 */
+void ls_gf_init_cmd_template(void **p_tmpl, uint32_t slc_mask) {
+    uint8_t *t = (uint8_t *)g_ops.zalloc(0x64);
+    if (!t) return;
+    *p_tmpl = t;
+    uint32_t d0;
+    memcpy(&d0, t + 0x00, 4);
+    d0 = (d0 & 0x3fff8u) | 0xb0040001u;
+    memcpy(t + 0x00, &d0, 4);
+    memcpy(t + 0x04, &slc_mask, 4);
+    t[0x12] |= 0x80u;
+    t[0x4e] |= 0x80u;
+    t[0x0b] = (uint8_t)((t[0x0b] & 3u) | 0x54u);
+    t[0x1b] = (uint8_t)((t[0x1b] & 3u) | 0x50u);
+    t[0x47] = (uint8_t)((t[0x47] & 3u) | 0x58u);
+    uint32_t d30 = 0x20001454u;
+    memcpy(t + 0x30, &d30, 4);
+    uint32_t d54;
+    memcpy(&d54, t + 0x54, 4);
+    d54 = (d54 & 0x3fff8u) | 0xb0000001u;
+    memcpy(t + 0x54, &d54, 4);
+    memcpy(t + 0x58, &slc_mask, 4);
+    uint32_t d5c = 0x000a0001u;
+    memcpy(t + 0x5c, &d5c, 4);
+}
+
+void ls_gf_deinit_cmd_template(void **p_tmpl) {
+    if (!p_tmpl) return;
+    if (*p_tmpl) {
+        g_ops.zfree(*p_tmpl);
+        *p_tmpl = NULL;
+    }
+}
+
+/* cmds.dis:0x0000 */
+int ls_gf_hw_init_save_restore_cmds(uint32_t rb_index, void **save, void **restore, uint64_t dummy_gpuva) {
+    if (!save || !restore) return -1;
+    if (rb_index != 0 && rb_index != 1) return 0;
+
+    uint8_t *s = (uint8_t *)(*save);
+    uint64_t noop2 = 0x0000000100000001ULL;
+    memcpy(s, &noop2, 8);
+    *save = s + 8;
+
+    uint8_t *r = (uint8_t *)(*restore);
+    uint64_t hdr = (rb_index == 0) ? 0x0000f0f02a581101ULL : 0x0000f0f12ab01101ULL;
+    uint32_t sub = 0x1001be02u;
+    uint32_t dlo = (uint32_t)dummy_gpuva;
+    uint32_t c200 = 0x200u;
+    uint64_t endw = (rb_index == 0) ? 0x3a01f0f03a00f0f0ULL : 0x3a81f0f13a80f0f1ULL;
+    memcpy(r + 0x00, &hdr, 8);
+    memcpy(r + 0x08, &sub, 4);
+    memcpy(r + 0x0c, &dlo, 4);
+    memcpy(r + 0x10, &c200, 4);
+    r[0x13] = (uint8_t)(dummy_gpuva >> 32);
+    memcpy(r + 0x14, &endw, 8);
+    *restore = r + 0x1c;
+    return 0;
+}
+
+/* cmds.dis:0x07d0 */
+void ls_gf_hw_get_init_gpu_state_cmds(uint32_t **p_rb_tail, void *cmd_tmpl, bool is_virtfn, bool en_new_cl_clr) {
+    const uint8_t *t = (const uint8_t *)cmd_tmpl;
+    uint8_t *p = (uint8_t *)(*p_rb_tail);
+    memcpy(p + 0x00, t + 0x00, 4);
+    memcpy(p + 0x04, t + 0x04, 4);
+    uint64_t w8 = 0xffffffff1001dc01ULL;
+    memcpy(p + 0x08, &w8, 8);
+    uint32_t w10 = 0x1001e401u;
+    uint32_t w14 = 0x00202020u | ((is_virtfn ? 1u : 0u) << 24);
+    memcpy(p + 0x10, &w10, 4);
+    memcpy(p + 0x14, &w14, 4);
+    if (is_virtfn) {
+        uint64_t w18 = 0x0000bc001001b482ULL;
+        uint32_t w20 = 0x000ffc00u;
+        memcpy(p + 0x18, &w18, 8);
+        memcpy(p + 0x20, &w20, 4);
+        p += 0x24;
+    } else {
+        p += 0x18;
+    }
+    if (en_new_cl_clr) {
+        uint32_t c0  = 0x1800c009u;
+        uint64_t c28 = 0x0000000218011001ULL;
+        uint32_t c30 = 0x10090009u;
+        uint64_t c58 = c28 - 0x07f7c000ULL;
+        memcpy(p + 0x00, &c0, 4);
+        memcpy(p + 0x28, &c28, 8);
+        memcpy(p + 0x30, &c30, 4);
+        memcpy(p + 0x58, &c58, 8);
+        p += 0x60;
+    }
+    memcpy(p + 0x00, t + 0x54, 4);
+    memcpy(p + 0x04, t + 0x58, 4);
+    p += 0x08;
+    *p_rb_tail = (uint32_t *)p;
+}
+
+/* cmds.dis:0x1560 */
+uint32_t ls_gf_hw_get_job_run_rb_size(uint32_t job_dma_count, bool is_virtfn, enum ls_gf_cmd_type cmd_type) {
+    uint32_t bytes = (cmd_type == LS_GF_CMD_TYPE_VEM) ? (job_dma_count + 0x124u) : ((job_dma_count << 5) + 0x124u);
+    if (is_virtfn) bytes += 0x20u;
+    uint32_t dwords = bytes >> 2;
+    return (dwords + 0xfu) & ~0xfu;
+}
+
+/* cmds.dis:0x15a0 */
+void ls_gf_hw_get_job_run_begin_cmds(uint8_t **p_rb_space, int job_procid, void *cmd_tmpl, enum ls_gf_cmd_type cmd_type) {
+    uint8_t *p = *p_rb_space;
+    memcpy(p, cmd_tmpl, 8);
+    p[0] = (uint8_t)((p[0] & 0x87u) | (((uint32_t)job_procid & 0xfu) << 3));
+    if (cmd_type == LS_GF_CMD_TYPE_GFX)      p[2] = (uint8_t)((p[2] & 0xf3u) | 0x04u);
+    else if (cmd_type == LS_GF_CMD_TYPE_GCE) p[2] = (uint8_t)((p[2] & 0xf3u) | 0x08u);
+    else if (cmd_type == LS_GF_CMD_TYPE_VEM) p[2] = (uint8_t)(p[2] | 0x0cu);
+    *p_rb_space = p + 8;
+}
+
+/* cmds.dis:0x16a0 */
+void ls_gf_hw_get_job_run_dma_cmds(uint8_t **p_rb_space, int dma_idb1_index, uint32_t dma_idb_type,
+                                   uint32_t dma_size_in_byte, uint64_t dma_gpu_va, bool is_virtfn, void *cmd_tmpl) {
+    const uint8_t *t = (const uint8_t *)cmd_tmpl;
+    uint8_t *p = *p_rb_space;
+    if (dma_idb1_index != -1 && !is_virtfn) {
+        memcpy(p, t + 0x5c, 8);
+        uint32_t idx = (uint32_t)dma_idb1_index;
+        memcpy(p + 4, &idx, 4);
+        p += 8;
+    }
+    uint32_t dw_cnt = (dma_size_in_byte >> 2) & 0x3ffffu;
+    uint32_t va_lo = (uint32_t)dma_gpu_va;
+    uint8_t  va_hi = (uint8_t)(dma_gpu_va >> 32);
+    if (dma_idb_type != 0) {
+        uint32_t t08;
+        memcpy(&t08, t + 0x08, 4);
+        memcpy(p + 0x08, t + 0x10, 8);
+        memcpy(p + 0x04, &va_lo, 4);
+        uint32_t p0c;
+        memcpy(&p0c, p + 0x0c, 4);
+        p0c &= 0xfu;
+        memcpy(p + 0x0c, &p0c, 4);
+        uint32_t w0 = (t08 & 0xfffc0000u) | dw_cnt;
+        memcpy(p + 0x00, &w0, 4);
+        p[0x03] = (uint8_t)((((t08 & 0xfffc0000u) >> 24) & 0xf3u) | ((dma_idb_type & 3u) << 2));
+        p[0x0b] = va_hi;
+        p += 0x10;
+    } else {
+        memcpy(p + 0x00, t + 0x18, 8);
+        memcpy(p + 0x04, &va_lo, 4);
+        memcpy(p + 0x08, t + 0x20, 4);
+        uint32_t d0;
+        memcpy(&d0, p + 0x00, 4);
+        uint32_t w0 = (d0 & 0xfffc0000u) | dw_cnt;
+        memcpy(p + 0x00, &w0, 4);
+        p[0x03] = (uint8_t)(((d0 & 0xfffc0000u) >> 24) & 0xf3u);
+        p[0x0b] = va_hi;
+        p += 0x0c;
+    }
+    *p_rb_space = p;
+}
+
+/* cmds.dis:0x1760 */
+void ls_gf_hw_get_job_run_fence_cmds(uint8_t **p_rb_space, bool fill_cmd_only, uint64_t fence_va,
+                                     uint64_t ring_fence_value, void *cmd_tmpl, enum ls_gf_cmd_type cmd_type) {
+    const uint8_t *t = (const uint8_t *)cmd_tmpl;
+    uint8_t *p = *p_rb_space;
+    memcpy(p + 0x00, t + 0x30, 8);
+    memcpy(p + 0x08, t + 0x38, 8);
+    uint32_t va_lo = (uint32_t)fence_va;
+    uint32_t fv_lo = (uint32_t)ring_fence_value;
+    uint32_t fv_hi = (uint32_t)((ring_fence_value >> 32) & 0xffu);
+    memcpy(p + 0x04, &va_lo, 4);
+    p[0x0b] = (uint8_t)(fence_va >> 32);
+    memcpy(p + 0x0c, &fv_lo, 4);
+    memcpy(p + 0x10, &fv_hi, 4);
+    uint32_t sel = (cmd_type == LS_GF_CMD_TYPE_VEM) ? 0xau : 0u;
+    p[0x02] = (uint8_t)((p[0x02] & 0x87u) | (sel << 3));
+    if (!fill_cmd_only) *p_rb_space = p + 0x14;
+}
+
+/* cmds.dis:0x1630 */
+void ls_gf_hw_get_job_run_end_cmds(uint8_t **p_rb_space, int job_procid, uint8_t *rb_space_orig,
+                                   uint32_t rb_size, void *cmd_tmpl) {
+    const uint8_t *t = (const uint8_t *)cmd_tmpl;
+    uint8_t *endp = rb_space_orig + ((size_t)rb_size << 2) - 8;
+    memcpy(endp, t + 0x54, 8);
+    endp[0] = (uint8_t)((endp[0] & 0x87u) | (((uint32_t)job_procid & 0xfu) << 3));
+    *p_rb_space = endp;
+}
+
+/* cmds.dis:0x17e0 */
+void ls_gf_send_skip_cmd(char **p_rb_ptr, uint32_t skip_size, uint32_t rb_index,
+                         uint64_t ksave_va, uint64_t ksave_size,
+                         uint64_t krestore_va, uint64_t krestore_size, void *cmd_tmpl) {
+    const uint8_t *t = (const uint8_t *)cmd_tmpl;
+    uint8_t *p = (uint8_t *)(*p_rb_ptr);
+    memcpy(p, t + 0x00, 8);
+    uint32_t sel = (rb_index == 0) ? 1u : (rb_index == 1 ? 2u : 3u);
+    p[0x02] = (uint8_t)((p[0x02] & 0xf3u) | ((sel & 3u) << 2));
+
+    memcpy(p + 0x08, t + 0x44, 16);
+    uint32_t d8;
+    memcpy(&d8, p + 0x08, 4);
+    uint32_t rlo = (uint32_t)krestore_va;
+    memcpy(p + 0x0c, &rlo, 4);
+    uint32_t p14;
+    memcpy(&p14, p + 0x14, 4);
+    p14 &= 0xfu;
+    memcpy(p + 0x14, &p14, 4);
+    p[0x13] = (uint8_t)(krestore_va >> 32);
+    uint32_t w8 = (d8 & 0xf3fc0000u) | 0x08000000u | (uint32_t)((krestore_size >> 2) & 0x3ffffu);
+    memcpy(p + 0x08, &w8, 4);
+
+    uint8_t *tail = p + skip_size - 0x18;
+    memcpy(tail, t + 0x08, 16);
+    uint32_t dt0;
+    memcpy(&dt0, tail + 0x00, 4);
+    uint32_t slo = (uint32_t)ksave_va;
+    memcpy(tail + 0x04, &slo, 4);
+    uint32_t tc;
+    memcpy(&tc, tail + 0x0c, 4);
+    tc &= 0xfu;
+    memcpy(tail + 0x0c, &tc, 4);
+    tail[0x0b] = (uint8_t)(ksave_va >> 32);
+    uint32_t wt0 = (dt0 & 0xf3fc0000u) | 0x04000000u | (uint32_t)((ksave_size >> 2) & 0x3ffffu);
+    memcpy(tail + 0x00, &wt0, 4);
+
+    memcpy(tail + 0x10, t + 0x54, 8);
+    *p_rb_ptr = (char *)(tail + 0x10);
+}
+
+/* tlb_inv.dis:0x00f0 */
+int ls_gf_get_tlb_inv_cmd(uint32_t **dma_ptr, uint32_t rb_index, int procid,
+                          uint64_t vm_node_offset, uint64_t dummy_vm_node_offset,
+                          uint32_t cur_vm_L0_dirty, uint32_t cur_vm_L1_dirty,
+                          uint32_t cur_vm_L2_dirty, uint32_t bypass_L2_dirty) {
+    (void)dummy_vm_node_offset;
+    uint8_t *p = (uint8_t *)(*dma_ptr);
+    if (rb_index > 2) return -1;
+    uint32_t seq = (g_tlb_seq[rb_index] + 1u) & 0xffu;
+    g_tlb_seq[rb_index] = seq;
+
+    uint32_t tag = seq + 1u;
+    uint32_t r11 = 0, r12 = 0, bx = 0;
+    if (rb_index == 0) {
+        uint64_t q = 0x2b801101ULL; memcpy(p, &q, 8);
+        uint16_t t16 = (uint16_t)tag, op = 0x3b82u;
+        memcpy(p + 4, &t16, 2); memcpy(p + 8, &t16, 2); memcpy(p + 10, &op, 2);
+        p += 12; r11 = 0x17u; r12 = 0x14u; bx = 0u;
+    } else if (rb_index == 1) {
+        uint64_t q = 0x2c001101ULL; memcpy(p, &q, 8);
+        uint16_t t16 = (uint16_t)tag, op = 0x3c02u;
+        memcpy(p + 4, &t16, 2); memcpy(p + 8, &t16, 2); memcpy(p + 10, &op, 2);
+        p += 12; r11 = 0x18u; r12 = 0x15u; bx = 0u;
+    } else {
+        uint64_t q = 0x2b501101ULL; memcpy(p, &q, 8);
+        uint16_t t16 = (uint16_t)tag, op0 = 0x3b00u, op1 = 0x3b01u;
+        memcpy(p + 4, &t16, 2); memcpy(p + 8, &t16, 2); memcpy(p + 10, &op0, 2);
+        memcpy(p + 12, &t16, 2); memcpy(p + 14, &op1, 2);
+        p += 16; r11 = 0x19u; r12 = 0x16u; bx = 0xau;
+    }
+
+    if (bypass_L2_dirty) {
+        uint64_t w0 = 0xb8005002ULL; uint32_t z = 0;
+        memcpy(p, &w0, 8); memcpy(p + 8, &z, 4);
+        p += 12;
+    }
+    uint32_t pidbits = ((uint32_t)procid << 15) & 0x78000u;
+    if (cur_vm_L1_dirty) {
+        uint32_t cmd = pidbits | (cur_vm_L2_dirty ? 0xb8005002u : 0xb8002002u);
+        uint32_t z = 0;
+        memcpy(p, &cmd, 4); memcpy(p + 4, &z, 4); memcpy(p + 8, &z, 4);
+        p += 12;
+    } else if (cur_vm_L2_dirty) {
+        uint32_t cmd = pidbits | 0xb8003002u;
+        uint32_t z = 0;
+        memcpy(p, &cmd, 4); memcpy(p + 4, &z, 4); memcpy(p + 8, &z, 4);
+        p += 12;
+    }
+    if (cur_vm_L0_dirty) {
+        uint32_t w0 = 0x19000001u | (((uint32_t)procid << 10) & 0x7ffc00u);
+        uint32_t w1 = (uint32_t)(vm_node_offset >> 9);
+        memcpy(p, &w0, 4); memcpy(p + 4, &w1, 4);
+        p += 8;
+    }
+
+    uint32_t h1101 = 0x00001101u;
+    memcpy(p, &h1101, 4);
+    p[2] = (uint8_t)(bx << 3);
+    uint16_t tag2 = (uint16_t)(tag + 1u);
+    if (rb_index != 2) {
+        uint16_t cx; memcpy(&cx, p + 2, 2);
+        cx = (uint16_t)((cx & 0xf07fu) | (r11 << 7));
+        memcpy(p + 2, &cx, 2);
+        p[3] = (uint8_t)(((cx >> 8) & 0xfu) | 0x20u);
+        uint32_t z = 0; memcpy(p + 4, &z, 4);
+        memcpy(p + 4, &tag2, 2);
+        memcpy(p + 8, &tag2, 2);
+        uint16_t endop = (uint16_t)((r11 << 7) | 0x3002u);
+        memcpy(p + 10, &endop, 2);
+        p += 12;
+    } else {
+        p[0] |= 0x20u;
+        uint16_t b16; memcpy(&b16, p + 2, 2);
+        uint16_t c16 = (uint16_t)(r12 << 7);
+        b16 = (uint16_t)((b16 & 0xf07fu) | c16);
+        memcpy(p + 2, &b16, 2);
+        p[3] = (uint8_t)(((b16 >> 8) & 0xfu) | 0x20u);
+        uint32_t z = 0; memcpy(p + 4, &z, 4);
+        memcpy(p + 4, &tag2, 2);
+        memcpy(p + 8, &tag2, 2);
+        memcpy(p + 10, &c16, 2);
+        p[11] = (uint8_t)((c16 >> 8) | 0x30u);
+        memcpy(p + 12, &tag2, 2);
+        uint16_t endop = (uint16_t)(c16 | 0x3001u);
+        memcpy(p + 14, &endop, 2);
+        p += 16;
+    }
+    *dma_ptr = (uint32_t *)p;
+    return 0;
+}
+
+/* gf_hw_get_raw_blit_cmds (cmds.dis:1212-1270, rb_index=0 RB_INDEX_GFX):
+ * Emits 5 dwords (20 bytes) per <= 0x1fffffc (~32 MiB) linear DMA copy chunk. */
+void ls_gf_hw_get_raw_blit_cmds(uint32_t **ppCmd, uint32_t rb_index,
+                                uint64_t src_va, uint64_t dst_va,
+                                uint32_t size, void *gce_blt, bool enable_gl2) {
+    (void)gce_blt;
+    if (!ppCmd || !*ppCmd || rb_index != 0 || size == 0) return;
+    uint8_t *p = (uint8_t *)(*ppCmd);
+    uint32_t rem = size;
+    while (rem > 0) {
+        uint32_t chunk = (rem > 0x1fffffcu) ? 0x1fffffcu : rem;
+        uint32_t dw0 = 0x80000000u | (chunk & 0x01ffffffu);
+        uint32_t dw1 = (uint32_t)(src_va & 0xffffffffu);
+        uint32_t dw2 = ((uint32_t)(enable_gl2 ? 1u : 0u) << 23) |
+                       (((uint32_t)(src_va >> 32) & 0xffu) << 24);
+        uint32_t dw3 = (uint32_t)(dst_va & 0xffffffffu);
+        uint32_t dw4 = (((uint32_t)(dst_va >> 32) & 0xffu) << 24);
+        memcpy(p + 0,  &dw0, 4);
+        memcpy(p + 4,  &dw1, 4);
+        memcpy(p + 8,  &dw2, 4);
+        memcpy(p + 12, &dw3, 4);
+        memcpy(p + 16, &dw4, 4);
+        p += 20;
+        src_va += chunk;
+        dst_va += chunk;
+        rem    -= chunk;
+    }
+    *ppCmd = (uint32_t *)p;
+}
+
+static uint32_t g_ifence_seq[3] = { 0, 0, 0 };
+void ls_gf_reset_ifence_seq(void) {
+    g_ifence_seq[0] = g_ifence_seq[1] = g_ifence_seq[2] = 0;
+}
+
+/* gf_hw_get_ifence_wait_cmds (cmds.dis:657-717, rb_index=0, enable_gl2=false):
+ * Emits 14 dwords (56 bytes) pipe-drain internal fence write + wait to dummy_va. */
+void ls_gf_hw_get_ifence_wait_cmds(uint32_t **dma_ptr, uint32_t rb_index,
+                                   uint64_t dummy_va, bool enable_gl2) {
+    if (!dma_ptr || !*dma_ptr || rb_index != 0 || enable_gl2) return;
+    g_ifence_seq[0] = (g_ifence_seq[0] + 1u) & 0xffu;
+    uint16_t t1 = (uint16_t)(0x200u + g_ifence_seq[0] + 1u);
+    uint16_t t2 = (uint16_t)(0x200u + g_ifence_seq[0] + 2u);
+    uint8_t  hi = (uint8_t)((dummy_va >> 32) & 0xffu);
+    uint32_t lo = (uint32_t)(dummy_va & 0xffffffffu);
+    uint32_t dw[14] = {
+        0x2a001101u,
+        (uint32_t)t1,
+        0x1001be02u,
+        lo,
+        0x00000200u | ((uint32_t)hi << 24),
+        (uint32_t)t1 | (0x3a00u << 16),
+        (uint32_t)t1 | (0x3a01u << 16),
+        0x2a001101u,
+        (uint32_t)t2,
+        0x1001be02u,
+        lo,
+        0x00000200u | ((uint32_t)hi << 24),
+        (uint32_t)t2 | (0x3a00u << 16),
+        (uint32_t)t2 | (0x3a01u << 16),
+    };
+    memcpy(*dma_ptr, dw, sizeof dw);
+    *dma_ptr += 14;
+}
+
+/* Exact port of gf_hw_cmds.o:0x1920..0x1a34 (gf_hw_get_vcmd_fill_indicator_and_end_cmds) */
+void ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(uint32_t **p_cmd_va, uint32_t cmd_size,
+                                                   int proc_id, uint32_t vm_node_offset,
+                                                   uint64_t fence_va, uint64_t fence_value) {
+    uint32_t *cb = *p_cmd_va;
+    uint32_t nwords = cmd_size >> 2;
+
+    uint32_t p4 = (uint32_t)proc_id & 0xfu;
+    uint32_t shifted = p4 << 15;
+    uint32_t d0 = shifted | 0xb8005004u;
+    uint8_t  b2 = (uint8_t)((shifted >> 16) | 0x20u);
+    d0 = (d0 & 0xff00ffffu) | ((uint32_t)b2 << 16);
+
+    cb[0] |= 0x1800u;
+    cb[1]  = d0;
+    cb[2]  = 0u;
+    cb[3]  = 0u;
+    cb[4]  = vm_node_offset;
+    cb[5]  = ((uint32_t)(((uint32_t)proc_id << 4) & 0xffu)) << 24;
+
+    cb[6] |= 0x1814u;
+    cb[7]  = 0u;
+    cb[8]  = 0u;
+    cb[9]  = 0u;
+    cb[10] = 0u;
+    cb[11] = 0u;
+
+    cb[12] |= 0x1828u;
+    cb[13]  = 0x20481054u;
+    cb[14]  = (uint32_t)(fence_va & 0xffffffffULL);
+    cb[15]  = ((uint32_t)((fence_va >> 32) & 0xffULL)) << 24;
+    cb[16]  = (uint32_t)(fence_value & 0xffffffffULL);
+    cb[17]  = (uint32_t)(fence_value >> 32);
+
+    cb[nwords - 6] |= 0x183cu;
+    cb[nwords - 5]  = 0x1u;
+}

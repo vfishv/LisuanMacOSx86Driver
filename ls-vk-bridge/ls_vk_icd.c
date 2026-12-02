@@ -1,0 +1,522 @@
+/*
+ * ls_vk_icd.c - macOS Mach-O Vulkan 1.3 ICD wrapper (libvulkan_lisuan.dylib)
+ *               hosting Lisuan Linux libvulkan_gf.so + libSC.so via elfhost.
+ *
+ * Exports standard Khronos Vulkan ICD symbols so BOTH:
+ *   1. NullMoth NVMTLDriver.bundle (direct dlopen -> vk_icdGetInstanceProcAddr)
+ *   2. Khronos Vulkan Loader (libvulkan.dylib + VK_ICD_FILENAMES=lisuan_icd.json)
+ * can load and drive Lisuan 7G100 (4c54:5006) transparently on macOS x86-64.
+ */
+#include "elfhost.h"
+#include "drm_backend.h"
+
+#define VK_NO_PROTOTYPES 1
+#include <vulkan/vulkan.h>
+
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define VK_EXPORT __attribute__((visibility("default")))
+
+typedef VkResult (VKAPI_PTR *PFN_vk_icdNegotiateLoaderICDInterfaceVersion)(uint32_t *pSupportedVersion);
+typedef PFN_vkVoidFunction (VKAPI_PTR *PFN_vk_icdGetPhysicalDeviceProcAddr)(VkInstance instance, const char *pName);
+
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static elfhost_module *g_vk_mod = NULL;
+static char g_libdir[PATH_MAX];
+static int  g_use_linux_cxx = 0;
+
+static PFN_vkGetInstanceProcAddr                   p_gipa = NULL;
+static PFN_vk_icdGetPhysicalDeviceProcAddr         p_gpda = NULL;
+static PFN_vk_icdNegotiateLoaderICDInterfaceVersion p_neg  = NULL;
+static PFN_vkGetDeviceProcAddr                     p_gdpa = NULL;
+static PFN_vkCreateShaderModule                    p_csm  = NULL;
+
+/*
+ * SPIR-V 1.3.246 compatibility sanitizer for libvulkan_gf.so + libSC.so:
+ *   1. Strips VK_KHR_shader_float_controls2 (OpCapability 6029, SPV_KHR_float_controls2,
+ *      OpDecorate FPFastMathMode = 40) which postdates libvulkan_gf.so (Vulkan 1.3.246).
+ *   2. Widens scalar 1-bit (bool), 8-bit, and 16-bit integer OpPhi instructions to 32-bit:
+ *      libvulkan_gf.so's dxil_nir_lower_upcast_phis(nir, 16) promotes <16-bit phis to
+ *      DXIL `phi i16`, which triggers an LLVM verifier abort in libSC.so
+ *      (`PHINode should have one entry for each predecessor... %N = phi i16`), while
+ *      Disable16BitHP=1 hits an infinite loop in Mesa 22.0.4 nir_lower_bit_size.
+ *      Widening only OpPhi to 32-bit in SPIR-V keeps 8/16-bit ALU/storage intact and
+ *      prevents `phi i16` from ever reaching libSC.so.
+ */
+static int spirv_is_terminator(uint32_t op) {
+    return (op >= 249 && op <= 255) || op == 4416;
+}
+
+typedef struct {
+    uint32_t pred_bb;
+    uint32_t new_id;
+    uint32_t dst_type;
+    uint32_t src_val;
+    uint8_t  kind; /* 0=UConvert(u8/u16->u32), 1=SConvert(i8/i16->i32), 2=Select(bool->u32) */
+} phi_in_fix;
+
+typedef struct {
+    uint32_t phi_bb;
+    uint32_t orig_res;
+    uint32_t orig_type;
+    uint32_t phi32_id;
+    uint8_t  kind; /* 0=UConvert(u32->u8/u16), 1=SConvert(i32->i8/i16), 2=INotEqual(u32!=0->bool) */
+} phi_out_fix;
+
+typedef struct {
+    size_t   inst_off;
+    uint32_t phi32_id;
+    uint32_t phi32_type;
+    size_t   in_start;
+    size_t   in_count;
+} phi_inst_fix;
+
+static uint32_t *spirv_sanitize_for_gf(const uint32_t *w, size_t nw, size_t *out_nw) {
+    if (nw < 5 || w[0] != 0x07230203u) return NULL;
+    uint32_t bound = w[3];
+    if (bound == 0 || bound > (1u << 22)) return NULL;
+
+    int need_fc2 = 0;
+    uint8_t *tflag = (uint8_t *)calloc(bound, 1); /* 1=u8/u16, 2=i8/i16, 3=bool */
+    if (!tflag) return NULL;
+
+    uint32_t u32_ty = 0, i32_ty = 0, u32_zero = 0, u32_one = 0;
+    size_t first_func_off = nw;
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > nw) break;
+        if (op == 17 && wc >= 2 && w[i + 1] == 6029) need_fc2 = 1;
+        else if (op == 10 && wc >= 2 && strstr((const char *)&w[i + 1], "SPV_KHR_float_controls2")) need_fc2 = 1;
+        else if (op == 71 && wc >= 3 && w[i + 2] == 40) need_fc2 = 1;
+        else if (op == 20 && wc == 2 && w[i + 1] < bound) tflag[w[i + 1]] = 3; /* OpTypeBool */
+        else if (op == 21 && wc == 4 && w[i + 1] < bound) { /* OpTypeInt */
+            uint32_t tid = w[i + 1], bits = w[i + 2], sgn = w[i + 3];
+            if (bits == 8 || bits == 16) tflag[tid] = sgn ? 2 : 1;
+            else if (bits == 32) {
+                if (sgn == 0 && !u32_ty) u32_ty = tid;
+                if (sgn == 1 && !i32_ty) i32_ty = tid;
+            }
+        } else if (op == 43 && wc == 4 && u32_ty && w[i + 1] == u32_ty) { /* OpConstant */
+            if (w[i + 3] == 0 && !u32_zero) u32_zero = w[i + 2];
+            if (w[i + 3] == 1 && !u32_one)  u32_one  = w[i + 2];
+        } else if (op == 54 && first_func_off == nw) {
+            first_func_off = i;
+        }
+        i += wc;
+    }
+
+    size_t n_phis = 0, n_ins = 0;
+    int need_u32 = 0, need_i32 = 0, need_bool_consts = 0;
+    for (size_t i = first_func_off; i < nw; ) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > nw) break;
+        if (op == 245 && wc >= 5 && w[i + 1] < bound && tflag[w[i + 1]] != 0) {
+            uint8_t fl = tflag[w[i + 1]];
+            if (fl == 1) need_u32 = 1;
+            else if (fl == 2) need_i32 = 1;
+            else if (fl == 3) { need_u32 = 1; need_bool_consts = 1; }
+            n_phis++;
+            n_ins += (wc - 3) / 2;
+        }
+        i += wc;
+    }
+
+    if (!need_fc2 && n_phis == 0) {
+        free(tflag);
+        return NULL;
+    }
+
+    if (n_phis == 0) {
+        free(tflag);
+        uint32_t *clean = (uint32_t *)malloc(nw * 4);
+        if (!clean) return NULL;
+        size_t o = 0;
+        for (size_t i = 0; i < 5; i++) clean[o++] = w[i];
+        for (size_t i = 5; i < nw; ) {
+            uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+            if (wc == 0 || i + wc > nw) break;
+            int drop = (op == 17 && wc >= 2 && w[i + 1] == 6029) ||
+                       (op == 10 && wc >= 2 && strstr((const char *)&w[i + 1], "SPV_KHR_float_controls2") != NULL) ||
+                       (op == 71 && wc >= 3 && w[i + 2] == 40);
+            if (!drop) { memcpy(&clean[o], &w[i], wc * 4); o += wc; }
+            i += wc;
+        }
+        *out_nw = o;
+        return clean;
+    }
+
+    uint32_t new_bound = bound;
+    int emit_u32_ty = 0, emit_i32_ty = 0, emit_u32_zero = 0, emit_u32_one = 0;
+    if (need_u32 && !u32_ty) { u32_ty = new_bound++; emit_u32_ty = 1; }
+    if (need_i32 && !i32_ty) { i32_ty = new_bound++; emit_i32_ty = 1; }
+    if (need_bool_consts && !u32_zero) { u32_zero = new_bound++; emit_u32_zero = 1; }
+    if (need_bool_consts && !u32_one)  { u32_one  = new_bound++; emit_u32_one  = 1; }
+
+    phi_inst_fix *pfix = (phi_inst_fix *)calloc(n_phis, sizeof *pfix);
+    phi_out_fix  *ofix = (phi_out_fix *)calloc(n_phis, sizeof *ofix);
+    phi_in_fix   *ifix = (phi_in_fix *)calloc(n_ins ? n_ins : 1, sizeof *ifix);
+    if (!pfix || !ofix || !ifix) {
+        free(tflag); free(pfix); free(ofix); free(ifix);
+        return NULL;
+    }
+
+    size_t pi = 0, ii = 0;
+    uint32_t cur_bb = 0;
+    for (size_t i = first_func_off; i < nw; ) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > nw) break;
+        if (op == 248 && wc >= 2) cur_bb = w[i + 1];
+        else if (op == 245 && wc >= 5 && w[i + 1] < bound && tflag[w[i + 1]] != 0) {
+            uint8_t fl = tflag[w[i + 1]];
+            uint8_t kind = (fl == 1) ? 0 : (fl == 2) ? 1 : 2;
+            uint32_t wide_ty = (kind == 1) ? i32_ty : u32_ty;
+            uint32_t phi32 = new_bound++;
+            pfix[pi].inst_off   = i;
+            pfix[pi].phi32_id   = phi32;
+            pfix[pi].phi32_type = wide_ty;
+            pfix[pi].in_start   = ii;
+            pfix[pi].in_count   = (wc - 3) / 2;
+            ofix[pi].phi_bb     = cur_bb;
+            ofix[pi].orig_res   = w[i + 2];
+            ofix[pi].orig_type  = w[i + 1];
+            ofix[pi].phi32_id   = phi32;
+            ofix[pi].kind       = kind;
+            for (size_t k = 3; k + 1 < wc; k += 2) {
+                ifix[ii].pred_bb  = w[i + k + 1];
+                ifix[ii].new_id   = new_bound++;
+                ifix[ii].dst_type = wide_ty;
+                ifix[ii].src_val  = w[i + k];
+                ifix[ii].kind     = kind;
+                ii++;
+            }
+            pi++;
+        }
+        i += wc;
+    }
+
+    /* Extra words: up to 16 for types/consts + 6 per incoming fix + 5 per outgoing fix */
+    size_t max_words = nw + 32 + ii * 6 + pi * 5;
+    uint32_t *out = (uint32_t *)malloc(max_words * 4);
+    if (!out) {
+        free(tflag); free(pfix); free(ofix); free(ifix);
+        return NULL;
+    }
+
+    size_t o = 0;
+    for (size_t i = 0; i < 5; i++) out[o++] = w[i];
+    out[3] = new_bound;
+
+    size_t next_pfix = 0;
+    cur_bb = 0;
+    int pending_out_bb = 0;
+    int emitted_in_for_bb = 0;
+    int inserted_types = 0;
+
+    for (size_t i = 5; i < nw; ) {
+        uint32_t op = w[i] & 0xffffu, wc = w[i] >> 16;
+        if (wc == 0 || i + wc > nw) break;
+
+        if (!inserted_types && i == first_func_off) {
+            inserted_types = 1;
+            if (emit_u32_ty) { out[o++] = (4u << 16) | 21u; out[o++] = u32_ty; out[o++] = 32u; out[o++] = 0u; }
+            if (emit_i32_ty) { out[o++] = (4u << 16) | 21u; out[o++] = i32_ty; out[o++] = 32u; out[o++] = 1u; }
+            if (emit_u32_zero) { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = u32_zero; out[o++] = 0u; }
+            if (emit_u32_one)  { out[o++] = (4u << 16) | 43u; out[o++] = u32_ty; out[o++] = u32_one;  out[o++] = 1u; }
+        }
+
+        if (need_fc2) {
+            int drop = (op == 17 && wc >= 2 && w[i + 1] == 6029) ||
+                       (op == 10 && wc >= 2 && strstr((const char *)&w[i + 1], "SPV_KHR_float_controls2") != NULL) ||
+                       (op == 71 && wc >= 3 && w[i + 2] == 40);
+            if (drop) { i += wc; continue; }
+        }
+
+        if (op == 248 && wc >= 2) { /* OpLabel */
+            cur_bb = w[i + 1];
+            emitted_in_for_bb = 0;
+            pending_out_bb = 0;
+            for (size_t k = 0; k < pi; k++) {
+                if (ofix[k].phi_bb == cur_bb) { pending_out_bb = 1; break; }
+            }
+            memcpy(&out[o], &w[i], wc * 4);
+            o += wc;
+            i += wc;
+            continue;
+        }
+
+        /* Emit outgoing trunc/compare conversions right after the block's OpPhi group */
+        if (pending_out_bb && op != 245 && op != 8 && op != 317) {
+            pending_out_bb = 0;
+            for (size_t k = 0; k < pi; k++) {
+                if (ofix[k].phi_bb != cur_bb) continue;
+                if (ofix[k].kind == 2) {
+                    /* OpINotEqual(171) %bool %orig_res %phi32_id %u32_zero */
+                    out[o++] = (5u << 16) | 171u;
+                    out[o++] = ofix[k].orig_type;
+                    out[o++] = ofix[k].orig_res;
+                    out[o++] = ofix[k].phi32_id;
+                    out[o++] = u32_zero;
+                } else {
+                    /* OpUConvert(114) or OpSConvert(113) %orig_type %orig_res %phi32_id */
+                    out[o++] = (4u << 16) | (ofix[k].kind == 1 ? 113u : 114u);
+                    out[o++] = ofix[k].orig_type;
+                    out[o++] = ofix[k].orig_res;
+                    out[o++] = ofix[k].phi32_id;
+                }
+            }
+        }
+
+        /* Emit incoming widen conversions right before pred_bb's merge or terminator */
+        if (!emitted_in_for_bb && cur_bb != 0 && (op == 246 || op == 247 || spirv_is_terminator(op))) {
+            emitted_in_for_bb = 1;
+            for (size_t k = 0; k < ii; k++) {
+                if (ifix[k].pred_bb != cur_bb) continue;
+                if (ifix[k].kind == 2) {
+                    /* OpSelect(169) %u32 %new_id %src_bool %u32_one %u32_zero */
+                    out[o++] = (6u << 16) | 169u;
+                    out[o++] = ifix[k].dst_type;
+                    out[o++] = ifix[k].new_id;
+                    out[o++] = ifix[k].src_val;
+                    out[o++] = u32_one;
+                    out[o++] = u32_zero;
+                } else {
+                    /* OpUConvert(114) or OpSConvert(113) %u32/%i32 %new_id %src_val */
+                    out[o++] = (4u << 16) | (ifix[k].kind == 1 ? 113u : 114u);
+                    out[o++] = ifix[k].dst_type;
+                    out[o++] = ifix[k].new_id;
+                    out[o++] = ifix[k].src_val;
+                }
+            }
+        }
+
+        /* Rewrite matching OpPhi instruction */
+        if (next_pfix < pi && i == pfix[next_pfix].inst_off) {
+            const phi_inst_fix *pf = &pfix[next_pfix++];
+            out[o++] = w[i];
+            out[o++] = pf->phi32_type;
+            out[o++] = pf->phi32_id;
+            for (size_t k = 0; k < pf->in_count; k++) {
+                out[o++] = ifix[pf->in_start + k].new_id;
+                out[o++] = ifix[pf->in_start + k].pred_bb;
+            }
+            i += wc;
+            continue;
+        }
+
+        memcpy(&out[o], &w[i], wc * 4);
+        o += wc;
+        i += wc;
+    }
+
+    free(tflag); free(pfix); free(ofix); free(ifix);
+    *out_nw = o;
+    return out;
+}
+
+static VkResult VKAPI_CALL icd_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo *pCreateInfo,
+                                                  const VkAllocationCallbacks *pAllocator, VkShaderModule *pShaderModule) {
+    if (!p_csm) return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo && pCreateInfo->pCode && pCreateInfo->codeSize >= 20 && (pCreateInfo->codeSize & 3) == 0) {
+        size_t nw = pCreateInfo->codeSize / 4;
+        size_t new_nw = 0;
+        uint32_t *clean = spirv_sanitize_for_gf(pCreateInfo->pCode, nw, &new_nw);
+        if (clean) {
+            VkShaderModuleCreateInfo copy = *pCreateInfo;
+            copy.codeSize = new_nw * 4;
+            copy.pCode = clean;
+            VkResult vr = p_csm(device, &copy, pAllocator, pShaderModule);
+            free(clean);
+            return vr;
+        }
+    }
+    return p_csm(device, pCreateInfo, pAllocator, pShaderModule);
+}
+
+#ifdef LS_RDEV_API_TRACE
+#include "vk_api_trace.h"
+#endif
+
+static PFN_vkVoidFunction VKAPI_CALL icd_GetDeviceProcAddr(VkDevice device, const char *pName) {
+    if (!p_gdpa) return NULL;
+    PFN_vkVoidFunction fn = p_gdpa(device, pName);
+    if (fn && pName && !strcmp(pName, "vkCreateShaderModule")) {
+        p_csm = (PFN_vkCreateShaderModule)fn;
+        return (PFN_vkVoidFunction)icd_CreateShaderModule;
+    }
+#ifdef LS_RDEV_API_TRACE
+    return vt_wrap(pName, fn);
+#else
+    return fn;
+#endif
+}
+
+static int file_readable(const char *path) {
+    return path && path[0] && access(path, R_OK) == 0;
+}
+
+static void pick_libdir(void) {
+    const char *env = getenv("LS_VK_LIBDIR");
+    if (env && env[0]) {
+        char probe[PATH_MAX];
+        snprintf(probe, sizeof probe, "%s/libvulkan_gf.so", env);
+        if (file_readable(probe)) { snprintf(g_libdir, sizeof g_libdir, "%s", env); return; }
+    }
+    Dl_info di;
+    if (dladdr((const void *)pick_libdir, &di) && di.dli_fname) {
+        char dir[PATH_MAX], probe[PATH_MAX];
+        snprintf(dir, sizeof dir, "%s", di.dli_fname);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = '\0';
+            snprintf(probe, sizeof probe, "%s/linux/libvulkan_gf.so", dir);
+            if (file_readable(probe)) { snprintf(g_libdir, sizeof g_libdir, "%s/linux", dir); return; }
+        }
+    }
+    char home_fallback[PATH_MAX] = "";
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        snprintf(home_fallback, sizeof home_fallback, "%s/Downloads/Lisuan/driver-analysis/lib/usr/lib/x86_64-linux-gnu", home);
+    }
+    const char *kFallbacks[] = {
+        "/Library/GPUBundles/lisuan/linux",
+        home_fallback[0] ? home_fallback : NULL,
+    };
+    for (size_t i = 0; i < sizeof kFallbacks / sizeof kFallbacks[0]; i++) {
+        if (!kFallbacks[i]) continue;
+        char probe[PATH_MAX];
+        snprintf(probe, sizeof probe, "%s/libvulkan_gf.so", kFallbacks[i]);
+        if (file_readable(probe)) { snprintf(g_libdir, sizeof g_libdir, "%s", kFallbacks[i]); return; }
+    }
+}
+
+static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
+    (void)ctx; (void)flags;
+    if (!file || !g_libdir[0]) return NULL;
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    if (!strcmp(base, "libSC.so")) {
+        char path[PATH_MAX], err[256];
+        snprintf(path, sizeof path, "%s/libSC.so", g_libdir);
+        elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
+        if (!sc) fprintf(stderr, "[ls-vk-icd] FAILED loading %s: %s\n", path, err);
+        return sc;
+    }
+    return NULL;
+}
+
+static void preload_runtime(void) {
+    /* Prefer real Linux x86-64 libgcc_s.so.1 + libstdc++.so.6 if placed alongside libvulkan_gf.so */
+    char p_gcc[PATH_MAX], p_cxx[PATH_MAX], err[256];
+    snprintf(p_gcc, sizeof p_gcc, "%s/libgcc_s.so.1", g_libdir);
+    snprintf(p_cxx, sizeof p_cxx, "%s/libstdc++.so.6", g_libdir);
+    if (file_readable(p_gcc) && file_readable(p_cxx)) {
+        elfhost_module *mg = elfhost_load(p_gcc, NULL, NULL, err, sizeof err);
+        elfhost_module *mc = mg ? elfhost_load(p_cxx, NULL, NULL, err, sizeof err) : NULL;
+        if (mg && mc) {
+            g_use_linux_cxx = 1;
+            return;
+        }
+    }
+    /* Otherwise preload macOS GNU libstdc++.6.dylib + libgcc_s + libexpat (at most ONE copy of each!) */
+    int got_gcc = 0, got_cxx = 0, got_expat = 0;
+    char sib_dir[PATH_MAX] = {0};
+    Dl_info di;
+    if (dladdr((const void *)preload_runtime, &di) && di.dli_fname) {
+        snprintf(sib_dir, sizeof sib_dir, "%s", di.dli_fname);
+        char *slash = strrchr(sib_dir, '/');
+        if (slash) *slash = '\0'; else sib_dir[0] = '\0';
+    }
+    const char *dirs[] = {
+        sib_dir[0] ? sib_dir : NULL,
+        "/Library/GPUBundles/nvmtl",
+        "/Library/GPUBundles/lisuan",
+        "/usr/local/opt/gcc/lib/gcc/current",
+        "/usr/local/opt/expat/lib",
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        if (!dirs[i]) continue;
+        char p[PATH_MAX];
+        if (!got_gcc) {
+            snprintf(p, sizeof p, "%s/libgcc_s.1.1.dylib", dirs[i]);
+            if (file_readable(p) && dlopen(p, RTLD_NOW | RTLD_GLOBAL)) got_gcc = 1;
+        }
+        if (!got_cxx) {
+            snprintf(p, sizeof p, "%s/libstdc++.6.dylib", dirs[i]);
+            if (file_readable(p) && dlopen(p, RTLD_NOW | RTLD_GLOBAL)) got_cxx = 1;
+        }
+        if (!got_expat) {
+            snprintf(p, sizeof p, "%s/libexpat.1.dylib", dirs[i]);
+            if (file_readable(p) && dlopen(p, RTLD_NOW | RTLD_GLOBAL)) got_expat = 1;
+        }
+    }
+}
+
+static void icd_init_once(void) {
+    pick_libdir();
+    if (!g_libdir[0]) {
+        fprintf(stderr, "[ls-vk-icd] libvulkan_gf.so not found (set LS_VK_LIBDIR)\n");
+        return;
+    }
+    preload_runtime();
+
+    char vkpath[PATH_MAX], err[256];
+    snprintf(vkpath, sizeof vkpath, "%s/libvulkan_gf.so", g_libdir);
+    elfhost_resolver res = { drm_backend_resolve, icd_dlopen_hook, NULL };
+    g_vk_mod = elfhost_load(vkpath, &res, NULL, err, sizeof err);
+    if (!g_vk_mod) {
+        fprintf(stderr, "[ls-vk-icd] elfhost_load(%s) failed: %s\n", vkpath, err);
+        return;
+    }
+    p_gipa = (PFN_vkGetInstanceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetInstanceProcAddr");
+    p_gpda = (PFN_vk_icdGetPhysicalDeviceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetPhysicalDeviceProcAddr");
+    p_neg  = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)elfhost_sym(g_vk_mod, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] loaded %s (mode=%s, cxx=%s, unresolved=%d)\n",
+                vkpath, drm_backend_is_mock() ? "mock" : "real-drm",
+                g_use_linux_cxx ? "linux-elf" : "macos-gnu", elfhost_unresolved(g_vk_mod));
+    }
+}
+
+static void ensure_init(void) {
+    pthread_once(&g_init_once, icd_init_once);
+}
+
+VK_EXPORT VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion) {
+    ensure_init();
+    if (p_neg) return p_neg(pSupportedVersion);
+    if (!pSupportedVersion) return VK_ERROR_INCOMPATIBLE_DRIVER;
+    if (*pSupportedVersion > 5) *pSupportedVersion = 5;
+    return VK_SUCCESS;
+}
+
+VK_EXPORT PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName) {
+    ensure_init();
+    if (!p_gipa) return NULL;
+    PFN_vkVoidFunction fn = p_gipa(instance, pName);
+    if (fn && pName && !strcmp(pName, "vkGetDeviceProcAddr")) {
+        p_gdpa = (PFN_vkGetDeviceProcAddr)fn;
+        return (PFN_vkVoidFunction)icd_GetDeviceProcAddr;
+    }
+    if (fn && pName && !strcmp(pName, "vkCreateShaderModule")) {
+        p_csm = (PFN_vkCreateShaderModule)fn;
+        return (PFN_vkVoidFunction)icd_CreateShaderModule;
+    }
+    return fn;
+}
+
+VK_EXPORT PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *pName) {
+    ensure_init();
+    if (!p_gpda) return NULL;
+    return p_gpda(instance, pName);
+}
+
+VK_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
+    return vk_icdGetInstanceProcAddr(instance, pName);
+}

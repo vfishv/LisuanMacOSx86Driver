@@ -1,0 +1,51 @@
+# ---- 构建产物 ----
+ls-kext/build/
+*.o
+*.dylib
+*.dSYM/
+*.kext/
+
+# ---- 大体积二进制 / 第三方资料（不在仓库内记录）----
+ls-kext/vendor/windows/
+capture-20261107/
+efi-backup/
+*.zip
+*.bin
+*.img
+*.dmg
+*.kc
+
+# ---- 运行期日志 / 临时 ----
+ls_ctl.log
+ls-kext/ls_ctl.log
+*.log
+build_err.log
+# SSH 现场诊断输出（tools/ssh-diag.sh 生成，只在真机上留档，不进仓库）
+ls-kext/diag/
+
+# ---- 系统 ----
+.DS_Store
+
+# ---- 现场取证导出（可由 tools/ls-autodump.sh 重生成，不进仓库）----
+autodump-*/
+# 厂商闭源二进制还原产物（只留结论文档，二进制不进仓库）
+evidence/
+lisuan-vm/
+
+# ---- 新四层架构构建产物与测试可执行文件 ----
+ls-drm/build/
+ls-drm/verify_hw_primitives
+ls-drm/test_render_core_offline
+ls-accel/build/
+ls-gopfb/build/
+ls-metal-plugin/build/
+ls-metal-plugin/test_nvmtl_live
+ls-metal-plugin/stage2_metal_test
+ls-vk-bridge/xlate-target/
+ls-vk-bridge/stage0_test
+ls-vk-bridge/stage1b_triangle
+ls-vk-bridge/test_icd_dlopen
+ls-vk-bridge/test_vk_loader
+ls-vk-bridge/test_stage1a_enum
+ls-vk-bridge/test_metal_to_g100
+ls-vk-bridge/*.ppm

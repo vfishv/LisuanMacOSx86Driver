@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>English</string>
+  <key>CFBundleExecutable</key><string>LsAccel</string>
+  <key>CFBundleIdentifier</key><string>com.lisuan.LsAccel</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>LsAccel</string>
+  <key>CFBundlePackageType</key><string>KEXT</string>
+  <key>CFBundleShortVersionString</key><string>1.1.4</string>
+  <key>CFBundleVersion</key><string>1.1.4</string>
+  <key>OSBundleLibraries</key>
+  <dict>
+    <key>com.apple.AppleGraphicsDeviceControl</key><string>1.0.0</string>
+    <key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>
+    <key>com.apple.iokit.IOGraphicsFamily</key><string>1.0.0b1</string>
+    <key>com.apple.iokit.IOPCIFamily</key><string>1.0.0b1</string>
+    <key>com.apple.iokit.IOSurface</key><string>1.0</string>
+    <key>com.apple.kpi.iokit</key><string>8.0</string>
+    <key>com.apple.kpi.libkern</key><string>8.0</string>
+    <key>com.apple.kpi.mach</key><string>8.0</string>
+    <key>com.apple.kpi.bsd</key><string>8.0</string>
+  </dict>
+  <key>IOKitPersonalities</key>
+  <dict>
+    <key>LsAccel-7G100</key>
+    <dict>
+      <key>CFBundleIdentifier</key><string>com.lisuan.LsAccel</string>
+      <key>IOClass</key><string>LsVkAccel</string>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+      <key>IOPCIPrimaryMatch</key><string>0x50064c54</string>
+      <key>IOMatchCategory</key><string>IOAccelerator</string>
+      <key>IOProbeScore</key><integer>200</integer>
+      <key>MetalPluginName</key><string>../../../Library/GPUBundles/NVMTLDriver</string>
+      <key>MetalPluginClassName</key><string>NVMTLDevice</string>
+    </dict>
+  </dict>
+</dict>
+</plist>
