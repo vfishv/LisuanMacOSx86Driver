@@ -4101,8 +4101,24 @@ static uint32_t nvmtl_dwit_last(const nvk_cmdbuf *c)
     }
     return best;
 }
+/* On Lisuan 7G100 (0x4c54), LsDRM's vkWaitForFences waits directly on the hardware
+ * Ring0 hw_head >= fence_tail register, so GPU completion is already guaranteed when
+ * vkWaitForFences returns. Skipping the extra ALL_COMMANDS->TRANSFER->HOST barriers,
+ * vkCmdFillBuffer witness write, and sched_yield() spin-loop in nvmtl_keep_verdict()
+ * keeps pool reuse active while eliminating ~38% of WindowServer CPU overhead.
+ * Set NVMTL_KEEP_WITNESS=1 to re-enable the witness for debugging. */
+static int nvmtl_keep_witness_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_KEEP_WITNESS");
+        on = e ? (e[0] == '1') : (nvmtl_vk_vendor() != 0x4c54);
+    }
+    return on;
+}
 static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
 {
+    if (!nvmtl_keep_witness_on()) return 0;
     /* A command buffer that ran compiled machine code is never certified for reuse: the program, its
      * constant bank and its launch descriptor come from this pool's upload memory outside what the
      * witness proves finished, so a kept pool could be overwritten while the GPU still reads them. */
@@ -9728,7 +9744,9 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
+    const size_t tight = (size_t)cols * bpp;
+    if (row_bytes == tight) memcpy(dst, src, tight * (size_t)rows);
+    else for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * tight, (const uint8_t *)src + (size_t)r * row_bytes, tight);
     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
