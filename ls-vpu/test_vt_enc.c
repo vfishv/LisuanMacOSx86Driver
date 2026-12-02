@@ -10,6 +10,7 @@
  */
 #include "ls_vt_enc.h"
 #include "ls_vt_h264.h"
+#include "ls_vt_hevc.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,8 +76,9 @@ static void enc_cb(void *refcon, void *srcRefcon, OSStatus status,
     }
 }
 
-static int run_session(const char *label, OSType pixfmt, int w, int h, int nframes) {
-    printf("\n=== VideoToolbox H.264 Encode Test: %s (%dx%d, %d frames) ===\n", label, w, h, nframes);
+static int run_session(const char *label, FourCharCode codec, OSType pixfmt, int w, int h, int nframes) {
+    printf("\n=== VideoToolbox %s Encode Test: %s (%dx%d, %d frames) ===\n",
+           codec == kCMVideoCodecType_HEVC ? "HEVC" : "H.264", label, w, h, nframes);
     TestCtx tc;
     memset(&tc, 0, sizeof(tc));
 
@@ -88,7 +90,7 @@ static int run_session(const char *label, OSType pixfmt, int w, int h, int nfram
 
     VTCompressionSessionRef sess = NULL;
     OSStatus st = VTCompressionSessionCreate(
-        kCFAllocatorDefault, w, h, kCMVideoCodecType_H264,
+        kCFAllocatorDefault, w, h, codec,
         spec, NULL, kCFAllocatorDefault, enc_cb, &tc, &sess);
     CFRelease(spec);
     if (st != noErr || !sess) {
@@ -112,7 +114,9 @@ static int run_session(const char *label, OSType pixfmt, int w, int h, int nfram
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_MaxKeyFrameInterval, n_gop);
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(sess, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+    VTSessionSetProperty(sess, kVTCompressionPropertyKey_ProfileLevel,
+                         codec == kCMVideoCodecType_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel
+                                                         : kVTProfileLevel_H264_Main_AutoLevel);
     CFRelease(n_br); CFRelease(n_fps); CFRelease(n_gop);
 
     VTCompressionSessionPrepareToEncodeFrames(sess);
@@ -185,12 +189,17 @@ static int run_session(const char *label, OSType pixfmt, int w, int h, int nfram
 }
 
 int main(void) {
-    OSStatus rs_enc = LsVTEncH264_Register();
-    OSStatus rs_dec = LsVTH264_Register();
-    printf("LsVTEncH264_Register -> %d, LsVTH264_Register -> %d\n", (int)rs_enc, (int)rs_dec);
-    if (rs_enc != noErr) return 1;
+    OSStatus rs_enc264 = LsVTEncH264_Register();
+    OSStatus rs_enc265 = LsVTEncHEVC_Register();
+    OSStatus rs_dec264 = LsVTH264_Register();
+    OSStatus rs_dec265 = LsVTHEVC_Register();
+    printf("Register: encH264=%d encHEVC=%d decH264=%d decHEVC=%d\n",
+           (int)rs_enc264, (int)rs_enc265, (int)rs_dec264, (int)rs_dec265);
+    if (rs_enc264 != noErr || rs_enc265 != noErr) return 1;
 
-    int rc1 = run_session("NV12 1080p", kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1920, 1080, 30);
-    int rc2 = run_session("BGRA 720p (ScreenCapture)", kCVPixelFormatType_32BGRA, 1280, 720, 20);
-    return (rc1 == 0 && rc2 == 0) ? 0 : 2;
+    int rc1 = run_session("NV12 1080p", kCMVideoCodecType_H264, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1920, 1080, 30);
+    int rc2 = run_session("BGRA 720p (ScreenCapture)", kCMVideoCodecType_H264, kCVPixelFormatType_32BGRA, 1280, 720, 20);
+    int rc3 = run_session("NV12 1080p", kCMVideoCodecType_HEVC, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 1920, 1080, 30);
+    int rc4 = run_session("BGRA 720p (ScreenCapture)", kCMVideoCodecType_HEVC, kCVPixelFormatType_32BGRA, 1280, 720, 20);
+    return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0) ? 0 : 2;
 }

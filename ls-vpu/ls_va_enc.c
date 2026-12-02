@@ -245,6 +245,188 @@ typedef struct {
     uint32_t va_reserved[4];
 } VAEncSliceParameterBufferH264;
 
+/* ---- libva 1.14 HEVC Encoder ABI (va/va_enc_hevc.h) ---- */
+#define VA_PICTURE_HEVC_INVALID             0x00000001u
+#define VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE  0x00000010u
+
+typedef struct {
+    VASurfaceID picture_id;
+    int32_t     pic_order_cnt;
+    uint32_t    flags;
+    uint32_t    va_reserved[4];
+} VAPictureHEVC;
+
+typedef struct {
+    uint8_t  general_profile_idc;
+    uint8_t  general_level_idc;
+    uint8_t  general_tier_flag;
+    uint32_t intra_period;
+    uint32_t intra_idr_period;
+    uint32_t ip_period;
+    uint32_t bits_per_second;
+    uint16_t pic_width_in_luma_samples;
+    uint16_t pic_height_in_luma_samples;
+
+    union {
+        struct {
+            uint32_t chroma_format_idc                   : 2;
+            uint32_t separate_colour_plane_flag          : 1;
+            uint32_t bit_depth_luma_minus8               : 3;
+            uint32_t bit_depth_chroma_minus8             : 3;
+            uint32_t scaling_list_enable_flag            : 1;
+            uint32_t strong_intra_smoothing_enable_flag  : 1;
+            uint32_t amp_enabled_flag                    : 1;
+            uint32_t sample_adaptive_offset_enabled_flag : 1;
+            uint32_t pcm_enabled_flag                    : 1;
+            uint32_t pcm_loop_filter_disabled_flag       : 1;
+            uint32_t sps_temporal_mvp_enabled_flag       : 1;
+            uint32_t low_delay_seq                       : 1;
+            uint32_t hierachical_flag                    : 1;
+            uint32_t reserved_bits                       : 14;
+        } bits;
+        uint32_t value;
+    } seq_fields;
+
+    uint8_t  log2_min_luma_coding_block_size_minus3;
+    uint8_t  log2_diff_max_min_luma_coding_block_size;
+    uint8_t  log2_min_transform_block_size_minus2;
+    uint8_t  log2_diff_max_min_transform_block_size;
+    uint8_t  max_transform_hierarchy_depth_inter;
+    uint8_t  max_transform_hierarchy_depth_intra;
+    uint32_t pcm_sample_bit_depth_luma_minus1;
+    uint32_t pcm_sample_bit_depth_chroma_minus1;
+    uint32_t log2_min_pcm_luma_coding_block_size_minus3;
+    uint32_t log2_max_pcm_luma_coding_block_size_minus3;
+
+    uint8_t  vui_parameters_present_flag;
+    union {
+        struct {
+            uint32_t aspect_ratio_info_present_flag          : 1;
+            uint32_t neutral_chroma_indication_flag          : 1;
+            uint32_t field_seq_flag                          : 1;
+            uint32_t vui_timing_info_present_flag            : 1;
+            uint32_t bitstream_restriction_flag              : 1;
+            uint32_t tiles_fixed_structure_flag              : 1;
+            uint32_t motion_vectors_over_pic_boundaries_flag : 1;
+            uint32_t restricted_ref_pic_lists_flag           : 1;
+            uint32_t log2_max_mv_length_horizontal           : 5;
+            uint32_t log2_max_mv_length_vertical             : 5;
+            uint32_t reserved                                : 14;
+        } bits;
+        uint32_t value;
+    } vui_fields;
+    uint8_t  aspect_ratio_idc;
+    uint32_t sar_width;
+    uint32_t sar_height;
+    uint32_t vui_num_units_in_tick;
+    uint32_t vui_time_scale;
+    uint32_t va_reserved[4];
+} VAEncSequenceParameterBufferHEVC;
+
+_Static_assert(offsetof(VAEncSequenceParameterBufferHEVC, vui_num_units_in_tick) == 0x48, "hevc seq tick ABI");
+_Static_assert(offsetof(VAEncSequenceParameterBufferHEVC, vui_time_scale) == 0x4c, "hevc seq scale ABI");
+
+typedef struct {
+    VAPictureHEVC decoded_curr_pic;
+    VAPictureHEVC reference_frames[15];
+    VABufferID    coded_buf;
+    uint8_t       collocated_ref_pic_index;
+    uint8_t       last_picture;
+    uint8_t       pic_init_qp;
+    int8_t        diff_cu_qp_delta_depth;
+    int8_t        pps_cb_qp_offset;
+    int8_t        pps_cr_qp_offset;
+    uint8_t       num_tile_columns_minus1;
+    uint8_t       num_tile_rows_minus1;
+    uint8_t       column_width_minus1[19];
+    uint8_t       row_height_minus1[21];
+    uint8_t       log2_parallel_merge_level_minus2;
+    uint8_t       ctu_max_bitsize_allowed;
+    uint8_t       num_ref_idx_l0_default_active_minus1;
+    uint8_t       num_ref_idx_l1_default_active_minus1;
+    uint8_t       slice_pic_parameter_set_id;
+    uint8_t       nal_unit_type;
+
+    union {
+        struct {
+            uint32_t idr_pic_flag                             : 1;
+            uint32_t coding_type                              : 2; /* 1=I, 2=P, 3=B */
+            uint32_t reference_pic_flag                       : 1;
+            uint32_t dependent_slice_segments_enabled_flag    : 1;
+            uint32_t sign_data_hiding_enabled_flag            : 1;
+            uint32_t constrained_intra_pred_flag              : 1;
+            uint32_t transform_skip_enabled_flag              : 1;
+            uint32_t cu_qp_delta_enabled_flag                 : 1;
+            uint32_t weighted_pred_flag                       : 1;
+            uint32_t weighted_bipred_flag                     : 1;
+            uint32_t transquant_bypass_enabled_flag           : 1;
+            uint32_t tiles_enabled_flag                       : 1;
+            uint32_t entropy_coding_sync_enabled_flag         : 1;
+            uint32_t loop_filter_across_tiles_enabled_flag    : 1;
+            uint32_t pps_loop_filter_across_slices_enabled_flag : 1;
+            uint32_t scaling_list_data_present_flag           : 1;
+            uint32_t screen_content_flag                      : 1;
+            uint32_t enable_gpu_weighted_prediction           : 1;
+            uint32_t no_output_of_prior_pics_flag             : 1;
+            uint32_t reserved                                 : 12;
+        } bits;
+        uint32_t value;
+    } pic_fields;
+
+    uint32_t va_reserved[4];
+} VAEncPictureParameterBufferHEVC;
+
+_Static_assert(offsetof(VAEncPictureParameterBufferHEVC, coded_buf) == 0x1c0, "hevc pic coded_buf ABI");
+_Static_assert(offsetof(VAEncPictureParameterBufferHEVC, pic_fields) == 0x1fc, "hevc pic pic_fields ABI");
+
+typedef struct {
+    uint32_t      slice_segment_address;
+    uint32_t      num_ctu_in_slice;
+    uint8_t       slice_type; /* 0=B, 1=P, 2=I */
+    uint8_t       slice_pic_parameter_set_id;
+    uint8_t       num_ref_idx_l0_active_minus1;
+    uint8_t       num_ref_idx_l1_active_minus1;
+    VAPictureHEVC ref_pic_list0[15];
+    VAPictureHEVC ref_pic_list1[15];
+    uint8_t       luma_log2_weight_denom;
+    int8_t        delta_chroma_log2_weight_denom;
+    int8_t        delta_luma_weight_l0[15];
+    int8_t        luma_offset_l0[15];
+    int8_t        delta_chroma_weight_l0[15][2];
+    int8_t        chroma_offset_l0[15][2];
+    int8_t        delta_luma_weight_l1[15];
+    int8_t        luma_offset_l1[15];
+    int8_t        delta_chroma_weight_l1[15][2];
+    int8_t        chroma_offset_l1[15][2];
+    uint8_t       max_num_merge_cand;
+    int8_t        slice_qp_delta;
+    int8_t        slice_cb_qp_offset;
+    int8_t        slice_cr_qp_offset;
+    int8_t        slice_beta_offset_div2;
+    int8_t        slice_tc_offset_div2;
+
+    union {
+        struct {
+            uint32_t last_slice_of_pic_flag                  : 1;
+            uint32_t dependent_slice_segment_flag            : 1;
+            uint32_t colour_plane_id                         : 2;
+            uint32_t slice_temporal_mvp_enabled_flag         : 1;
+            uint32_t slice_sao_luma_flag                     : 1;
+            uint32_t slice_sao_chroma_flag                   : 1;
+            uint32_t num_ref_idx_active_override_flag        : 1;
+            uint32_t mvd_l1_zero_flag                        : 1;
+            uint32_t cabac_init_flag                         : 1;
+            uint32_t slice_deblocking_filter_disabled_flag   : 1;
+            uint32_t slice_loop_filter_across_slices_enabled_flag : 1;
+            uint32_t collocated_from_l0_flag                 : 1;
+            uint32_t reserved                                : 19;
+        } bits;
+        uint32_t value;
+    } slice_fields;
+
+    uint32_t va_reserved[4];
+} VAEncSliceParameterBufferHEVC;
+
 /* Must match ls_va_vtable in ls_va_h264.c */
 typedef struct {
     VAStatus (*vaTerminate)(void *ctx);
@@ -430,8 +612,8 @@ int ls_va_enc_open(LsVaEnc *e, const LsVaEncConfig *cfg) {
     e->last_ref_surf = VA_INVALID_SURFACE;
     for (int i = 0; i < 4; i++) e->recon_surfs[i] = VA_INVALID_SURFACE;
 
-    if (e->cfg.codec != LSVA_ENC_H264) {
-        fprintf(stderr, "[ls-va-enc] Phase 1 only implements H.264 (got codec=%d)\n", e->cfg.codec);
+    if (e->cfg.codec != LSVA_ENC_H264 && e->cfg.codec != LSVA_ENC_HEVC) {
+        fprintf(stderr, "[ls-va-enc] unsupported codec=%d (VC9000E supports H.264 / HEVC)\n", e->cfg.codec);
         return -1;
     }
 
@@ -440,11 +622,13 @@ int ls_va_enc_open(LsVaEnc *e, const LsVaEncConfig *cfg) {
     if (ls_va_shared_init(&ctx, &vtp, &lock) != 0) return -1;
     enc_va_vtable *vt = (enc_va_vtable *)vtp;
 
-    /* Align coded dimensions to 16 (macroblock) */
-    e->coded_w = (e->cfg.width + 15u) & ~15u;
-    e->coded_h = (e->cfg.height + 15u) & ~15u;
+    /* Align coded dimensions: 16 for H.264 MB, 8 for HEVC min CU (64 for CTU surface safety) */
+    uint32_t align = (e->cfg.codec == LSVA_ENC_HEVC) ? 8u : 16u;
+    e->coded_w = (e->cfg.width  + align - 1u) & ~(align - 1u);
+    e->coded_h = (e->cfg.height + align - 1u) & ~(align - 1u);
 
-    VAProfile prof = e->cfg.profile ? e->cfg.profile : VAProfileH264Main;
+    VAProfile prof = e->cfg.profile;
+    if (!prof) prof = (e->cfg.codec == LSVA_ENC_HEVC) ? VAProfileHEVCMain : VAProfileH264Main;
     uint32_t rc_mode = (e->cfg.bitrate > 0) ? VA_RC_CBR : VA_RC_CQP;
 
     pthread_mutex_lock(lock);
@@ -519,7 +703,8 @@ typedef VAStatus (*vaCreateSurfaces2_fn)(void *ctx, uint32_t fmt, uint32_t w, ui
     }
 
     if (e->cfg.verbose) {
-        fprintf(stderr, "[ls-va-enc] opened H.264 %ux%u (coded %ux%u) fps=%u/%u bitrate=%u qp=%u gop=%u\n",
+        fprintf(stderr, "[ls-va-enc] opened %s %ux%u (coded %ux%u) fps=%u/%u bitrate=%u qp=%u gop=%u\n",
+                e->cfg.codec == LSVA_ENC_HEVC ? "HEVC" : "H.264",
                 e->cfg.width, e->cfg.height, e->coded_w, e->coded_h,
                 e->cfg.fps_num, e->cfg.fps_den, e->cfg.bitrate, e->cfg.init_qp, e->cfg.gop_size);
     }
@@ -612,38 +797,69 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
 
     /* 2. Sequence parameters first (initializes layers), then Misc (FrameRate / RateControl) */
     if (!e->seq_sent || is_idr) {
-        VAEncSequenceParameterBufferH264 seq;
-        memset(&seq, 0, sizeof(seq));
-        seq.seq_parameter_set_id = 0;
-        seq.level_idc = 41; /* Level 4.1 (up to 1080p@30 / 720p@60) */
-        if (e->coded_w > 1920 || e->coded_h > 1088) seq.level_idc = 51;
-        seq.intra_period = e->cfg.gop_size;
-        seq.intra_idr_period = e->cfg.gop_size;
-        seq.ip_period = 1; /* IPPP (no B-frames for low latency) */
-        seq.bits_per_second = e->cfg.bitrate;
-        seq.max_num_ref_frames = 1;
-        seq.picture_width_in_mbs = (uint16_t)mb_w;
-        seq.picture_height_in_mbs = (uint16_t)mb_h;
-        seq.seq_fields.bits.chroma_format_idc = 1; /* 4:2:0 */
-        seq.seq_fields.bits.frame_mbs_only_flag = 1;
-        seq.seq_fields.bits.direct_8x8_inference_flag = 1;
-        seq.seq_fields.bits.log2_max_frame_num_minus4 = 4; /* max_frame_num = 256 */
-        seq.seq_fields.bits.pic_order_cnt_type = 0;
-        seq.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 = 4;
-        if (e->coded_w > e->cfg.width || e->coded_h > e->cfg.height) {
-            seq.frame_cropping_flag = 1;
-            seq.frame_crop_right_offset  = (e->coded_w - e->cfg.width) / 2u;
-            seq.frame_crop_bottom_offset = (e->coded_h - e->cfg.height) / 2u;
-        }
-        seq.vui_parameters_present_flag = 1;
-        seq.vui_fields.bits.timing_info_present_flag = 1;
-        seq.vui_fields.bits.fixed_frame_rate_flag = 1;
-        seq.num_units_in_tick = e->cfg.fps_den;
-        seq.time_scale = e->cfg.fps_num * 2u;
-
         VABufferID seq_buf = VA_INVALID_ID;
-        st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncSequenceParameterBufferType,
-                                sizeof(seq), 1, &seq, &seq_buf);
+        if (e->cfg.codec == LSVA_ENC_HEVC) {
+            VAEncSequenceParameterBufferHEVC hseq;
+            memset(&hseq, 0, sizeof(hseq));
+            hseq.general_profile_idc = 1; /* Main */
+            hseq.general_level_idc = (e->coded_w > 1920 || e->coded_h > 1088) ? 153 : 123; /* 5.1 / 4.1 */
+            hseq.general_tier_flag = 0;
+            hseq.intra_period = e->cfg.gop_size;
+            hseq.intra_idr_period = e->cfg.gop_size;
+            hseq.ip_period = 1;
+            hseq.bits_per_second = e->cfg.bitrate;
+            hseq.pic_width_in_luma_samples = (uint16_t)e->coded_w;
+            hseq.pic_height_in_luma_samples = (uint16_t)e->coded_h;
+            hseq.seq_fields.bits.chroma_format_idc = 1;
+            hseq.seq_fields.bits.strong_intra_smoothing_enable_flag = 1;
+            hseq.seq_fields.bits.sample_adaptive_offset_enabled_flag = 1;
+            hseq.seq_fields.bits.low_delay_seq = 1;
+            hseq.log2_min_luma_coding_block_size_minus3 = 0;    /* 8x8 */
+            hseq.log2_diff_max_min_luma_coding_block_size = 3;  /* 64x64 CTU */
+            hseq.log2_min_transform_block_size_minus2 = 0;      /* 4x4 */
+            hseq.log2_diff_max_min_transform_block_size = 3;    /* 32x32 */
+            hseq.max_transform_hierarchy_depth_inter = 2;
+            hseq.max_transform_hierarchy_depth_intra = 2;
+            hseq.vui_parameters_present_flag = 1;
+            hseq.vui_fields.bits.vui_timing_info_present_flag = 1;
+            hseq.vui_num_units_in_tick = e->cfg.fps_den;
+            hseq.vui_time_scale = e->cfg.fps_num;
+
+            st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncSequenceParameterBufferType,
+                                    sizeof(hseq), 1, &hseq, &seq_buf);
+        } else {
+            VAEncSequenceParameterBufferH264 seq;
+            memset(&seq, 0, sizeof(seq));
+            seq.seq_parameter_set_id = 0;
+            seq.level_idc = 41; /* Level 4.1 (up to 1080p@30 / 720p@60) */
+            if (e->coded_w > 1920 || e->coded_h > 1088) seq.level_idc = 51;
+            seq.intra_period = e->cfg.gop_size;
+            seq.intra_idr_period = e->cfg.gop_size;
+            seq.ip_period = 1; /* IPPP (no B-frames for low latency) */
+            seq.bits_per_second = e->cfg.bitrate;
+            seq.max_num_ref_frames = 1;
+            seq.picture_width_in_mbs = (uint16_t)mb_w;
+            seq.picture_height_in_mbs = (uint16_t)mb_h;
+            seq.seq_fields.bits.chroma_format_idc = 1; /* 4:2:0 */
+            seq.seq_fields.bits.frame_mbs_only_flag = 1;
+            seq.seq_fields.bits.direct_8x8_inference_flag = 1;
+            seq.seq_fields.bits.log2_max_frame_num_minus4 = 4; /* max_frame_num = 256 */
+            seq.seq_fields.bits.pic_order_cnt_type = 0;
+            seq.seq_fields.bits.log2_max_pic_order_cnt_lsb_minus4 = 4;
+            if (e->coded_w > e->cfg.width || e->coded_h > e->cfg.height) {
+                seq.frame_cropping_flag = 1;
+                seq.frame_crop_right_offset  = (e->coded_w - e->cfg.width) / 2u;
+                seq.frame_crop_bottom_offset = (e->coded_h - e->cfg.height) / 2u;
+            }
+            seq.vui_parameters_present_flag = 1;
+            seq.vui_fields.bits.timing_info_present_flag = 1;
+            seq.vui_fields.bits.fixed_frame_rate_flag = 1;
+            seq.num_units_in_tick = e->cfg.fps_den;
+            seq.time_scale = e->cfg.fps_num * 2u;
+
+            st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncSequenceParameterBufferType,
+                                    sizeof(seq), 1, &seq, &seq_buf);
+        }
         if (st != 0) {
             fprintf(stderr, "[ls-va-enc] vaCreateBuffer(seq) failed st=%d\n", st);
             goto fail_unlock;
@@ -695,75 +911,136 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
         }
     }
 
-    /* 3. Picture parameters */
-    VAEncPictureParameterBufferH264 pic;
-    memset(&pic, 0, sizeof(pic));
-    pic.CurrPic.picture_id = recon;
-    pic.CurrPic.frame_idx = e->frame_num;
-    pic.CurrPic.flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
-    pic.CurrPic.TopFieldOrderCnt = (int32_t)e->pic_order_cnt;
-    pic.CurrPic.BottomFieldOrderCnt = (int32_t)e->pic_order_cnt;
-    for (int i = 0; i < 16; i++) {
-        pic.ReferenceFrames[i].picture_id = VA_INVALID_SURFACE;
-        pic.ReferenceFrames[i].flags = VA_PICTURE_H264_INVALID;
-    }
-    if (!is_idr && e->last_ref_surf != VA_INVALID_SURFACE) {
-        pic.ReferenceFrames[0].picture_id = e->last_ref_surf;
-        pic.ReferenceFrames[0].frame_idx = e->last_ref_frame_num;
-        pic.ReferenceFrames[0].flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
-        pic.ReferenceFrames[0].TopFieldOrderCnt = (int32_t)e->last_ref_poc;
-        pic.ReferenceFrames[0].BottomFieldOrderCnt = (int32_t)e->last_ref_poc;
-    }
-    pic.coded_buf = e->coded_buf;
-    pic.pic_parameter_set_id = 0;
-    pic.seq_parameter_set_id = 0;
-    pic.frame_num = (uint16_t)e->frame_num;
-    pic.pic_init_qp = (uint8_t)e->cfg.init_qp;
-    pic.num_ref_idx_l0_active_minus1 = 0;
-    pic.num_ref_idx_l1_active_minus1 = 0;
-    pic.pic_fields.bits.idr_pic_flag = is_idr ? 1u : 0u;
-    pic.pic_fields.bits.reference_pic_flag = 1u;
-    pic.pic_fields.bits.entropy_coding_mode_flag = 1u; /* CABAC for Main/High */
-    pic.pic_fields.bits.deblocking_filter_control_present_flag = 1u;
-
+    /* 3. Picture & 4. Slice parameters */
     VABufferID pic_buf = VA_INVALID_ID;
-    st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncPictureParameterBufferType,
-                            sizeof(pic), 1, &pic, &pic_buf);
-    if (st != 0) {
-        fprintf(stderr, "[ls-va-enc] vaCreateBuffer(pic) failed st=%d\n", st);
-        goto fail_unlock;
-    }
-    bufs[nbufs++] = pic_buf;
+    VABufferID sl_buf  = VA_INVALID_ID;
+    if (e->cfg.codec == LSVA_ENC_HEVC) {
+        VAEncPictureParameterBufferHEVC hpic;
+        memset(&hpic, 0, sizeof(hpic));
+        hpic.decoded_curr_pic.picture_id = recon;
+        hpic.decoded_curr_pic.pic_order_cnt = (int32_t)e->frame_num;
+        hpic.decoded_curr_pic.flags = 0;
+        for (int i = 0; i < 15; i++) {
+            hpic.reference_frames[i].picture_id = VA_INVALID_SURFACE;
+            hpic.reference_frames[i].flags = VA_PICTURE_HEVC_INVALID;
+        }
+        if (!is_idr && e->last_ref_surf != VA_INVALID_SURFACE) {
+            hpic.reference_frames[0].picture_id = e->last_ref_surf;
+            hpic.reference_frames[0].pic_order_cnt = (int32_t)e->last_ref_frame_num;
+            hpic.reference_frames[0].flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
+        }
+        hpic.coded_buf = e->coded_buf;
+        hpic.collocated_ref_pic_index = 0xffu;
+        hpic.pic_init_qp = (uint8_t)e->cfg.init_qp;
+        hpic.nal_unit_type = is_idr ? 19u : 1u; /* IDR_W_RADL / TRAIL_R */
+        hpic.pic_fields.bits.idr_pic_flag = is_idr ? 1u : 0u;
+        hpic.pic_fields.bits.coding_type = is_idr ? 1u : 2u; /* 1=I, 2=P */
+        hpic.pic_fields.bits.reference_pic_flag = 1u;
+        hpic.pic_fields.bits.pps_loop_filter_across_slices_enabled_flag = 1u;
+        hpic.pic_fields.bits.loop_filter_across_tiles_enabled_flag = 1u;
 
-    /* 4. Slice parameters */
-    VAEncSliceParameterBufferH264 sl;
-    memset(&sl, 0, sizeof(sl));
-    sl.macroblock_address = 0;
-    sl.num_macroblocks = mb_w * mb_h;
-    sl.macroblock_info = VA_INVALID_ID;
-    sl.slice_type = is_idr ? 2u : 0u; /* 2=I, 0=P */
-    sl.pic_parameter_set_id = 0;
-    sl.idr_pic_id = (uint16_t)e->idr_pic_id;
-    sl.pic_order_cnt_lsb = (uint16_t)(e->pic_order_cnt & 0xffu);
-    for (int i = 0; i < 32; i++) {
-        sl.RefPicList0[i].picture_id = VA_INVALID_SURFACE;
-        sl.RefPicList0[i].flags = VA_PICTURE_H264_INVALID;
-        sl.RefPicList1[i].picture_id = VA_INVALID_SURFACE;
-        sl.RefPicList1[i].flags = VA_PICTURE_H264_INVALID;
-    }
-    if (!is_idr && e->last_ref_surf != VA_INVALID_SURFACE) {
-        sl.RefPicList0[0] = pic.ReferenceFrames[0];
-    }
-    sl.disable_deblocking_filter_idc = 0;
+        st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncPictureParameterBufferType,
+                                sizeof(hpic), 1, &hpic, &pic_buf);
+        if (st != 0) {
+            fprintf(stderr, "[ls-va-enc] vaCreateBuffer(hevc pic) failed st=%d\n", st);
+            goto fail_unlock;
+        }
+        bufs[nbufs++] = pic_buf;
 
-    VABufferID sl_buf = VA_INVALID_ID;
-    st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncSliceParameterBufferType,
-                            sizeof(sl), 1, &sl, &sl_buf);
-    if (st != 0) {
-        fprintf(stderr, "[ls-va-enc] vaCreateBuffer(slice) failed st=%d\n", st);
-        goto fail_unlock;
+        VAEncSliceParameterBufferHEVC hsl;
+        memset(&hsl, 0, sizeof(hsl));
+        hsl.slice_segment_address = 0;
+        hsl.num_ctu_in_slice = ((e->coded_w + 63u) / 64u) * ((e->coded_h + 63u) / 64u);
+        hsl.slice_type = is_idr ? 2u : 1u; /* HEVC: 2=I, 1=P, 0=B */
+        hsl.max_num_merge_cand = 5;
+        for (int i = 0; i < 15; i++) {
+            hsl.ref_pic_list0[i].picture_id = VA_INVALID_SURFACE;
+            hsl.ref_pic_list0[i].flags = VA_PICTURE_HEVC_INVALID;
+            hsl.ref_pic_list1[i].picture_id = VA_INVALID_SURFACE;
+            hsl.ref_pic_list1[i].flags = VA_PICTURE_HEVC_INVALID;
+        }
+        if (!is_idr && e->last_ref_surf != VA_INVALID_SURFACE) {
+            hsl.ref_pic_list0[0] = hpic.reference_frames[0];
+        }
+        hsl.slice_fields.bits.last_slice_of_pic_flag = 1u;
+        hsl.slice_fields.bits.slice_sao_luma_flag = 1u;
+        hsl.slice_fields.bits.slice_sao_chroma_flag = 1u;
+        hsl.slice_fields.bits.slice_loop_filter_across_slices_enabled_flag = 1u;
+
+        st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncSliceParameterBufferType,
+                                sizeof(hsl), 1, &hsl, &sl_buf);
+        if (st != 0) {
+            fprintf(stderr, "[ls-va-enc] vaCreateBuffer(hevc slice) failed st=%d\n", st);
+            goto fail_unlock;
+        }
+        bufs[nbufs++] = sl_buf;
+    } else {
+        VAEncPictureParameterBufferH264 pic;
+        memset(&pic, 0, sizeof(pic));
+        pic.CurrPic.picture_id = recon;
+        pic.CurrPic.frame_idx = e->frame_num;
+        pic.CurrPic.flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
+        pic.CurrPic.TopFieldOrderCnt = (int32_t)e->pic_order_cnt;
+        pic.CurrPic.BottomFieldOrderCnt = (int32_t)e->pic_order_cnt;
+        for (int i = 0; i < 16; i++) {
+            pic.ReferenceFrames[i].picture_id = VA_INVALID_SURFACE;
+            pic.ReferenceFrames[i].flags = VA_PICTURE_H264_INVALID;
+        }
+        if (!is_idr && e->last_ref_surf != VA_INVALID_SURFACE) {
+            pic.ReferenceFrames[0].picture_id = e->last_ref_surf;
+            pic.ReferenceFrames[0].frame_idx = e->last_ref_frame_num;
+            pic.ReferenceFrames[0].flags = VA_PICTURE_H264_SHORT_TERM_REFERENCE;
+            pic.ReferenceFrames[0].TopFieldOrderCnt = (int32_t)e->last_ref_poc;
+            pic.ReferenceFrames[0].BottomFieldOrderCnt = (int32_t)e->last_ref_poc;
+        }
+        pic.coded_buf = e->coded_buf;
+        pic.pic_parameter_set_id = 0;
+        pic.seq_parameter_set_id = 0;
+        pic.frame_num = (uint16_t)e->frame_num;
+        pic.pic_init_qp = (uint8_t)e->cfg.init_qp;
+        pic.num_ref_idx_l0_active_minus1 = 0;
+        pic.num_ref_idx_l1_active_minus1 = 0;
+        pic.pic_fields.bits.idr_pic_flag = is_idr ? 1u : 0u;
+        pic.pic_fields.bits.reference_pic_flag = 1u;
+        pic.pic_fields.bits.entropy_coding_mode_flag = 1u; /* CABAC for Main/High */
+        pic.pic_fields.bits.deblocking_filter_control_present_flag = 1u;
+
+        st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncPictureParameterBufferType,
+                                sizeof(pic), 1, &pic, &pic_buf);
+        if (st != 0) {
+            fprintf(stderr, "[ls-va-enc] vaCreateBuffer(pic) failed st=%d\n", st);
+            goto fail_unlock;
+        }
+        bufs[nbufs++] = pic_buf;
+
+        VAEncSliceParameterBufferH264 sl;
+        memset(&sl, 0, sizeof(sl));
+        sl.macroblock_address = 0;
+        sl.num_macroblocks = mb_w * mb_h;
+        sl.macroblock_info = VA_INVALID_ID;
+        sl.slice_type = is_idr ? 2u : 0u; /* 2=I, 0=P */
+        sl.pic_parameter_set_id = 0;
+        sl.idr_pic_id = (uint16_t)e->idr_pic_id;
+        sl.pic_order_cnt_lsb = (uint16_t)(e->pic_order_cnt & 0xffu);
+        for (int i = 0; i < 32; i++) {
+            sl.RefPicList0[i].picture_id = VA_INVALID_SURFACE;
+            sl.RefPicList0[i].flags = VA_PICTURE_H264_INVALID;
+            sl.RefPicList1[i].picture_id = VA_INVALID_SURFACE;
+            sl.RefPicList1[i].flags = VA_PICTURE_H264_INVALID;
+        }
+        if (!is_idr && e->last_ref_surf != VA_INVALID_SURFACE) {
+            sl.RefPicList0[0] = pic.ReferenceFrames[0];
+        }
+        sl.disable_deblocking_filter_idc = 0;
+
+        st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncSliceParameterBufferType,
+                                sizeof(sl), 1, &sl, &sl_buf);
+        if (st != 0) {
+            fprintf(stderr, "[ls-va-enc] vaCreateBuffer(slice) failed st=%d\n", st);
+            goto fail_unlock;
+        }
+        bufs[nbufs++] = sl_buf;
     }
-    bufs[nbufs++] = sl_buf;
 
     /* 5. Submit to VC9000E */
     st = vt->vaBeginPicture(ctx, e->ctx_id, e->in_surf);

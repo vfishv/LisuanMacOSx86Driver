@@ -38,9 +38,9 @@ test_enc_h264: test_enc_h264.c ls_va_enc.c ls_va_enc.h $(H264_SRCS) $(ELFHOST_SR
 	$(CC) $(CFLAGS) test_enc_h264.c ls_va_enc.c $(H264_SRCS) $(ELFHOST_SRCS) $(FRAMEWORKS) -o $@
 	codesign -f -s - $@
 
-test_vt_enc: test_vt_enc.c ls_vt_enc.c ls_vt_enc.h ls_va_enc.c ls_va_enc.h $(H264_SRCS) $(ELFHOST_SRCS) ls_va_h264.h cm_spi.h parse/h264parse.h
+test_vt_enc: test_vt_enc.c ls_vt_enc.c ls_vt_enc.h ls_va_enc.c ls_va_enc.h $(H264_SRCS) $(HEVC_SRCS) $(ELFHOST_SRCS) ls_va_h264.h ls_va_hevc.h cm_spi.h parse/h264parse.h parse/hevcparse.h
 	rm -f $@
-	$(CC) $(CFLAGS) test_vt_enc.c ls_vt_enc.c ls_va_enc.c $(H264_SRCS) $(ELFHOST_SRCS) $(FRAMEWORKS) -o $@
+	$(CC) $(CFLAGS) test_vt_enc.c ls_vt_enc.c ls_va_enc.c $(H264_SRCS) $(HEVC_SRCS) $(ELFHOST_SRCS) $(FRAMEWORKS) -o $@
 	codesign -f -s - $@
 
 clean:
