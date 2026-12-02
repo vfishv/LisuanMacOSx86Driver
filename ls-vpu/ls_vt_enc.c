@@ -697,3 +697,19 @@ OSStatus LsVTEncHEVC_Register(void) {
     CFRelease(r);
     return st;
 }
+
+/* Auto-register encoders (and decoders) when injected into CLI tools like ffmpeg
+ * via DYLD_INSERT_LIBRARIES=/Library/GPUBundles/nvmtl/liblsvt_h264.dylib. */
+__attribute__((constructor))
+static void ls_vt_enc_auto_register(void) {
+    const char *ins = getenv("DYLD_INSERT_LIBRARIES");
+    if (!ins || !strstr(ins, "liblsvt_h264")) return;
+    if (getenv("LS_NO_VPU")) return;
+    typedef OSStatus (*RegFn)(void);
+    RegFn f264 = (RegFn)dlsym(RTLD_SELF, "LsVTH264_Register");
+    RegFn f265 = (RegFn)dlsym(RTLD_SELF, "LsVTHEVC_Register");
+    RegFn fav1 = (RegFn)dlsym(RTLD_SELF, "LsVTAV1_Register");
+    if (f264) (void)f264();
+    if (f265) (void)f265();
+    if (fav1) (void)fav1();
+}
