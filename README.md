@@ -12,7 +12,7 @@
 
 ## Geekbench 7.1.0 for macOS AVX2
 Metal Score:https://browser.geekbench.com/v7/gpu/463764
-
+OpenCL Score:https://browser.geekbench.com/v7/gpu/463776
 ---
 
 ## 实测软硬件环境
