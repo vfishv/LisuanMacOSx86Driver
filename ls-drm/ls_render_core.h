@@ -158,9 +158,10 @@ int ls_render_blit_vram_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t sr
                                uint64_t bytes, uint64_t dst_vram_off,
                                uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
 
-/* Cross-process IOSurface shared high-VRAM pool + VRAM->SysMem hardware DMA pageoff */
+/* Cross-process IOSurface shared high-VRAM pool + kernel pin/unpin + VRAM->SysMem hardware DMA pageoff */
 int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
-                        uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
+                        uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
+int ls_render_surf_unpin(ls_render_dev *dev, uint32_t surface_id, uint32_t plane);
 int ls_render_lookup_shared_surf(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,
                                  uint64_t *vram_off_out, uint64_t *size_out);
 int ls_render_pageoff_submit(ls_render_dev *dev, uint32_t surf_id, uint32_t plane, uint64_t bytes,

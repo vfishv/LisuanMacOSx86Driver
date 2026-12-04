@@ -14,8 +14,12 @@
 #define LS_DRM_GET_TELEMETRY_FN      "LsDRMGetTelemetry"
 #define LS_DRM_PAGEOFF_ABI_VERSION   1u
 #define LS_DRM_PAGEOFF_FN_NAME       "LsDRMPageoffSurface"
+#define LS_DRM_UNPIN_ABI_VERSION     1u
+#define LS_DRM_UNPIN_FN_NAME         "LsDRMUnpinSurface"
 #define LS_ACCEL_SURF_DIRTY_ABI_VER  1u
 #define LS_ACCEL_SURF_DIRTY_FN_NAME  "LsAccelSurfDirty"
+#define LS_ACCEL_SURF_PIN_ABI_VER    1u
+#define LS_ACCEL_SURF_PIN_FN_NAME    "LsAccelSurfPin"
 
 #define LS_SS_STATUS_OK              0u
 #define LS_SS_STATUS_OFF             0x80000002u
@@ -46,12 +50,29 @@ typedef struct LsDRMPageoffReq {
     uint32_t reserved;
 } LsDRMPageoffReq;
 
+typedef struct LsDRMUnpinReq {
+    uint32_t abi_version;   /* LS_DRM_UNPIN_ABI_VERSION */
+    uint32_t surface_id;
+    uint32_t plane;
+    uint32_t reserved;
+} LsDRMUnpinReq;
+
 typedef struct LsAccelSurfDirtyReq {
     uint32_t abi_version;   /* LS_ACCEL_SURF_DIRTY_ABI_VER */
     uint32_t surface_id;
     uint32_t plane;         /* low bits = plane; bit30 = TRYLOCK */
     uint32_t status;        /* [out] LS_SS_STATUS_* */
 } LsAccelSurfDirtyReq;
+
+typedef struct LsAccelSurfPinReq {
+    uint32_t abi_version;   /* LS_ACCEL_SURF_PIN_ABI_VER */
+    uint32_t surface_id;
+    uint32_t plane;
+    uint32_t newly_pinned;  /* [out] 1 if LsVkResource newly acquired kernel pin; 0 if already pinned */
+    uint64_t surf_bytes;    /* [out] full IOSurface IOMemoryDescriptor::getLength() */
+    uint32_t status;        /* [out] LS_SS_STATUS_* */
+    uint32_t reserved;
+} LsAccelSurfPinReq;
 
 typedef struct LsDRMTelemetry {
     uint32_t abi_version;       /* input: LS_DRM_TELEMETRY_ABI_VERSION */

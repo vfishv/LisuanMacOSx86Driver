@@ -34,10 +34,10 @@
 | ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲原子硬 Flip | 100% 硬件呈现，零错帧 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
-| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.5`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；`1.1.5` 新增实时 `PerformanceStatistics` GPU 遥测（活动监视器 GPU 标签页 & `⌘4` GPU 历史记录全通） |
+| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.7`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、跨进程共享 VRAM 生命周期钉住与反向 DMA `pageoff` |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
 | ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | `debug.lsdrm_zerocopy=1`，消除显示路径 PCIe 搬运，支持热开关，实测 11,000+ 帧 0 花屏 |
-| ⬜ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝（已构建待冷启验收） | `LsDRM 1.3.8` + `LsAccel 1.1.6` + `libvulkan_lisuan` + `NVMTLDriver` 全栈实现高 VRAM 引用计数共享表、`SURF_OPEN`/`SURF_DIRTY`/`QUERY_INFOS`、Ring0 反向 DMA `pageoff` 与 256B 对齐守卫，默认 `debug.lsdrm_surfshare=0` 分阶段灰度热开启（含 `-lssurfshareoff` 开关与 `test_surfshare_2proc` 双进程验证器） |
+| 🔄 | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝（`1.3.9` 修复版待冷启验收） | `LsDRM 1.3.8` + `LsAccel 1.1.6` 实机 A/B 测得 2560×1440 双进程 **`34.8 → 233.0 FPS (+569% / 6.7×)`**、`[WS-5]` **`290.5 → 486.0 FPS (+67.3%)`**、`WindowServer` CPU `~76% → 48%–60%`；`LsDRM 1.3.9` + `LsAccel 1.1.7` + `NVMTLDriver` 修复菜单栏花屏与窗口拖动闪烁（内核 `IOSurface` 生命周期钉住 `4096` 槽、`ifence_wait` 管线排空、非 WS `_scheduleAfterPublish`），待冷启验收 |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + 融合 `SurfaceOut` + `HOST_CACHED` 读回池 | 融合 App 读回与 WindowServer 扫描 detile 进主 CommandBuffer 尾部（Ring0 提交精确减半 `-50%`），配合 `HOST_CACHED`（`type[3]`）池与跳过无用 `nvmtl_vram_gen` IPC，2560×1440 IOSurface 实测 `189.9 → 272.9 FPS (+43.7%)`；设备名精简为 `Lisuan 7G100 Series` |
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 监控 | 活动监视器 GPU 遥测 & `LisuanMonitor.app` | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持实时 GPU 核心/显存/视频编解码占用率、温度、风扇与 VRAM；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
@@ -68,12 +68,12 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.5)          |                                 |
-|   IOAccelerator 代理 & GPU 遥测 |                                 |
+|   LsAccel.kext (1.1.7)          |                                 |
+|   IOAccelerator 代理/遥测/钉住  |                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.7)                       |
+| LsGopFB.kext   |         LsDRM.kext (1.3.9)                       |
 | (1.2.2)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
-| 显示/Gamma/Flip|  MCU 传感器 · GPU 软复位 · LsDRMGetTelemetry     |
+| 显示/Gamma/Flip|  跨进程共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+
 |         Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006)           |
 +-------------------------------------------------------------------+

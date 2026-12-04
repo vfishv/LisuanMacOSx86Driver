@@ -1,14 +1,17 @@
 /*
  * test_surfshare_2proc.m - Cross-process IOSurface shared VRAM zero-copy + CPU pageoff verifier.
  *
- * Tests on Lisuan 7G100 (LsDRM 1.3.8 + LsAccel 1.1.6 + libvulkan_lisuan + NVMTLDriver):
+ * Tests on Lisuan 7G100 (LsDRM 1.3.9 + LsAccel 1.1.7 + libvulkan_lisuan + NVMTLDriver):
  *   1. 2560x1440 BGRA8 (256B aligned) cross-process Producer (Metal render) -> Consumer (Metal sample)
  *      bit-exact verification directly through shared high VRAM (ZERO CPU lock / ZERO copy-out).
  *   2. CPU IOSurfaceLock(kIOSurfaceLockReadOnly) triggering LsVkResource::pageoff -> Ring0 raw_blit
  *      VRAM->SysMem hardware DMA, verifying 100% bit-exact pixels across all 3,686,400 pixels AND
  *      checking debug.lsaccel_pageoff_ok & debug.lsdrm_pageoffs counters increment.
  *   3. Non-256B aligned fallback (1008x512, row=4032) verifying clean fallback with zero stride corruption.
- *   4. Refcount cleanup verification (debug.lsdrm_shared_surfs returns to baseline after exit).
+ *   4. Transient MTLTexture release regression (2560x38 menu-bar geometry): Producer draws & drops
+ *      MTLTexture + exits BEFORE Consumer opens; verifies kernel-pinned VRAM survives with 0 pixel errors
+ *      across GPU sample, Consumer MTLTexture drop+reopen (NVMTLVramAt fast-path), CPU pageoff, and
+ *      clean unpin on IOSurface destruction (debug.lsdrm_unpins / debug.lsaccel_surf_unpins).
  *   5. 60-frame 2560x1440 cross-process Producer -> Consumer throughput benchmark.
  */
 #import <Foundation/Foundation.h>
@@ -104,6 +107,12 @@ static int run_producer(uint32_t sid, uint32_t w, uint32_t h) {
         char line[128];
         while (fgets(line, sizeof line, stdin)) {
             if (!strncmp(line, "QUIT", 4)) break;
+            if (!strncmp(line, "DROP_TEX", 8)) {
+                tex = nil;
+                printf("DROPPED\n");
+                fflush(stdout);
+                continue;
+            }
             if (!strncmp(line, "DRAW ", 5)) {
                 uint32_t frame = (uint32_t)strtoul(line + 5, NULL, 10);
                 @autoreleasepool {
@@ -318,6 +327,160 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
     return ok ? 0 : 1;
 }
 
+static int run_transient_release_case(const char *selfPath, int expectShared) {
+    const uint32_t w = 2560, h = 38, rowBytes = 10240; /* Exact 2560x38 menu-bar geometry */
+    printf("\n=== [瞬态 MTLTexture 释放保活回归 (菜单栏 2560x38)] expectShared=%d ===\n", expectShared);
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { fprintf(stderr, "no Metal device\n"); return 1; }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kShaderSrc options:nil error:&err];
+    id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cs_sample"] error:&err];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> sampleBuf = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+
+    int64_t ssBase      = read_sysctl_i64("debug.lsdrm_shared_surfs");
+    int64_t drmUnpBase  = read_sysctl_i64("debug.lsdrm_unpins");
+    int64_t accPinBase  = read_sysctl_i64("debug.lsaccel_surf_pins");
+    int64_t accUnpBase  = read_sysctl_i64("debug.lsaccel_surf_unpins");
+
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth: @(w),
+        (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerRow: @(rowBytes),
+        (id)kIOSurfacePixelFormat: @(0x42475241),
+        (id)kIOSurfaceIsGlobal: @YES,
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!surf) { fprintf(stderr, "IOSurfaceCreate failed\n"); return 1; }
+    uint32_t sid = IOSurfaceGetID(surf);
+
+    /* Fill host SysMem with poison sentinel 0xDEADBEEF before producer draws */
+    IOSurfaceLock(surf, 0, NULL);
+    uint8_t *base0 = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+    size_t actualRow = IOSurfaceGetBytesPerRow(surf);
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t *rp = (uint32_t *)(base0 + y * actualRow);
+        for (uint32_t x = 0; x < w; x++) rp[x] = 0xDEADBEEFu;
+    }
+    IOSurfaceUnlock(surf, 0, NULL);
+
+    /* Spawn Producer, draw frame 7, DROP_TEX, and completely EXIT Producer BEFORE Consumer opens! */
+    int toChild[2], fromChild[2];
+    pipe(toChild); pipe(fromChild);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, toChild[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, fromChild[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, toChild[0]);
+    posix_spawn_file_actions_addclose(&fa, toChild[1]);
+    posix_spawn_file_actions_addclose(&fa, fromChild[0]);
+    posix_spawn_file_actions_addclose(&fa, fromChild[1]);
+
+    char sSid[32], sW[32], sH[32];
+    snprintf(sSid, sizeof sSid, "%u", sid);
+    snprintf(sW, sizeof sW, "%u", w);
+    snprintf(sH, sizeof sH, "%u", h);
+    char *cargv[] = { (char *)selfPath, "--producer", sSid, sW, sH, NULL };
+    pid_t cpid = 0;
+    if (posix_spawn(&cpid, selfPath, &fa, NULL, cargv, environ) != 0) return 1;
+    posix_spawn_file_actions_destroy(&fa);
+    close(toChild[0]); close(fromChild[1]);
+    FILE *fw = fdopen(toChild[1], "w");
+    FILE *fr = fdopen(fromChild[0], "r");
+
+    char resp[128] = {0};
+    fprintf(fw, "DRAW 7\n"); fflush(fw);
+    if (!fgets(resp, sizeof resp, fr) || strncmp(resp, "DONE 7", 6) != 0) return 1;
+    fprintf(fw, "DROP_TEX\n"); fflush(fw);
+    if (!fgets(resp, sizeof resp, fr) || strncmp(resp, "DROPPED", 7) != 0) return 1;
+    fprintf(fw, "QUIT\n"); fflush(fw);
+    fclose(fw); fclose(fr);
+    int st = 0; waitpid(cpid, &st, 0);
+    usleep(50000); /* Give kernel task cleanup time to run */
+
+    int64_t ssAfterProducerExit = read_sysctl_i64("debug.lsdrm_shared_surfs");
+
+    /* Consumer opens IOSurface TWICE (releasing MTLTexture in between!) to prove NVMTLVramAt fast-path
+     * stays 100% valid across transient MTLTexture destruction while IOSurface is alive. */
+    int gpuBad = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        @autoreleasepool {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:w height:h mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> ctex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+            if (!ctex) { fprintf(stderr, "consumer pass %d newTextureWithDescriptor failed\n", pass); return 1; }
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:cps];
+            [ce setTexture:ctex atIndex:0];
+            [ce setBuffer:sampleBuf offset:0 atIndex:0];
+            FrameUniform u = { w, h, 7, 0 };
+            [ce setBytes:&u length:sizeof u atIndex:1];
+            [ce dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const uint32_t *gotGpu = (const uint32_t *)sampleBuf.contents;
+            for (uint32_t gy = 0; gy < 64; gy++) {
+                for (uint32_t gx = 0; gx < 64; gx++) {
+                    uint32_t sx = (gx * (w - 1u)) / 63u;
+                    uint32_t sy = (gy * (h - 1u)) / 63u;
+                    uint32_t exp = expected_bgra(sx, sy, 7);
+                    uint32_t got = gotGpu[gy * 64 + gx];
+                    if (got != exp) {
+                        if (gpuBad < 5) printf("  PASS%d MISMATCH (%u,%u): got=0x%08x exp=0x%08x\n", pass, sx, sy, got, exp);
+                        gpuBad++;
+                    }
+                }
+            }
+            ctex = nil;
+        }
+        usleep(20000);
+    }
+
+    /* Now CPU IOSurfaceLock AFTER all MTLTextures are gone -> kernel pageoff MUST still succeed bit-exact! */
+    IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
+    const uint8_t *cpuBase = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
+    int cpuBad = 0;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint32_t *rp = (const uint32_t *)(cpuBase + y * actualRow);
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t exp = expected_bgra(x, y, 7);
+            if (rp[x] != exp) {
+                if (cpuBad < 5) printf("  CPU PAGEOFF MISMATCH (%u,%u): got=0x%08x exp=0x%08x\n", x, y, rp[x], exp);
+                cpuBad++;
+            }
+        }
+    }
+    IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+
+    /* Release IOSurface -> triggers LsVkResource::free() -> LsDRMUnpinSurface -> VRAM freed! */
+    CFRelease(surf);
+    usleep(100000);
+    int64_t ssFinal     = read_sysctl_i64("debug.lsdrm_shared_surfs");
+    int64_t drmUnpAfter = read_sysctl_i64("debug.lsdrm_unpins");
+    int64_t accPinAfter = read_sysctl_i64("debug.lsaccel_surf_pins");
+    int64_t accUnpAfter = read_sysctl_i64("debug.lsaccel_surf_unpins");
+
+    printf("  [Producer退出后双轮重开采样] %s (8192/8192 核验, bad=%d | shared_surfs: base=%lld -> afterProdExit=%lld -> afterRelease=%lld)\n",
+           gpuBad == 0 ? "PASS" : "FAIL", gpuBad,
+           (long long)ssBase, (long long)ssAfterProducerExit, (long long)ssFinal);
+    printf("  [零MTLTexture存活期 CPU pageoff] %s (%u/%u 核验, bad=%d | pins:%lld->%lld unpins:%lld->%lld drm_unpins:%lld->%lld)\n",
+           cpuBad == 0 ? "PASS" : "FAIL", w * h, w * h, cpuBad,
+           (long long)accPinBase, (long long)accPinAfter,
+           (long long)accUnpBase, (long long)accUnpAfter,
+           (long long)drmUnpBase, (long long)drmUnpAfter);
+
+    int ok = (gpuBad == 0 && cpuBad == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    if (expectShared && drmUnpBase >= 0) {
+        if (drmUnpAfter <= drmUnpBase) { printf("  !!! WARN: debug.lsdrm_unpins did not increment!\n"); ok = 0; }
+        if (accUnpBase >= 0 && accUnpAfter <= accUnpBase) { printf("  !!! WARN: debug.lsaccel_surf_unpins did not increment!\n"); ok = 0; }
+    }
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "--producer")) {
         return run_producer((uint32_t)strtoul(argv[2], NULL, 10),
@@ -332,8 +495,9 @@ int main(int argc, char **argv) {
 
         int rc1 = run_case(argv[0], "256B对齐跨进程零拷贝", 2560, 1440, 10240, (ssOn == 1), 60);
         int rc2 = run_case(argv[0], "非256B对齐自动回退",   1008,  512,  4032, 0, 0);
+        int rc3 = run_transient_release_case(argv[0], (ssOn == 1));
 
-        printf("\n=== 总结：%s ===\n", (rc1 == 0 && rc2 == 0) ? "ALL PASS" : "FAILED");
-        return (rc1 == 0 && rc2 == 0) ? 0 : 1;
+        printf("\n=== 总结：%s ===\n", (rc1 == 0 && rc2 == 0 && rc3 == 0) ? "ALL PASS" : "FAILED");
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
     }
 }

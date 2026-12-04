@@ -472,11 +472,16 @@ static int nvmtl_skip_empty_on(void) {
     // =1 for every surface write, =0 for none.
     static int after = -1;
     if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
+    static int isWS = -1;
+    if (isWS < 0) { const char *me = getprogname(); isWS = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) {
         if (s == drawable || !after) continue;
         NVMTLTexture *r = s->_parent ? s->_parent : s;
-        if (after == 1 || (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1))) _scheduleAfterPublish = YES;
+        if (after == 1 ||
+            (nvmtl_vk_vendor() == 0x4c54 && !isWS && r->_surf && r->_vramOn) ||
+            (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1)))
+            _scheduleAfterPublish = YES;
     }
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;

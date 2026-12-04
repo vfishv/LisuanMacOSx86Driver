@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-04 12:18  
-> **当前分支 / 提交**：`main`（已加载 `LsDRM 1.3.7` + `LsGopFB 1.2.2` + `LsAccel 1.1.5`；磁盘最新构建 `LsDRM 1.3.8` + `LsAccel 1.1.6` + `libvulkan_lisuan ED166216` + `NVMTLDriver AA2B7441` 跨进程 VRAM 零拷贝四件套，待冷启验收）  
+> **最后更新**：2026-12-04 12:50  
+> **当前分支 / 提交**：`main`（已加载 `LsDRM 1.3.8` + `LsGopFB 1.2.2` + `LsAccel 1.1.6`；磁盘最新构建 `LsDRM 1.3.9` + `LsAccel 1.1.7` + `libvulkan_lisuan ED166216` + `NVMTLDriver 76B45CD4` 跨进程 VRAM 零拷贝修复版，待冷启验收）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -10,12 +10,12 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.7`** (`6EA6A6B1`) | **`1.3.8`** (`0F2F669F`) | 🔄 `1.3.8` 新增 512 槽跨进程共享高 VRAM 表、`SURF_OPEN (0x3b)` / `SURF_DIRTY (0x3c)` / `LS_GF_GEM_QUERY_INFOS (0x0e)`、Ring0 反向 DMA `LsDRMPageoffSurface`、热开关 `debug.lsdrm_surfshare`（默认 0）与 `-lssurfshareoff`（待冷启验收） |
+| `LsDRM.kext` | **`1.3.8`** (`0F2F669F`) | **`1.3.9`** (`73A4E7C6`) | 🔄 `1.3.9` 修复菜单栏花屏/窗口拖动闪烁：共享 VRAM 绑定内核 `IOSurface` 生命周期（`kernel_pin=1` + `LsDRMUnpinSurface` + ID 复用解绑）、扩容至 `4096` 槽、`LsDRMBlitSurface` 优先走 `shared_surfs[]`、修复 `ls_render_blit_vram_submit` `ifence_wait(enable_gl2=false)` 56 B 管线排空（离线 7 组单测全通，待冷启验收） |
 | `LsGopFB.kext` | **`1.2.2`** (`C3F4910B`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` + 每头 256×30-bit 硬件 CRTC Gamma LUT 已冷启加载 |
-| `LsAccel.kext` | **`1.1.5`** (`64AA4C25`) | **`1.1.6`** (`E43EC828`) | 🔄 `1.1.6` 新增 `LsAccelSurfDirty`（`IOSurfaceDeviceCache::setCurrent` + `valid[6]/valid[0]`）与 `LsVkResource::pageoff`（调用 `LsDRMPageoffSurface`），带 4 个只读统计 sysctl（待冷启验收） |
-| `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`ED166216`** | 🔄 导出 `ls_nvk_stage_import` / `ls_nvk_surface_dirty`，实现 `b_drmPrimeFDToHandle` + `b_lseek64` + 失败路径防重复 `close(imp.fd)`（待随四件套部署） |
+| `LsAccel.kext` | **`1.1.6`** (`E43EC828`) | **`1.1.7`** (`29B794B4`) | 🔄 `1.1.7` 新增 `LsAccelSurfPin`（校验并写入 `LsVkResource::fSharedSurfId` 返回完整 `md->getLength()`）与 `LsVkResource::free()` 自动调用 `LsDRMUnpinSurface` 解钉，新增 `debug.lsaccel_surf_pins` / `debug.lsaccel_surf_unpins`（待冷启验收） |
+| `libvulkan_lisuan.dylib` | **`ED166216`** | **`ED166216`** | ✅ 已加载，导出 `ls_nvk_stage_import` / `ls_nvk_surface_dirty`，实现 `b_drmPrimeFDToHandle` + `b_lseek64` + 失败路径防重复 `close(imp.fd)` |
 | `liblsvt_h264.dylib` | **`6CF38819`** | **`6CF38819`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`A05C03B4`** | **`AA2B7441`** | 🔄 基于 `CDE2734C`（融合 `SurfaceOut` + `HOST_CACHED` 池 `+43.7%`）启用 `0x4c54` Item 7 跨进程 VRAM 零拷贝（严格 256B 行对齐守卫 + `LINEAR` layout 实测核验 + 1s 动态轮询 `debug.lsdrm_surfshare` 免注销热生效 + `out->mtype1` 修复） |
+| `NVMTLDriver.bundle` | **`AA2B7441`** | **`76B45CD4`** | 🔄 `76B45CD4` 为 `0x4c54` 非 `WindowServer` 进程的共享 VRAM（`r->_vramOn`）写入启用 `_scheduleAfterPublish=YES`，确保 Ring0 绘制 + `SURF_DIRTY` + `NVMTLVramAt` 完成后再通知 `scheduled` 交付 `WindowServer`（消除窗口拖动闪烁） |
 | `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
 
 ---
@@ -54,9 +54,10 @@
     2. 读回 staging 改用 7G100 `HOST_CACHED`（`type[3]`，实测 `16.15 GB/s` vs `type[1]` `12.14 GB/s`，`+33%`）16 槽并发池；
     3. 非共享显存模式（`!nvmtl_vk_surface_share_on()`）直接跳过 `nvmtl_vram_gen()` 的 `IOSurfaceCopyValue()` 内核 IPC。
     4. 实机 A/B 实测：60 帧 2560×1440 IOSurface 渲染读回 `189.9 → 272.9 FPS (+43.7%)`，4 项布局/并发/CPU 写压测全 bit-exact PASS（支持 `NVMTL_NO_FUSE_SURFOUT=1` / `NVMTL_NO_CACHED_READ=1` 一键回退对比）。
-  - **架构升级 3（2026-12-04，`LsDRM 1.3.8` + `LsAccel 1.1.6` + `libvulkan_lisuan ED166216` + `NVMTLDriver AA2B7441`，已构建待冷启验收）**：
+  - **架构升级 3（2026-12-04，`LsDRM 1.3.8` + `LsAccel 1.1.6` 实机 A/B 验通性能；`LsDRM 1.3.9` + `LsAccel 1.1.7` + `NVMTLDriver 76B45CD4` 修复菜单栏花屏与拖动闪烁，待冷启验收）**：
     - 全栈实现 **App → WindowServer 跨进程 IOSurface 高 VRAM 零拷贝 + 按需硬件 DMA `pageoff`**；
-    - `test_surfshare_2proc` 基线实测（旧拷贝路径）：2560×1440 双进程 Producer→Consumer 仅 `36.4 FPS (27.49 ms/frame)`；待安装 `ls-drm/install-lsdrm-1.3.8-surfshare.sh` 并冷启后开启 `sudo sysctl -w debug.lsdrm_surfshare=1` 进行双进程零拷贝与 `screencapture` pageoff 实机验收。
+    - **`1.3.8 / 1.1.6` 实机 A/B 实测**（`surfshare=0` vs `1`）：`test_surfshare_2proc` 2560×1440 双进程 Producer→Consumer **`34.8 → 233.0 FPS (+569% / 6.7×)`**（4096/4096 GPU 采样 & 3,686,400/3,686,400 CPU `pageoff` 0 误差），`stage2_metal_test --ws-preflight` 9/9 PASS 且 `[WS-5]` **`290.5 → 486.0 FPS (+67.3%)`**，`WindowServer` CPU 从 `~76%` 降至 `48%–60%`；
+    - **实机桌面问题根因与 `1.3.9 / 1.1.7` 修复**：针对桌面顶部菜单栏花屏与拖动窗口闪烁定位并修复 3 项根因——(1) 瞬态 `MTLTexture` 释放触发 `GEM_CLOSE` 提前回收共享 VRAM 而 `IOSurface` 保留 `NVMTLVramAt` → 改为内核 `LsVkResource` 生命周期钉住（`LsAccelSurfPin` / `LsDRMUnpinSurface`，扩容 `4096` 槽）；(2) 非 `WindowServer` 应用未设 `_scheduleAfterPublish=YES` 导致读到未完成帧 → 在 `NVMTLEventSync.m` 补齐；(3) `LsDRMBlitSurface` 顺序与 `ls_render_blit_vram_submit` `ifence_wait(enable_gl2=true)` 漏发 56 B 管线排空 → 修复为 `false`；并扩展 `test_surfshare_2proc` 新增 2560×38 菜单栏瞬态释放回归用例。待安装 `ls-drm/install-lsdrm-1.3.9-surfshare.sh` 并冷启验收。
   - **负结果记录（2026-12-02）**：尝试跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `--ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚）。证明 witness barrier 不可绕过。
 - [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
