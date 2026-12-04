@@ -24,8 +24,88 @@
     BOOL claimed;
     NSArray<NVMTLBuffer *> *copyInputs;
     BOOL copyInputsPrepared, hasHostCopies;
+    NSMutableArray<NVMTLTexture *> *fusedTextures;
+    nvmtl_fused_out *fusedOuts;
+    uint32_t fusedOutCount;
 }
 @end
+static void nvmtl_part_release_fused(NVMTLSubmissionPart *part, int quarantine) {
+    if (!part || !part->fusedOuts) return;
+    for (uint32_t i = 0; i < part->fusedOutCount; i++) {
+        nvmtl_fused_out *fo = &part->fusedOuts[i];
+        if (fo->kind == 1) nvmtl_ls_readback_fuse_release(fo, quarantine);
+        else if (fo->kind == 2) nvmtl_ls_scanout_fuse_end(fo, 0, quarantine);
+    }
+    free(part->fusedOuts);
+    part->fusedOuts = NULL;
+    part->fusedOutCount = 0;
+    part->fusedTextures = nil;
+}
+static void nvmtl_part_fuse_surface_outs(NVMTLSubmissionPart *part) {
+    if (!part || !part->commands.cb || part->commands.in_rp || part->commands.dead) return;
+    if (!part->surfaces.count || part->fusedOuts || !nvmtl_ls_fuse_surfout_on()) return;
+    const NSUInteger cap = part->surfaces.count;
+    nvmtl_fused_out *arr = calloc(cap, sizeof(*arr));
+    if (!arr) return;
+    NSMutableArray<NVMTLTexture *> *texs = [NSMutableArray arrayWithCapacity:cap];
+    uint32_t n = 0;
+    for (NVMTLTexture *t in part->surfaces) {
+        NVMTLTexture *r = t->_parent ? t->_parent : t;
+        if (!r || !r->_surf || r->_vramOn || ![r nvmtlSurfaceCopyable]) continue;
+        BOOL dup = NO;
+        for (NVMTLTexture *prev in texs) { if (prev == r) { dup = YES; break; } }
+        if (dup) continue;
+        size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+        if (!row) continue;
+        nvmtl_fused_out fo;
+        memset(&fo, 0, sizeof fo);
+        int ok = -1;
+        if (r->_plane == 0) {
+            ok = nvmtl_ls_scanout_fuse_begin(&part->commands, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf), row, &fo);
+        }
+        if (ok != 0) {
+            ok = nvmtl_ls_readback_fuse_begin(&part->commands, &r->_i, row, &fo);
+        }
+        if (ok == 0) {
+            arr[n++] = fo;
+            [texs addObject:r];
+        }
+    }
+    if (n > 0) {
+        part->fusedOuts = arr;
+        part->fusedOutCount = n;
+        part->fusedTextures = texs;
+    } else {
+        free(arr);
+    }
+}
+static int nvmtl_part_consume_fused(NVMTLSubmissionPart *part, NVMTLTexture *t, BOOL *outOk) {
+    if (!part || !part->fusedOuts || !part->fusedOutCount) return 0;
+    NVMTLTexture *r = t->_parent ? t->_parent : t;
+    for (uint32_t i = 0; i < part->fusedOutCount; i++) {
+        if (part->fusedTextures[i] != r) continue;
+        nvmtl_fused_out *fo = &part->fusedOuts[i];
+        if (fo->kind == 2) {
+            int rc = nvmtl_ls_scanout_fuse_end(fo, 1, 0);
+            if (rc == 0) {
+                *outOk = [r nvmtlSurfaceOutFusedScanout];
+                return 1;
+            }
+            return 0; /* publish failed: let fallback handle it */
+        }
+        if (fo->kind == 1) {
+            const void *src = fo->map;
+            const size_t tight = fo->tight;
+            const uint32_t rows = fo->rows;
+            BOOL ok = [r nvmtlSurfaceOutFusedReadback:src tight:tight rows:rows];
+            nvmtl_ls_readback_fuse_release(fo, 0);
+            *outOk = ok;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
 static _Atomic unsigned gsub_inflight;
 static _Atomic unsigned long long gsub_ahead, gsub_peak;
 static NSMutableArray *nvmtl_quarantined_parts;
@@ -330,11 +410,13 @@ static void nvmtl_busy_mark_done(NVMTLCommandBuffer *cb) {
     if (inflight) {
         nvlog("commit: G-SUB BUG - a part submitted ahead reached dealloc unfinished; finishing it now");
         if (nvmtl_gsub_finish(self) != 0) {
+            nvmtl_part_release_fused(self, 1);
             (void)CFBridgingRetain(resources); (void)CFBridgingRetain(surfaces); (void)CFBridgingRetain(scratch);
             memset(&commands, 0, sizeof commands);
             return;
         }
     }
+    nvmtl_part_release_fused(self, 0);
     if (commands.cb) nvmtl_vk_cmd_abandon(&commands);
 }
 @end
@@ -676,9 +758,11 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
         for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
         [self nvmtlMarkScheduled];
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        nvmtl_part_fuse_surface_outs(part);
         const int r = nvmtl_vk_submit_begin(&part->commands, f);
         _nextSubmit++;
         if (r) {
+            nvmtl_part_release_fused(part, r == -2);
             nvmtl_vk_inflight_free(f);
             part->aheadFailed = r;
             return NO;
@@ -749,6 +833,7 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // A worker-owned part is an ordering barrier until QueueSubmit has
             // accepted it. Publish that progress before waiting on its fence so
             // the ahead lane can issue later parts in the same queue.
+            nvmtl_part_fuse_surface_outs(part);
             nvmtl_inflight *f = nvmtl_vk_inflight_new();
             if (!f) result = nvmtl_vk_submit_wait(&part->commands);
             else {
@@ -767,8 +852,11 @@ static void nvmtl_gsub_ahead_pass1(void) {
             }
         }
         if (result == -2) {
+            nvmtl_part_release_fused(part, 1);
             if (!nvmtl_quarantined_parts) nvmtl_quarantined_parts = [NSMutableArray new];
             [nvmtl_quarantined_parts addObject:part];
+        } else if (result != 0) {
+            nvmtl_part_release_fused(part, 0);
         }
         if (result == 0) [self nvmtlCollectDeviceTiming:&part->commands];
         BOOL published = result == 0;
@@ -776,8 +864,16 @@ static void nvmtl_gsub_ahead_pass1(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) if (![texture nvmtlSurfaceOut]) published = NO;
+            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+                BOOL fusedOk = YES;
+                if (nvmtl_part_consume_fused(part, texture, &fusedOk)) {
+                    if (!fusedOk) published = NO;
+                } else if (![texture nvmtlSurfaceOut]) {
+                    published = NO;
+                }
+            }
             if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+            nvmtl_part_release_fused(part, 0);
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }
         if (!published) {

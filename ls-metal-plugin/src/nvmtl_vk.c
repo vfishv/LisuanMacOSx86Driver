@@ -9338,15 +9338,270 @@ int nvmtl_vk_copy_buffer(nvk_queue *q, nvk_buffer *src, size_t srcOff, nvk_buffe
     return r;
 }
 
+/* ---- HOST_CACHED (type[3]) readback staging pool for 7G100 (+33% CPU memcpy speed) ---- */
+static int nvmtl_cached_read_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_NO_CACHED_READ"); on = !(e && e[0] == '1'); }
+    return on;
+}
+int nvmtl_ls_fuse_surfout_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_FUSE_SURFOUT");
+        on = (nvmtl_vk_vendor() == 0x4c54) && !(e && e[0] == '1');
+    }
+    return on;
+}
+static int nvmtl_rb_alloc_raw(size_t size, VkBuffer *outBuf, VkDeviceMemory *outMem, void **outMap, size_t *outAlloc)
+{
+    if (g_state != 1 || !size) return -1;
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, (void **)&buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    pvkGetBufferMemoryRequirements(g_dev, buf, &mr);
+    int mt = -1;
+    if (nvmtl_cached_read_on()) {
+        mt = memtype(mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    }
+    if (mt < 0) {
+        mt = memtype(mr.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    }
+    if (mt < 0) { pvkDestroyBuffer(g_dev, buf, NULL); return -1; }
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *map = NULL;
+    if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS ||
+        pvkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS ||
+        pvkMapMemory(g_dev, mem, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS || !map) {
+        if (map) pvkUnmapMemory(g_dev, mem);
+        if (mem) pvkFreeMemory(g_dev, mem, NULL);
+        pvkDestroyBuffer(g_dev, buf, NULL);
+        return -1;
+    }
+    *outBuf = buf; *outMem = mem; *outMap = map; *outAlloc = (size_t)mr.size;
+    return 0;
+}
+static void nvmtl_rb_free_raw(VkBuffer buf, VkDeviceMemory mem)
+{
+    if (mem) { pvkUnmapMemory(g_dev, mem); pvkFreeMemory(g_dev, mem, NULL); }
+    if (buf) pvkDestroyBuffer(g_dev, buf, NULL);
+}
+
+#define NVMTL_RB_POOL_SLOTS 16
+#define NVMTL_RB_POOL_MAX_BYTES (128u << 20)
+typedef struct {
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    void          *map;
+    size_t         size;
+    uint64_t       lru;
+    int            in_use;
+} nvmtl_rb_slot;
+static pthread_mutex_t g_rb_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_rb_slot   g_rb_pool[NVMTL_RB_POOL_SLOTS];
+static size_t          g_rb_pool_bytes = 0;
+static uint64_t        g_rb_tick = 0;
+
+static int nvmtl_rb_acquire(size_t need, int *slot_idx_out, VkBuffer *buf_out, VkDeviceMemory *mem_out, void **map_out, size_t *alloc_out)
+{
+    if (!need) return -1;
+    pthread_mutex_lock(&g_rb_lock);
+    int best = -1;
+    for (int i = 0; i < NVMTL_RB_POOL_SLOTS; i++) {
+        nvmtl_rb_slot *s = &g_rb_pool[i];
+        if (!s->in_use && s->buf && s->size >= need &&
+            (s->size <= need * 4u || s->size <= (2u << 20))) {
+            if (best < 0 || s->size < g_rb_pool[best].size) best = i;
+        }
+    }
+    if (best >= 0) {
+        nvmtl_rb_slot *s = &g_rb_pool[best];
+        s->in_use = 1;
+        s->lru = ++g_rb_tick;
+        *slot_idx_out = best;
+        *buf_out   = s->buf;
+        *mem_out   = s->mem;
+        *map_out   = s->map;
+        *alloc_out = s->size;
+        pthread_mutex_unlock(&g_rb_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_rb_lock);
+
+    VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL; size_t alloc = 0;
+    if (nvmtl_rb_alloc_raw(need, &buf, &mem, &map, &alloc) != 0) return -1;
+
+    pthread_mutex_lock(&g_rb_lock);
+    int slot = -1;
+    if (alloc <= (36u << 20)) {
+        for (int i = 0; i < NVMTL_RB_POOL_SLOTS; i++) {
+            if (!g_rb_pool[i].in_use && !g_rb_pool[i].buf) { slot = i; break; }
+        }
+        if (slot < 0) {
+            for (int i = 0; i < NVMTL_RB_POOL_SLOTS; i++) {
+                if (!g_rb_pool[i].in_use) {
+                    if (slot < 0 || g_rb_pool[i].lru < g_rb_pool[slot].lru) slot = i;
+                }
+            }
+        }
+        VkBuffer evict_bufs[NVMTL_RB_POOL_SLOTS];
+        VkDeviceMemory evict_mems[NVMTL_RB_POOL_SLOTS];
+        int nev = 0;
+        if (slot >= 0 && g_rb_pool[slot].buf) {
+            evict_bufs[nev] = g_rb_pool[slot].buf;
+            evict_mems[nev] = g_rb_pool[slot].mem;
+            nev++;
+            g_rb_pool_bytes -= g_rb_pool[slot].size;
+            memset(&g_rb_pool[slot], 0, sizeof g_rb_pool[slot]);
+        }
+        while (g_rb_pool_bytes + alloc > NVMTL_RB_POOL_MAX_BYTES) {
+            int vic = -1;
+            for (int i = 0; i < NVMTL_RB_POOL_SLOTS; i++) {
+                if (i == slot || g_rb_pool[i].in_use || !g_rb_pool[i].buf) continue;
+                if (vic < 0 || g_rb_pool[i].lru < g_rb_pool[vic].lru) vic = i;
+            }
+            if (vic < 0) break;
+            evict_bufs[nev] = g_rb_pool[vic].buf;
+            evict_mems[nev] = g_rb_pool[vic].mem;
+            nev++;
+            g_rb_pool_bytes -= g_rb_pool[vic].size;
+            memset(&g_rb_pool[vic], 0, sizeof g_rb_pool[vic]);
+        }
+        if (slot >= 0 && g_rb_pool_bytes + alloc <= NVMTL_RB_POOL_MAX_BYTES) {
+            g_rb_pool[slot].buf = buf;
+            g_rb_pool[slot].mem = mem;
+            g_rb_pool[slot].map = map;
+            g_rb_pool[slot].size = alloc;
+            g_rb_pool[slot].lru = ++g_rb_tick;
+            g_rb_pool[slot].in_use = 1;
+            g_rb_pool_bytes += alloc;
+        } else {
+            slot = -1;
+        }
+        pthread_mutex_unlock(&g_rb_lock);
+        for (int i = 0; i < nev; i++) nvmtl_rb_free_raw(evict_bufs[i], evict_mems[i]);
+    } else {
+        pthread_mutex_unlock(&g_rb_lock);
+    }
+
+    *slot_idx_out = slot;
+    *buf_out   = buf;
+    *mem_out   = mem;
+    *map_out   = map;
+    *alloc_out = alloc;
+    return 0;
+}
+
+int nvmtl_ls_readback_fuse_begin(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvmtl_fused_out *out)
+{
+    if (!c || !c->cb || c->in_rp || c->dead || !img || !img->img || !out) return -1;
+    if (img->up_token != 0) return -1;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
+    const size_t tight = (size_t)cols * bpp;
+    if (!tight || !rows || row_bytes < tight) return -1;
+    const size_t need = tight * (size_t)rows;
+    if (need > (64u << 20)) return -1;
+
+    int slot = -1; VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL; size_t alloc = 0;
+    if (nvmtl_rb_acquire(need, &slot, &buf, &mem, &map, &alloc) != 0) return -1;
+
+    const VkImageLayout orig = (VkImageLayout)img->layout;
+    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        orig, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 0, NULL, 1, &toSrc);
+    VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    pvkCmdCopyImageToBuffer(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &bic);
+    VkMemoryBarrier toHost = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT };
+    if (orig != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && orig != VK_IMAGE_LAYOUT_UNDEFINED) {
+        VkImageMemoryBarrier back = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, orig,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0, 1, &toHost, 0, NULL, 1, &back);
+    } else {
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 1, &toHost, 0, NULL, 0, NULL);
+    }
+
+    memset(out, 0, sizeof *out);
+    out->kind       = 1;
+    out->slot_idx   = slot;
+    out->buf        = buf;
+    out->mem        = mem;
+    out->map        = map;
+    out->alloc_size = alloc;
+    out->tight      = tight;
+    out->rows       = rows;
+    return 0;
+}
+
+void nvmtl_ls_readback_fuse_release(nvmtl_fused_out *fo, int quarantine)
+{
+    if (!fo || fo->kind != 1) return;
+    const int slot = fo->slot_idx;
+    VkBuffer buf = (VkBuffer)fo->buf;
+    VkDeviceMemory mem = (VkDeviceMemory)fo->mem;
+    fo->kind = 0; fo->buf = NULL; fo->mem = NULL; fo->map = NULL;
+    if (quarantine) {
+        if (slot >= 0 && slot < NVMTL_RB_POOL_SLOTS) {
+            pthread_mutex_lock(&g_rb_lock);
+            if (g_rb_pool[slot].buf == buf) {
+                g_rb_pool_bytes -= g_rb_pool[slot].size;
+                memset(&g_rb_pool[slot], 0, sizeof g_rb_pool[slot]);
+            }
+            pthread_mutex_unlock(&g_rb_lock);
+        }
+        return;
+    }
+    if (slot >= 0 && slot < NVMTL_RB_POOL_SLOTS) {
+        pthread_mutex_lock(&g_rb_lock);
+        if (g_rb_pool[slot].buf == buf) {
+            g_rb_pool[slot].in_use = 0;
+            g_rb_pool[slot].lru = ++g_rb_tick;
+            pthread_mutex_unlock(&g_rb_lock);
+            return;
+        }
+        pthread_mutex_unlock(&g_rb_lock);
+    }
+    nvmtl_rb_free_raw(buf, mem);
+}
+
 int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes)
 {
     nvmtl_vk_image_upload_barrier(img);   // a readback must observe a pending async upload: finish it first
     const size_t bpp = img->bpp ? img->bpp : 4;
     const uint32_t cols = nvmtl_blocks(img->w, img->bw), rows = nvmtl_blocks(img->h, img->bh);
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_read: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
-    nvk_buffer stage;
-    if (nvmtl_vk_stage(q, (size_t)cols * rows * bpp, &stage)) return -1;
-    nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) return -1;
+    const size_t tight = (size_t)cols * bpp;
+    const size_t need = tight * (size_t)rows;
+    int rb_slot = -1; VkBuffer rb_buf = VK_NULL_HANDLE; VkDeviceMemory rb_mem = VK_NULL_HANDLE; void *rb_map = NULL; size_t rb_alloc = 0;
+    nvk_buffer stage = {0};
+    int use_rb = (nvmtl_vk_vendor() == 0x4c54 && nvmtl_cached_read_on() &&
+                  nvmtl_rb_acquire(need, &rb_slot, &rb_buf, &rb_mem, &rb_map, &rb_alloc) == 0);
+    if (!use_rb) {
+        if (nvmtl_vk_stage(q, need, &stage)) return -1;
+        rb_buf = (VkBuffer)stage.buf;
+        rb_map = stage.map;
+    }
+    nvk_cmdbuf c; if (nvmtl_vk_cmd_begin(q, &c)) {
+        if (use_rb) { nvmtl_fused_out tmp = { 1, rb_slot, rb_buf, rb_mem, rb_map, rb_alloc, 0, 0, 0, 0, 0, 0, 0 }; nvmtl_ls_readback_fuse_release(&tmp, 0); }
+        return -1;
+    }
     // SurfaceOut also reads images last used as sampled/storage images or blit
     // destinations. A completed fence does not change their image layout or
     // provide the transfer-read dependency. Transition the copied subresource.
@@ -9359,13 +9614,18 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
                          0, 0, NULL, 0, NULL, 1, &toSrc);
     img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-    pvkCmdCopyImageToBuffer(c.cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stage.buf, 1, &bic);
-    if (nvmtl_vk_submit_wait(&c)) return -1;
-    const uint8_t *src = (const uint8_t *)stage.map;
-    const size_t tight = (size_t)cols * bpp;
-    if (row_bytes == tight) memcpy(dst, src, tight * (size_t)rows);
-    else for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * row_bytes, src + (size_t)y * tight, tight);
-    return 0;
+    pvkCmdCopyImageToBuffer(c.cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &bic);
+    int rc = nvmtl_vk_submit_wait(&c);
+    if (rc == 0) {
+        const uint8_t *src = (const uint8_t *)rb_map;
+        if (row_bytes == tight) memcpy(dst, src, tight * (size_t)rows);
+        else for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)dst + y * row_bytes, src + (size_t)y * tight, tight);
+    }
+    if (use_rb) {
+        nvmtl_fused_out tmp = { 1, rb_slot, rb_buf, rb_mem, rb_map, rb_alloc, 0, 0, 0, 0, 0, 0, 0 };
+        nvmtl_ls_readback_fuse_release(&tmp, rc == -2);
+    }
+    return rc ? -1 : 0;
 }
 
 /* ---- Stage 5B Zero-Copy Scanout: on-die VRAM detile + LsDRM publish (WindowServer only) ---- */
@@ -9388,6 +9648,7 @@ typedef struct {
     uint64_t       gpu_va;
     uint64_t       lru;
     int            published;
+    int            in_flight;
 } ls_zc_slot;
 
 static pthread_mutex_t g_zc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -9451,11 +9712,13 @@ int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id,
         }
     }
     if (idx < 0) {
-        int victim = 0;
+        int victim = -1;
         for (int i = 0; i < LS_ZC_SLOTS; i++) {
+            if (g_zc_slots[i].in_flight > 0) continue;
             if (!g_zc_slots[i].buf) { victim = i; break; }
-            if (g_zc_slots[i].lru < g_zc_slots[victim].lru) victim = i;
+            if (victim < 0 || g_zc_slots[i].lru < g_zc_slots[victim].lru) victim = i;
         }
+        if (victim < 0) { pthread_mutex_unlock(&g_zc_lock); return -1; }
         ls_zc_slot *s = &g_zc_slots[victim];
         if (s->buf) { pvkDestroyBuffer(g_dev, s->buf, NULL); s->buf = VK_NULL_HANDLE; }
         if (s->mem) { pvkFreeMemory(g_dev, s->mem, NULL);    s->mem = VK_NULL_HANDLE; }
@@ -9543,6 +9806,169 @@ int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id,
         if (prc != 0) return -1;
     }
     return 0;
+}
+
+int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id, size_t row_bytes, nvmtl_fused_out *out)
+{
+    if (!c || !c->cb || c->in_rp || c->dead || !img || !img->img || !surf_id || !row_bytes || !out) return -1;
+    if (img->up_token != 0) return -1;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    if (img->bw > 1 || img->bh > 1 || (row_bytes % bpp) != 0 || row_bytes < (size_t)img->w * bpp) return -1;
+    const size_t need = row_bytes * (size_t)img->h;
+    if (need == 0 || need > (64u << 20)) return -1;
+
+    pthread_mutex_lock(&g_zc_lock);
+    io_connect_t conn = nvmtl_zc_connect();
+    if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -1; }
+
+    ls_zc_publish_req qreq = { surf_id, 0, 0, need, (uint32_t)row_bytes, 0 };
+    if (nvmtl_zc_ioctl(conn, &qreq) != 0 || !qreq.is_scanout) {
+        pthread_mutex_unlock(&g_zc_lock);
+        return -1;
+    }
+
+    int idx = -1;
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        if (g_zc_slots[i].buf && g_zc_slots[i].surf_id == surf_id && g_zc_slots[i].size >= need) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= 0 && g_zc_slots[idx].in_flight > 0) {
+        pthread_mutex_unlock(&g_zc_lock);
+        return -1;
+    }
+    if (idx < 0) {
+        int victim = -1;
+        for (int i = 0; i < LS_ZC_SLOTS; i++) {
+            if (g_zc_slots[i].in_flight > 0) continue;
+            if (!g_zc_slots[i].buf) { victim = i; break; }
+            if (victim < 0 || g_zc_slots[i].lru < g_zc_slots[victim].lru) victim = i;
+        }
+        if (victim < 0) { pthread_mutex_unlock(&g_zc_lock); return -1; }
+        ls_zc_slot *s = &g_zc_slots[victim];
+        if (s->buf) { pvkDestroyBuffer(g_dev, s->buf, NULL); s->buf = VK_NULL_HANDLE; }
+        if (s->mem) { pvkFreeMemory(g_dev, s->mem, NULL);    s->mem = VK_NULL_HANDLE; }
+        memset(s, 0, sizeof *s);
+
+        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+            VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        if (nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, (void **)&buf) != VK_SUCCESS) {
+            pthread_mutex_unlock(&g_zc_lock);
+            return -1;
+        }
+        VkMemoryRequirements mr;
+        pvkGetBufferMemoryRequirements(g_dev, buf, &mr);
+        int mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt < 0) {
+            pvkDestroyBuffer(g_dev, buf, NULL);
+            pthread_mutex_unlock(&g_zc_lock);
+            return -1;
+        }
+        VkMemoryAllocateFlagsInfo afi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
+            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi, mr.size, (uint32_t)mt };
+        if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS ||
+            pvkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) {
+            if (mem) pvkFreeMemory(g_dev, mem, NULL);
+            pvkDestroyBuffer(g_dev, buf, NULL);
+            pthread_mutex_unlock(&g_zc_lock);
+            return -1;
+        }
+        VkBufferDeviceAddressInfo bdai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf };
+        uint64_t gva = pvkGetBufferDeviceAddress ? pvkGetBufferDeviceAddress(g_dev, &bdai) : 0;
+        if (!gva) {
+            pvkFreeMemory(g_dev, mem, NULL);
+            pvkDestroyBuffer(g_dev, buf, NULL);
+            pthread_mutex_unlock(&g_zc_lock);
+            return -1;
+        }
+        s->surf_id   = surf_id;
+        s->size      = need;
+        s->buf       = buf;
+        s->mem       = mem;
+        s->gpu_va    = gva;
+        s->published = 0;
+        s->in_flight = 0;
+        idx = victim;
+    }
+
+    ls_zc_slot *slot = &g_zc_slots[idx];
+    slot->lru = ++g_zc_tick;
+    slot->in_flight++;
+    VkBuffer dstBuf = slot->buf;
+    uint64_t dstGva = slot->gpu_va;
+    int alreadyPub  = slot->published;
+    pthread_mutex_unlock(&g_zc_lock);
+
+    const VkImageLayout orig = (VkImageLayout)img->layout;
+    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        orig, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 0, NULL, 0, NULL, 1, &toSrc);
+    VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0,
+        { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+    pvkCmdCopyImageToBuffer(c->cb, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstBuf, 1, &bic);
+    VkMemoryBarrier flushGl2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT };
+    if (orig != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL && orig != VK_IMAGE_LAYOUT_UNDEFINED) {
+        VkImageMemoryBarrier back = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, orig,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 1, &flushGl2, 0, NULL, 1, &back);
+    } else {
+        pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 1, &flushGl2, 0, NULL, 0, NULL);
+    }
+
+    memset(out, 0, sizeof *out);
+    out->kind           = 2;
+    out->slot_idx       = idx;
+    out->buf            = dstBuf;
+    out->surf_id        = surf_id;
+    out->zc_gva         = dstGva;
+    out->zc_need        = need;
+    out->zc_row_bytes   = (uint32_t)row_bytes;
+    out->zc_already_pub = alreadyPub;
+    return 0;
+}
+
+int nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine)
+{
+    if (!fo || fo->kind != 2) return -1;
+    const int idx = fo->slot_idx;
+    VkBuffer dstBuf = (VkBuffer)fo->buf;
+    const uint32_t surf_id = fo->surf_id;
+    const uint64_t dstGva = fo->zc_gva;
+    const size_t need = fo->zc_need;
+    const uint32_t row_bytes = fo->zc_row_bytes;
+    const int alreadyPub = fo->zc_already_pub;
+    fo->kind = 0;
+
+    int rc = 0;
+    pthread_mutex_lock(&g_zc_lock);
+    if (ok && !alreadyPub && g_zc_conn != IO_OBJECT_NULL) {
+        ls_zc_publish_req preq = { surf_id, 1, dstGva, need, row_bytes, 0 };
+        rc = nvmtl_zc_ioctl(g_zc_conn, &preq);
+        if (rc == 0 && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].buf == dstBuf) {
+            g_zc_slots[idx].published = 1;
+        }
+    }
+    if (!quarantine && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].buf == dstBuf && g_zc_slots[idx].in_flight > 0) {
+        g_zc_slots[idx].in_flight--;
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    return rc;
 }
 // The readback counterpart of nvmtl_vk_image_write_host: the GPU copies the image straight into the surface's own
 // pages (imported as a buffer), so a surface without family VRAM (a 256 MB BAR1 that is full refuses whole windows)

@@ -1533,6 +1533,7 @@ static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t 
 }
 static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
 {
+    if (!nvmtl_vk_surface_share_on()) return 0;
     CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);

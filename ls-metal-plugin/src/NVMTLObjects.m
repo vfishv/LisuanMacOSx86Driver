@@ -1738,6 +1738,49 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     return YES;
     }
 }
+- (BOOL)nvmtlSurfaceOutFusedScanout {
+    NVMTLTexture *r = _parent ? _parent : self;
+    if (!r->_surf) return YES;
+    @synchronized (nvmtl_surface_sync(r)) {
+        r->_surfSeed = IOSurfaceGetSeed(r->_surf);
+        r->_surfSynced = YES;
+        return YES;
+    }
+}
+- (BOOL)nvmtlSurfaceOutFusedReadback:(const void *)src tight:(size_t)tight rows:(uint32_t)rows {
+    NVMTLTexture *r = _parent ? _parent : self;
+    if (!r->_surf || !src || !tight || !rows) return NO;
+    @synchronized (nvmtl_surface_sync(r)) {
+        uint32_t lockopt = nvmtl_noseed() ? kIOSurfaceLockReadOnly : 0;
+        uint32_t lockSeed = 0;
+        if (IOSurfaceLock(r->_surf, lockopt, &lockSeed) != kIOReturnSuccess) {
+            nvlog("G13 fused surface-out: IOSurfaceLock FAILED");
+            return NO;
+        }
+        void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
+        size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+        int rc = -1;
+        if (base && row >= tight) {
+            const uint8_t *sp = (const uint8_t *)src;
+            if (row == tight) memcpy(base, sp, tight * (size_t)rows);
+            else for (uint32_t y = 0; y < rows; y++) memcpy((uint8_t *)base + (size_t)y * row, sp + (size_t)y * tight, tight);
+            rc = 0;
+        }
+        if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "out%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
+        uint32_t seed = 0; IOReturn unlocked = IOSurfaceUnlock(r->_surf, lockopt, &seed); if (lockopt) seed = IOSurfaceGetSeed(r->_surf);
+        if (nvmtl_plane_seed_on() && !lockopt && unlocked == kIOReturnSuccess && IOSurfaceGetPlaneCount(r->_surf) > 1) {
+            const uint64_t cookie = nvmtl_plane_cookie(r->_surf, YES);
+            os_unfair_lock_lock(&g_ps_lock);
+            nvmtl_ps_record(&g_ps, (uint32_t)IOSurfaceGetID(r->_surf), cookie, (uint32_t)r->_plane, lockSeed, seed, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+            os_unfair_lock_unlock(&g_ps_lock);
+        }
+        if (rc || unlocked != kIOReturnSuccess) return NO;
+        r->_surfSeed = seed; r->_surfSynced = YES;
+        r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
+        if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
+        return YES;
+    }
+}
 - (NSUInteger)width  { return MAX(1u, [self nvi]->w >> _baseLevel); }
 - (NSUInteger)height { return MAX(1u, [self nvi]->h >> _baseLevel); }
 - (NSUInteger)depth  { nvk_image *i = [self nvi]; return i->mtl_type == 7 ? MAX(1u, i->layers >> _baseLevel) : 1; }

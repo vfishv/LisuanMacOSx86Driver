@@ -336,6 +336,28 @@ extern void (*nvmtl_pre_release_hook)(void *);
 extern void (*nvmtl_pre_submit_hook)(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
 int  nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id, size_t row_bytes);
+/* Fused SurfaceOut (0x4c54): record scanout detile or HOST_CACHED readback into the main command buffer
+ * before its single vkQueueSubmit + nvmtl_keep_verdict, halving submits & eliminating lock-held GPU waits. */
+typedef struct {
+    int       kind;           /* 0=unused/consumed, 1=fused readback (HOST_CACHED), 2=fused WindowServer scanout */
+    int       slot_idx;       /* pool slot index (rb pool or zc slot) */
+    void     *buf;            /* VkBuffer */
+    void     *mem;            /* VkDeviceMemory (for unpooled oversized readbacks) */
+    void     *map;            /* mapped CPU pointer (kind==1) */
+    size_t    alloc_size;     /* allocated bytes (kind==1) */
+    size_t    tight;          /* tight row bytes (kind==1) */
+    uint32_t  rows;           /* row count (kind==1) */
+    uint32_t  surf_id;        /* IOSurfaceID (kind==2) */
+    uint64_t  zc_gva;         /* GPU VA of linear scanout buffer (kind==2) */
+    size_t    zc_need;        /* byte length (kind==2) */
+    uint32_t  zc_row_bytes;   /* pitch (kind==2) */
+    int       zc_already_pub; /* 1 if already published to LsDRM (kind==2) */
+} nvmtl_fused_out;
+int  nvmtl_ls_fuse_surfout_on(void);
+int  nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id, size_t row_bytes, nvmtl_fused_out *out);
+int  nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine);
+int  nvmtl_ls_readback_fuse_begin(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvmtl_fused_out *out);
+void nvmtl_ls_readback_fuse_release(nvmtl_fused_out *fo, int quarantine);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);
 int  nvmtl_vk_image_write_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);
 int  nvmtl_vk_image_read_host(nvk_queue *q, nvk_image *img, void *base, size_t row_bytes, size_t bytes, nvk_buffer *cache);

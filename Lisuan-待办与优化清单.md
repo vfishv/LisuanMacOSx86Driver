@@ -15,7 +15,7 @@
 | `LsAccel.kext` | **`1.1.5`** (`64AA4C25`) | **`1.1.5`** (`64AA4C25`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip + 独立 `IOWorkLoop` 实时写入 `PerformanceStatistics`（支持活动监视器 GPU 标签页 & `⌘4` GPU 历史记录，含 `-lsutiloff` 开关） |
 | `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`9FCD87EA`** | ✅ 全进程优先 `IOAccelLsDRMClient`，退出/注销 100% 零泄漏已实证 |
 | `liblsvt_h264.dylib` | **`6CF38819`** | **`6CF38819`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`917285EE`** | **`A05C03B4`** | ✅ `-O2` + 32 槽 `VkFence` 池 + `nvmtl_keep_verdict` `usleep(50)` 降 CPU + 自动注册 VPU 编解码器；`A05C03B4` 精简 `MTLDevice.name` 为 `Lisuan 7G100 Series`（待安装，免重启） |
+| `NVMTLDriver.bundle` | **`A05C03B4`** | **`CDE2734C`** | ✅ `-O2` + 32 槽 `VkFence` 池 + `usleep(50)` + `Lisuan 7G100 Series`；`CDE2734C` 新增融合 `SurfaceOut`（App 读回 + WS 扫描 detile 合并进主 CB，提交数 `-50%`）、`HOST_CACHED` 读回池与跳过无用 `nvmtl_vram_gen` IPC（A/B 实测 `189.9 → 272.9 FPS (+43.7%)`，免重启） |
 | `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
 
 ---
@@ -47,8 +47,13 @@
 - [x] **`LsDRM 1.3.7` + `LsAccel 1.1.5` 活动监视器 GPU 遥测全通（2026-12-04）**：
   - `LsDRM 1.3.7`（`6EA6A6B1`）提供 `LsDRMGetTelemetry`（Ring0 / VRAM / VPU + 2 秒节流 MCU 缓存）；`LsAccel 1.1.5`（`64AA4C25`）在独立 `IOWorkLoop` 25 Hz 采样并每 240 ms 合并发布 `IOAccelerator::PerformanceStatistics`；
   - 开启 `defaults write com.apple.ActivityMonitor ShowGPUTab -bool true` 后活动监视器顶部 `GPU` 标签页与 `⌘4` GPU 历史记录实机验通（`Device Utilization %` / `Temperature(C)` / `Fan Speed(RPM)` / `vramUsedBytes` 实时跳动）。
-- [ ] **进一步压低 `WindowServer` 合成 CPU（已从 `79–91%` 降至 `~66%`，继续排查剩余热点）**
-  - **有效优化（2026-12-02，`917285EE`）**：在 `nvmtl_keep_verdict` 保留 100% witness 机制的前提下，仅将 `sched_yield()` 忙等替换为 `usleep(50)`，冷启验通无卡死，`WindowServer` CPU 降至 `~66%`。
+- [ ] **进一步压低 `WindowServer` 合成 CPU（已从 `79–91%` 降至 `~66%`，`CDE2734C` 纯用户态融合提交已就绪，后续可进一步做跨进程 VRAM 零拷贝）**
+  - **有效优化 1（2026-12-02，`917285EE`）**：在 `nvmtl_keep_verdict` 保留 100% witness 机制的前提下，将 `sched_yield()` 忙等替换为 `usleep(50)`，冷启验通无卡死，`WindowServer` CPU 降至 `~66%`。
+  - **有效优化 2（2026-12-04，`CDE2734C`，纯用户态免重启）**：
+    1. 将 `SurfaceOut` 读回（App）与片上 VRAM 零拷贝 detile（WindowServer）直接融合至主 `CommandBuffer` 尾部（在单次 `nvmtl_wit_record` + `vkQueueSubmit` 内完成，Ring0 提交与 `nvmtl_keep_verdict` 精确减半 `126 → 63`，并消除持有 `@synchronized` 跨 GPU 等待的锁阻塞）；
+    2. 读回 staging 改用 7G100 `HOST_CACHED`（`type[3]`，实测 `16.15 GB/s` vs `type[1]` `12.14 GB/s`，`+33%`）16 槽并发池；
+    3. 非共享显存模式（`!nvmtl_vk_surface_share_on()`）直接跳过 `nvmtl_vram_gen()` 的 `IOSurfaceCopyValue()` 内核 IPC。
+    4. 实机 A/B 实测：60 帧 2560×1440 IOSurface 渲染读回 `189.9 → 272.9 FPS (+43.7%)`，4 项布局/并发/CPU 写压测全 bit-exact PASS（支持 `NVMTL_NO_FUSE_SURFOUT=1` / `NVMTL_NO_CACHED_READ=1` 一键回退对比）。
   - **负结果记录（2026-12-02）**：尝试跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `--ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚）。证明 witness barrier 不可绕过。
 - [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
