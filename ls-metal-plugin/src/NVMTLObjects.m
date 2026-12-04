@@ -1094,7 +1094,7 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
     if (_hostDealloc) { void (^d)(void *, NSUInteger) = _hostDealloc; _hostDealloc = nil;
                         d(_hostPtr ?: _b.map, (NSUInteger)(_hostLen ?: _b.size)); } }
 - (MTLStorageMode)storageMode { return _storage; }
-- (void *)contents { nvmtl_buf_settle(self); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
+- (void *)contents { nvmtl_buf_settle(self); if (_swc) __atomic_add_fetch(&_swcCpuGen, 1, __ATOMIC_RELEASE); if (_swc && _hostPtr) return _hostPtr; return _shadow.map ? _shadow.map : (_hostPtr ? _hostPtr : _b.map); }
 - (id<MTLHeap>)heap { return _heap ?: _subHeap; }
 - (NSUInteger)heapOffset { return _heapOffset; }
 - (NSUInteger)length { return _b.size; }
@@ -6721,6 +6721,7 @@ static int nvmtl_zprobe_on(void);
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     // the same buffer at the same index of this encoder is already held by the command buffer's set
     if (i >= NVMTL_NBUFAT || _baObj[i] != (id)nb) [_cb->_resources addObject:nb];
+    if (nb->_swc) nb->_swcGpuWritten = 1;
     if (i < NVMTL_NBUFAT) { _baObj[i] = nb; _baOff[i] = off; _baN[i] = 2; }
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("compute setBuffer: bind FAILED");
     if (nvmtl_zprobe_on()) {
@@ -7236,6 +7237,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:s];
     [_cb->_resources addObject:d];
+    if (d->_swc) d->_swcGpuWritten = 1;
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &s->_b, so, &d->_b, dof, size)) nvlog("blit copyFromBuffer: FAILED");
 }
 - (void)fillBuffer:(id<MTLBuffer>)buf range:(NSRange)range value:(uint8_t)value {
@@ -7244,6 +7246,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     if (!b) { nvlog("blit fillBuffer: nil buffer"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:b];
+    if (b->_swc) b->_swcGpuWritten = 1;
     if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &b->_b, range.location, range.length, value))
         nvlog("blit fillBuffer: FAILED");
 }
@@ -7457,6 +7460,7 @@ destinationBytesPerImage:(NSUInteger)img {
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:t];
     [_cb->_resources addObject:b];
+    if (b->_swc) b->_swcGpuWritten = 1;
     if (nvmtl_rb_root(t) && [t nvi]->mtl_type != 7 && size.depth == 1) {   // hand the buffer Metal's BGR10A2 layout
         NVMTLTexture *tmp = nvmtl_rb_temp(_cb, t.device, size.width, size.height);
         if (tmp) {
@@ -8892,21 +8896,36 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 // Shared buffers with a VRAM working copy (NVMTL_SHARED_VRAM=1, see nvmtl_shared_wc.h). One lock: the diff and the copy
 // for a buffer must not interleave with another command buffer's, and the copies are synchronous and ordered.
 static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;
+static int nvmtl_swc_ro_mode(void)
+{
+    static int m = -1;
+    if (m < 0) { const char *e = getenv("NVMTL_SHARED_VRAM_RO"); m = (e && e[0] >= '1' && e[0] <= '9') ? atoi(e) : 0; }
+    return m;
+}
 static void nvmtl_swc_sync_in(NVMTLBuffer *b)
 {
     nvmtl_buf_settle(b);
+    const int ro = nvmtl_swc_ro_mode();
     nvmtl_swc_range r[16]; int n;
     os_unfair_lock_lock(&gSwcLock);
+    const uint32_t gen = __atomic_load_n(&b->_swcCpuGen, __ATOMIC_ACQUIRE);
+    if (ro >= 2 && ((nvmtl_swc *)b->_swc)->vram_valid && gen == b->_swcSyncedGen) {
+        os_unfair_lock_unlock(&gSwcLock);
+        return;
+    }
     // the host side is the caller's pages when there are any (then _shadow is staging for the transfer), else _shadow itself
     const uint8_t *host = b->_hostPtr ? (const uint8_t *)b->_hostPtr : (const uint8_t *)b->_shadow.map;
     n = nvmtl_swc_before_submit((nvmtl_swc *)b->_swc, host, r, 16);
     if (b->_hostPtr) for (int i = 0; i < n; i++) memcpy((uint8_t *)b->_shadow.map + r[i].lo, host + r[i].lo, r[i].hi - r[i].lo);
+    int failed = 0;
     for (int i = 0; i < n; i++)
         if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_shadow, r[i].lo, &b->_b, r[i].lo, r[i].hi - r[i].lo)) {
             // the GPU keeps the old bytes: force a full upload at the next submit rather than trust the hashes
             ((nvmtl_swc *)b->_swc)->vram_valid = 0;
+            failed = 1;
             nvlog("shared VRAM copy: upload of %zu bytes at %zu FAILED - the next submit uploads everything", r[i].hi - r[i].lo, r[i].lo);
             break; }
+    if (!failed) b->_swcSyncedGen = gen;
     os_unfair_lock_unlock(&gSwcLock);
 }
 static void nvmtl_swc_sync_out(NVMTLBuffer *b)
@@ -8931,7 +8950,12 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b)
 
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
 {
-    if (b && b->_swc && b->_shadow.map) { nvmtl_swc_sync_out(b); return; }
+    if (b && b->_swc && b->_shadow.map) {
+        if (nvmtl_swc_ro_mode() && !b->_swcGpuWritten) return;
+        b->_swcGpuWritten = 0;
+        nvmtl_swc_sync_out(b);
+        return;
+    }
     if (b && b->_shadow.map) {
         if (b->_syncOut) { b->_syncOut = 0; __atomic_store_n(&b->_zshadow, 0, __ATOMIC_RELEASE);
             if (nvmtl_vk_copy_buffer(nvmtl_device_queue(), &b->_b, 0, &b->_shadow, 0, b->_b.size)) nvlog("commit: managed sync-out of %zu bytes FAILED", b->_b.size); }

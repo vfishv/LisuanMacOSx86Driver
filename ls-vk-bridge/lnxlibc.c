@@ -35,6 +35,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
+#include <syslog.h>
 #include <time.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -412,7 +413,35 @@ static int s_scandir(const char *dir, ldirent ***out, int (*filt)(const ldirent 
     *out = v; return (int)n;
 }
 
-static FILE *s_fopen(const char *p, const char *m) { FILE *f = fopen(p, m); LLOG("fopen(%s, %s) -> %s\n", p, m, f ? "ok" : "fail"); return f; }
+static FILE *s_fopen(const char *p, const char *m) {
+    if (p && strcmp(p, "arch_cmodel.ini") == 0 && m && m[0] == 'r') {
+        const char *kv = getenv("LS_VK_INI_STR");
+        if (kv && *kv) {
+            static char s_ini_buf[4096];
+            size_t off = (kv[0] == '[') ? 0 : (size_t)snprintf(s_ini_buf, sizeof s_ini_buf, "[driver_settings]\n");
+            for (const char *q = kv; *q && off + 2 < sizeof s_ini_buf; q++)
+                s_ini_buf[off++] = (*q == ';' || *q == ',') ? '\n' : *q;
+            s_ini_buf[off++] = '\n';
+            s_ini_buf[off] = '\0';
+            FILE *mf = fmemopen(s_ini_buf, off, "r");
+            syslog(LOG_NOTICE, "LS-VK-INI: pid=%d mem (%zu B) '%s' -> %s", (int)getpid(), off, kv, mf ? "ok" : "fail");
+            fprintf(stderr, "LS-VK-INI: pid=%d mem (%zu B) '%s' -> %s\n", (int)getpid(), off, kv, mf ? "ok" : "fail");
+            fflush(stderr);
+            if (mf) return mf;
+        }
+        const char *ini = getenv("LS_VK_INI");
+        if (ini && *ini) {
+            FILE *rf = fopen(ini, m);
+            syslog(LOG_NOTICE, "LS-VK-INI: pid=%d file '%s' -> %s", (int)getpid(), ini, rf ? "ok" : "fail");
+            fprintf(stderr, "LS-VK-INI: pid=%d file '%s' -> %s\n", (int)getpid(), ini, rf ? "ok" : "fail");
+            fflush(stderr);
+            if (rf) return rf;
+        }
+    }
+    FILE *f = fopen(p, m);
+    LLOG("fopen(%s, %s) -> %s\n", p, m, f ? "ok" : "fail");
+    return f;
+}
 static int s_access(const char *p, int m) { int r = access(p, m); LLOG("access(%s, %d) -> %d\n", p, m, r); return r; }
 static DIR *s_opendir(const char *p) { DIR *d = opendir(p); LLOG("opendir(%s) -> %s\n", p, d ? "ok" : "fail"); return d; }
 

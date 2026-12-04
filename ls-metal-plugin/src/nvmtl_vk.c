@@ -13,6 +13,7 @@
 #include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <unistd.h>
+#include <syslog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1720,13 +1721,42 @@ static int memtype(uint32_t bits, VkMemoryPropertyFlags want)
 #define NVMTL_POOL_BLOCK (32u << 20)
 #define NVMTL_POOL_MAX   (4u << 20)
 #define NVMTL_POOL_KEEP  2
+static int nvmtl_syslog_profile_on(void);
+static _Atomic uint64_t g_buf_vram_cnt, g_buf_vram_bytes, g_buf_bar1_cnt, g_buf_bar1_bytes, g_buf_sys_cnt, g_buf_sys_bytes;
+static _Atomic uint64_t g_idx_vram_draws, g_idx_bar1_draws, g_idx_sys_draws;
 static size_t g_bar1_bytes; static int g_bar1_off;
 static int bar1_on(void)
 {
     static int env = -1;
-    if (env < 0) { const char *e = getenv("NVMTL_SHARED_VRAM"); env = e && e[0] == '1';
-        if (!env) nvlog("vk: shared-in-VRAM off - Shared stays in system RAM at every size (batch 56 default; NVMTL_SHARED_VRAM=1 opts in)"); }
+    if (env < 0) {
+        const char *b = getenv("NVMTL_BAR1_BUDGET_MB");
+        const char *e = getenv("NVMTL_SHARED_VRAM");
+        if (b && *b) env = atoll(b) > 0;
+        else if (e && *e) env = e[0] == '1';
+        else env = (nvmtl_vk_vendor() == 0x4c54);
+        if (!env) nvlog("vk: shared-in-VRAM off - Shared stays in system RAM at every size (NVMTL_SHARED_VRAM=1 or NVMTL_BAR1_BUDGET_MB opts in)");
+    }
     return env;
+}
+static size_t bar1_max_size(void)
+{
+    static size_t maxb = 0;
+    if (!maxb) {
+        const char *e = getenv("NVMTL_BAR1_MAX_BYTES");
+        if (e && *e) {
+            maxb = (size_t)strtoull(e, NULL, 0);
+            if (!maxb) maxb = 1;
+        } else {
+            const char *sv = getenv("NVMTL_SHARED_VRAM");
+            const int explicit_all = sv && sv[0] == '1';
+            maxb = (nvmtl_vk_vendor() == 0x4c54 && !explicit_all) ? (256u << 10) : NVMTL_POOL_MAX;
+        }
+    }
+    return maxb;
+}
+static size_t vpool_block_bytes(void)
+{
+    return (nvmtl_vk_vendor() == 0x4c54) ? (2u << 20) : (8u << 20);
 }
 static int bar1_memtype(uint32_t bits, VkDeviceSize size)
 {
@@ -1737,10 +1767,31 @@ static int bar1_memtype(uint32_t bits, VkDeviceSize size)
         if (!(bits & (1u << i)) || (g_memp.memoryTypes[i].propertyFlags & want) != want) continue;
         VkDeviceSize heap = g_memp.memoryHeaps[g_memp.memoryTypes[i].heapIndex].size;
         VkDeviceSize budget = heap > (256ull << 20) ? heap - (256ull << 20) : 0;
+        if (budget == 0 && nvmtl_vk_vendor() == 0x4c54 && heap >= (64ull << 20)) {
+            VkDeviceSize half = heap / 2;
+            VkDeviceSize def = 48ull << 20;
+            budget = def < half ? def : half;
+        }
+        { static long long bcap = -2; if (bcap == -2) { const char *e = getenv("NVMTL_BAR1_BUDGET_MB"); bcap = (e && *e) ? atoll(e) : -1; }
+          if (bcap == 0) { budget = 0; }
+          else if (bcap > 0) {
+              VkDeviceSize maxSafe = heap > (16ull << 20) ? heap - (16ull << 20) : 0;
+              VkDeviceSize req = (VkDeviceSize)bcap << 20;
+              budget = req < maxSafe ? req : maxSafe;
+          } }
         { static long long cap = -2; if (cap == -2) { const char *e = getenv("NVMTL_SHARED_VRAM_BUDGET_MB"); cap = (e && *e) ? atoll(e) : -1; }
           if (cap >= 0 && ((VkDeviceSize)cap << 20) < budget) budget = (VkDeviceSize)cap << 20; }
-        { static int said; if (!said++) nvlog("vk: shared-in-VRAM: memory type %u flags 0x%x heap %u of %llu MB, budget %llu MB",
-              i, g_memp.memoryTypes[i].propertyFlags, g_memp.memoryTypes[i].heapIndex, (unsigned long long)(heap >> 20), (unsigned long long)(budget >> 20)); }
+        { static int said; if (!said++) {
+              nvlog("vk: shared-in-VRAM: memory type %u flags 0x%x heap %u of %llu MB, budget %llu MB (maxBuf %zu KB, vpoolBlock %zu MB)",
+                    i, g_memp.memoryTypes[i].propertyFlags, g_memp.memoryTypes[i].heapIndex, (unsigned long long)(heap >> 20), (unsigned long long)(budget >> 20),
+                    bar1_max_size() >> 10, vpool_block_bytes() >> 20);
+              if (nvmtl_syslog_profile_on()) {
+                  fprintf(stderr, "NVMTL-BAR1: pid=%d type=%u heap=%lluMB budget=%lluMB maxBuf=%zuKB vpoolBlock=%zuMB\n",
+                          (int)getpid(), i, (unsigned long long)(heap >> 20), (unsigned long long)(budget >> 20),
+                          bar1_max_size() >> 10, vpool_block_bytes() >> 20);
+                  fflush(stderr);
+              }
+          } }
         if (g_bar1_bytes + size > budget) { static int full; if (!full++) nvlog("vk: shared-in-VRAM budget full (%zu + %llu > %llu bytes) - system RAM from here", g_bar1_bytes, (unsigned long long)size, (unsigned long long)budget); return -1; }
         return (int)i;
     }
@@ -1971,7 +2022,14 @@ int nvmtl_vk_buffer_create(size_t size, int host_visible, nvk_buffer *out)
             if (!host_visible) g_budget_stale = 1;
         }
         memset(out, 0, sizeof *out);
-    } else { *out = pending; nvmtl_live_add(out, out->pool ? NVMTL_LV_POOLED : NVMTL_LV_BUFFER); }
+    } else {
+        *out = pending; nvmtl_live_add(out, out->pool ? NVMTL_LV_POOLED : NVMTL_LV_BUFFER);
+        if (nvmtl_syslog_profile_on()) {
+            if (!out->map) { atomic_fetch_add_explicit(&g_buf_vram_cnt, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_buf_vram_bytes, size, memory_order_relaxed); }
+            else if (out->bar1) { atomic_fetch_add_explicit(&g_buf_bar1_cnt, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_buf_bar1_bytes, size, memory_order_relaxed); }
+            else { atomic_fetch_add_explicit(&g_buf_sys_cnt, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_buf_sys_bytes, size, memory_order_relaxed); }
+        }
+    }
     nvmtl_perf_note(r == 0 && out->pool ? NVP_BUFPOOL : NVP_BUFNEW, t0, size);
     return r;
 }
@@ -1980,7 +2038,8 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
     if (nvmtl_vk_init()) return -1;
     memset(out, 0, sizeof *out); out->size = size;
     if (!host_visible && size <= NVMTL_POOL_MAX && private_pool_on() && private_pool_buffer_create(size, out) == 0) return 0;
-    if (host_visible == 2 && size <= NVMTL_POOL_MAX && vpool_on() && pool_buffer_create_in(1, size, out) == 0) return 0;
+    const size_t vpmax = vpool_block_bytes() < NVMTL_POOL_MAX ? vpool_block_bytes() : NVMTL_POOL_MAX;
+    if (host_visible == 2 && size <= bar1_max_size() && size <= vpmax && vpool_on() && pool_buffer_create_in(1, size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
     if (host_visible && size <= NVMTL_POOL_MAX && pool_buffer_create(size, out) == 0) return 0;
     memset(out, 0, sizeof *out); out->size = size;
@@ -1998,7 +2057,7 @@ static int nvmtl_vk_buffer_create_body(size_t size, int host_visible, nvk_buffer
     int mt = memtype(mr.memoryTypeBits, host_visible
         ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) { nvlog("vk: no memory type for buffer (host_visible=%d)", host_visible); return -1; }
-    if (host_visible == 2 && size > NVMTL_POOL_MAX) { int bt = bar1_memtype(mr.memoryTypeBits, mr.size); if (bt >= 0) {
+    if (host_visible == 2 && size > vpmax && size <= bar1_max_size()) { int bt = bar1_memtype(mr.memoryTypeBits, mr.size); if (bt >= 0) {
         VkMemoryAllocateFlagsInfo bf = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL, VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
         VkMemoryAllocateInfo bi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &bf, mr.size + nvmtl_buf_guard(), (uint32_t)bt };
         VkDeviceMemory bm = VK_NULL_HANDLE; void *bp = NULL;
@@ -7359,6 +7418,47 @@ static int nvmtl_cmd_refused(nvmtl_refusal why, int vkresult)
     }
     return -1;
 }
+static int nvmtl_cb_timing_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_CB_TIMING");
+        on = !(e && e[0] == '1');
+        if (!on) {
+            syslog(LOG_NOTICE, "NVMTL-CFG: pid=%d per-CB timing_pool OFF (NVMTL_NO_CB_TIMING=1)", (int)getpid());
+            fprintf(stderr, "NVMTL-CFG: pid=%d per-CB timing_pool OFF (NVMTL_NO_CB_TIMING=1)\n", (int)getpid());
+            fflush(stderr);
+        }
+    }
+    return on;
+}
+static int nvmtl_syslog_profile_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_SYSLOG_PROFILE");
+        on = (e && e[0] >= '1' && e[0] <= '9') ? atoi(e) : 0;
+        if (on) {
+            syslog(LOG_NOTICE, "NVMTL-PROF: pid=%d (%s) enabled mode=%d", (int)getpid(), getprogname(), on);
+            fprintf(stderr, "NVMTL-PROF: pid=%d (%s) enabled mode=%d\n", (int)getpid(), getprogname(), on);
+            fflush(stderr);
+        }
+    }
+    return on;
+}
+static _Atomic uint64_t g_sys_sub_cnt;
+static _Atomic int g_sys_prof_state;
+static _Atomic int g_sys_cb_left;
+static int nvmtl_sys_pt_after(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("NVMTL_PT_AFTER");
+        n = (e && *e) ? atoi(e) : 1200;
+        if (n < 1) n = 1;
+    }
+    return n;
+}
 int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
 {
     (void)q;
@@ -7386,7 +7486,7 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL };
     result = pvkBeginCommandBuffer(out->cb, &bi);
     if (result != VK_SUCCESS) { pvkDestroyCommandPool(g_dev, pool, NULL); memset(out, 0, sizeof *out); return nvmtl_cmd_refused(NVMTL_REFUSE_BEGIN, result); }
-    if (pvkGetCalibratedTimestampsEXT && g_timestamp_bits) {
+    if (nvmtl_cb_timing_on() && pvkGetCalibratedTimestampsEXT && g_timestamp_bits) {
         VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, NULL, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
         VkQueryPool timing = nvmtl_tspool_pop();
         if (timing != VK_NULL_HANDLE || pvkCreateQueryPool(g_dev, &qi, NULL, &timing) == VK_SUCCESS) {
@@ -8203,6 +8303,11 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
     if (!nvmtl_index_range_ok(idx, offset)) return;
+    if (nvmtl_syslog_profile_on()) {
+        if (!idx->map) atomic_fetch_add_explicit(&g_idx_vram_draws, 1, memory_order_relaxed);
+        else if (idx->bar1) atomic_fetch_add_explicit(&g_idx_bar1_draws, 1, memory_order_relaxed);
+        else atomic_fetch_add_explicit(&g_idx_sys_draws, 1, memory_order_relaxed);
+    }
     pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
@@ -8269,6 +8374,19 @@ static int nvmtl_counter_flush(nvk_cmdbuf *c);
 static void nvmtl_counter_retire(nvk_cmdbuf *c);
 static int nvmtl_counter_reset_finish(nvk_cmdbuf *c, VkCommandBuffer *reset);
 static int g_pt_left; static uint64_t g_pt_seq;
+static void nvmtl_sys_prof_maybe_arm(void)
+{
+    if (!nvmtl_syslog_profile_on()) return;
+    if (atomic_load_explicit(&g_sys_prof_state, memory_order_relaxed) != 0) return;
+    uint64_t sub = atomic_load_explicit(&g_sys_sub_cnt, memory_order_relaxed);
+    if (sub >= (uint64_t)nvmtl_sys_pt_after() && atomic_exchange(&g_sys_prof_state, 1) == 0) {
+        g_pt_left = 120;
+        atomic_store(&g_sys_cb_left, 60);
+        syslog(LOG_NOTICE, "NVMTL-PROF: pid=%d START capture at submit=%llu (pt=120 cb=60)", (int)getpid(), (unsigned long long)sub);
+        fprintf(stderr, "NVMTL-PROF: pid=%d START capture at submit=%llu (pt=120 cb=60)\n", (int)getpid(), (unsigned long long)sub);
+        fflush(stderr);
+    }
+}
 void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
 {
     if (!c || !c->pt_open || !c->pt_pool || c->pt_n >= 128 || !fs) return;
@@ -8276,6 +8394,7 @@ void nvmtl_vk_pt_note(nvk_cmdbuf *c, uint32_t fs)
 }
 int nvmtl_pt_armed(void)
 {
+    nvmtl_sys_prof_maybe_arm();
     static uint64_t next; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (g_pt_left <= 0 && now >= next) { next = now + 250000000ull;
         if (access("/tmp/nvmtl-passtime-request", F_OK) == 0) { unlink("/tmp/nvmtl-passtime-request"); g_pt_left = 400; nvlog("passtime: ARMED for 400 passes"); } }
@@ -8417,7 +8536,7 @@ static void nvmtl_pre_drop(nvmtl_prologue *p)
     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
     p->nhold = 0;
 }
-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
+struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; const char *who; uint8_t trace; };
 nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
 void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
 void nvmtl_vk_gsub_nvk_stats(uint64_t *out, unsigned n)
@@ -8442,14 +8561,42 @@ static void nvmtl_subwho_note(const char *who, uint64_t ns)
     g_subwho[i].n++; g_subwho[i].ns += ns;
     uint64_t total = 0;
     for (unsigned k = 0; k < g_subwho_n; k++) total += g_subwho[k].n;
-    if ((total & 0xfff) == 0) {
+    if ((total & 0xfff) == 0 || (nvmtl_syslog_profile_on() && (total == 512 || total == 1200 || total == 2400 || total == 4000))) {
         char line[1200]; size_t off = 0;
         for (unsigned k = 0; k < g_subwho_n && off < sizeof line - 90; k++) {
             int w = snprintf(line + off, sizeof line - off, "%s%s=%llu", off ? ", " : "",
                              g_subwho[k].who, (unsigned long long)g_subwho[k].n);
             if (w > 0) off += (size_t)w;
         }
-        nvlog("vk: submit census over %llu submissions - %s", (unsigned long long)total, line);
+        if ((total & 0xfff) == 0)
+            nvlog("vk: submit census over %llu submissions - %s", (unsigned long long)total, line);
+        if (nvmtl_syslog_profile_on()) {
+            uint64_t b[16] = {0}; nvmtl_vk_bar_counts(b);
+            syslog(LOG_NOTICE, "NVMTL-CENSUS: pid=%d subs=%llu who=[%s] bars=[pass=%llu trans=%llu nowait=%llu skip=%llu layer=%llu encEnd=%llu c2c=%llu hzRst=%llu other=%llu] pre=[subs=%llu copies=%llu fills=%llu KB=%llu]",
+                   (int)getpid(), (unsigned long long)total, line,
+                   (unsigned long long)b[NVMTL_BARS_PASS], (unsigned long long)b[NVMTL_BARS_TRANSITION],
+                   (unsigned long long)b[NVMTL_BARS_TRANSITION_NOWAIT], (unsigned long long)b[NVMTL_BARS_TRANSITION_SKIPPED],
+                   (unsigned long long)b[NVMTL_BARS_LAYER], (unsigned long long)b[NVMTL_BARS_ENCODER_END],
+                   (unsigned long long)b[NVMTL_BARS_C2C], (unsigned long long)b[NVMTL_BARS_HAZARD_RESTART],
+                   (unsigned long long)b[NVMTL_BARS_OTHER],
+                   (unsigned long long)g_pre_subs, (unsigned long long)g_pre_copies,
+                   (unsigned long long)g_pre_fills, (unsigned long long)(g_pre_bytes >> 10));
+            fprintf(stderr, "NVMTL-CENSUS: pid=%d subs=%llu who=[%s] bars=[pass=%llu trans=%llu nowait=%llu skip=%llu layer=%llu encEnd=%llu c2c=%llu hzRst=%llu other=%llu] pre=[subs=%llu copies=%llu fills=%llu KB=%llu] bufs=[vram=%llu/%lluKB bar1=%llu/%lluKB sys=%llu/%lluKB] idxDraws=[vram=%llu bar1=%llu sys=%llu]\n",
+                   (int)getpid(), (unsigned long long)total, line,
+                   (unsigned long long)b[NVMTL_BARS_PASS], (unsigned long long)b[NVMTL_BARS_TRANSITION],
+                   (unsigned long long)b[NVMTL_BARS_TRANSITION_NOWAIT], (unsigned long long)b[NVMTL_BARS_TRANSITION_SKIPPED],
+                   (unsigned long long)b[NVMTL_BARS_LAYER], (unsigned long long)b[NVMTL_BARS_ENCODER_END],
+                   (unsigned long long)b[NVMTL_BARS_C2C], (unsigned long long)b[NVMTL_BARS_HAZARD_RESTART],
+                   (unsigned long long)b[NVMTL_BARS_OTHER],
+                   (unsigned long long)g_pre_subs, (unsigned long long)g_pre_copies,
+                   (unsigned long long)g_pre_fills, (unsigned long long)(g_pre_bytes >> 10),
+                   (unsigned long long)atomic_load(&g_buf_vram_cnt), (unsigned long long)(atomic_load(&g_buf_vram_bytes) >> 10),
+                   (unsigned long long)atomic_load(&g_buf_bar1_cnt), (unsigned long long)(atomic_load(&g_buf_bar1_bytes) >> 10),
+                   (unsigned long long)atomic_load(&g_buf_sys_cnt), (unsigned long long)(atomic_load(&g_buf_sys_bytes) >> 10),
+                   (unsigned long long)atomic_load(&g_idx_vram_draws), (unsigned long long)atomic_load(&g_idx_bar1_draws),
+                   (unsigned long long)atomic_load(&g_idx_sys_draws));
+            fflush(stderr);
+        }
     }
 }
 /* Reusable VkFence pool: avoids ~700/s LS_GF_SYNC_CREATE + MMAP_BO + MUNMAP_BO + SYNC_DESTROY
@@ -8496,18 +8643,25 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
 {
     nvmtl_subwho_note(who, 0);
     g_last_submit_who = who;
-    memset(f, 0, sizeof *f); f->c = c;
+    memset(f, 0, sizeof *f); f->c = c; f->who = who;
+    if (nvmtl_syslog_profile_on()) {
+        atomic_fetch_add_explicit(&g_sys_sub_cnt, 1, memory_order_relaxed);
+        nvmtl_sys_prof_maybe_arm();
+        if (atomic_load_explicit(&g_sys_cb_left, memory_order_relaxed) > 0 &&
+            atomic_fetch_sub(&g_sys_cb_left, 1) > 0)
+            f->trace = 1;
+    }
     uint64_t *const pt = f->pt;
     if (c && c->dead) return -3;   // made after the loss: nothing was recorded, nothing is in flight
     if (g_state != 1 || !c || !c->cb) return -2;
     if (c->counter_error || nvmtl_counter_flush(c)) { nvmtl_cmd_retire(c); return -1; }
     VkCommandBuffer counter_reset = VK_NULL_HANDLE;
     if (nvmtl_counter_reset_finish(c, &counter_reset)) { nvmtl_cmd_retire(c); return -1; }
-    c->timing.clock = nvmtl_clock_snapshot();
-    c->timing.host_before_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (c->timing_pool && !c->in_rp)
+    if (c->timing_pool && !c->in_rp) {
+        c->timing.clock = nvmtl_clock_snapshot();
+        c->timing.host_before_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         pvkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, (VkQueryPool)c->timing_pool, 1);
-    else c->timing.clock.valid = 0;
+    } else c->timing.clock.valid = 0;
     pt[0] = nvmtl_perf_now();
     const int pro = nvmtl_prologue_on();
     if (!pro && nvmtl_pre_submit_hook) { const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0; }
@@ -8651,28 +8805,53 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         } else c->wseq = 0;
     }
     c->timing.host_after_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    double cb_gpu_us = -1.0;
     if (c->timing_pool && c->timing.clock.valid) {
         uint64_t pair[4] = {0};
         VkResult qr = pvkGetQueryPoolResults(g_dev, (VkQueryPool)c->timing_pool, 0, 2,
             sizeof pair, pair, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
         if (qr == VK_SUCCESS && pair[1] && pair[3]) {
             c->timing.start_tick = pair[0]; c->timing.end_tick = pair[2]; c->timing.valid = 1;
+            const uint64_t tmask = g_timestamp_bits >= 64 ? ~0ull : ((1ull << g_timestamp_bits) - 1);
+            cb_gpu_us = (double)((pair[2] - pair[0]) & tmask) * (g_lim.timestampPeriod / 1000.0);
             double a, b;
             if (nvmtl_vk_interval_seconds(&c->timing, &a, &b)) c->timing.valid = 0;
         }
+    }
+    if (f->trace) {
+        const uint64_t wait_us = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0) / 1000ull;
+        syslog(LOG_NOTICE, "NVMTL-CB: pid=%d seq=%llu who=%s passes=%u sets=%u fx=%u fbs=%u pre=%u/%lluKB cb_gpu_us=%.1f wait_us=%llu",
+               (int)getpid(), (unsigned long long)c->fx_seq, f->who ? f->who : "?",
+               c->pt_n, c->nsets, c->fx.total, c->nfb,
+               pre->begun ? pre->n : 0u, (unsigned long long)(pre->begun ? (pre->bytes >> 10) : 0ull),
+               cb_gpu_us, (unsigned long long)wait_us);
+        fprintf(stderr, "NVMTL-CB: pid=%d seq=%llu who=%s passes=%u sets=%u fx=%u fbs=%u pre=%u/%lluKB cb_gpu_us=%.1f wait_us=%llu\n",
+               (int)getpid(), (unsigned long long)c->fx_seq, f->who ? f->who : "?",
+               c->pt_n, c->nsets, c->fx.total, c->nfb,
+               pre->begun ? pre->n : 0u, (unsigned long long)(pre->begun ? (pre->bytes >> 10) : 0ull),
+               cb_gpu_us, (unsigned long long)wait_us);
+        fflush(stderr);
     }
     nvmtl_dt_collect(c);
     if (c->pt_pool && c->pt_n) {
         uint64_t r[256] = {0}; const unsigned n = c->pt_n;
         if (pvkGetQueryPoolResults(g_dev, (VkQueryPool)c->pt_pool, 0, 2 * n, sizeof(uint64_t) * 2 * n, r, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-            static FILE *pf; if (!pf) { char fp[512]; const char *td = getenv("TMPDIR"); snprintf(fp, sizeof fp, "%s/nvmtl-passtime-%d.log", td && *td ? td : "/tmp", (int)getpid()); pf = fopen(fp, "a"); }
+            const int sys_pt = nvmtl_syslog_profile_on();
+            static FILE *pf; if (!pf && !sys_pt) { char fp[512]; const char *td = getenv("TMPDIR"); snprintf(fp, sizeof fp, "%s/nvmtl-passtime-%d.log", td && *td ? td : "/tmp", (int)getpid()); pf = fopen(fp, "a"); }
             const double us = g_lim.timestampPeriod / 1000.0; const uint64_t mask = g_timestamp_bits >= 64 ? ~0ull : ((1ull << g_timestamp_bits) - 1);
             const uint64_t seq = ++g_pt_seq;
-            for (unsigned i = 0; pf && i < n; i++) {
+            for (unsigned i = 0; i < n; i++) {
                 const double gpu = (double)((r[2 * i + 1] - r[2 * i]) & mask) * us;
                 const double gap = i ? (double)((r[2 * i] - r[2 * i - 1]) & mask) * us : 0.0;
-                fprintf(pf, "cb %llu pass %u %ux%u fmt %u gpu_us %.1f gap_us %.1f fs %08x %08x %08x %08x\n", (unsigned long long)seq, i, c->pt_w[i], c->pt_h[i], c->pt_f[i], gpu, gap,
-                        c->pt_fs[i][0], c->pt_fs[i][1], c->pt_fs[i][2], c->pt_fs[i][3]);
+                if (sys_pt) {
+                    fprintf(stderr, "NVMTL-PT: pid=%d seq=%llu cb=%llu p=%u %ux%u fmt=%u gpu_us=%.1f gap_us=%.1f fs=%08x,%08x,%08x,%08x\n",
+                           (int)getpid(), (unsigned long long)c->fx_seq, (unsigned long long)seq, i,
+                           c->pt_w[i], c->pt_h[i], c->pt_f[i], gpu, gap,
+                           c->pt_fs[i][0], c->pt_fs[i][1], c->pt_fs[i][2], c->pt_fs[i][3]);
+                } else if (pf) {
+                    fprintf(pf, "cb %llu pass %u %ux%u fmt %u gpu_us %.1f gap_us %.1f fs %08x %08x %08x %08x\n", (unsigned long long)seq, i, c->pt_w[i], c->pt_h[i], c->pt_f[i], gpu, gap,
+                            c->pt_fs[i][0], c->pt_fs[i][1], c->pt_fs[i][2], c->pt_fs[i][3]);
+                }
             }
             if (pf) fflush(pf);
         }
@@ -8744,7 +8923,7 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
     pvkDestroyBuffer(g_dev, (VkBuffer)b->buf, NULL);
     if (b->pool) pool_buffer_release(b);
     if (!b->placed && !b->imported && b->mem && b->map && pvkUnmapMemory) { pvkUnmapMemory(g_dev, (VkDeviceMemory)b->mem); b->map = NULL; }
-    if (b->bar1) g_bar1_bytes -= b->alloc;
+    if (!b->placed && b->bar1) g_bar1_bytes -= b->alloc;
     if (b->bind_lost) {
         // Marked by the res3 failure path: which of the two allocations the hardware holds is unknown,
         // so NEITHER is returned. Destroying the VkBuffer above has already released the GPU address,
@@ -12307,13 +12486,15 @@ static int vpool_heap_create(size_t size, nvk_heap *out)
 static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
 {
     size_t al = pool_align(), len = (size + al - 1) / al * al; if (!len) len = al;
+    const size_t blk_sz = vram ? vpool_block_bytes() : NVMTL_POOL_BLOCK;
+    if (len > blk_sz) return -1;
     pthread_mutex_lock(&g_pool_lock);
     pool_block **head = vram ? &g_vpool : &g_pool;
     pool_block *blk = *head; size_t off = 0; int got = 0;
     for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
     if (!got) {
         pool_block *nb = calloc(1, sizeof *nb);
-        if (!nb || (vram ? vpool_heap_create(NVMTL_VPOOL_BLOCK, &nb->heap) : nvmtl_vk_heap_create(NVMTL_POOL_BLOCK, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
+        if (!nb || (vram ? vpool_heap_create(blk_sz, &nb->heap) : nvmtl_vk_heap_create(blk_sz, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
         nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++;
         nvmtl_vk_heap_zero(&nb->heap, vram ? "buffer pool (VRAM through BAR1)" : "buffer pool");   // mapped: a host memset, no submit under the pool lock
         nvlog("buffer pool: block #%llu mapped (%zu MiB, %s; %llu VRAM blocks, memory type %u); %llu pooled buffers live in %llu bytes of ranges",
@@ -12328,7 +12509,7 @@ static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
         pthread_mutex_lock(&g_pool_lock); blk->nlive--; g_pool_live--; g_pool_bytes -= len; pool_block_give(blk, off, len); pthread_mutex_unlock(&g_pool_lock);
         return -1;
     }
-    *out = pb; out->pool = blk; out->poff = off; out->alloc = len; out->size = size;
+    *out = pb; out->pool = blk; out->poff = off; out->alloc = len; out->size = size; if (vram) out->bar1 = 1;
     if (!out->map && blk->heap.map) out->map = (uint8_t *)blk->heap.map + off;
     if ((g_buf_made & 0xFFF) == 0) nvlog("buffer census: %llu made, %llu gone, %llu live, %zu bytes allocated; pool %llu blocks, %llu pooled live, %llu bytes in ranges",
         (unsigned long long)g_buf_made, (unsigned long long)g_buf_gone, (unsigned long long)(g_buf_made - g_buf_gone), g_alloc_bytes,
