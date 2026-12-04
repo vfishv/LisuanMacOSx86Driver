@@ -1428,6 +1428,7 @@ unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 #pragma clang diagnostic pop
 #endif
 + (instancetype)alloc { nvmtl_tex_objs_made++; return [super alloc]; }
+- (void)didModifyData {}   // MTLIOAccelTexture SPI: IOSurfaceGetSeed() tracks CPU surface updates directly
 - (void)setResponsibleProcess:(int)pid { static int said; if (!said++) nvlog("setResponsibleProcess: pid %d on a texture - per-process attribution is not kept; nothing to set (said once)", pid); }
 - (unsigned long long)protectionOptions { return 0; }
 - (NSUInteger)allocatedSize { nvk_image *i = [self nvi]; if (i->alloc) return (NSUInteger)i->alloc;

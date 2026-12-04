@@ -9079,7 +9079,7 @@ size_t nvmtl_vk_allocated_bytes(void) { return g_alloc_bytes; }
  * nvmtl_vk_image_destroy() frees an image and its memory at once, so an app that uploads a surface and frees it
  * (IOSurface-backed textures do) would leave the GPU copying into freed memory. A thread keeps at most
  * NVMTL_UPSTAGE_KEEP bytes between uploads (a 4K BGRA frame); a larger one-off upload frees its buffer afterwards. */
-#define NVMTL_UPSTAGE_KEEP (32u << 20)
+#define NVMTL_UPSTAGE_KEEP (64u << 20)
 typedef struct { nvk_buffer buf; nvk_cmdbuf cb; } nvmtl_upstage;
 static pthread_key_t g_upstage_key; static pthread_once_t g_upstage_once = PTHREAD_ONCE_INIT;
 static void nvmtl_upstage_free(void *p)
@@ -9685,30 +9685,77 @@ typedef struct {
     uint64_t       lru;
 } ls_zc_slot;
 
-static pthread_mutex_t g_zc_lock = PTHREAD_MUTEX_INITIALIZER;
-static io_connect_t    g_zc_conn = IO_OBJECT_NULL;
-static int             g_zc_conn_tried = 0;
-static ls_zc_slot      g_zc_slots[LS_ZC_SLOTS];
-static uint64_t        g_zc_tick = 0;
-static uint64_t        g_zc_gen_seq = 0;
+#define LS_ZC_QCACHE_SLOTS 32
+#define LS_ZC_QCACHE_TTL_NS 200000000ull /* 200 ms */
+typedef struct {
+    uint32_t surf_id;
+    uint8_t  is_scanout;
+    uint64_t expire_ns;
+} ls_zc_qcache_entry;
+
+static pthread_mutex_t    g_zc_lock = PTHREAD_MUTEX_INITIALIZER;
+static io_connect_t       g_zc_conn = IO_OBJECT_NULL;
+static _Atomic int        g_zc_conn_state = 0; /* 0=unprobed, 1=ready, -1=unavailable */
+static ls_zc_slot         g_zc_slots[LS_ZC_SLOTS];
+static ls_zc_qcache_entry g_zc_qcache[LS_ZC_QCACHE_SLOTS];
+static uint32_t           g_zc_qcache_rr = 0;
+static uint64_t           g_zc_tick = 0;
+static uint64_t           g_zc_gen_seq = 0;
+
+static int nvmtl_zc_qcache_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_NO_ZC_QCACHE"); on = !(e && e[0] == '1'); }
+    return on;
+}
+
+static void nvmtl_zc_qcache_put_locked(uint32_t surf_id, uint8_t is_scanout, uint64_t now_ns)
+{
+    if (!surf_id) return;
+    int slot = -1;
+    for (int i = 0; i < LS_ZC_QCACHE_SLOTS; i++) {
+        if (g_zc_qcache[i].surf_id == surf_id) { slot = i; break; }
+        if (slot < 0 && (!g_zc_qcache[i].surf_id || now_ns >= g_zc_qcache[i].expire_ns)) slot = i;
+    }
+    if (slot < 0) slot = (int)(g_zc_qcache_rr++ % LS_ZC_QCACHE_SLOTS);
+    g_zc_qcache[slot].surf_id    = surf_id;
+    g_zc_qcache[slot].is_scanout = is_scanout;
+    g_zc_qcache[slot].expire_ns  = now_ns + LS_ZC_QCACHE_TTL_NS;
+}
+
+static void nvmtl_zc_qcache_invalidate_locked(uint32_t surf_id)
+{
+    if (!surf_id) return;
+    for (int i = 0; i < LS_ZC_QCACHE_SLOTS; i++) {
+        if (g_zc_qcache[i].surf_id == surf_id) {
+            g_zc_qcache[i].surf_id   = 0;
+            g_zc_qcache[i].expire_ns = 0;
+        }
+    }
+}
 
 static io_connect_t nvmtl_zc_connect(void)
 {
-    if (g_zc_conn_tried) return g_zc_conn;
-    g_zc_conn_tried = 1;
+    int st = atomic_load_explicit(&g_zc_conn_state, memory_order_acquire);
+    if (st != 0) return (st > 0) ? g_zc_conn : IO_OBJECT_NULL;
     const char *e = getenv("NVMTL_ZEROCOPY_OUT");
-    if (e && e[0] == '0') return IO_OBJECT_NULL;
+    if (e && e[0] == '0') { atomic_store_explicit(&g_zc_conn_state, -1, memory_order_release); return IO_OBJECT_NULL; }
     const char *me = getprogname();
-    if (!me || strcmp(me, "WindowServer") != 0) return IO_OBJECT_NULL;
+    if (!me || strcmp(me, "WindowServer") != 0) { atomic_store_explicit(&g_zc_conn_state, -1, memory_order_release); return IO_OBJECT_NULL; }
     CFMutableDictionaryRef am = IOServiceMatching("LsVkAccel");
-    if (!am) return IO_OBJECT_NULL;
+    if (!am) { atomic_store_explicit(&g_zc_conn_state, -1, memory_order_release); return IO_OBJECT_NULL; }
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, am);
-    if (!svc) return IO_OBJECT_NULL;
+    if (!svc) { atomic_store_explicit(&g_zc_conn_state, -1, memory_order_release); return IO_OBJECT_NULL; }
     io_connect_t c = IO_OBJECT_NULL;
     kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0x4C530001u, &c);
     IOObjectRelease(svc);
-    if (kr == KERN_SUCCESS) g_zc_conn = c;
-    return g_zc_conn;
+    if (kr == KERN_SUCCESS && c != IO_OBJECT_NULL) {
+        g_zc_conn = c;
+        atomic_store_explicit(&g_zc_conn_state, 1, memory_order_release);
+        return g_zc_conn;
+    }
+    atomic_store_explicit(&g_zc_conn_state, -1, memory_order_release);
+    return IO_OBJECT_NULL;
 }
 
 static int nvmtl_zc_ioctl(io_connect_t conn, ls_zc_publish_req *req)
@@ -9722,9 +9769,27 @@ static int nvmtl_zc_ioctl(io_connect_t conn, ls_zc_publish_req *req)
     return (kr == KERN_SUCCESS && errOut == 0) ? 0 : -1;
 }
 
+static int nvmtl_zc_query_scanout_locked(io_connect_t conn, uint32_t surf_id, size_t need, uint32_t row_bytes)
+{
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (nvmtl_zc_qcache_on()) {
+        for (int i = 0; i < LS_ZC_QCACHE_SLOTS; i++) {
+            if (g_zc_qcache[i].surf_id == surf_id && now_ns < g_zc_qcache[i].expire_ns) {
+                return g_zc_qcache[i].is_scanout ? 1 : 0;
+            }
+        }
+    }
+    ls_zc_publish_req qreq = { surf_id, LS_ZC_OP_QUERY, 0, need, row_bytes, 0 };
+    if (nvmtl_zc_ioctl(conn, &qreq) != 0) return 0;
+    const uint8_t is_scan = qreq.is_scanout ? 1u : 0u;
+    if (nvmtl_zc_qcache_on()) nvmtl_zc_qcache_put_locked(surf_id, is_scan, now_ns);
+    return (int)is_scan;
+}
+
 static void nvmtl_zc_unpublish_locked(io_connect_t conn, uint32_t surf_id)
 {
     if (conn == IO_OBJECT_NULL || !surf_id) return;
+    nvmtl_zc_qcache_invalidate_locked(surf_id);
     ls_zc_publish_req ureq = { surf_id, LS_ZC_OP_UNPUBLISH, 0, 0, 0, 0 };
     (void)nvmtl_zc_ioctl(conn, &ureq);
 }
@@ -9829,7 +9894,7 @@ static int nvmtl_zc_prepare_slot_locked(io_connect_t conn, uint32_t surf_id, siz
 
 uint64_t nvmtl_ls_scanout_current_gen(uint32_t surf_id, uint32_t surf_seed)
 {
-    if (!surf_id || !g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return 0;
+    if (!surf_id || atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) <= 0) return 0;
     uint64_t out = 0;
     pthread_mutex_lock(&g_zc_lock);
     for (int i = 0; i < LS_ZC_SLOTS; i++) {
@@ -9850,7 +9915,7 @@ uint64_t nvmtl_ls_scanout_current_gen(uint32_t surf_id, uint32_t surf_seed)
 
 int nvmtl_ls_scanout_has_slot(uint32_t surf_id)
 {
-    if (!surf_id || !g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return 0;
+    if (!surf_id || atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) <= 0) return 0;
     int found = 0;
     pthread_mutex_lock(&g_zc_lock);
     for (int i = 0; i < LS_ZC_SLOTS; i++) {
@@ -9866,7 +9931,7 @@ int nvmtl_ls_scanout_has_slot(uint32_t surf_id)
 
 void nvmtl_ls_scanout_invalidate(uint32_t surf_id)
 {
-    if (!surf_id || !g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return;
+    if (!surf_id || atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) <= 0) return;
     pthread_mutex_lock(&g_zc_lock);
     for (int i = 0; i < LS_ZC_SLOTS; i++) {
         if (g_zc_slots[i].surf_id == surf_id && g_zc_slots[i].valid) {
@@ -9882,7 +9947,7 @@ int nvmtl_ls_scanout_try_restore(nvk_queue *q, nvk_image *img, uint32_t surf_id,
                                  uint32_t surf_seed, size_t row_bytes, uint64_t *gen_out)
 {
     if (!q || !img || !img->img || !surf_id || !row_bytes) return -1;
-    if (!g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return -1;
+    if (atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) <= 0) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
     if (img->bw > 1 || img->bh > 1 || (row_bytes % bpp) != 0 || row_bytes < (size_t)img->w * bpp) return -1;
     const size_t need = row_bytes * (size_t)img->h;
@@ -9959,12 +10024,12 @@ int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id,
     const size_t need = row_bytes * (size_t)img->h;
     if (need == 0 || need > (64u << 20)) return -1;
 
+    if (atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) < 0) return -1;
     pthread_mutex_lock(&g_zc_lock);
     io_connect_t conn = nvmtl_zc_connect();
     if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -1; }
 
-    ls_zc_publish_req qreq = { surf_id, LS_ZC_OP_QUERY, 0, need, (uint32_t)row_bytes, 0 };
-    if (nvmtl_zc_ioctl(conn, &qreq) != 0 || !qreq.is_scanout) {
+    if (!nvmtl_zc_query_scanout_locked(conn, surf_id, need, (uint32_t)row_bytes)) {
         pthread_mutex_unlock(&g_zc_lock);
         return -1;
     }
@@ -10018,6 +10083,9 @@ int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id,
             g_zc_slots[idx].seed       = surf_seed;
             g_zc_slots[idx].gen        = ++g_zc_gen_seq;
             outGen = g_zc_slots[idx].gen;
+        } else if (prc != 0) {
+            if (g_zc_slots[idx].surf_id == surf_id) g_zc_slots[idx].valid = 0;
+            nvmtl_zc_qcache_put_locked(surf_id, 0u, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
         }
     }
     if (g_zc_slots[idx].buf[sub] == dstBuf && g_zc_slots[idx].in_flight[sub] > 0) {
@@ -10039,12 +10107,12 @@ int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id,
     const size_t need = row_bytes * (size_t)img->h;
     if (need == 0 || need > (64u << 20)) return -1;
 
+    if (atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) < 0) return -1;
     pthread_mutex_lock(&g_zc_lock);
     io_connect_t conn = nvmtl_zc_connect();
     if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -1; }
 
-    ls_zc_publish_req qreq = { surf_id, LS_ZC_OP_QUERY, 0, need, (uint32_t)row_bytes, 0 };
-    if (nvmtl_zc_ioctl(conn, &qreq) != 0 || !qreq.is_scanout) {
+    if (!nvmtl_zc_query_scanout_locked(conn, surf_id, need, (uint32_t)row_bytes)) {
         pthread_mutex_unlock(&g_zc_lock);
         return -1;
     }
@@ -10142,6 +10210,11 @@ int nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine, uint3
                 g_zc_slots[idx].seed       = cur_seed;
                 g_zc_slots[idx].gen        = ++g_zc_gen_seq;
                 outGen = g_zc_slots[idx].gen;
+            } else if (rc != 0) {
+                if (idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].surf_id == surf_id) {
+                    g_zc_slots[idx].valid = 0;
+                }
+                nvmtl_zc_qcache_put_locked(surf_id, 0u, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
             } else if (rc != 0 && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].surf_id == surf_id) {
                 g_zc_slots[idx].valid = 0;
             }
@@ -10267,7 +10340,146 @@ static int nvmtl_async_tex_upload(void)
     }
     return on;
 }
-typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; } nvmtl_asyncup;
+#define NVMTL_UP_POOL_SLOTS 16
+#define NVMTL_UP_POOL_SLOT_MAX (64u << 20)
+#define NVMTL_UP_POOL_MAX_BYTES (192u << 20)
+typedef struct {
+    VkBuffer       buf;
+    VkDeviceMemory mem;
+    void          *map;
+    size_t         size;
+    uint64_t       lru;
+    int            in_use;
+} nvmtl_up_slot;
+static pthread_mutex_t g_up_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_up_slot   g_up_pool[NVMTL_UP_POOL_SLOTS];
+static size_t          g_up_pool_bytes = 0;
+static uint64_t        g_up_pool_tick = 0;
+
+static int nvmtl_up_pool_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_NO_UP_POOL"); on = !(e && e[0] == '1'); }
+    return on;
+}
+
+static int nvmtl_up_pool_acquire(size_t need, int *slot_out, nvk_buffer *stage_out)
+{
+    if (!need || !slot_out || !stage_out) return -1;
+    *slot_out = -1;
+    memset(stage_out, 0, sizeof *stage_out);
+
+    pthread_mutex_lock(&g_up_pool_lock);
+    int best = -1;
+    for (int i = 0; i < NVMTL_UP_POOL_SLOTS; i++) {
+        nvmtl_up_slot *s = &g_up_pool[i];
+        if (!s->in_use && s->buf && s->size >= need &&
+            (s->size <= need * 4u || s->size <= (2u << 20))) {
+            if (best < 0 || s->size < g_up_pool[best].size) best = i;
+        }
+    }
+    if (best >= 0) {
+        nvmtl_up_slot *s = &g_up_pool[best];
+        s->in_use = 1;
+        s->lru = ++g_up_pool_tick;
+        *slot_out = best;
+        stage_out->buf   = s->buf;
+        stage_out->mem   = s->mem;
+        stage_out->map   = s->map;
+        stage_out->size  = need;
+        stage_out->alloc = s->size;
+        pthread_mutex_unlock(&g_up_pool_lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_up_pool_lock);
+
+    VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL; size_t alloc = 0;
+    if (nvmtl_rb_alloc_raw(need, &buf, &mem, &map, &alloc) != 0) return -1;
+
+    int slot = -2; /* -2 = raw-allocated unpooled buffer (released via nvmtl_rb_free_raw) */
+    if (alloc <= NVMTL_UP_POOL_SLOT_MAX) {
+        pthread_mutex_lock(&g_up_pool_lock);
+        while (g_up_pool_bytes + alloc > NVMTL_UP_POOL_MAX_BYTES) {
+            int ev = -1;
+            for (int i = 0; i < NVMTL_UP_POOL_SLOTS; i++) {
+                if (!g_up_pool[i].in_use && g_up_pool[i].buf) {
+                    if (ev < 0 || g_up_pool[i].lru < g_up_pool[ev].lru) ev = i;
+                }
+            }
+            if (ev < 0) break;
+            VkBuffer ebuf = g_up_pool[ev].buf;
+            VkDeviceMemory emem = g_up_pool[ev].mem;
+            g_up_pool_bytes -= g_up_pool[ev].size;
+            memset(&g_up_pool[ev], 0, sizeof g_up_pool[ev]);
+            pthread_mutex_unlock(&g_up_pool_lock);
+            nvmtl_rb_free_raw(ebuf, emem);
+            pthread_mutex_lock(&g_up_pool_lock);
+        }
+        if (g_up_pool_bytes + alloc <= NVMTL_UP_POOL_MAX_BYTES) {
+            int dst = -1;
+            for (int i = 0; i < NVMTL_UP_POOL_SLOTS; i++) {
+                if (!g_up_pool[i].in_use && !g_up_pool[i].buf) { dst = i; break; }
+            }
+            if (dst < 0) {
+                for (int i = 0; i < NVMTL_UP_POOL_SLOTS; i++) {
+                    if (!g_up_pool[i].in_use) {
+                        if (dst < 0 || g_up_pool[i].lru < g_up_pool[dst].lru) dst = i;
+                    }
+                }
+                if (dst >= 0 && g_up_pool[dst].buf) {
+                    VkBuffer ebuf = g_up_pool[dst].buf;
+                    VkDeviceMemory emem = g_up_pool[dst].mem;
+                    g_up_pool_bytes -= g_up_pool[dst].size;
+                    memset(&g_up_pool[dst], 0, sizeof g_up_pool[dst]);
+                    pthread_mutex_unlock(&g_up_pool_lock);
+                    nvmtl_rb_free_raw(ebuf, emem);
+                    pthread_mutex_lock(&g_up_pool_lock);
+                    if (g_up_pool[dst].in_use || g_up_pool[dst].buf ||
+                        g_up_pool_bytes + alloc > NVMTL_UP_POOL_MAX_BYTES) {
+                        dst = -1;
+                    }
+                }
+            }
+            if (dst >= 0) {
+                g_up_pool[dst].buf    = buf;
+                g_up_pool[dst].mem    = mem;
+                g_up_pool[dst].map    = map;
+                g_up_pool[dst].size   = alloc;
+                g_up_pool[dst].lru    = ++g_up_pool_tick;
+                g_up_pool[dst].in_use = 1;
+                g_up_pool_bytes += alloc;
+                slot = dst;
+            }
+        }
+        pthread_mutex_unlock(&g_up_pool_lock);
+    }
+
+    *slot_out = slot;
+    stage_out->buf   = buf;
+    stage_out->mem   = mem;
+    stage_out->map   = map;
+    stage_out->size  = need;
+    stage_out->alloc = alloc;
+    return 0;
+}
+
+static void nvmtl_up_pool_release(int slot, nvk_buffer *stage)
+{
+    if (slot >= 0 && slot < NVMTL_UP_POOL_SLOTS) {
+        pthread_mutex_lock(&g_up_pool_lock);
+        if (stage && g_up_pool[slot].buf == (VkBuffer)stage->buf) {
+            g_up_pool[slot].in_use = 0;
+        }
+        pthread_mutex_unlock(&g_up_pool_lock);
+    } else if (slot == -2) {
+        if (stage) nvmtl_rb_free_raw((VkBuffer)stage->buf, (VkDeviceMemory)stage->mem);
+    } else {
+        if (stage && stage->buf) nvmtl_vk_buffer_destroy(stage);
+    }
+    if (stage) memset(stage, 0, sizeof *stage);
+}
+
+typedef struct { nvmtl_inflight infl; nvk_buffer stage; nvk_cmdbuf cb; int pool_slot; } nvmtl_asyncup;
 static pthread_mutex_t g_asyncup_mutex = PTHREAD_MUTEX_INITIALIZER;
 // Atomically read and clear an image's pending async-upload handle (the consume/finish-first decision).
 static uint64_t nvmtl_asyncup_take(nvk_image *img)
@@ -10288,14 +10500,14 @@ static void nvmtl_asyncup_store(nvk_image *img, uint64_t token)
     img->up_token = s.infl;
     pthread_mutex_unlock(&g_asyncup_mutex);
 }
-// Finish (fence-wait) and free a handle taken from an image. Called OUTSIDE the lock so one image's wait
+// Finish (fence-wait) and release a handle taken from an image. Called OUTSIDE the lock so one image's wait
 // never blocks uploads to another; a no-op on 0 (which is every call on the synchronous path).
 static void nvmtl_asyncup_finish(uint64_t token)
 {
     if (!token) return;
     nvmtl_asyncup *au = (nvmtl_asyncup *)(uintptr_t)token;
     nvmtl_vk_submit_finish(&au->infl);
-    nvmtl_vk_buffer_destroy(&au->stage);
+    nvmtl_up_pool_release(au->pool_slot, &au->stage);
     free(au);
 }
 // Public guard for the consumers (readback, surface-out, migration, destroy): finish a pending upload first.
@@ -10315,7 +10527,8 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     const uint32_t cols = nvmtl_blocks(w, img->bw), rows = nvmtl_blocks(h, img->bh);
     if (img->bw > 1 && ((x % img->bw) || (y % img->bh))) { nvlog("image_write_region: origin (%u,%u) is not block-aligned (%ux%u blocks)", x, y, img->bw, img->bh); return -1; }
     if (row_bytes < (size_t)cols * bpp) { nvlog("image_write_region: bytesPerRow %zu < %u blocks * %zu B", row_bytes, cols, bpp); return -1; }
-    const size_t bytes = (size_t)cols * rows * bpp;
+    const size_t tight = (size_t)cols * bpp;
+    const size_t bytes = tight * (size_t)rows;
     // Decide sync vs async. Async gives the upload its own staging buffer + command buffer so the submission
     // can be left in flight; sync keeps the shared per-thread staging buffer and waits (the default path).
     nvmtl_up_state upst = { img->up_token };
@@ -10328,7 +10541,12 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         // a prior async upload to THIS image must land before we overwrite the texture or its staging
         if (finish_first) nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
         au = (nvmtl_asyncup *)calloc(1, sizeof *au);
-        if (!au || nvmtl_vk_buffer_create(bytes, 1, &au->stage)) { free(au); au = NULL; }   // fall back to sync
+        if (au) {
+            au->pool_slot = -1;
+            int acq_rc = nvmtl_up_pool_on() ? nvmtl_up_pool_acquire(bytes, &au->pool_slot, &au->stage)
+                                            : nvmtl_vk_buffer_create(bytes, 1, &au->stage);
+            if (acq_rc != 0) { free(au); au = NULL; }   // fall back to sync
+        }
     }
     if (au) { stageb = &au->stage; c = &au->cb; }
     else {
@@ -10336,8 +10554,10 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    for (uint32_t r = 0; r < rows; r++) memcpy(dst + (size_t)r * cols * bpp, (const uint8_t *)src + (size_t)r * row_bytes, (size_t)cols * bpp);
-    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_vk_buffer_destroy(&au->stage); free(au); } return -1; }
+    if (row_bytes == tight) nvmtl_copy_from_surface(dst, src, bytes);
+    else for (uint32_t r = 0; r < rows; r++)
+        nvmtl_copy_from_surface(dst + (size_t)r * tight, (const uint8_t *)src + (size_t)r * row_bytes, tight);
+    if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_up_pool_release(au->pool_slot, &au->stage); free(au); } return -1; }
     img_to(c, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkBufferImageCopy bic = { 0, 0, 0, { nvmtl_copy_aspect(img), level, img->mtl_type == 7 ? 0u : layer, 1 }, { (int32_t)x, (int32_t)y, img->mtl_type == 7 ? (int32_t)layer : 0 }, { w, h, 1 } };
@@ -10347,7 +10567,11 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
     if (au) {
         // submit without waiting; queue order + the SHADER_READ barrier above order the copy before any later
         // draw that samples this image, and the handle is finished before a readback, destroy or re-upload.
-        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+        if (nvmtl_vk_submit_begin_at(c, &au->infl, "tex upload async")) {
+            nvmtl_up_pool_release(au->pool_slot, &au->stage);
+            free(au);
+            return -1;
+        }
         nvmtl_asyncup_store(img, (uint64_t)(uintptr_t)au);
         return 0;
     }

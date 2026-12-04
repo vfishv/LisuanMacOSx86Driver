@@ -460,7 +460,7 @@ cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 | \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、Ring0 \`mmio_head\` 防套圈 + 64 KiB \`kcmd\` + 非强抢 LRU \`procid\`、真实 DRM \`syncobj\`、WindowServer 高优门禁 + \`hw_limit=2\`、16 槽 \`LS_BLIT_SLOTS\`、开机默认 \`zerocopy=1\`（带 \`UNPUBLISH\` + seed 校验与 \`-lszerocopyoff\` 急停）、逐进程 GPU 时间统计、三段亚毫秒 \`fastwait\`、GPU 软复位、MCU 传感器、VC9000D/E VPU VCMD |
 | \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、**4K@120Hz（HBR3+DSC+1C4P）+ 2K@60Hz 混刷双屏**、**10-bit \`X2R10G10B10\` 硬件扫描（ABI v4，支持 \`-lsno10bit\`）**、DP 热插拔、DPMS 息屏唤醒、\`Reg_Sr_2f\` 硬件 VSync 边沿翻页 + \`Rback_Vcounter\` 锁相 VBL、256×30-bit 硬件 Gamma LUT |
 | \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、活动监视器整卡遥测 + **逐进程 \`IOAccelSubmitter2\`（\`% GPU\` / \`GPU 时间\`，支持 \`-lsprocstatsoff\`）**、\`IOSurface::getLockSeed()\` ABI v2 零拷贝一致性传递、10-bit \`l10r\` 零拷贝 DMA Blit / \`BGRA\`/\`RGhA\` 转换、跨进程共享显存钉住与硬件 DMA Blit 呈现管线 |
-| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（16 槽双缓冲乒乓零拷贝 + 片上 GDDR6 局部脏区恢复 + \`UNPUBLISH\`、融合 \`SurfaceOut\` + \`HOST_CACHED\` 读回池、\`Lisuan 7G100 Series\`、含 \`nvmtl-air-dis\`） |
+| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（16 槽双缓冲乒乓零拷贝 + 片上 GDDR6 局部脏区恢复 + \`UNPUBLISH\`、Compute PSO SHA-256 内存缓存 + 16 槽可复用异步上传池 + \`200 ms\` 扫描查询缓存 + 融合 \`SurfaceOut\` + \`HOST_CACHED\` 读回池、\`Lisuan 7G100 Series\`、含 \`nvmtl-air-dis\`） |
 | \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器（含单元素 \`array<sampler, 1>\` 兼容补丁） |
 | \`libvulkan_lisuan.dylib\` | IOKit-first | Vulkan 1.3 桥接与 ELF 宿主加载器（真实 \`drmSyncobjWait\` / 时间线同步，退出 0 泄漏） |
 | \`liblsvt_h264.dylib\` | VC9000D + VC9000E | VideoToolbox 硬件解码（H.264 / HEVC / AV1 8/10-bit）+ 硬件编码（H.264 / HEVC） |
