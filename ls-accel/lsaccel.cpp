@@ -21,6 +21,8 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -175,6 +177,20 @@ static SInt64   gCntWordsWritten = 0;
 static SInt64   gCntWordsSkipped = 0;
 static SInt64   gCntFlips        = 0;
 static SInt64   gCntHwBlits      = 0;
+static int      gLsAccelGpuUtil  = 0;
+
+static inline void lsSetDictU32(OSDictionary *d, const char *key, uint32_t val) {
+    if (OSNumber *n = OSNumber::withNumber((unsigned long long)val, 32)) {
+        d->setObject(key, n);
+        n->release();
+    }
+}
+static inline void lsSetDictU64(OSDictionary *d, const char *key, uint64_t val) {
+    if (OSNumber *n = OSNumber::withNumber((unsigned long long)val, 64)) {
+        d->setObject(key, n);
+        n->release();
+    }
+}
 
 static int lsaccelfb_sysctl SYSCTL_HANDLER_ARGS;
 
@@ -194,10 +210,12 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_flips, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFL
             &gCntFlips, "Stage 4B-1 hardware Page Flips completed");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_hwblits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntHwBlits, "Stage 5 7G100 hardware DMA Blit frames presented");
+SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAccelGpuUtil, 0, "Real-time 7G100 GPU utilization percent (0-100)");
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.4", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.5", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -634,6 +652,215 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
     uint32_t                  fFBRegisteredMask = 0;
     bool                      fSysctlInstalled = false;
 
+    /* Dedicated telemetry workloop (mirrors nvrm-accel.cpp:1003-1131; never touches graphics WL) */
+    static constexpr uint32_t kUtilRingN         = 25u; /* 25 x 40 ms = 1.0 s window (4% steps) */
+    static constexpr uint32_t kUtilIntervalMs    = 40u; /* 25 Hz Ring0 busy sampling */
+    static constexpr uint32_t kUtilPublishStride = 6u;  /* ~240 ms PerformanceStatistics refresh */
+    IOWorkLoop               *fUtilWL            = nullptr;
+    IOTimerEventSource       *fUtilTimer         = nullptr;
+    uint8_t                   fBusyRing[kUtilRingN] = {};
+    uint32_t                  fBusyIdx           = 0;
+    uint32_t                  fBusyCount         = 0;
+    uint32_t                  fUtilTicks         = 0;
+    uint64_t                  fLastSubmits       = 0;
+    uint32_t                  fLastDecJobs       = 0;
+    uint32_t                  fLastEncJobs       = 0;
+    bool                      fHavePrevJobs      = false;
+    bool                      fSubmitsRecent     = false;
+    bool                      fUtilValid         = false;
+    bool                      fUtilLogged        = false;
+    uint32_t                  fGpuUtilPct        = 0;
+    uint32_t                  fMemUtilPct        = 0;
+    uint32_t                  fDecUtilPct        = 0;
+    uint32_t                  fEncUtilPct        = 0;
+    uint32_t                  fTempC             = 0;
+    uint32_t                  fFanRpm            = 0;
+    uint64_t                  fVramUsed          = 0;
+    uint64_t                  fVramTotal         = 0;
+
+    static void utilTimerFired(OSObject *owner, IOTimerEventSource *sender) {
+        auto *me = (LsVkAccel *)owner;
+        if (!me) return;
+        me->sampleTelemetry();
+        if (sender) sender->setTimeoutMS(kUtilIntervalMs);
+    }
+
+    void startTelemetry() {
+        if (fUtilWL) return;
+        fUtilWL = IOWorkLoop::workLoop();
+        fUtilTimer = IOTimerEventSource::timerEventSource(
+            kIOTimerEventSourceOptionsPriorityWorkLoop, this, &LsVkAccel::utilTimerFired);
+        if (!fUtilWL || !fUtilTimer || fUtilWL->addEventSource(fUtilTimer) != kIOReturnSuccess) {
+            LSACCEL_LOG("telemetry: failed to create dedicated workloop/timer");
+            stopTelemetry();
+            return;
+        }
+        fUtilTimer->setTimeoutMS(250u);
+    }
+
+    void stopTelemetry() {
+        if (fUtilTimer) {
+            fUtilTimer->cancelTimeout();
+            if (fUtilWL && fUtilTimer->getWorkLoop()) fUtilWL->removeEventSource(fUtilTimer);
+            fUtilTimer->cancelTimeout();
+            fUtilTimer->release();
+            fUtilTimer = nullptr;
+        }
+        if (fUtilWL) { fUtilWL->release(); fUtilWL = nullptr; }
+        fUtilValid = false;
+        gLsAccelGpuUtil = 0;
+    }
+
+    void publishPerformanceStatistics() {
+        /* Read-copy-modify-write: IOGraphicsAccelerator2 replaces PerformanceStatistics wholesale
+         * every 0.25-2 s, so copy current dictionary and merge our live GPU keys. */
+        OSObject *property = copyProperty("PerformanceStatistics");
+        OSDictionary *cur = OSDynamicCast(OSDictionary, property);
+        OSDictionary *d = cur ? OSDynamicCast(OSDictionary, cur->copyCollection()) : nullptr;
+        if (property) property->release();
+        if (!d) { d = OSDictionary::withCapacity(12); if (!d) return; }
+
+        static const char *const kUtilKeys[5] = {
+            "Device Utilization %",
+            "GPU Core Utilization %",
+            "GPU Memory Utilization %",
+            "GPU Video Engine Utilization %",
+            "GPU Video Decode Utilization %",
+        };
+        const uint32_t utilVals[5] = {
+            fGpuUtilPct,
+            fGpuUtilPct,
+            fMemUtilPct,
+            fEncUtilPct,
+            fDecUtilPct,
+        };
+        for (unsigned i = 0; i < 5u; i++) {
+            if (fUtilValid) lsSetDictU32(d, kUtilKeys[i], utilVals[i]);
+            else d->removeObject(kUtilKeys[i]);
+        }
+        if (fUtilValid && fVramTotal > 0ULL) {
+            const uint64_t used = (fVramUsed <= fVramTotal) ? fVramUsed : fVramTotal;
+            lsSetDictU64(d, "vramUsedBytes", used);
+            lsSetDictU64(d, "vramFreeBytes", fVramTotal - used);
+        } else {
+            d->removeObject("vramUsedBytes");
+            d->removeObject("vramFreeBytes");
+        }
+        if (fUtilValid && fTempC > 0u) lsSetDictU32(d, "Temperature(C)", fTempC);
+        else d->removeObject("Temperature(C)");
+        if (fUtilValid && fFanRpm > 0u) lsSetDictU32(d, "Fan Speed(RPM)", fFanRpm);
+        else d->removeObject("Fan Speed(RPM)");
+
+        setProperty("PerformanceStatistics", d);
+        d->release();
+    }
+
+    void sampleTelemetry() {
+        IOService *drm = nullptr;
+        if (fLock) IOLockLock(fLock);
+        drm = fDRM;
+        if (drm) drm->retain();
+        if (fLock) IOLockUnlock(fLock);
+
+        if (!drm) {
+            IOService *found = locateDRM();
+            if (found) {
+                if (fLock) IOLockLock(fLock);
+                drm = fDRM;
+                if (drm) drm->retain();
+                if (fLock) IOLockUnlock(fLock);
+            }
+        }
+
+        fUtilTicks++;
+        bool ok = false;
+        LsDRMTelemetry tel {};
+        if (drm && !drm->isInactive()) {
+            const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_GET_TELEMETRY_FN);
+            if (sym) {
+                tel.abi_version = LS_DRM_TELEMETRY_ABI_VERSION;
+                IOReturn r = drm->callPlatformFunction(sym, false, &tel, nullptr, nullptr, nullptr);
+                sym->release();
+                if (r == kIOReturnSuccess && (tel.valid_mask & LS_DRM_TEL_VALID_POOL)) {
+                    ok = true;
+                }
+            }
+        }
+        if (drm) drm->release();
+
+        if (!ok) {
+            fUtilValid = false;
+            gLsAccelGpuUtil = 0;
+            if ((fUtilTicks % kUtilPublishStride) == 0u) publishPerformanceStatistics();
+            return;
+        }
+
+        fBusyRing[fBusyIdx] = tel.ring_busy ? 1u : 0u;
+        fBusyIdx = (fBusyIdx + 1u) % kUtilRingN;
+        if (fBusyCount < kUtilRingN) fBusyCount++;
+        uint32_t busySum = 0;
+        for (uint32_t i = 0; i < fBusyCount; i++) busySum += fBusyRing[i];
+        uint32_t busyPct = (busySum * 100u + fBusyCount / 2u) / fBusyCount;
+
+        if (!fHavePrevJobs) {
+            fLastSubmits  = tel.submits;
+            fLastDecJobs  = tel.vpu_dec_jobs;
+            fLastEncJobs  = tel.vpu_enc_jobs;
+            fHavePrevJobs = true;
+            fSubmitsRecent = false;
+        } else {
+            if (tel.submits > fLastSubmits) fSubmitsRecent = true;
+            if ((fUtilTicks % kUtilRingN) == 0u) {
+                const uint64_t subDelta = (tel.submits >= fLastSubmits) ? (tel.submits - fLastSubmits) : 0ULL;
+                const uint32_t decDelta = (tel.vpu_dec_jobs >= fLastDecJobs) ? (tel.vpu_dec_jobs - fLastDecJobs) : 0u;
+                const uint32_t encDelta = (tel.vpu_enc_jobs >= fLastEncJobs) ? (tel.vpu_enc_jobs - fLastEncJobs) : 0u;
+                fLastSubmits   = tel.submits;
+                fLastDecJobs   = tel.vpu_dec_jobs;
+                fLastEncJobs   = tel.vpu_enc_jobs;
+                fSubmitsRecent = (subDelta > 0ULL);
+
+                uint32_t dp = (decDelta * 100u) / 60u;
+                if (decDelta > 0u && dp == 0u) dp = 1u;
+                if (dp > 100u) dp = 100u;
+                fDecUtilPct = dp;
+
+                uint32_t ep = (encDelta * 100u) / 60u;
+                if (encDelta > 0u && ep == 0u) ep = 1u;
+                if (ep > 100u) ep = 100u;
+                fEncUtilPct = ep;
+            }
+        }
+        if (busyPct == 0u && fSubmitsRecent) busyPct = 1u;
+        if (busyPct > 100u) busyPct = 100u;
+
+        fGpuUtilPct     = busyPct;
+        gLsAccelGpuUtil = (int)busyPct;
+        fVramUsed       = tel.vram_used_bytes;
+        fVramTotal      = tel.vram_total_bytes;
+        if (fVramTotal > 0ULL) {
+            uint64_t mp = (fVramUsed * 100ULL) / fVramTotal;
+            fMemUtilPct = (mp > 100ULL) ? 100u : (uint32_t)mp;
+        } else {
+            fMemUtilPct = 0u;
+        }
+        fTempC  = (tel.valid_mask & LS_DRM_TEL_VALID_TEMP) ? tel.temp_c  : 0u;
+        fFanRpm = (tel.valid_mask & LS_DRM_TEL_VALID_FAN)  ? tel.fan_rpm : 0u;
+        fUtilValid = true;
+
+        if (!fUtilLogged) {
+            fUtilLogged = true;
+            LSACCEL_LOG("telemetry online: gpu=%u%% vram=%llu/%llu MiB temp=%uC fan=%uRPM",
+                        fGpuUtilPct,
+                        (unsigned long long)(fVramUsed >> 20),
+                        (unsigned long long)(fVramTotal >> 20),
+                        fTempC, fFanRpm);
+        }
+
+        if (fUtilTicks == 1u || (fUtilTicks % kUtilPublishStride) == 0u) {
+            publishPerformanceStatistics();
+        }
+    }
+
     OSObject *makeGPUTask() {
         for (unsigned i = 0; i < 32; i++) {
             if (!fRanges[i]) {
@@ -919,6 +1146,7 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_words_skipped);
             sysctl_register_oid(&sysctl__debug_lsaccel_flips);
             sysctl_register_oid(&sysctl__debug_lsaccel_hwblits);
+            sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
             fSysctlInstalled = true;
         }
 
@@ -936,13 +1164,16 @@ public:
             gLsAccelFb = 1;
             armDisplayPipe();
         }
+        const bool utilOn = !PE_parse_boot_argn("-lsutiloff", nullptr, 0);
+        if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.4 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x)",
-                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE);
+        LSACCEL_LOG("started v1.1.5 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d)",
+                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0);
         return true;
     }
 
     void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        stopTelemetry();
         if (fFBNote)  { fFBNote->remove();  fFBNote = nullptr; }
         if (fDRMNote) { fDRMNote->remove(); fDRMNote = nullptr; }
         if (fAgdc) {
@@ -958,6 +1189,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_words_skipped);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_flips);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_hwblits);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
             fSysctlInstalled = false;
         }
         if (gLsAccel == this) gLsAccel = nullptr;

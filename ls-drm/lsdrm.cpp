@@ -62,8 +62,8 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261202";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.0)";
+static const char kDriverDate[] = "20261204";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.7)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -1024,6 +1024,96 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         *outClient = uc;
         return kIOReturnSuccess;
     }
+    if (functionName && functionName->isEqualTo(LS_DRM_GET_TELEMETRY_FN) && param1) {
+        auto *req = (LsDRMTelemetry *)param1;
+        if (req->abi_version != LS_DRM_TELEMETRY_ABI_VERSION)
+            return kIOReturnBadArgument;
+        bzero(req, sizeof(*req));
+        req->abi_version = LS_DRM_TELEMETRY_ABI_VERSION;
+        if (fSlot < 0 || fSlot >= kMaxDevices || !gLock)
+            return kIOReturnNotReady;
+
+        bool active = false;
+        bool canMailbox = false;
+        IOLockLock(gLock);
+        {
+            LsDRMSlot &sl = gSlots[fSlot];
+            if (sl.used && !sl.gone && !sl.suspended) {
+                active = true;
+                req->vram_total_bytes = sl.totalVram;
+                req->vpu_dec_jobs     = gVpuDecJobs;
+                req->vpu_enc_jobs     = gVpuEncJobs;
+                if (sl.rdev) {
+                    ls_render_diag dg {};
+                    ls_render_get_diag(sl.rdev, &dg);
+                    req->vram_used_bytes = dg.vram_used_bytes + dg.invis_vram_used_bytes;
+                    req->submits         = dg.submits;
+                    req->ring_busy       = ls_render_is_busy(sl.rdev) ? 1u : 0u;
+                    req->valid_mask     |= LS_DRM_TEL_VALID_POOL;
+                }
+                if (!sl.readOnly && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                    canMailbox = true;
+                }
+            }
+        }
+        IOLockUnlock(gLock);
+        if (!active) return kIOReturnNotReady;
+
+        /* Throttle MCU mailbox queries to once every 2 seconds (never block 25 Hz callers).
+         * Lock ordering matches lsdrm_sysctl_sensors / lsdrm_do_soft_reset: gMailboxLock -> gLock. */
+        static uint64_t sTelMcuLastNs = 0;
+        static uint32_t sTelTempC     = 0;
+        static uint32_t sTelFanRpm    = 0;
+        static uint32_t sTelMcuMask   = 0;
+
+        if (canMailbox && gMailboxLock) {
+            const uint64_t nowNs = k_now_ns();
+            if ((sTelMcuLastNs == 0ULL || nowNs - sTelMcuLastNs >= 2000000000ULL) &&
+                IOLockTryLock(gMailboxLock)) {
+                if (sTelMcuLastNs == 0ULL || nowNs - sTelMcuLastNs >= 2000000000ULL) {
+                    uint8_t *mmio = nullptr;
+                    IOLockLock(gLock);
+                    LsDRMSlot &sl = gSlots[fSlot];
+                    if (sl.used && !sl.gone && !sl.suspended && !sl.readOnly &&
+                        sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                        mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                    }
+                    IOLockUnlock(gLock);
+
+                    if (mmio) {
+                        ls_gf_therm thr {};
+                        ls_gf_get_hw_therm(mmio, &thr);
+                        if (thr.therm[0] > 0u && thr.therm[0] < 130u) {
+                            uint32_t tSum = 0, tCnt = 0;
+                            for (int k = 0; k < 6; k++) {
+                                if (thr.therm[k] > 0u && thr.therm[k] < 130u) {
+                                    tSum += thr.therm[k];
+                                    tCnt++;
+                                }
+                            }
+                            if (tCnt > 0u) {
+                                sTelTempC = (tSum + tCnt / 2u) / tCnt;
+                                sTelMcuMask |= LS_DRM_TEL_VALID_TEMP;
+                            }
+                        }
+
+                        uint32_t rpm = 0;
+                        ls_gf_get_hw_therm_fan_speed(mmio, &rpm);
+                        if (rpm > 0u && rpm < 15000u) {
+                            sTelFanRpm = rpm;
+                            sTelMcuMask |= LS_DRM_TEL_VALID_FAN;
+                        }
+                        sTelMcuLastNs = nowNs;
+                    }
+                }
+                IOLockUnlock(gMailboxLock);
+            }
+            req->temp_c      = sTelTempC;
+            req->fan_rpm     = sTelFanRpm;
+            req->valid_mask |= sTelMcuMask;
+        }
+        return kIOReturnSuccess;
+    }
     if (functionName && functionName->isEqualTo(LS_DRM_BLIT_FN_NAME) && param1) {
         auto *req = (LsDRMBlitReq *)param1;
         if (req->abi_version != LS_DRM_BLIT_ABI_VERSION || !req->md || !req->bytes)
@@ -1692,7 +1782,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.5 VPU VC9000D/E bit-exact H.264 HW decode + fixed high-VRAM dom0 + seamless GPU reset, cdev major=%d)", gMajor);
+    LSDRM_LOG("loaded (1.3.7 LsDRMGetTelemetry + VPU VC9000D/E HW decode/encode + high-VRAM dom0 + seamless GPU reset, cdev major=%d)", gMajor);
     return KERN_SUCCESS;
 }
 
@@ -1736,4 +1826,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.5", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.7", lsdrm_kmod_start, lsdrm_kmod_stop) }
