@@ -1,0 +1,128 @@
+# Lisuan LX 7G100 Founders Edition — macOS 15 (x86_64) GPU Driver Stack
+
+**English** | [中文](README.md)
+
+> Full-stack open-source macOS 15 Sequoia (`x86_64`) GPU driver, Metal 3 / Vulkan 1.3 rendering pipeline, VideoToolbox hardware video decode/encode engine, and native hardware monitor app for the **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`).
+>
+> **Community Group (QQ)**: `1125744009`
+
+---
+
+## Known Issues
+
+- Changing display resolution may cause a black screen or flickering (e.g. flickering observed when switching resolutions on a Dell monitor).
+- Certain complex WebGL scenes render incorrectly (e.g. `https://realskyrin.github.io/fps3ademo-saltline/` renders mostly white).
+
+---
+
+## Verified Hardware & Software Environment
+
+| Item | Verified Version |
+|---|---|
+| **GPU Model** | **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`) |
+| **Operating System** | **macOS 15.7.9 Sequoia** (Build `24G830`, `x86_64`) |
+| **Bootloader** | **OpenCore `1.0.8`** (`REL-108-2026-09-27`) |
+| **Xcode / SDK / KDK** | **Xcode `26.3`** (`17C529`) · **macOS SDK `26.2`** (`25C58`) · **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** (also builds on Xcode 16.4 / macOS 15.5 SDK in CI) |
+| **Required `boot-args`** | `amfi=0x80 amfi_get_out_of_my_way=0x1` (see notes below and [how2Build.md](how2Build.md)) |
+| **Official Ubuntu Driver** | [Lisuan Tech Driver Download Center (Linux / Ubuntu)](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) |
+
+---
+
+## Feature Matrix & Roadmap
+
+| Status | Category | Feature | Details |
+| :---: |---|---|---|
+| ✅ | Display | Pure Single-GPU Dual-Display & Hardware 10-bit Gamma LUT (`LsGopFB 1.2.3`) | Boots standalone without a secondary GPU; supports extended dual displays, native 4K / HiDPI dynamic resolution switching, and per-head 256×30-bit hardware CRTC Gamma LUT (ColorSync / Night Shift, `-lsnogamma` override). `1.2.3` adds `Reg_Sr_2f.Epl0_Vsync_On_Flip` hardware VSync-edge page flip, `LsGopFBWaitFlip` latch wait, and `Rback_Vcounter` hardware phase-locked VBL |
+| ✅ | Display | DP Hot-Plug & DPMS Sleep/Wake | Stable recovery across monitor hot-plug and display sleep/wake cycles |
+| ✅ | Display | 7G100 Hardware DMA Blit + Double-Buffered Atomic VSync Flip | 100% hardware presentation; waits for the previous frame's flip latch before blitting, eliminating window-drag tearing |
+| ✅ | Rendering | Metal 3 / Vulkan 1.3 / OpenCL Hardware Acceleration | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`; Geekbench 7 Metal `12010` / OpenCL passes |
+| ✅ | Rendering | Full App-Sandbox Direct Access (`LsAccel 1.1.8`) | `IOAccelerator` sandbox proxy; zero crashes across WindowServer / Safari / Chrome / WeChat / IDEs; live `PerformanceStatistics` GPU telemetry, cross-process shared VRAM lifetime pinning, reverse DMA `pageoff`, and pre-flip VSync wait |
+| ✅ | VRAM | Full 12 GiB GDDR6 & Zero-Leak Resource Management | 128 concurrent VMs, dynamic 65,536 BO table per process, free-only interval allocator, 262K O(1) umap table, 100% zero leak on process exit / logout |
+| ✅ | Performance | On-Chip VRAM → BAR0 Zero-Copy Scanout | `debug.lsdrm_zerocopy=1`; eliminates PCIe round-trips on the scanout path; live toggleable; verified 11,000+ frames with zero corruption |
+| ✅ | Performance | App → WindowServer Cross-Process IOSurface VRAM Zero-Copy & Low-Latency Fences (`LsDRM 1.3.10` + `LsAccel 1.1.8`) | On-hardware A/B benchmark at 2560×1440 dual-process: **`34.8 → 651.0 FPS (+1771% / 18.7×)`**, `[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**; kernel `IOSurface` lifetime pinning across `4096` slots with exact zero leak (`pins - unpins == shared_surfs`); `debug.lsdrm_surfshare=1` enabled by default since `1.3.10` (`-lssurfshareoff` and live toggle kept); 3-stage adaptive sub-ms fence wait (`debug.lsdrm_fastwait=1`, removing 2.6–3.4 ms `IOSleep(1)` tail jitter); O(1) hashes for `umaps`/`syncs`/`shared_surfs`; default `NVMTL` import cache (`1.427 → 0.007 ms`, 204×) |
+| ✅ | Performance | `NVMTLDriver` `-O2` + Fused `SurfaceOut` + `HOST_CACHED` Readback Pool | Fuses app readback and WindowServer scanout detile into the tail of the main CommandBuffer (`-50%` Ring0 submissions), paired with a `HOST_CACHED` (`type[3]`) pool and skipping redundant `nvmtl_vram_gen` IPC; 2560×1440 IOSurface measured `189.9 → 272.9 FPS (+43.7%)`; device name streamlined to `Lisuan 7G100 Series` |
+| ✅ | Stability | GPU Hang Hardware Soft-Reset & VPU Recovery (`LsDRM 1.3.7`) | Full port of `gf_reset_hw` (92-step MMIO bit-verified); automatically rebuilds VC9000D/E VCMD after soft-reset; Blit timeout relaxed to 2000 ms; `1.3.7` adds `LsDRMGetTelemetry` |
+| ✅ | Monitoring | Activity Monitor GPU Telemetry & `LisuanMonitor.app` | Native macOS Activity Monitor GPU tab / `⌘4` history graphs show live GPU core/memory/video utilization, temperature, fan, and VRAM; `LisuanMonitor.app` (`1.0.1`, gold 7G icon) provides 6 on-die thermal sensors, power, voltage, 7 clock domains, and 25 Hz utilization |
+| ⬜ | Power | System S3 Sleep / Wake On-Hardware Verification | `LsDRM 1.3.0` `setPowerState` framework merged; pending on-hardware `pmset sleepnow` wake verification |
+| ⬜ | Performance | Further Reduce `WindowServer` Compositing CPU Overhead | Optimize ~20 per-frame compositing submissions (async `surface-in` upload and submission batching) |
+| ⬜ | Audio | DP / HDMI Hardware Audio Output (PCI `4c54:5010`) | Wire up the 7G100 onboard HDA audio controller |
+| ✅ | Media | Hardware Video Decode Engine (VC9000D VCMD + `gf_drv_video.so`) | Verified 22 hardware profiles on macOS 15 silicon; H.264 128×128 first-frame hardware NV12 output matches FFmpeg software decode with **0 error (`max_diff=0`)** |
+| ✅ | Media | VideoToolbox Hardware Video Decoder Plugin (`liblsvt_h264.dylib`) | Auto-registered via `NVMTLDriver.bundle`; supports **H.264** (1080p `149.3 FPS`), **HEVC 8/10-bit** (720p `228.9/176.9 FPS`, 4K Main10 `40.5 FPS`), and **AV1 8/10-bit** (720p `290.7/185.9 FPS`, 4K 10-bit `48.7 FPS`, dynamic resolution-change deadlock fixed); NV12/P010 output matches FFmpeg software decode with **0 error (`max_diff=0`)** |
+| ✅ | Media | VideoToolbox Hardware Video Encoder Engine (VC9000E, H.264 / HEVC) | Bundled into `liblsvt_h264.dylib` (auto-registered, opt-out via `LS_NO_VPU_ENC=1`); `VTCompressionSession` hits hardware natively (`UsingHardwareAcceleratedVideoEncoder=TRUE`); verified **H.264** (1080p `127.1 FPS` / 720p BGRA screen-record pipeline `135.0 FPS`) and **HEVC** (1080p `92.9 FPS` / 720p BGRA `146.9 FPS`) encode-decode round-trip with zero errors (note: official `gf_drv_video.so` does not expose AV1 encode) |
+| ⬜ | Compatibility | Zero-Exclusion Allowlist (Clear Remaining 3 Entries in `nvmtl-allow.txt`) | Fix `-SecurityAgent` (`SCNMTLMorphDeformer`) and optimize `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
+| ⬜ | Display | Dual 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ & Resolution-Switch Stability | Investigate flickering / occasional black screen when switching resolutions on Dell monitors, and validate high-bandwidth / wide-gamut modes |
+| ⬜ | Rendering | WebGL Compatibility Investigation (`fps3ademo-saltline` White Screen) | Diagnose Chrome/WebGL (ANGLE Metal backend) rendering mostly white on `https://realskyrin.github.io/fps3ademo-saltline/` |
+| ⬜ | Engineering | GitHub Actions Automated CI Build & Release Packaging | Automated `.github/workflows` cross-compilation and release packaging for all 3 kexts + userspace dylib/bundle + `LisuanMonitor.app` (excluding proprietary `.so` libraries) |
+| ⬜ | Advanced | Overclock Toggle (Boost Mode: 1836 → 1998 MHz) | Pending extraction of the Windows driver MCU mailbox Boost command ID for `LsDRM` and `LisuanMonitor.app` |
+| ⬜ | UX | Silent Kernel Logs by Default (`-lsverbose` Opt-In) | Zero extraneous kernel log output during normal daily use |
+
+---
+
+## Architecture Overview
+
+```text
++-------------------------------------------------------------------+
+|  macOS Apps / WindowServer / CoreAnimation / Metal 3 / OpenCL     |
++---------------------------------+---------------------------------+
+|   NVMTLDriver.bundle (Metal 3)  |       LisuanMonitor.app         |
+|   libnvmtl_translate.dylib      |  (Menu bar + 60s graph + CLI)   |
++---------------------------------+----------------+----------------+
+|   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
+|   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
++---------------------------------+----------------+                |
+|   LsAccel.kext (1.1.8)          |                                 |
+|   IOAccelerator proxy/telemetry |                                 |
++----------------+----------------+----------------+----------------+
+| LsGopFB.kext   |         LsDRM.kext (1.3.10)                      |
+| (1.2.3)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
+| VSync Flip/LUT |  Shared VRAM · MCU Sensors · GPU Reset · Stats   |
++----------------+--------------------------------------------------+
+|       Lisuan LX 7G100 Founders Edition Hardware (4c54:5006)       |
++-------------------------------------------------------------------+
+```
+
+---
+
+## Repository Layout
+
+| Directory / File | Description |
+|---|---|
+| `ls-drm/` | `LsDRM.kext` kernel rendering driver, hardware primitive verifier (`verify_hw_primitives.c`), and offline regression suite (`test_render_core_offline.c`) |
+| `ls-gopfb/` | `LsGopFB.kext` (includes single-GPU `LsAmdGopFB` WSAA subclass, DDM display engine, hot-plug, DPMS, hardware VSync flip, and Gamma LUT) |
+| `ls-accel/` | `LsAccel.kext` (`IOAccelerator` sandbox proxy and hardware DMA Blit presentation pipeline) |
+| `ls-vk-bridge/` | `libvulkan_lisuan.dylib` Vulkan 1.3 bridge, ELF host loader, and IOKit DRM transport |
+| `ls-metal-plugin/` | `NVMTLDriver.bundle` Metal 3 driver plugin, `stage2_metal_test` regression tests, and deployment scripts |
+| `ls-vpu/` | `liblsvt_h264.dylib` VideoToolbox hardware video decoder (VC9000D) and encoder (VC9000E) |
+| `ls-gpu-monitor/` | `LisuanMonitor.app` native macOS real-time GPU monitor (Cocoa + IOKit + Metal) |
+| [LICENSE](LICENSE) | Full text of PolyForm Noncommercial License 1.0.0 |
+| [how2Build.md](how2Build.md) | Complete environment setup, AMFI boot-args, build instructions, installation, and troubleshooting guide |
+| [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) | Current baseline snapshot, completed milestones, and P1/P2 optimization backlog (Chinese) |
+| [Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) | Architecture evolution and staged hardware test records (Chinese) |
+
+---
+
+## Quick Start
+
+- For build instructions, OpenCore `boot-args`, and installation steps, see **[how2Build.md](how2Build.md)**.
+- **Developer Tip**: **We strongly recommend having 2 monitors + 2 GPUs (keep 1 natively supported AMD GPU as a fallback display card).** If a new `.kext` build hits a single-GPU black screen at login, you can boot with the fallback card to inspect logs and recover, then remove it once stable to test pure single-GPU boot.
+- You must download the official Linux/Ubuntu driver from Lisuan Tech to extract `libvulkan_gf.so`, `libSC.so`, and `gf_drv_video.so`: [https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2).
+- Early exploratory history is archived on the `legacy-archive` branch; `main` contains only the active production driver stack and documentation.
+
+---
+
+## License
+
+- This repository is licensed under the **[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/)** (noncommercial use, personal study, and technical research only) to remain license-compatible with upstream reference projects:
+  - `ls-metal-plugin/` and the `IOFramebuffer` / `IOAccelerator` / Metal 3 translation architecture reference [NullMoth `nvidia-macos-driver`](https://github.com/NullMoth/nvidia-macos-driver) (PolyForm Noncommercial 1.0.0);
+  - Hardware register definitions and command packet primitives are ported under the MIT terms of Lisuan's official Linux driver (`lisuangpu-dkms-262.2.0.56`, Dual MIT / GPL-2.0) and verified bit-for-bit offline via `verify_hw_primitives`;
+  - Original source code in `ls-drm/`, `ls-gopfb/`, `ls-accel/`, `ls-vk-bridge/`, `ls-vpu/`, and `ls-gpu-monitor/` is likewise governed by this repository's license without conflicting with the third-party terms above.
+- Official closed-source Linux userspace binaries (`libvulkan_gf.so`, `libSC.so`, `gf_drv_video.so`) are **not included in this repository**. Users must download them directly from Lisuan Tech and comply with Lisuan Tech's software license agreement.
+
+---
+
+## Disclaimer
+
+1. **Unofficial Community Project**: This is an independent personal research and community project with no official affiliation, endorsement, or technical support from **Lisuan Tech** or **Apple Inc.** All trademarks and patents belong to their respective owners.
+2. **Provided AS-IS**: This software and documentation are provided "AS IS", without warranty of any kind, express or implied, including but not limited to warranties of merchantability, fitness for a particular purpose, or non-infringement.
+3. **Kernel & Hardware Risk**: This project includes third-party macOS kernel extensions (`.kext`) running in Ring 0, which can cause Kernel Panics, unbootable black screens, data loss, or hardware anomalies in extreme cases. **Always test on a non-production machine and back up your data and EFI bootloader beforehand.**
+4. **Reduced System Security**: Loading unsigned kexts and a third-party Metal driver requires disabling SIP and setting `amfi=0x80 amfi_get_out_of_my_way=0x1`, which significantly lowers macOS code-signing and library validation protections. Use at your own risk.

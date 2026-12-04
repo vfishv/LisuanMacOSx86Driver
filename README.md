@@ -1,5 +1,7 @@
 # Lisuan LX 7G100 创始版 — macOS 15 (x86_64) GPU Driver Stack
 
+**中文** | [English](README_EN.md)
+
 > 面向 **砺算科技（Lisuan Tech）LX 7G100 创始版（Founders Edition）**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，固件 `v2.7.2_80a8b7`）的 macOS 15 Sequoia x86_64 全栈开源显卡驱动、Metal 3 / Vulkan 1.3 渲染管线、VideoToolbox 硬件视频解码与原生硬件监控应用。
 >
 > **交流群（QQ）**：`1125744009`
