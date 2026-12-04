@@ -51,6 +51,8 @@ extern "C" {
 task_t current_task(void);
 void   clock_get_uptime(uint64_t *result);
 void   absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+void   clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
+void   clock_delay_until(uint64_t deadline);
 }
 
 #define LSDRM_LOG(fmt, ...) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__)
@@ -58,12 +60,13 @@ void   absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
 static constexpr int      kMaxDevices               = 16;
 static constexpr int      kRenderMinorBase          = 128;
 static constexpr int      kMaxUserMaps              = 262144;
+static constexpr int      kUmapHashBuckets          = 16384; /* power of 2; ~2.3 entries/bucket @ 38k umaps */
 static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL;
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261204";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.9)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.10)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -145,10 +148,13 @@ struct UserBoMap {
     task_t       task;
     uint64_t     uaddr;
     IOMemoryMap *map;
+    int          nextBo;   /* hash chain by (task, boHandle) when used; freelist next when !used */
+    int          nextAddr; /* hash chain by (task, uaddr) when used */
 };
 
-static constexpr size_t kUserMapsBytes = sizeof(UserBoMap) * (size_t)kMaxUserMaps;
-static constexpr int    kMaxTaskRefs   = 256;
+static constexpr size_t kUserMapsBytes    = sizeof(UserBoMap) * (size_t)kMaxUserMaps;
+static constexpr size_t kUmapBucketsBytes = sizeof(int) * (size_t)kUmapHashBuckets;
+static constexpr int    kMaxTaskRefs      = 256;
 
 struct TaskRef {
     task_t task;
@@ -193,8 +199,10 @@ struct LsDRMSlot {
     uint32_t         oomLogCount;
     int              umapHighWater;
     int              umapCount;
-    int              umapCursor;
+    int              umapFreeHead;
     UserBoMap       *umaps;
+    int             *umapBoBuckets;
+    int             *umapAddrBuckets;
     TaskRef          taskRefs[kMaxTaskRefs];
     uint32_t         scanoutSurfIds[kMaxScanoutSurfs];
     int              scanoutSurfCursor;
@@ -207,13 +215,17 @@ static IOLock   *gLock = nullptr;
 static IOLock   *gMailboxLock = nullptr;
 static int       gMajor = -1;
 static SInt32    gOpenCount = 0;
-static int       gZeroCopyEnabled  = 1; /* verified 3081+ clean frames; live kill-switch: sysctl debug.lsdrm_zerocopy=0 */
+static int       gZeroCopyEnabled  = 1; /* verified 28600+ clean frames; live kill-switch: sysctl debug.lsdrm_zerocopy=0 */
 static uint32_t  gZeroCopyBlits    = 0; /* RO sysctl debug.lsdrm_zc_blits */
-static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0: safe staged rollout) */
+static int       gSurfShareEnabled = 1; /* RW sysctl debug.lsdrm_surfshare (default 1 since 1.3.10; kill-switch: 0 or -lssurfshareoff) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
 static uint32_t  gPageoffBlits     = 0; /* RO sysctl debug.lsdrm_pageoffs */
 static uint32_t  gSurfUnpins       = 0; /* RO sysctl debug.lsdrm_unpins */
-static int       gAutoResetOnHang = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
+static int       gFastWaitEnabled  = 1; /* RW sysctl debug.lsdrm_fastwait (1=adaptive 200us+sub-ms, 0=legacy 100us+IOSleep(1)) */
+static uint32_t  gWaitSpinHits     = 0; /* RO sysctl debug.lsdrm_wait_spin */
+static uint32_t  gWaitUsHits       = 0; /* RO sysctl debug.lsdrm_wait_us */
+static uint32_t  gWaitMsHits       = 0; /* RO sysctl debug.lsdrm_wait_ms */
+static int       gAutoResetOnHang  = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
 static uint32_t  gResetCount      = 0; /* RO sysctl debug.lsdrm_reset_count */
 static uint32_t  gWakeCount       = 0; /* RO sysctl debug.lsdrm_wake_count */
 /* VPU Phase 0 read-only HWID probe (VC9000D/subsys_cfg.h:57-66, VC9000E/vcx_vcmd_cfg.h:91,106) */
@@ -419,6 +431,137 @@ static int lsdrm_open(dev_t dev, int flags, int devtype, struct proc *p) {
     return err;
 }
 
+static inline uint32_t umapHashBo(task_t t, uint32_t boHandle) {
+    uint64_t k = ((uint64_t)(uintptr_t)t >> 4) ^ ((uint64_t)boHandle * 2654435761ULL);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)(k & (uint64_t)(kUmapHashBuckets - 1));
+}
+
+static inline uint32_t umapHashAddr(task_t t, uint64_t uaddr) {
+    uint64_t k = ((uint64_t)(uintptr_t)t >> 4) ^ ((uaddr >> 12) * 2654435761ULL);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)(k & (uint64_t)(kUmapHashBuckets - 1));
+}
+
+static int umapAllocInsertLocked(LsDRMSlot &sl, uint32_t boHandle, task_t t, uint64_t uva, IOMemoryMap *m) {
+    if (!sl.umaps || !sl.umapBoBuckets || !sl.umapAddrBuckets || sl.umapFreeHead < 0) return -1;
+    int idx = sl.umapFreeHead;
+    sl.umapFreeHead = sl.umaps[idx].nextBo;
+    UserBoMap &e = sl.umaps[idx];
+    e.used     = true;
+    e.boHandle = boHandle;
+    e.task     = t;
+    e.uaddr    = uva;
+    e.map      = m;
+    if (boHandle != 0u) {
+        uint32_t hb = umapHashBo(t, boHandle);
+        e.nextBo            = sl.umapBoBuckets[hb];
+        sl.umapBoBuckets[hb] = idx;
+    } else {
+        e.nextBo = -1;
+    }
+    uint32_t ha = umapHashAddr(t, uva);
+    e.nextAddr             = sl.umapAddrBuckets[ha];
+    sl.umapAddrBuckets[ha] = idx;
+    sl.umapCount++;
+    if (idx + 1 > sl.umapHighWater) sl.umapHighWater = idx + 1;
+    return idx;
+}
+
+static void umapRemoveLocked(LsDRMSlot &sl, int idx) {
+    if (!sl.umaps || idx < 0 || idx >= kMaxUserMaps || !sl.umaps[idx].used) return;
+    UserBoMap &e = sl.umaps[idx];
+    if (e.boHandle != 0u && sl.umapBoBuckets) {
+        uint32_t hb = umapHashBo(e.task, e.boHandle);
+        int *pp = &sl.umapBoBuckets[hb];
+        while (*pp >= 0) {
+            if (*pp == idx) { *pp = e.nextBo; break; }
+            pp = &sl.umaps[*pp].nextBo;
+        }
+    }
+    if (sl.umapAddrBuckets) {
+        uint32_t ha = umapHashAddr(e.task, e.uaddr);
+        int *pp = &sl.umapAddrBuckets[ha];
+        while (*pp >= 0) {
+            if (*pp == idx) { *pp = e.nextAddr; break; }
+            pp = &sl.umaps[*pp].nextAddr;
+        }
+    }
+    e.used     = false;
+    e.boHandle = 0;
+    e.task     = TASK_NULL;
+    e.uaddr    = 0;
+    e.map      = nullptr;
+    e.nextAddr = -1;
+    e.nextBo   = sl.umapFreeHead;
+    sl.umapFreeHead = idx;
+    if (sl.umapCount > 0) sl.umapCount--;
+    if (sl.umapCount == 0) sl.umapHighWater = 0;
+}
+
+/* Lock-free 3-stage adaptive GPU fence wait (zero hardware writes; official com.apple.kpi.mach):
+ *   Stage 1 (0..200 us):    10 x IODelay(20)            — covers p50 short render submits (~130-180 us)
+ *   Stage 2 (0.2..4.2 ms):  20 x clock_delay_until(200) — 0% CPU spin, ~200-250 us wakeup (eliminates IOSleep(1) 2.6-3.4 ms cliff)
+ *   Stage 3 (>4.2 ms):      IOSleep(1) up to maxMs      — zero overhead on heavy/hang waits
+ * Setting debug.lsdrm_fastwait=0 restores the legacy 100 us + IOSleep(1) path live for A/B benchmarking. */
+static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t maxMs,
+                            const volatile bool *goneFlag, const uint32_t *startResetOpt) {
+    if (*fv >= target) {
+        OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits);
+        return 0;
+    }
+    if (gFastWaitEnabled == 0) {
+        for (uint32_t i = 0; i < 4; i++) {
+            if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+            if (goneFlag && *goneFlag) return ENXIO;
+            IODelay(25);
+        }
+        for (uint32_t ms = 0; ms < maxMs; ms++) {
+            if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
+            if (startResetOpt && gResetCount != *startResetOpt) {
+                if (*fv < target) *fv = target;
+                return 0;
+            }
+            if (goneFlag && *goneFlag) return ENXIO;
+            IOSleep(1);
+        }
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
+        return ETIMEDOUT;
+    }
+
+    for (uint32_t i = 0; i < 10; i++) {
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+        if (goneFlag && *goneFlag) return ENXIO;
+        IODelay(20);
+    }
+    for (uint32_t i = 0; i < 20; i++) {
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitUsHits); return 0; }
+        if (startResetOpt && gResetCount != *startResetOpt) {
+            if (*fv < target) *fv = target;
+            return 0;
+        }
+        if (goneFlag && *goneFlag) return ENXIO;
+        uint64_t dl = 0;
+        clock_interval_to_deadline(200u, kMicrosecondScale, &dl);
+        clock_delay_until(dl);
+    }
+    for (uint32_t ms = 0; ms < maxMs; ms++) {
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
+        if (startResetOpt && gResetCount != *startResetOpt) {
+            if (*fv < target) *fv = target;
+            return 0;
+        }
+        if (goneFlag && *goneFlag) return ENXIO;
+        IOSleep(1);
+    }
+    if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
+    return ETIMEDOUT;
+}
+
 static void lsdrm_cleanup_task(int s, task_t t) {
     if (s < 0 || s >= kMaxDevices) return;
     IOMemoryMap *batch[64];
@@ -432,13 +575,9 @@ static void lsdrm_cleanup_task(int s, task_t t) {
             for (int i = 0; i < limit && n < 64; i++) {
                 if (sl.umaps[i].used && sl.umaps[i].task == t) {
                     batch[n++] = sl.umaps[i].map;
-                    sl.umaps[i].used = false;
-                    sl.umaps[i].boHandle = 0;
-                    sl.umaps[i].map = nullptr;
-                    if (sl.umapCount > 0) sl.umapCount--;
+                    umapRemoveLocked(sl, i);
                 }
             }
-            if (sl.umapCount == 0) sl.umapHighWater = 0;
         }
         if (n == 0) {
             uint64_t oid = (uint64_t)(uintptr_t)t;
@@ -650,22 +789,20 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
     if (nr == 0x09) {
         auto *gc = (ls_drm_gem_close *)data;
         task_t t = current_task();
-        IOMemoryMap *stale[8];
+        IOMemoryMap *stale[16];
         int nStale = 0;
-        if (sl.umaps && gc->handle) {
-            int limit = sl.umapHighWater;
-            if (limit > kMaxUserMaps) limit = kMaxUserMaps;
-            for (int i = 0; i < limit; i++) {
-                if (sl.umaps[i].used && sl.umaps[i].task == t && sl.umaps[i].boHandle == gc->handle) {
-                    if (nStale < 8) stale[nStale++] = sl.umaps[i].map;
-                    else if (sl.umaps[i].map) sl.umaps[i].map->release();
-                    sl.umaps[i].used = false;
-                    sl.umaps[i].boHandle = 0;
-                    sl.umaps[i].map = nullptr;
-                    if (sl.umapCount > 0) sl.umapCount--;
+        if (sl.umaps && sl.umapBoBuckets && gc->handle) {
+            int cur = sl.umapBoBuckets[umapHashBo(t, gc->handle)];
+            while (cur >= 0) {
+                int next = sl.umaps[cur].nextBo;
+                if (sl.umaps[cur].used && sl.umaps[cur].task == t && sl.umaps[cur].boHandle == gc->handle) {
+                    IOMemoryMap *mp = sl.umaps[cur].map;
+                    umapRemoveLocked(sl, cur);
+                    if (nStale < 16) stale[nStale++] = mp;
+                    else if (mp) mp->release();
                 }
+                cur = next;
             }
-            if (sl.umapCount == 0) sl.umapHighWater = 0;
         }
         int rc = ls_render_gem_close(sl.rdev, gc->handle);
         IOLockUnlock(gLock);
@@ -786,23 +923,12 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
         uint64_t uva = (uint64_t)m->getAddress();
         uint32_t boHandle = (uint32_t)(req->offset >> 32);
         IOLockLock(gLock);
-        int freeSlot = -1;
-        if (sl.umaps) {
-            int start = (sl.umapCursor >= 0 && sl.umapCursor < kMaxUserMaps) ? sl.umapCursor : 0;
-            for (int i = start; i < kMaxUserMaps; i++) if (!sl.umaps[i].used) { freeSlot = i; break; }
-            if (freeSlot < 0 && start > 0) {
-                for (int i = 0; i < start; i++) if (!sl.umaps[i].used) { freeSlot = i; break; }
-            }
-        }
-        if (freeSlot < 0 || !sl.used || sl.gone) {
+        int freeSlot = (sl.used && !sl.gone) ? umapAllocInsertLocked(sl, boHandle, t, uva, m) : -1;
+        if (freeSlot < 0) {
             IOLockUnlock(gLock);
             m->release();
             return ENOMEM;
         }
-        sl.umaps[freeSlot] = { true, boHandle, t, uva, m };
-        sl.umapCount++;
-        sl.umapCursor = (freeSlot + 1 < kMaxUserMaps) ? (freeSlot + 1) : 0;
-        if (freeSlot >= sl.umapHighWater) sl.umapHighWater = freeSlot + 1;
         IOLockUnlock(gLock);
 
         req->user_addr = uva;
@@ -814,20 +940,15 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
         auto *req = (ls_drm_munmap_bo *)data;
         task_t t = current_task();
         IOMemoryMap *toRelease = nullptr;
-        if (sl.umaps) {
-            int limit = sl.umapHighWater;
-            if (limit > kMaxUserMaps) limit = kMaxUserMaps;
-            for (int i = 0; i < limit; i++) {
-                if (sl.umaps[i].used && sl.umaps[i].task == t && sl.umaps[i].uaddr == req->user_addr) {
-                    toRelease = sl.umaps[i].map;
-                    sl.umaps[i].used = false;
-                    sl.umaps[i].boHandle = 0;
-                    sl.umaps[i].map = nullptr;
-                    if (sl.umapCount > 0) sl.umapCount--;
-                    if (i < sl.umapCursor) sl.umapCursor = i;
-                    if (sl.umapCount == 0) { sl.umapHighWater = 0; sl.umapCursor = 0; }
+        if (sl.umaps && sl.umapAddrBuckets) {
+            int cur = sl.umapAddrBuckets[umapHashAddr(t, req->user_addr)];
+            while (cur >= 0) {
+                if (sl.umaps[cur].used && sl.umaps[cur].task == t && sl.umaps[cur].uaddr == req->user_addr) {
+                    toRelease = sl.umaps[cur].map;
+                    umapRemoveLocked(sl, cur);
                     break;
                 }
+                cur = sl.umaps[cur].nextAddr;
             }
         }
         IOLockUnlock(gLock);
@@ -889,23 +1010,12 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
                 if (!m) return ENOMEM;
                 uint64_t uva = (uint64_t)m->getAddress();
                 IOLockLock(gLock);
-                int freeSlot = -1;
-                if (sl.umaps) {
-                    int start = (sl.umapCursor >= 0 && sl.umapCursor < kMaxUserMaps) ? sl.umapCursor : 0;
-                    for (int i = start; i < kMaxUserMaps; i++) if (!sl.umaps[i].used) { freeSlot = i; break; }
-                    if (freeSlot < 0 && start > 0) {
-                        for (int i = 0; i < start; i++) if (!sl.umaps[i].used) { freeSlot = i; break; }
-                    }
-                }
-                if (freeSlot < 0 || !sl.used || sl.gone) {
+                int freeSlot = (sl.used && !sl.gone) ? umapAllocInsertLocked(sl, 0u, t, uva, m) : -1;
+                if (freeSlot < 0) {
                     IOLockUnlock(gLock);
                     m->release();
                     return ENOMEM;
                 }
-                sl.umaps[freeSlot] = { true, 0u, t, uva, m };
-                sl.umapCount++;
-                if (freeSlot + 1 > sl.umapHighWater) sl.umapHighWater = freeSlot + 1;
-                sl.umapCursor = (freeSlot + 1 < kMaxUserMaps) ? (freeSlot + 1) : 0;
                 IOLockUnlock(gLock);
                 /* Fill userspace virtual addresses directly (replaces Linux vm_mmap) */
                 if (gfCmd == LS_VCMD_DEC_GET_CMDBUF_PARAM) {
@@ -937,22 +1047,8 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             if (!bar0) return ENXIO;
             uint32_t startReset = gResetCount;
             volatile uint64_t *fv = (volatile uint64_t *)(bar0 + syncOff);
-            /* Brief fast-spin (100 us) for instant completions, then sleep 1 ms (0% CPU) up to 5 s */
-            for (uint32_t i = 0; i < 4; i++) {
-                if (*fv >= wi->fence_value) return 0;
-                if (sl.gone) return ENXIO;
-                IODelay(25);
-            }
-            for (uint32_t ms = 0; ms < 5000; ms++) {
-                if (*fv >= wi->fence_value) return 0;
-                if (gResetCount != startReset) {
-                    if (*fv < wi->fence_value) *fv = wi->fence_value;
-                    return 0;
-                }
-                if (sl.gone) return ENXIO;
-                IOSleep(1);
-            }
-            if (*fv >= wi->fence_value) return 0;
+            int wr = lsdrm_wait_fence(fv, wi->fence_value, 5000u, &sl.gone, &startReset);
+            if (wr == 0 || wr == ENXIO) return wr;
             if (gAutoResetOnHang && !sl.suspended) {
                 lsdrm_do_soft_reset(s, "sync_wait_timeout");
                 if (*fv < wi->fence_value) *fv = wi->fence_value;
@@ -1337,14 +1433,8 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             return (rc == -EAGAIN) ? kIOReturnNotReady : kIOReturnError;
         }
 
-        /* Lock-free hardware DMA completion wait: 100 us fast check, then 1 ms sleep (0% CPU) */
-        for (uint32_t tries = 0; tries < 4 && *fencePtr < targetFence; tries++) {
-            IODelay(25);
-        }
-        for (uint32_t ms = 0; ms < 2000 && *fencePtr < targetFence; ms++) {
-            IOSleep(1);
-        }
-        bool done = (*fencePtr >= targetFence);
+        /* Lock-free hardware DMA completion wait (3-stage adaptive sub-ms wait) */
+        bool done = (lsdrm_wait_fence(fencePtr, targetFence, 2000u, nullptr, nullptr) == 0);
         if (mdPrepared) md->complete(kIODirectionOut);
         if (!done) {
             static uint32_t sBlitTo = 0;
@@ -1421,13 +1511,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             return (rc == -EAGAIN) ? kIOReturnNotReady : kIOReturnError;
         }
 
-        for (uint32_t tries = 0; tries < 4 && *fencePtr < targetFence; tries++) {
-            IODelay(25);
-        }
-        for (uint32_t ms = 0; ms < 2000 && *fencePtr < targetFence; ms++) {
-            IOSleep(1);
-        }
-        bool done = (*fencePtr >= targetFence);
+        bool done = (lsdrm_wait_fence(fencePtr, targetFence, 2000u, nullptr, nullptr) == 0);
         if (!done) {
             /* NEVER unpin host pages while GPU DMA could still be in flight */
             req->timed_out = 1;
@@ -1632,13 +1716,26 @@ bool LsDRMDevice::start(IOService *provider) {
     ai.pci_func           = pinfo.func;
 
     UserBoMap *umapsBuf = (UserBoMap *)IOMalloc(kUserMapsBytes);
-    if (!umapsBuf) {
+    int *boBuckets      = (int *)IOMalloc(kUmapBucketsBytes);
+    int *addrBuckets    = (int *)IOMalloc(kUmapBucketsBytes);
+    if (!umapsBuf || !boBuckets || !addrBuckets) {
+        if (addrBuckets) IOFree(addrBuckets, kUmapBucketsBytes);
+        if (boBuckets)   IOFree(boBuckets, kUmapBucketsBytes);
+        if (umapsBuf)    IOFree(umapsBuf, kUserMapsBytes);
         OSSafeReleaseNULL(bar0Map);
         OSSafeReleaseNULL(bar2Map);
-        LSDRM_LOG("failed to allocate umaps table (%zu bytes)", kUserMapsBytes);
+        LSDRM_LOG("failed to allocate umaps table/buckets (%zu + 2*%zu bytes)", kUserMapsBytes, kUmapBucketsBytes);
         return false;
     }
     bzero(umapsBuf, kUserMapsBytes);
+    for (int i = 0; i < kMaxUserMaps; i++) {
+        umapsBuf[i].nextBo   = (i + 1 < kMaxUserMaps) ? (i + 1) : -1;
+        umapsBuf[i].nextAddr = -1;
+    }
+    for (int i = 0; i < kUmapHashBuckets; i++) {
+        boBuckets[i]   = -1;
+        addrBuckets[i] = -1;
+    }
 
     IOLockLock(gLock);
     int s = -1;
@@ -1658,12 +1755,19 @@ bool LsDRMDevice::start(IOService *provider) {
         sl.bar0Map        = bar0Map;
         sl.bar2Map        = bar2Map;
         sl.umaps          = umapsBuf;
+        sl.umapBoBuckets  = boBuckets;
+        sl.umapAddrBuckets = addrBuckets;
+        sl.umapFreeHead   = 0;
         umapsBuf          = nullptr;
+        boBuckets         = nullptr;
+        addrBuckets       = nullptr;
         snprintf(sl.unique, sizeof(sl.unique), "pci:%04x:%02x:%02x.%u",
                  pinfo.domain, pinfo.bus, pinfo.dev, pinfo.func);
     }
     IOLockUnlock(gLock);
     if (s < 0) {
+        IOFree(addrBuckets, kUmapBucketsBytes);
+        IOFree(boBuckets, kUmapBucketsBytes);
         IOFree(umapsBuf, kUserMapsBytes);
         OSSafeReleaseNULL(bar0Map);
         OSSafeReleaseNULL(bar2Map);
@@ -1680,12 +1784,18 @@ bool LsDRMDevice::start(IOService *provider) {
         if (render) devfs_remove(render);
         IOLockLock(gLock);
         UserBoMap *uFree = gSlots[s].umaps;
-        gSlots[s].umaps = nullptr;
+        int *boFree      = gSlots[s].umapBoBuckets;
+        int *adFree      = gSlots[s].umapAddrBuckets;
+        gSlots[s].umaps           = nullptr;
+        gSlots[s].umapBoBuckets   = nullptr;
+        gSlots[s].umapAddrBuckets = nullptr;
         gSlots[s].used = false;
         OSSafeReleaseNULL(gSlots[s].bar0Map);
         OSSafeReleaseNULL(gSlots[s].bar2Map);
         IOLockUnlock(gLock);
-        if (uFree) IOFree(uFree, kUserMapsBytes);
+        if (adFree) IOFree(adFree, kUmapBucketsBytes);
+        if (boFree) IOFree(boFree, kUmapBucketsBytes);
+        if (uFree)  IOFree(uFree, kUserMapsBytes);
         LSDRM_LOG("devfs_make_node failed for slot %d", s);
         return false;
     }
@@ -1772,9 +1882,13 @@ void LsDRMDevice::stop(IOService *provider) {
         LsDRMSlot &sl = gSlots[fSlot];
         void *card = sl.cardNode, *render = sl.renderNode;
         UserBoMap *uFree = sl.umaps;
+        int *boFree      = sl.umapBoBuckets;
+        int *adFree      = sl.umapAddrBuckets;
         IOService *accelFree = sl.accelSvc;
         sl.cardNode = sl.renderNode = nullptr;
-        sl.umaps = nullptr;
+        sl.umaps           = nullptr;
+        sl.umapBoBuckets   = nullptr;
+        sl.umapAddrBuckets = nullptr;
         sl.accelSvc = nullptr;
         sl.gone = true;
         if (sl.rdev) { ls_render_destroy(sl.rdev); sl.rdev = nullptr; }
@@ -1783,6 +1897,8 @@ void LsDRMDevice::stop(IOService *provider) {
         IOLockUnlock(gLock);
         if (gMailboxLock) IOLockUnlock(gMailboxLock);
         if (accelFree) accelFree->release();
+        if (adFree) IOFree(adFree, kUmapBucketsBytes);
+        if (boFree) IOFree(boFree, kUmapBucketsBytes);
         if (uFree) {
             for (int i = 0; i < kMaxUserMaps; i++) {
                 if (uFree[i].used && uFree[i].map) uFree[i].map->release();
@@ -1999,6 +2115,10 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs, CTLTYPE_INT | CTLFLAG_RD | CTL
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_surfshare,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_surfshare, "I", "Enable cross-process IOSurface VRAM zero-copy sharing (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pageoffs,     CTLFLAG_RD | CTLFLAG_LOCKED, &gPageoffBlits,   0, "LsDRM VRAM->SysMem hardware DMA pageoffs");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_unpins,       CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfUnpins,     0, "LsDRM kernel-pinned shared IOSurface unpins");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_fastwait,     CTLFLAG_RW | CTLFLAG_LOCKED, &gFastWaitEnabled, 0, "Enable adaptive 200us+sub-ms fence wait (1=adaptive, 0=legacy IOSleep(1))");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_spin,    CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitSpinHits,   0, "LsDRM fence waits completed in fast spin");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_us,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitUsHits,     0, "LsDRM fence waits completed in 200us sub-ms sleep");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_ms,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitMsHits,     0, "LsDRM fence waits completed in 1ms sleep");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_zerocopy,     CTLFLAG_RW | CTLFLAG_LOCKED, &gZeroCopyEnabled, 0, "Enable VRAM->BAR0 zero-copy scanout blit (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_blits,    CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyBlits,   0, "LsDRM zero-copy VRAM->BAR0 blits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
@@ -2050,6 +2170,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_surfshare);
         sysctl_register_oid(&sysctl__debug_lsdrm_pageoffs);
         sysctl_register_oid(&sysctl__debug_lsdrm_unpins);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fastwait);
+        sysctl_register_oid(&sysctl__debug_lsdrm_wait_spin);
+        sysctl_register_oid(&sysctl__debug_lsdrm_wait_us);
+        sysctl_register_oid(&sysctl__debug_lsdrm_wait_ms);
         sysctl_register_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_blits);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
@@ -2067,8 +2191,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.9 kernel-pinned 4096-slot shared VRAM + ifence scanout drain + pageoff DMA + Telemetry + VPU, surfshare=%d, cdev major=%d)",
-              gSurfShareEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.10 surfshare=1 default + adaptive sub-ms fence wait + O(1) umap/sync/surf hash + stack Ring0 + VPU, surfshare=%d, fastwait=%d, cdev major=%d)",
+              gSurfShareEnabled, gFastWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -2092,6 +2216,10 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_surfshare);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pageoffs);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_unpins);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fastwait);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_spin);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_us);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_ms);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_blits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
@@ -2116,4 +2244,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.9", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.10", lsdrm_kmod_start, lsdrm_kmod_stop) }

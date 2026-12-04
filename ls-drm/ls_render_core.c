@@ -33,11 +33,12 @@
 #define LS_MAX_VM_VA_SPANS 16384
 #define LS_VM_BO_INIT_CAP  2048u  /* Per-VM initial BO table (2048 slots; grows dynamically up to 65536) */
 #define LS_VM_BO_MAX_CAP   65536u /* Per-VM compact handle range [1..65536] matching Linux drm_file idr */
-#define LS_MAX_CTXS        512
-#define LS_MAX_SYNCS       4096
-#define LS_MAX_PT_L1       2048
-#define LS_MAX_PT_L2       8192
-#define LS_MAX_DMA_PER_CS  64
+#define LS_MAX_CTXS          512
+#define LS_MAX_SYNCS         4096
+#define LS_SYNC_HASH_BUCKETS 4096u
+#define LS_MAX_PT_L1         2048
+#define LS_MAX_PT_L2         8192
+#define LS_MAX_DMA_PER_CS    64
 
 #define LS_BLIT_OWNER_ID     0x4C53424C4954ULL /* "LSBLIT" dedicated kernel Blit VM */
 #define LS_BLIT_SLOTS        8
@@ -45,6 +46,7 @@
 #define LS_BLIT_SRC_BASE_VA  0x1000000000ULL   /* [64 GiB .. 64.5 GiB) cached IOSurface sysmem pages */
 #define LS_BLIT_DST_BASE_VA  0x2000000000ULL   /* [128 GiB .. 128.125 GiB) BAR0 GOP scanout reserve */
 #define LS_MAX_SHARED_SURFS  4096
+#define LS_SURF_HASH_BUCKETS 4096u
 #define LS_PAGEOFF_MAX_BYTES (128ULL << 20)    /* up to 128 MiB single pageoff DMA */
 #define LS_PAGEOFF_SRC_VA    0x3000000000ULL   /* [192 GiB .. 192.125 GiB) shared high-VRAM source */
 #define LS_PAGEOFF_DST_VA    0x3008000000ULL   /* [192.125 GiB .. 192.25 GiB) host SysMem dest */
@@ -93,6 +95,8 @@ typedef struct ls_shared_surf {
     uint64_t size;
     uint32_t refcount;      /* open GEM handles + (kernel_pinned ? 1 : 0) */
     uint8_t  kernel_pinned; /* 1 = LsVkResource owns 1 pin ref until IOSurface destruction */
+    uint8_t  in_hash;       /* 1 = linked in shared_surf_buckets[]; 0 = detached or free */
+    int16_t  hash_next;     /* bucket chain next when in_hash; freelist next when !used */
 } ls_shared_surf;
 
 typedef struct ls_ctx {
@@ -111,6 +115,7 @@ typedef struct ls_sync {
     uint64_t bypass_va;
     uint32_t rb_index;
     uint64_t last_signaled_val;
+    int16_t  hash_next;     /* bucket chain next when used; freelist next when !used */
 } ls_sync;
 
 typedef struct ls_pt_l2 {
@@ -191,6 +196,8 @@ struct ls_render_dev {
     ls_ctx        ctxs[LS_MAX_CTXS];
     uint32_t      next_ctx_handle;
     ls_sync       syncs[LS_MAX_SYNCS];
+    int16_t       sync_buckets[LS_SYNC_HASH_BUCKETS];
+    int16_t       sync_free_head;
     uint32_t      next_sync_handle;
 
     /* Per-process VMs (0..127) + 13 hardware procid LRU state + shared L1/L2 PT pools */
@@ -212,8 +219,10 @@ struct ls_render_dev {
     uint64_t      blit_cmd_bypass_va;
     uint32_t      blit_cmd_slot;
 
-    /* Cross-process IOSurface shared VRAM table (dynamically allocated [LS_MAX_SHARED_SURFS]) + pageoff fence */
+    /* Cross-process IOSurface shared VRAM table (dynamically allocated [LS_MAX_SHARED_SURFS]) + O(1) hash */
     ls_shared_surf *shared_surfs;
+    int16_t        *shared_surf_buckets;
+    int16_t         shared_surf_free_head;
     uint32_t        shared_surf_count;
     uint64_t        pageoff_last_fence;
 
@@ -245,6 +254,107 @@ struct ls_render_dev {
 static uint64_t align_up(uint64_t v, uint64_t a) {
     if (a <= 1) return v;
     return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+/* ---- O(1) intrusive hash helpers for syncs[] and shared_surfs[] ---- */
+static inline uint32_t sync_hash_idx(uint32_t h) {
+    return ((h * 2654435761u) >> 20) & (LS_SYNC_HASH_BUCKETS - 1u);
+}
+
+static int16_t sync_find_slot(const ls_render_dev *d, uint32_t handle) {
+    if (!d || !handle) return -1;
+    int16_t cur = d->sync_buckets[sync_hash_idx(handle)];
+    while (cur >= 0) {
+        if (d->syncs[cur].used && d->syncs[cur].handle == handle) return cur;
+        cur = d->syncs[cur].hash_next;
+    }
+    return -1;
+}
+
+static int16_t sync_alloc_insert(ls_render_dev *d, uint32_t handle) {
+    int16_t slot = d->sync_free_head;
+    if (slot < 0) return -1;
+    d->sync_free_head = d->syncs[slot].hash_next;
+    uint32_t b = sync_hash_idx(handle);
+    d->syncs[slot].used      = 1;
+    d->syncs[slot].handle    = handle;
+    d->syncs[slot].hash_next = d->sync_buckets[b];
+    d->sync_buckets[b]       = slot;
+    return slot;
+}
+
+static void sync_unlink_and_free(ls_render_dev *d, int16_t slot) {
+    if (!d || slot < 0 || slot >= (int16_t)LS_MAX_SYNCS || !d->syncs[slot].used) return;
+    uint32_t b = sync_hash_idx(d->syncs[slot].handle);
+    int16_t *pp = &d->sync_buckets[b];
+    while (*pp >= 0) {
+        if (*pp == slot) {
+            *pp = d->syncs[slot].hash_next;
+            break;
+        }
+        pp = &d->syncs[*pp].hash_next;
+    }
+    d->syncs[slot].used      = 0;
+    d->syncs[slot].handle    = 0;
+    d->syncs[slot].hash_next = d->sync_free_head;
+    d->sync_free_head        = slot;
+}
+
+static inline uint32_t surf_hash_idx(uint32_t surface_id, uint32_t plane) {
+    uint32_t k = surface_id ^ (plane * 0x9e3779b1u);
+    return ((k * 2654435761u) >> 20) & (LS_SURF_HASH_BUCKETS - 1u);
+}
+
+static int shared_surf_find_slot(const ls_render_dev *d, uint32_t surface_id, uint32_t plane) {
+    if (!d || !d->shared_surfs || !d->shared_surf_buckets || !surface_id) return -1;
+    int16_t cur = d->shared_surf_buckets[surf_hash_idx(surface_id, plane)];
+    while (cur >= 0) {
+        const ls_shared_surf *ss = &d->shared_surfs[cur];
+        if (ss->used && ss->surface_id == surface_id && ss->plane == plane) return (int)cur;
+        cur = ss->hash_next;
+    }
+    return -1;
+}
+
+static void shared_surf_hash_insert(ls_render_dev *d, int16_t slot) {
+    ls_shared_surf *ss = &d->shared_surfs[slot];
+    if (ss->in_hash) return;
+    uint32_t b = surf_hash_idx(ss->surface_id, ss->plane);
+    ss->hash_next             = d->shared_surf_buckets[b];
+    d->shared_surf_buckets[b] = slot;
+    ss->in_hash               = 1;
+}
+
+static void shared_surf_hash_remove(ls_render_dev *d, int16_t slot) {
+    ls_shared_surf *ss = &d->shared_surfs[slot];
+    if (!ss->in_hash || !d->shared_surf_buckets) return;
+    uint32_t b = surf_hash_idx(ss->surface_id, ss->plane);
+    int16_t *pp = &d->shared_surf_buckets[b];
+    while (*pp >= 0) {
+        if (*pp == slot) {
+            *pp = ss->hash_next;
+            break;
+        }
+        pp = &d->shared_surfs[*pp].hash_next;
+    }
+    ss->hash_next = -1;
+    ss->in_hash   = 0;
+}
+
+static int16_t shared_surf_alloc_slot(ls_render_dev *d) {
+    int16_t slot = d->shared_surf_free_head;
+    if (slot < 0) return -1;
+    d->shared_surf_free_head        = d->shared_surfs[slot].hash_next;
+    d->shared_surfs[slot].hash_next = -1;
+    d->shared_surfs[slot].in_hash   = 0;
+    return slot;
+}
+
+static void shared_surf_free_slot(ls_render_dev *d, int16_t slot) {
+    d->shared_surfs[slot].used      = 0;
+    d->shared_surfs[slot].in_hash   = 0;
+    d->shared_surfs[slot].hash_next = d->shared_surf_free_head;
+    d->shared_surf_free_head        = slot;
 }
 
 /* ---- Generic VRAM/VA free-only sorted extent allocator (O(free holes), no cap on live BOs) ---- */
@@ -690,8 +800,10 @@ static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
     int pid = vm_acquire_hw_procid(d, vm, vm_idx);
     uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(dma_count, false, LS_GF_CMD_TYPE_GFX);
     uint32_t rb_bytes  = rb_dwords * 4u;
-    uint8_t *buf = (uint8_t *)g_core_ops.zalloc(rb_bytes);
+    uint8_t stack_buf[1024];
+    uint8_t *buf = (rb_bytes <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)g_core_ops.zalloc(rb_bytes);
     if (!buf) return -ENOMEM;
+    if (buf == stack_buf) memset(buf, 0, rb_bytes);
 
     uint8_t *p = buf;
     ls_gf_hw_get_job_run_begin_cmds(&p, pid, d->cmd_tmpl, LS_GF_CMD_TYPE_GFX);
@@ -717,7 +829,7 @@ static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
     ls_gf_hw_get_job_run_end_cmds(&p, pid, buf, rb_dwords, d->cmd_tmpl);
 
     ring0_push_bytes(d, buf, rb_bytes);
-    g_core_ops.zfree(buf);
+    if (buf != stack_buf) g_core_ops.zfree(buf);
     d->hw_pid_fence[pid] = d->last_fence;
     d->submits++;
     return 0;
@@ -874,6 +986,24 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
         g_core_ops.zfree(d);
         return NULL;
     }
+    d->shared_surf_buckets = (int16_t *)g_core_ops.zalloc(sizeof(int16_t) * LS_SURF_HASH_BUCKETS);
+    if (!d->shared_surf_buckets) {
+        g_core_ops.zfree(d->shared_surfs);
+        g_core_ops.zfree(d->pt_l2);
+        g_core_ops.zfree(d);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < LS_SURF_HASH_BUCKETS; i++) d->shared_surf_buckets[i] = -1;
+    for (uint32_t i = 0; i < LS_MAX_SHARED_SURFS; i++) {
+        d->shared_surfs[i].hash_next = (i + 1u < LS_MAX_SHARED_SURFS) ? (int16_t)(i + 1u) : -1;
+    }
+    d->shared_surf_free_head = 0;
+
+    for (uint32_t i = 0; i < LS_SYNC_HASH_BUCKETS; i++) d->sync_buckets[i] = -1;
+    for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
+        d->syncs[i].hash_next = (i + 1u < LS_MAX_SYNCS) ? (int16_t)(i + 1u) : -1;
+    }
+    d->sync_free_head = 0;
     d->env = *env;
 
     /* Compute bypass window exactly as lisuan_device.c:582-585 */
@@ -934,6 +1064,10 @@ void ls_render_destroy(ls_render_dev *d) {
     if (d->pt_l2) {
         g_core_ops.zfree(d->pt_l2);
         d->pt_l2 = NULL;
+    }
+    if (d->shared_surf_buckets) {
+        g_core_ops.zfree(d->shared_surf_buckets);
+        d->shared_surf_buckets = NULL;
     }
     if (d->shared_surfs) {
         g_core_ops.zfree(d->shared_surfs);
@@ -1157,34 +1291,32 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         ls_sync_create_uapi *sc = (ls_sync_create_uapi *)data;
         ls_bo *b = alloc_bo_slot(d, LS_PAGE_SIZE, LS_PAGE_SIZE, 1, 0);
         if (!b) return -ENOMEM;
-        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
-            if (!d->syncs[i].used) {
-                d->syncs[i].used = 1;
-                d->syncs[i].handle = d->next_sync_handle++;
-                d->syncs[i].owner_id = d->cur_owner_id;
-                d->syncs[i].bo_handle = b->handle;
-                d->syncs[i].vram_off = b->vram_off;
-                d->syncs[i].bypass_va = b->gpu_va;
-                d->syncs[i].rb_index = sc->ring_buffer;
-                d->syncs[i].last_signaled_val = 0;
-                sc->sync_object_handle = d->syncs[i].handle;
-                sc->buffer_handle = b->handle;
-                sc->gpu_va = b->gpu_va;
-                sc->virtual_address = 0;
-                return 0;
-            }
+        uint32_t sh = d->next_sync_handle++;
+        if (sh == 0u) sh = d->next_sync_handle++;
+        int16_t slot = sync_alloc_insert(d, sh);
+        if (slot < 0) {
+            ls_render_gem_close(d, b->handle);
+            return -ENOMEM;
         }
-        ls_render_gem_close(d, b->handle);
-        return -ENOMEM;
+        ls_sync *sy = &d->syncs[slot];
+        sy->owner_id          = d->cur_owner_id;
+        sy->bo_handle         = b->handle;
+        sy->vram_off          = b->vram_off;
+        sy->bypass_va         = b->gpu_va;
+        sy->rb_index          = sc->ring_buffer;
+        sy->last_signaled_val = 0;
+        sc->sync_object_handle = sy->handle;
+        sc->buffer_handle      = b->handle;
+        sc->gpu_va             = b->gpu_va;
+        sc->virtual_address    = 0;
+        return 0;
     }
 
     case LS_GF_SYNC_SIGNAL: {
         ls_sync_signal_uapi *si = (ls_sync_signal_uapi *)data;
-        ls_sync *sy = NULL;
-        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
-            if (d->syncs[i].used && d->syncs[i].handle == si->sync_object_handle) { sy = &d->syncs[i]; break; }
-        }
-        if (!sy) return -ENOENT;
+        int16_t slot = sync_find_slot(d, si->sync_object_handle);
+        if (slot < 0) return -ENOENT;
+        ls_sync *sy = &d->syncs[slot];
         if (si->fence_value > sy->last_signaled_val) sy->last_signaled_val = si->fence_value;
         /* Emit 20-byte monitor-fence write packet into kcmd page and submit on Ring0 (lisuan_sync.c:248-291) */
         if (d->kcmd_cursor + 32 > LS_PAGE_SIZE) d->kcmd_cursor = 0;
@@ -1207,11 +1339,9 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
 
     case LS_GF_SYNC_WAIT: {
         ls_sync_signal_uapi *wi = (ls_sync_signal_uapi *)data;
-        ls_sync *sy = NULL;
-        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
-            if (d->syncs[i].used && d->syncs[i].handle == wi->sync_object_handle) { sy = &d->syncs[i]; break; }
-        }
-        if (!sy) return -ENOENT;
+        int16_t slot = sync_find_slot(d, wi->sync_object_handle);
+        if (slot < 0) return -ENOENT;
+        ls_sync *sy = &d->syncs[slot];
         volatile uint64_t *fv = (volatile uint64_t *)(d->env.vram_cpu_base + sy->vram_off);
         for (uint32_t tries = 0; tries < 50000; tries++) {
             if (*fv >= wi->fence_value) return 0;
@@ -1223,13 +1353,11 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
 
     case LS_GF_SYNC_DESTROY: {
         ls_sync_destroy_uapi *sd = (ls_sync_destroy_uapi *)data;
-        for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
-            if (d->syncs[i].used && d->syncs[i].handle == sd->sync_object_handle) {
-                uint32_t bh = d->syncs[i].bo_handle;
-                d->syncs[i].used = 0;
-                ls_render_gem_close(d, bh);
-                break;
-            }
+        int16_t slot = sync_find_slot(d, sd->sync_object_handle);
+        if (slot >= 0) {
+            uint32_t bh = d->syncs[slot].bo_handle;
+            sync_unlink_and_free(d, slot);
+            ls_render_gem_close(d, bh);
         }
         return 0;
     }
@@ -1357,6 +1485,7 @@ static void shared_surf_release_ref(ls_render_dev *d, ls_shared_surf *ss) {
     if (!d || !ss || !ss->used || ss->refcount == 0u) return;
     ss->refcount--;
     if (ss->refcount == 0u) {
+        int16_t slot = (int16_t)(ss - d->shared_surfs);
         /* Wait for any in-flight pageoff or scanout blit touching this VRAM before freeing */
         if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
         uint32_t vkey = ss->surface_id | 0x80000000u;
@@ -1366,9 +1495,10 @@ static void shared_surf_release_ref(ls_render_dev *d, ls_shared_surf *ss) {
                 d->blit_slots[k].used = 0;
             }
         }
+        shared_surf_hash_remove(d, slot);
         invis_vram_free(d, ss->vram_off, ss->size);
-        ss->used = 0;
         ss->kernel_pinned = 0;
+        shared_surf_free_slot(d, slot);
         if (d->shared_surf_count > 0u) d->shared_surf_count--;
     }
 }
@@ -1406,7 +1536,7 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
     if (!d) return;
     for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
         if (d->syncs[i].used && d->syncs[i].owner_id == owner_id) {
-            d->syncs[i].used = 0;
+            sync_unlink_and_free(d, (int16_t)i);
         }
     }
     for (uint32_t i = 0; i < LS_MAX_CTXS; i++) {
@@ -1473,13 +1603,10 @@ int ls_render_gem_close(ls_render_dev *d, uint32_t handle) {
 
 int ls_render_sync_vram_off(const ls_render_dev *d, uint32_t sync_handle, uint64_t *vram_off_out) {
     if (!d || !vram_off_out) return -EINVAL;
-    for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
-        if (d->syncs[i].used && d->syncs[i].handle == sync_handle) {
-            *vram_off_out = d->syncs[i].vram_off;
-            return 0;
-        }
-    }
-    return -ENOENT;
+    int16_t slot = sync_find_slot(d, sync_handle);
+    if (slot < 0) return -ENOENT;
+    *vram_off_out = d->syncs[slot].vram_off;
+    return 0;
 }
 
 int ls_render_lookup_mmap(ls_render_dev *d, uint64_t cookie, uint64_t *vram_off_out,
@@ -1873,19 +2000,7 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     uint64_t aligned_sz = align_up(req_size, 65536ULL);
     if (aligned_sz > LS_PAGEOFF_MAX_BYTES) return -EINVAL;
 
-    int found = -1, free_ss = -1;
-    for (int i = 0; i < LS_MAX_SHARED_SURFS; i++) {
-        if (d->shared_surfs[i].used) {
-            if (d->shared_surfs[i].surface_id == surface_id && d->shared_surfs[i].plane == plane) {
-                found = i;
-                break;
-            }
-        } else if (free_ss < 0) {
-            free_ss = i;
-        }
-    }
-
-    int ss_idx = found;
+    int ss_idx = shared_surf_find_slot(d, surface_id, plane);
     int newly_created = 0;
     uint64_t vram_off = 0, ss_size = 0;
     if (ss_idx >= 0) {
@@ -1893,9 +2008,13 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
         vram_off = d->shared_surfs[ss_idx].vram_off;
         ss_size  = d->shared_surfs[ss_idx].size;
     } else {
+        int16_t free_ss = shared_surf_alloc_slot(d);
         if (free_ss < 0) return -ENOMEM;
-        if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) return -ENOMEM;
-        ss_idx        = free_ss;
+        if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) {
+            shared_surf_free_slot(d, free_ss);
+            return -ENOMEM;
+        }
+        ss_idx        = (int)free_ss;
         ss_size       = aligned_sz;
         newly_created = 1;
     }
@@ -1903,7 +2022,10 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     uint8_t vm_idx = 0;
     ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
     if (!vm || (!vm->bos && vm_grow_bos(vm) != 0)) {
-        if (newly_created) invis_vram_free(d, vram_off, ss_size);
+        if (newly_created) {
+            invis_vram_free(d, vram_off, ss_size);
+            shared_surf_free_slot(d, (int16_t)ss_idx);
+        }
         return -ENOMEM;
     }
 
@@ -1920,7 +2042,10 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     if (slot >= vm->bo_cap) {
         uint32_t old_cap = vm->bo_cap;
         if (vm_grow_bos(vm) != 0) {
-            if (newly_created) invis_vram_free(d, vram_off, ss_size);
+            if (newly_created) {
+                invis_vram_free(d, vram_off, ss_size);
+                shared_surf_free_slot(d, (int16_t)ss_idx);
+            }
             return -ENOMEM;
         }
         slot = old_cap;
@@ -1935,6 +2060,7 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
         d->shared_surfs[ss_idx].size          = ss_size;
         d->shared_surfs[ss_idx].kernel_pinned = kernel_pin ? 1u : 0u;
         d->shared_surfs[ss_idx].refcount      = 1u + (kernel_pin ? 1u : 0u);
+        shared_surf_hash_insert(d, (int16_t)ss_idx);
         d->shared_surf_count++;
     } else {
         if (kernel_pin && !d->shared_surfs[ss_idx].kernel_pinned) {
@@ -1963,45 +2089,34 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
 }
 
 int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) {
-    if (!d || !d->shared_surfs || !surface_id) return -ENOENT;
-    for (int i = 0; i < LS_MAX_SHARED_SURFS; i++) {
-        if (d->shared_surfs[i].used &&
-            d->shared_surfs[i].surface_id == surface_id &&
-            d->shared_surfs[i].plane == plane) {
-            if (!d->shared_surfs[i].kernel_pinned) return 0;
-            d->shared_surfs[i].kernel_pinned = 0;
-            shared_surf_release_ref(d, &d->shared_surfs[i]);
-            if (d->shared_surfs[i].used) {
-                /* Kernel IOSurface died while a dying GEM BO still holds a ref:
-                 * flush cached scanout blit slot and detach surface_id so a recycled ID cannot collide. */
-                uint32_t vkey = d->shared_surfs[i].surface_id | 0x80000000u;
-                for (int k = 0; k < LS_BLIT_SLOTS; k++) {
-                    if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {
-                        wait_ring0_fence(d, d->blit_slots[k].last_fence);
-                        d->blit_slots[k].used = 0;
-                    }
-                }
-                d->shared_surfs[i].surface_id = 0;
+    int i = shared_surf_find_slot(d, surface_id, plane);
+    if (i < 0) return -ENOENT;
+    if (!d->shared_surfs[i].kernel_pinned) return 0;
+    d->shared_surfs[i].kernel_pinned = 0;
+    shared_surf_release_ref(d, &d->shared_surfs[i]);
+    if (d->shared_surfs[i].used) {
+        /* Kernel IOSurface died while a dying GEM BO still holds a ref:
+         * flush cached scanout blit slot and detach from hash + clear surface_id so a recycled ID cannot collide. */
+        uint32_t vkey = d->shared_surfs[i].surface_id | 0x80000000u;
+        for (int k = 0; k < LS_BLIT_SLOTS; k++) {
+            if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {
+                wait_ring0_fence(d, d->blit_slots[k].last_fence);
+                d->blit_slots[k].used = 0;
             }
-            return 0;
         }
+        shared_surf_hash_remove(d, (int16_t)i);
+        d->shared_surfs[i].surface_id = 0;
     }
-    return -ENOENT;
+    return 0;
 }
 
 int ls_render_lookup_shared_surf(const ls_render_dev *d, uint32_t surface_id, uint32_t plane,
                                  uint64_t *vram_off_out, uint64_t *size_out) {
-    if (!d || !d->shared_surfs || !surface_id) return -ENOENT;
-    for (int i = 0; i < LS_MAX_SHARED_SURFS; i++) {
-        if (d->shared_surfs[i].used &&
-            d->shared_surfs[i].surface_id == surface_id &&
-            d->shared_surfs[i].plane == plane) {
-            if (vram_off_out) *vram_off_out = d->shared_surfs[i].vram_off;
-            if (size_out)     *size_out     = d->shared_surfs[i].size;
-            return 0;
-        }
-    }
-    return -ENOENT;
+    int i = shared_surf_find_slot(d, surface_id, plane);
+    if (i < 0) return -ENOENT;
+    if (vram_off_out) *vram_off_out = d->shared_surfs[i].vram_off;
+    if (size_out)     *size_out     = d->shared_surfs[i].size;
+    return 0;
 }
 
 int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane, uint64_t bytes,

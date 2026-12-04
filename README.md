@@ -37,7 +37,7 @@
 | ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.8`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff` 与翻页前 VSync 等待 |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
 | ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | `debug.lsdrm_zerocopy=1`，消除显示路径 PCIe 搬运，支持热开关，实测 11,000+ 帧 0 花屏 |
-| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝（`LsDRM 1.3.9` + `LsAccel 1.1.7` 实机验通） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 984.8 FPS (+239% / 3.4×)`**、`WindowServer` CPU `~76% → 56%`；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`），菜单栏与三项双进程回归全通，默认 `debug.lsdrm_surfshare=0` 支持运行时热开启 |
+| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.10` + `LsAccel 1.1.8`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；`1.3.10` 起开机默认开启 `debug.lsdrm_surfshare=1`（保留 `-lssurfshareoff` 与运行时热开关）、三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，消除 `IOSleep(1)` 2.6–3.4 ms 尾部毛刺）、`umaps`/`syncs`/`shared_surfs` O(1) 哈希与 `NVMTL` 默认导入缓存（`1.427 → 0.007 ms`，204×） |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + 融合 `SurfaceOut` + `HOST_CACHED` 读回池 | 融合 App 读回与 WindowServer 扫描 detile 进主 CommandBuffer 尾部（Ring0 提交精确减半 `-50%`），配合 `HOST_CACHED`（`type[3]`）池与跳过无用 `nvmtl_vram_gen` IPC，2560×1440 IOSurface 实测 `189.9 → 272.9 FPS (+43.7%)`；设备名精简为 `Lisuan 7G100 Series` |
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 监控 | 活动监视器 GPU 遥测 & `LisuanMonitor.app` | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持实时 GPU 核心/显存/视频编解码占用率、温度、风扇与 VRAM；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
@@ -71,7 +71,7 @@
 |   LsAccel.kext (1.1.8)          |                                 |
 |   IOAccelerator 代理/遥测/钉住  |                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.9)                       |
+| LsGopFB.kext   |         LsDRM.kext (1.3.10)                      |
 | (1.2.3)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync硬Flip/LUT|  跨进程共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+

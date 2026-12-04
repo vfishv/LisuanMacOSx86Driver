@@ -1614,8 +1614,11 @@ static uint64_t nvmtl_ic_env_u64(const char *name, uint64_t def)
 static int nvmtl_ic_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_SURF_IMPORT_CACHE"); on = e && e[0] == '1';
-                  nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset"); }
+    if (on < 0) {
+        const char *e = getenv("NVMTL_SURF_IMPORT_CACHE");
+        on = (e && *e) ? (e[0] == '1') : (nvmtl_vk_vendor() == 0x4c54 ? 1 : 0);
+        nvlog("family VRAM import cache %s (NVMTL_SURF_IMPORT_CACHE=%s)", on ? "on" : "off", e ?: "unset");
+    }
     return on;
 }
 static uint64_t nvmtl_ic_idle_ns(void) { static uint64_t v; static dispatch_once_t o; dispatch_once(&o, ^{ v = nvmtl_ic_env_u64("NVMTL_SURF_IMPORT_CACHE_IDLE_MS", 2000) * 1000000ull; }); return v; }
