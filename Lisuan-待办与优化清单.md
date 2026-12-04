@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-04 19:59  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.14`** `50D267E8` + **`LsAccel 1.1.10`** `6059132B` + **`LsGopFB 1.2.6`** `369EA144` + `NVMTLDriver 76B45CD4` + **`liblsvt_h264 A6000B43`**：4K@120Hz + 2K@60Hz 混刷双屏、10-bit `X2R10G10B10` 硬件扫描 ABI v4 + `l10r`/`BGRA`/`RGhA` 转换、活动监视器「GPU」页逐进程 `% GPU` / `GPU 时间` 10 进程实机验通、开机默认 `debug.lsdrm_zerocopy=0` / `debug.lsdrm_surfshare=0`、Chrome 多标签页 YouTube AV1 硬解死锁根治，`15,209/15,209` 帧 HW-BLIT + Flip、`reset_count=0`）  
+> **最后更新**：2026-12-04 20:46  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.14`** `50D267E8` + **`LsAccel 1.1.10`** `6059132B` + **`LsGopFB 1.2.6`** `369EA144` + `NVMTLDriver 76B45CD4` + **`libnvmtl_translate FF0EEC74`** + **`liblsvt_h264 A6000B43`**：4K@120Hz + 2K@60Hz 混刷双屏、10-bit `X2R10G10B10` 硬件扫描 ABI v4 + `l10r`/`BGRA`/`RGhA` 转换、活动监视器「GPU」页逐进程 `% GPU` / `GPU 时间` 10 进程实机验通、开机默认 `debug.lsdrm_zerocopy=0` / `debug.lsdrm_surfshare=0`、Chrome 多标签页 YouTube AV1 硬解死锁根治、WebGL `fps3ademo-saltline` `array<sampler, 1>` 白屏根治，`15,209/15,209` 帧 HW-BLIT + Flip、`reset_count=0`）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -14,6 +14,7 @@
 | `LsGopFB.kext` | **`1.2.6`** (`369EA144`) | **`1.2.6`** (`369EA144`) | ✅ 已冷启验通！4K@120Hz（HBR3+DSC+1C4P PLL）+ 2K@60Hz 混刷双屏、10-bit `X2R10G10B10` 硬件扫描（`kIO30BitDirectPixels` + ABI v4 `scanout_30bit`，支持 `-lsno10bit`）、modeset 静音 Flip/VBL、256×30-bit 硬件 Gamma LUT、`Reg_Sr_2f` VSync 边沿翻页、`LsGopFBWaitFlip`（`129` 次命中 `0` 超时）与 `Rback_Vcounter` 锁相 VBL |
 | `LsAccel.kext` | **`1.1.10`** (`6059132B`) | **`1.1.10`** (`6059132B`) | ✅ 已冷启验通！`LsVkProcSubmitter : IOAccelSubmitter2` 独立 workloop 每 240 ms 更新活动监视器逐进程 GPU 统计（实测 10 活跃进程，`debug.lsaccel_proc_submitters=10`，支持 `-lsprocstatsoff`）+ 10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换），实机 `15,209/15,209` 帧 HW-BLIT + Flip 零错误 |
 | `libvulkan_lisuan.dylib` | **`ED166216`** | **`ED166216`** | ✅ 已加载，导出 `ls_nvk_stage_import` / `ls_nvk_surface_dirty`，实现 `b_drmPrimeFDToHandle` + `b_lseek64` + 失败路径防重复 `close(imp.fd)` |
+| `libnvmtl_translate.dylib` | **`FF0EEC74`** | **`FF0EEC74`** | ✅ NullMoth `v3.1` + `patches/translator-single-element-sampler-array.patch`（修复 `array<sampler, 1>` byval 采样器数组翻译失败导致的 WebGL 白屏，64/64 单测 + `spirv-val` + Chrome 实机验通） |
 | `liblsvt_h264.dylib` | **`A6000B43`** | **`A6000B43`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1，已根治 Chrome 多标签页 AV1 暂停切页死锁 & 动态分辨率输出）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
 | `NVMTLDriver.bundle` | **`76B45CD4`** | **`6749EB7D`** | 🔄 `6749EB7D` 对 `0x4c54` 默认开启 `NVMTL_SURF_IMPORT_CACHE`（实测 `1024×768` IOSurface 封装 `1.427 → 0.007 ms`，204× 加速，`[WS-5]` `1036.1 FPS`；保留 `=0` 覆盖，随 `LsDRM 1.3.10` 一并部署） |
 | `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
@@ -84,9 +85,11 @@
 - [ ] **切换 Dell 显示器分辨率时出现闪烁（显示管线稳定性排查）**
   - 现象：在 Dell 显示器切换分辨率 / 缩放模式时画面闪烁（及偶发黑屏）。
   - 排查方向：检查 `LsGopFB` DDM 模式切换（`ddm_modeset` / `PLNS` / `Sw_Flip_En` / `DP` 链路重训练时序）与 `LsAccel` `displayModeWillChange` / `displayModeDidChange` / 双缓冲 Flip 偏移重置是否未先静音扫描或未等 vblank 对齐。
-- [ ] **WebGL 渲染异常：`https://realskyrin.github.io/fps3ademo-saltline/` 画面基本呈白色**
-  - 现象：浏览器打开该 WebGL 3D FPS Demo 时画面大面积呈纯白。
-  - 排查方向：通过 `NVMTL_VERBOSE=1` / Chrome DevTools 抓取 ANGLE Metal 后端报错、SPIR-V 翻译告警（`libnvmtl_translate.dylib`）、depth/sRGB/blend/HDR tone-mapping 或 MSAA resolve / `clear` / float render-target 格式支持情况。
+- [x] **WebGL 渲染异常：`https://realskyrin.github.io/fps3ademo-saltline/` 画面大面积呈白色（2026-12-04，`libnvmtl_translate FF0EEC74` 已实机验通！）**
+  - **根因**：Three.js 单平行光阴影声明 `directionalShadowMap[1]`，ANGLE 生成 `array<sampler, 1>`，Metal 编译为 `ptr byval([1 x ptr addrspace(2)])` 但 `!air.location_index` count 为 `1`；`metal2vulkan` 的 `meta/mod.rs:1266` 与 `stage_input/mod.rs:950` 仅对 `count > 1` 启用 `ParamBinding::SamplerArray`，导致采样器 GEP+load 未降级，触发 `CreateMslShader:1620` 报错（`sampler operand is a pointer whose exact sampler state was not recovered`）→ Chrome GPU 进程崩溃（`exit_code=8704`）→ `CONTEXT_LOST_WEBGL` 画布呈白。
+  - **修复**：修补 `stage_input/mod.rs` 对 `OpTypeArray` 点类型的单元素采样器数组启用 `ParamBinding::SamplerArray`，补 2 条回归单测并导出 [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) 接入 `tools/ci-build-release.sh`；`64/64` 单测 + 实抓 Saltline `retry.ll` 端到端 `spirv-val --target-env vulkan1.2` PASS，替换 `libnvmtl_translate.dylib`（`FF0EEC74`）后 Chrome 实机正常显示 3D 画面。
+- [ ] **重负载 3D 稳定性与同步根治（`LsDRM 1.3.15` + `libvulkan_lisuan` — 解决 Saltline `q=high` 死机与卡顿）**
+  - **已定位 4 处源码根因（2026-12-04 只读审计实锤）**：① `ls_render_core.c:831` `ring0_push_bytes` 缺少 `mmio_head` 空间校验（对照 Linux `gf_ringbuffer.c:263-310`），高提交率下可套圈覆写在途 Ring0 命令；② `ls_render_core.c:1548` `LS_GF_SYNC_SIGNAL` 的 `kcmd` 仅 4 KiB（128 槽）无退休检查（对照 Linux `lisuan_ring.c:72` 2 MiB）；③ `ls_render_core.c:550-584` `vm_acquire_hw_procid` 持 `gLock` 忙等 500 ms 且超时后仍强抢活跃 `procid`；④ `ls-vk-bridge/drm_backend.c:1169` 将 `drmSyncobjWait` 桩为 `return 0` 且 `LS_GF_CS` 忽略 `signal_objects`，导致 `vkWaitForFences` 2–9 µs 假返回、全栈仅靠 `nvmtl_keep_verdict` `usleep(50)` 兜底。
 - [x] **为 `https://github.com/vfishv/LisuanMacOSx86Driver` 接入 GitHub Actions 自动编译产物（已完成）**
   - 已在 GitHub 仓库部署 `.github/workflows/release.yml` + `tools/ci-build-release.sh`（支持 `v*` tag 自动发布与 `workflow_dispatch` 手动触发），在 `macos-15` runner 上全栈交叉编译 9 个 `x86_64` Mach-O 产物并校验零 Homebrew 链接 / 零闭源 `.so` 泄漏（已首通 `v1.3.6`，同步升级至 `v1.3.14`）。
 - [ ] **DP / HDMI 音频输出（PCI `4c54:5010`）**

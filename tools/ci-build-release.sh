@@ -92,6 +92,20 @@ if [ -z "${NV_MACOS_DIR:-}" ]; then
 else
     echo "[Deps 1/2] Using existing NV_MACOS_DIR=$NV_MACOS_DIR"
 fi
+if [ -d "$ROOT/patches" ]; then
+    for p in "$ROOT/patches"/*.patch; do
+        [ -f "$p" ] || continue
+        if git -C "$NV_MACOS_DIR" apply --check "$p" 2>/dev/null; then
+            git -C "$NV_MACOS_DIR" apply "$p"
+            echo "[Deps 1/2] Applied patch: $(basename "$p")"
+        elif git -C "$NV_MACOS_DIR" apply --check --reverse "$p" 2>/dev/null; then
+            echo "[Deps 1/2] Patch already applied: $(basename "$p")"
+        else
+            echo "ERROR: Failed to apply patch $(basename "$p") to $NV_MACOS_DIR" >&2
+            exit 1
+        fi
+    done
+fi
 export NV_MACOS_DIR
 
 # ------------------------------------------------------------------------------

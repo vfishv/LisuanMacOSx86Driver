@@ -11,7 +11,7 @@
 ## Known Issues
 
 - Changing display resolution may cause a black screen or flickering (e.g. flickering observed when switching resolutions on a Dell monitor).
-- Certain complex WebGL scenes render incorrectly (e.g. `https://realskyrin.github.io/fps3ademo-saltline/` renders mostly white).
+- Heavy sustained 3D / WebGL workloads (e.g. Saltline `q=high`) can drop desktop compositing FPS or hang the GPU (root-caused to missing Ring0/kcmd backpressure and stubbed `drmSyncobjWait`; planned for `LsDRM 1.3.15`).
 
 ---
 
@@ -51,7 +51,8 @@
 | ✅ | Media | VideoToolbox Hardware Video Encoder Engine (VC9000E, H.264 / HEVC) | Bundled into `liblsvt_h264.dylib` (auto-registered, opt-out via `LS_NO_VPU_ENC=1`); `VTCompressionSession` hits hardware natively (`UsingHardwareAcceleratedVideoEncoder=TRUE`); verified **H.264** (1080p `127.1 FPS` / 720p BGRA screen-record pipeline `135.0 FPS`) and **HEVC** (1080p `92.9 FPS` / 720p BGRA `146.9 FPS`) encode-decode round-trip with zero errors (note: official `gf_drv_video.so` does not expose AV1 encode) |
 | ⬜ | Compatibility | Zero-Exclusion Allowlist (Clear Remaining 3 Entries in `nvmtl-allow.txt`) | Fix `-SecurityAgent` (`SCNMTLMorphDeformer`) and optimize `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | Display | HDR10 Metadata Output (`disp_hdr.c`) | 10-bit `X2R10G10B10` hardware scanout and `LsAccel` `l10r`/`BGRA`/`RGhA` conversion are wired; pending macOS HDR10 toggle and static HDR metadata signaling |
-| ⬜ | Rendering | WebGL Compatibility Investigation (`fps3ademo-saltline` White Screen) | Diagnose Chrome/WebGL (ANGLE Metal backend) rendering mostly white on `https://realskyrin.github.io/fps3ademo-saltline/` |
+| ✅ | Rendering | WebGL Single-Element Sampler Array Fix (`fps3ademo-saltline` White Screen, `libnvmtl_translate FF0EEC74`) | Patch [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) fixes `metal2vulkan` rejecting Three.js/ANGLE `array<sampler, 1>` (`byval([1 x ptr addrspace(2)])`), eliminating GPU process crashes and WebGL white screens; integrated into CI and verified on hardware |
+| ⬜ | Stability | `LsDRM` Ring0 Flow Control / `kcmd` Guard & Real `drm_syncobj` Wait (`LsDRM 1.3.15`) | Add Ring0 `mmio_head` free-space checks, larger tracked `kcmd` ring, safe `procid` eviction, and real `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT` synchronization |
 | ⬜ | Advanced | Overclock Toggle (Boost Mode: 1836 → 1998 MHz) | Pending extraction of the Windows driver MCU mailbox Boost command ID for `LsDRM` and `LisuanMonitor.app` |
 | ⬜ | UX | Silent Kernel Logs by Default (`-lsverbose` Opt-In) | Zero extraneous kernel log output during normal daily use |
 

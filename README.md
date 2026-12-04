@@ -11,7 +11,7 @@
 # 目前的问题
 
 - 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
-- 部分复杂 WebGL 场景渲染异常（如 `https://realskyrin.github.io/fps3ademo-saltline/` 画面基本呈白色）
+- 高负载 3D / WebGL 场景（如 Saltline 高画质 `q=high`）下桌面帧率下降或偶发卡死（已定位至 `LsDRM` Ring0/kcmd 反套圈与 `drmSyncobjWait` 同步缺口，待 `LsDRM 1.3.15` 修复）
 
 ---
 
@@ -51,7 +51,8 @@
 | ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | 显示 | HDR10 元数据输出（`disp_hdr.c`） | 10-bit `X2R10G10B10` 硬件扫描与 `LsAccel` `l10r`/`BGRA`/`RGhA` 转换已打通，待接入 macOS HDR10 开关与静态元数据下发 |
-| ⬜ | 渲染 | WebGL 兼容性排查（`fps3ademo-saltline` 白屏问题） | 排查 Chrome/WebGL（ANGLE Metal 后端）渲染 `https://realskyrin.github.io/fps3ademo-saltline/` 画面大面积呈白色的问题 |
+| ✅ | 渲染 | WebGL 单元素采样器数组兼容（`fps3ademo-saltline` 白屏修复，`libnvmtl_translate FF0EEC74`） | 补丁 [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) 修复 `metal2vulkan` 对 Three.js/ANGLE `array<sampler, 1>`（`byval([1 x ptr addrspace(2)])`）翻译拒收导致的 GPU 进程崩溃与 WebGL 白屏，已接入 CI 自动编译并实机验通 |
+| ⬜ | 稳定性 | `LsDRM` Ring0 流控 / `kcmd` 防覆写 & 真 `drm_syncobj` 同步（`LsDRM 1.3.15`） | 补齐 Ring0 `mmio_head` 空间校验、`kcmd` 扩容与退休保护、安全 `procid` 驱逐，以及 `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT` 真同步 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
 
