@@ -29,12 +29,31 @@
 #include <IOKit/IODeviceMemory.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
+#include <libkern/OSAtomic.h>
 #include <libkern/version.h>
 #include <mach/kmod.h>
+#include <sys/sysctl.h>
 #include "ls_ddm_glue.h"
 
 static int gLsFbVerbose = 0;
 #define LSFB_LOG(fmt, ...) do { if (gLsFbVerbose) IOLog("LsGopFB: " fmt "\n", ##__VA_ARGS__); } while (0)
+
+static int    gLsGopVsyncFlip      = 1;  /* RW sysctl debug.lsgopfb_vsync_flip (0 = immediate 1.2.2 behavior) */
+static int    gLsGopSr2fBoot       = -1; /* RO sysctl debug.lsgopfb_sr2f_boot (raw UEFI SR_2F byte on head 0) */
+static SInt64 gCntFlipWaits        = 0;  /* RO sysctl debug.lsgopfb_flip_waits */
+static SInt64 gCntFlipWaitTimeouts = 0;  /* RO sysctl debug.lsgopfb_flip_wait_timeouts */
+static SInt64 gCntVblLocks         = 0;  /* RO sysctl debug.lsgopfb_vbl_locks */
+
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_sr2f_boot, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopSr2fBoot, 0, "Raw UEFI boot value of head 0 SR_2F register before LsGopFB init");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_flip_waits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntFlipWaits, "Number of pre-blit waits for hardware Epl0_Sw_Flip_Trig VSync clear");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_flip_wait_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntFlipWaitTimeouts, "Number of LsGopFBWaitFlip 25ms safety timeouts");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_vbl_locks, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntVblLocks, "Number of VBL timer cycles phase-locked to hardware Rback_Vcounter");
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -45,6 +64,7 @@ static constexpr uint32_t kMaxHeads        = 4u;
 /* Scanout query & hardware flip ABI shared with LsAccel */
 #define LS_GOPFB_FN_SCANOUT   "LsGopFBScanout"
 #define LS_GOPFB_FN_FLIP      "LsGopFBFlip"
+#define LS_GOPFB_FN_WAIT_FLIP "LsGopFBWaitFlip"
 #define LS_GOPFB_ABI_VERSION   1u
 #define LS_GOPFB_ABI_VERSION2  2u
 #define LS_GOPFB_ABI_VERSION3  3u
@@ -78,7 +98,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.1", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.3", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -153,7 +173,10 @@ class LsGopFB : public IOFramebuffer {
     thread_call_t     fVblTimer = nullptr;
     thread_call_t     fHpdTimer = nullptr;
     uint64_t          fVblNext = 0;
-    uint64_t          fFrameNs = 16666667ULL; /* dynamically updated on mode switch */
+    uint64_t          fFrameNs = 16666667ULL; /* dynamically updated from exact pixel clock */
+    uint32_t          fVdisplay = 0;
+    uint32_t          fVtotal = 0;
+    bool              fSysctlInstalled = false;
     volatile bool     fStopping = false;
     volatile bool     fVblPaused = false;
     volatile bool     fConnected = true;
@@ -203,12 +226,45 @@ class LsGopFB : public IOFramebuffer {
     uint8_t           fLastHpdMask = 0;
 
     static constexpr uint32_t kPlnsOffTable[4] = { 0x9000u, 0xa000u, 0xb000u, 0xc000u };
+    /* Official Linux disp_reg.h:13-16, SR_register.h:73, PLNS_register.h:1546-1559 */
+    static constexpr uint32_t kSrOffTable[4]   = { 0x5010u, 0x5210u, 0x5410u, 0x5610u };
+    static constexpr uint32_t kRegSr2fOff      = 0x1fu; /* bit 0 = Epl0_Vsync_On_Flip */
+    static constexpr uint32_t kRegPlnsMmio2c   = 0xb0u; /* bits 12:0 = Rback_Vcounter, bit 27 = Rback_Vblk */
 
+    uint8_t mmioR8(uint32_t off) const {
+        return *(volatile const uint8_t *)(fMmio + off);
+    }
+    void mmioW8(uint32_t off, uint8_t val) const {
+        *(volatile uint8_t *)(fMmio + off) = val;
+    }
     uint32_t mmioR32(uint32_t off) const {
         return *(volatile const uint32_t *)(fMmio + off);
     }
     void mmioW32(uint32_t off, uint32_t val) const {
         *(volatile uint32_t *)(fMmio + off) = val;
+    }
+
+    static uint64_t computeFrameNs(const LsDdmMode &m) {
+        if (m.htotal > m.hdisplay && m.vtotal > m.vdisplay && m.clock_khz >= 1000u) {
+            uint64_t ns = ((uint64_t)m.htotal * (uint64_t)m.vtotal * 1000000ULL) / (uint64_t)m.clock_khz;
+            if (ns >= 4000000ULL && ns <= 50000000ULL) return ns; /* 20..250 Hz sanity clamp */
+        }
+        uint32_t hz = m.vrefresh ? m.vrefresh : 60u;
+        return 1000000000ULL / hz;
+    }
+
+    void updateTimingLocked(const LsDdmMode &m) {
+        fFrameNs  = computeFrameNs(m);
+        fVdisplay = m.vdisplay;
+        fVtotal   = (m.vtotal > m.vdisplay) ? m.vtotal : 0u;
+    }
+
+    void applyVsyncOnFlip(bool enable) const {
+        if (!fMmio || fPortIdx >= 4u) return;
+        const uint32_t off = kSrOffTable[fPortIdx] + kRegSr2fOff;
+        uint8_t cur  = mmioR8(off);
+        uint8_t want = enable ? (uint8_t)(cur | 0x01u) : (uint8_t)(cur & ~0x01u);
+        if (want != cur) mmioW8(off, want);
     }
 
     static uint32_t alignPitch(uint32_t w) {
@@ -284,8 +340,7 @@ class LsGopFB : public IOFramebuffer {
             fDefaultModeId = 1;
         }
         fCurModeId = 1;
-        uint32_t hz = fModes[0].vrefresh ? fModes[0].vrefresh : 60u;
-        fFrameNs = 1000000000ULL / hz;
+        updateTimingLocked(fModes[0]);
 
         LSFB_LOG("head %u (DP_%c): mode list built (%u modes, startup=%ux%u@%uHz, default_id=%u=%ux%u@%uHz)",
                  fHeadIndex, 'A' + (int)fPortIdx, fModeCount,
@@ -296,9 +351,30 @@ class LsGopFB : public IOFramebuffer {
         if (fStateLock) IOLockUnlock(fStateLock);
     }
 
+    IOReturn waitFlipReady() const {
+        if (!fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
+            return kIOReturnSuccess;
+        /* Reg_Plns_Mmio_1 bit 0 (Epl0_Sw_Flip_Trig) stays 1 while pending and auto-clears to 0
+         * when hardware latches the new buffer at the VSync rising edge (disp_crtc.c:552-562). */
+        if ((mmioR32(fPlnsOff + 0x04u) & 1u) == 0u) return kIOReturnSuccess;
+        OSAddAtomic64(1, &gCntFlipWaits);
+        for (int i = 0; i < 4 && (mmioR32(fPlnsOff + 0x04u) & 1u); i++) {
+            IODelay(50);
+        }
+        for (int ms = 0; ms < 25 && (mmioR32(fPlnsOff + 0x04u) & 1u); ms++) {
+            if (fStopping || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
+            IOSleep(1);
+        }
+        if (mmioR32(fPlnsOff + 0x04u) & 1u) {
+            OSAddAtomic64(1, &gCntFlipWaitTimeouts);
+        }
+        return kIOReturnSuccess;
+    }
+
     IOReturn flipToOffset(uint64_t vramOff) {
         if (!fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
         if (vramOff != fBar0Off && vramOff != fBackOff) return kIOReturnBadArgument;
+        applyVsyncOnFlip(gLsGopVsyncFlip != 0);
         mmioW32(fPlnsOff + 0x44u, (uint32_t)((vramOff >> 5) & 0x7fffffffu));
         uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
         mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
@@ -408,6 +484,7 @@ class LsGopFB : public IOFramebuffer {
 
         if (alreadyLitByUefi) {
             /* Zero CRTC/PLL write: switch this port's PLNS to its independent VRAM slot */
+            fb->applyVsyncOnFlip(gLsGopVsyncFlip != 0);
             uint32_t r1 = mmioR32(fb->fPlnsOff + 0x04u);
             mmioW32(fb->fPlnsOff + 0x04u, r1 | (1u << 16));
             mmioW32(fb->fPlnsOff + 0x44u, (uint32_t)((slotBaseOff >> 5) & 0x7fffffffu));
@@ -563,6 +640,7 @@ class LsGopFB : public IOFramebuffer {
                 fHwModeApplied = true;
             } else {
                 ls_ddm_dpms(fDdm, fPortIdx, 1);
+                applyVsyncOnFlip(gLsGopVsyncFlip != 0);
                 if (fMmio && fPlnsOff) {
                     uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
                     mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16));
@@ -578,10 +656,30 @@ class LsGopFB : public IOFramebuffer {
         if (!me->fVblPaused && me->fVbl.proc) {
             me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
         }
-        uint64_t period = 0;
-        nanoseconds_to_absolutetime(me->fFrameNs ? me->fFrameNs : 16666667ULL, &period);
+        const uint64_t frameNs = me->fFrameNs ? me->fFrameNs : 16666667ULL;
+        uint64_t nextDelayNs = frameNs;
+        if (gLsGopVsyncFlip != 0 && !me->fVblPaused && me->fPoweredOn &&
+            me->fMmio && me->fPlnsOff && me->fVtotal > me->fVdisplay && me->fVdisplay > 0u) {
+            /* Phase-lock VBL timer to live hardware vertical scanline Rback_Vcounter (PLNS+0xb0,
+             * gf_kms.c:1611: [0..vdisplay-1] active, [vdisplay..vtotal-1] VBlank). */
+            const uint32_t r2c   = me->mmioR32(me->fPlnsOff + kRegPlnsMmio2c);
+            const uint32_t vcnt  = r2c & 0x1fffu;
+            const uint32_t vdisp = me->fVdisplay;
+            const uint32_t vtot  = me->fVtotal;
+            if (vcnt < vtot) {
+                uint32_t lines = (vcnt < vdisp) ? (vdisp - vcnt) : ((vtot - vcnt) + vdisp);
+                if (lines < (vtot / 2u)) lines += vtot;
+                uint64_t estNs = (frameNs * (uint64_t)lines) / (uint64_t)vtot;
+                if (estNs >= frameNs / 2ULL && estNs <= (frameNs * 3ULL) / 2ULL) {
+                    nextDelayNs = estNs;
+                    OSAddAtomic64(1, &gCntVblLocks);
+                }
+            }
+        }
+        uint64_t delta = 0;
+        nanoseconds_to_absolutetime(nextDelayNs, &delta);
         uint64_t now = mach_absolute_time();
-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? (me->fVblNext + period) : (now + period);
+        me->fVblNext = now + delta;
         thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
     }
 
@@ -677,9 +775,9 @@ public:
             }
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.1 head %u (DP_%c) started %ux%u (edid=%u modes=%u flip=%d)",
+            LSFB_LOG("v1.2.3 head %u (DP_%c) started %ux%u (edid=%u modes=%u flip=%d vsync_flip=%d)",
                      fHeadIndex, 'A' + (int)fPortIdx, fWidth, fHeight,
-                     fEdidBlocks, fModeCount, fFlipReady ? 1 : 0);
+                     fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, gLsGopVsyncFlip);
             return true;
         }
 
@@ -689,6 +787,7 @@ public:
         fModesetEnabled = !PE_parse_boot_argn("-lsmodesetoff", nullptr, 0);
         fDpmsEnabled    = !PE_parse_boot_argn("-lsdpmsoff", nullptr, 0);
         fGammaEnabled   = !PE_parse_boot_argn("-lsnogamma", nullptr, 0);
+        if (PE_parse_boot_argn("-lsvsyncoff", nullptr, 0)) gLsGopVsyncFlip = 0;
 
         pci->setMemoryEnable(true);
 
@@ -745,6 +844,12 @@ public:
         }
 
         updateDoubleBufferGeometry(fGopWidth, fGopHeight, fGopRowBytes);
+        if (fMmio && fPortIdx < 4u) {
+            gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
+            if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
+            IOLog("LsGopFB: v1.2.3 head 0 (DP_%c) boot SR_2F=0x%02x (Epl0_Vsync_On_Flip=%u) -> vsync_flip=%d\n",
+                  'A' + (int)fPortIdx, gLsGopSr2fBoot, (unsigned)(gLsGopSr2fBoot & 1), gLsGopVsyncFlip);
+        }
         if (fFlipReady && fMmio && fPlnsOff) {
             uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
             mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16));
@@ -760,11 +865,20 @@ public:
             if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
             return false;
         }
+        if (!fSysctlInstalled) {
+            sysctl_register_oid(&sysctl__debug_lsgopfb_vsync_flip);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_sr2f_boot);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_flip_waits);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_flip_wait_timeouts);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_vbl_locks);
+            fSysctlInstalled = true;
+        }
         armVbl();
         registerPowerDriver(this, kPowerStates, 2);
-        LSFB_LOG("v1.2.1 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d active_plns=%u modeset=%d dpms=%d)",
+        LSFB_LOG("v1.2.3 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d vsync=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
-                 fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fActivePlnsCount,
+                 fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, gLsGopVsyncFlip,
+                 (unsigned long long)fFrameNs, fActivePlnsCount,
                  fModesetEnabled ? 1 : 0, fDpmsEnabled ? 1 : 0);
 
         /* Spawn secondary heads for all remaining UEFI-lit OR DDM-connected DP ports */
@@ -817,6 +931,14 @@ public:
             thread_call_cancel(fVblTimer);
             while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); }
             fVblTimer = nullptr;
+        }
+        if (!fIsSecondary && fSysctlInstalled) {
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_vsync_flip);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_sr2f_boot);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_flip_waits);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_flip_wait_timeouts);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_vbl_locks);
+            fSysctlInstalled = false;
         }
         if (!fIsSecondary && fDdm) {
             ls_ddm_destroy(fDdm);
@@ -903,9 +1025,10 @@ public:
         fCurModeId = mode;
         fHwModeApplied = true;
         fModeSwitchedByDdm = true;
+        applyVsyncOnFlip(gLsGopVsyncFlip != 0);
         reapplyCachedGamma();
+        updateTimingLocked(m);
         uint32_t hz = m.vrefresh ? m.vrefresh : 60u;
-        fFrameNs = 1000000000ULL / hz;
         if (fStateLock) IOLockUnlock(fStateLock);
 
         LSFB_LOG("head %u (DP_%c): switched to mode %u = %ux%u@%uHz (pitch=%u, double=%d)",
@@ -1174,6 +1297,9 @@ public:
             auto *off = (const uint64_t *)p1;
             if (!off) return kIOReturnBadArgument;
             return flipToOffset(*off);
+        }
+        if (fn && fn->isEqualTo(LS_GOPFB_FN_WAIT_FLIP)) {
+            return waitFlipReady();
         }
         return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
     }

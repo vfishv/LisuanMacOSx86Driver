@@ -6,8 +6,8 @@
   <key>CFBundleName</key><string>LsGopFB</string>
   <key>CFBundleExecutable</key><string>LsGopFB</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
-  <key>CFBundleVersion</key><string>1.2.2</string>
-  <key>CFBundleShortVersionString</key><string>1.2.2</string>
+  <key>CFBundleVersion</key><string>1.2.3</string>
+  <key>CFBundleShortVersionString</key><string>1.2.3</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>IOKitPersonalities</key>
   <dict>

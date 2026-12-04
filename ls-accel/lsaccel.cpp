@@ -66,6 +66,7 @@ static constexpr uint16_t kLisuan7G100  = 0x5006u;
 /* Shared scanout query & hardware flip ABI with LsGopFB.kext */
 #define LS_GOPFB_FN_SCANOUT   "LsGopFBScanout"
 #define LS_GOPFB_FN_FLIP      "LsGopFBFlip"
+#define LS_GOPFB_FN_WAIT_FLIP "LsGopFBWaitFlip"
 #define LS_GOPFB_ABI_VERSION  1u
 #define LS_GOPFB_ABI_VERSION2 2u
 #define LS_GOPFB_ABI_VERSION3 3u
@@ -244,7 +245,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.7", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.8", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -1039,6 +1040,15 @@ public:
         return queryFbScanout(fb, out);
     }
 
+    void waitFlipReady(IOService *fb) {
+        if (!fb) fb = fFBs[0];
+        if (!fb) return;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_WAIT_FLIP);
+        if (!sym) return;
+        (void)fb->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr);
+        sym->release();
+    }
+
     IOReturn flipScanout(IOService *fb, uint64_t vramOff) {
         if (!fb) fb = fFBs[0];
         if (!fb) return kIOReturnNotReady;
@@ -1248,7 +1258,7 @@ public:
         const bool utilOn = !PE_parse_boot_argn("-lsutiloff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.7 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, surfshare=1-pinned)",
+        LSACCEL_LOG("started v1.1.8 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, surfshare=1-pinned, vsync-wait=1)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0);
         return true;
     }
@@ -1726,6 +1736,10 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
     const uint32_t targetIdx = useFlip ? (fBackIdx & 1u) : 0u;
     volatile uint32_t *dst = (volatile uint32_t *)((targetIdx == 1u) ? q.kva_back : q.kva);
     const uint64_t flipOff = (targetIdx == 1u) ? q.back_off : q.front_off;
+
+    /* Ensure the previous hardware VSync flip has latched before DMA/CPU writes to targetIdx,
+     * so we never overwrite a buffer that is still being scanned out (prevents horizontal tearing). */
+    if (useFlip) a->waitFlipReady(fb);
 
     /* Stage 5 fast path: 7G100 hardware DMA raw_blit (IOSurface sysmem -> BAR0 scanout)
      * Zero CPU surface map, zero CPU shadow diff, zero CPU WC pixel copy! */
