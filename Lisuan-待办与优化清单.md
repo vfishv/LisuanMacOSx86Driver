@@ -1,6 +1,6 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-04 12:16  
+> **最后更新**：2026-12-04 12:18  
 > **当前分支 / 提交**：`main`（已加载 `LsDRM 1.3.7` + `LsGopFB 1.2.2` + `LsAccel 1.1.5`；磁盘最新构建 `LsDRM 1.3.8` + `LsAccel 1.1.6` + `libvulkan_lisuan ED166216` + `NVMTLDriver AA2B7441` 跨进程 VRAM 零拷贝四件套，待冷启验收）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
@@ -62,6 +62,15 @@
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
   - **已实机验通**：`sudo sysctl -w debug.lsdrm_gpu_reset=1` 触发 `GPU soft-reset #1 complete (reason=sysctl)`，`debug.lsdrm_reset_count=1`，复位后桌面零卡死零花屏，`debug.lsdrm_zc_blits` 从 `7156` 平滑继续增至 `11097`。
   - **待测项**：整机 S3 睡眠 / 唤醒（`pmset sleepnow` 后核对 `debug.lsdrm_wake_count`）。
+- [ ] **切换 Dell 显示器分辨率时出现闪烁（显示管线稳定性排查）**
+  - 现象：在 Dell 显示器切换分辨率 / 缩放模式时画面闪烁（及偶发黑屏）。
+  - 排查方向：检查 `LsGopFB` DDM 模式切换（`ddm_modeset` / `PLNS` / `Sw_Flip_En` / `DP` 链路重训练时序）与 `LsAccel` `displayModeWillChange` / `displayModeDidChange` / 双缓冲 Flip 偏移重置是否未先静音扫描或未等 vblank 对齐。
+- [ ] **WebGL 渲染异常：`https://realskyrin.github.io/fps3ademo-saltline/` 画面基本呈白色**
+  - 现象：浏览器打开该 WebGL 3D FPS Demo 时画面大面积呈纯白。
+  - 排查方向：通过 `NVMTL_VERBOSE=1` / Chrome DevTools 抓取 ANGLE Metal 后端报错、SPIR-V 翻译告警（`libnvmtl_translate.dylib`）、depth/sRGB/blend/HDR tone-mapping 或 MSAA resolve / `clear` / float render-target 格式支持情况。
+- [ ] **为 `https://github.com/vfishv/LisuanMacOSx86Driver` 接入 GitHub Actions 自动编译产物**
+  - 可行性：**完全可行**。`LsDRM.kext` / `LsGopFB.kext` / `LsAccel.kext` / `libvulkan_lisuan.dylib` / `NVMTLDriver.bundle` / `liblsvt_h264.dylib` / `LisuanMonitor.app` 均仅依赖 Xcode macOS SDK（`-arch x86_64`，无需 KDK 即可在 GitHub `macos-15` runner 交叉编译）。
+  - 需补齐的 CI 依赖：在 workflow 中拉取 `NullMoth/nvidia-macos-driver`（供 `LsAccel` 头文件与 `libnvmtl_translate.dylib` Rust 构建）、`brew install vulkan-headers`，打包并上传 Artifacts / GitHub Release（注意按许可协议不包含官方闭源 `libvulkan_gf.so` / `libSC.so` / `gf_drv_video.so`）。
 - [ ] **DP / HDMI 音频输出（PCI `4c54:5010`）**
   - 目标：让 7G100 自带的 HDMI/DP 音频控制器在 macOS 音频输出设备中可用。
 

@@ -8,7 +8,8 @@
 
 # 目前的问题
 
-调整显示器分辨率可能导致黑屏等小问题
+- 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
+- 部分复杂 WebGL 场景渲染异常（如 `https://realskyrin.github.io/fps3ademo-saltline/` 画面基本呈白色）
 
 ---
 
@@ -47,7 +48,9 @@
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
-| ⬜ | 显示 | 双屏 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ 长期验收 | 极限高带宽与广色域场景稳定性验证 |
+| ⬜ | 显示 | 双屏 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ 与切分辨率稳定验收 | 排查 Dell 显示器切换分辨率时闪烁 / 偶发黑屏问题，并验证极限高带宽与广色域场景 |
+| ⬜ | 渲染 | WebGL 兼容性排查（`fps3ademo-saltline` 白屏问题） | 排查 Chrome/WebGL（ANGLE Metal 后端）渲染 `https://realskyrin.github.io/fps3ademo-saltline/` 画面大面积呈白色的问题 |
+| ⬜ | 工程 | GitHub Actions 自动构建与 Release 产物打包 | 为 `vfishv/LisuanMacOSx86Driver` 接入 `.github/workflows` 自动交叉编译并上传 3 个 kext + 用户态 dylib/bundle + `LisuanMonitor.app` 产物（不含官方闭源 `.so`） |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
 
