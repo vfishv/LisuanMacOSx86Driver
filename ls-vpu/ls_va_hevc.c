@@ -287,11 +287,11 @@ int ls_va_hevc_open(LsVaHevcDec *d, unsigned coded_w, unsigned coded_h, int bit_
     d->bit_depth = (bit_depth > 8) ? 10 : 8;
     d->verbose = (getenv("LS_VPU_VERBOSE") != NULL);
 
-    /* Align to 64 (HEVC max CTU & VC9000D PP stride headroom) to avoid
-     * gf_drv_video.so hantro_decoder_ensure_pp_data (0x4a6a8) BO realloc deadlock. */
-    coded_w = (coded_w + 63u) & ~63u;
+    /* Align width to 256 (VC9000D shaper 256B PP stride alignment even after an
+     * AV1 session mutates global hw_codec_info->w_align to 16 at 0x605c1). */
+    coded_w = (coded_w + 255u) & ~255u;
     coded_h = (coded_h + 63u) & ~63u;
-    if (coded_w < 64u) coded_w = 64u;
+    if (coded_w < 256u) coded_w = 256u;
     if (coded_h < 64u) coded_h = 64u;
     d->coded_w = coded_w;
     d->coded_h = coded_h;

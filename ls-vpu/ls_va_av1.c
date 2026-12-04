@@ -363,14 +363,21 @@ int ls_va_av1_open(LsVaAv1Dec *d, unsigned coded_w, unsigned coded_h, int bit_de
     d->bit_depth = (bit_depth > 8) ? 10 : 8;
     d->verbose = (getenv("LS_VPU_VERBOSE") != NULL);
 
-    /* Align to 128 (AV1 max superblock & VC9000D PP stride headroom):
-     * gf_drv_video.so's hantro_decoder_ensure_pp_data (0x4a5ce -> 0x4a6a8)
-     * deadlocks if surface->bo_size < needed_pp_size because it calls
-     * hantro_enter_surface_domain() on a surface already locked by
-     * hantro_decoder_av1_decode_picture (0x60154). */
-    coded_w = (coded_w + 127u) & ~127u;
+    /* Align width to 256 and height to 128:
+     * gf_drv_video.so's hantro_driver_data_init (0x2871c) initializes global
+     * hw_codec_info->w_align (+0x8c) = 256 and h_align (+0x90) = 64, but on
+     * the first AV1 frame hantro_decoder_av1_decode_picture (0x60583..0x605c1,
+     * inlined get_align 0x60950) overwrites global w_align = 16, h_align = 1.
+     * Subsequent vaCreateSurfaces2 calls allocate BOs with 16B stride while
+     * set_default_ppcfg (0x4b1d6, shaper) still requires 256B PP stride.
+     * If surface->bo_size < needed_pp_size, hantro_decoder_ensure_pp_data
+     * (0x4a5ce -> 0x4a6a8 -> 0x4a6b7) calls hantro_enter_surface_domain() on
+     * a surface already locked at 0x60154 -> permanent self-deadlock.
+     * Aligning coded_w to 256 guarantees coded_w*bpp >= ALIGN(w*bpp, 256)
+     * for both 8-bit NV12 and 10-bit P010 regardless of global w_align. */
+    coded_w = (coded_w + 255u) & ~255u;
     coded_h = (coded_h + 127u) & ~127u;
-    if (coded_w < 128u) coded_w = 128u;
+    if (coded_w < 256u) coded_w = 256u;
     if (coded_h < 128u) coded_h = 128u;
     d->coded_w = coded_w;
     d->coded_h = coded_h;
@@ -454,13 +461,16 @@ static int submit_av1_frame(LsVaAv1Dec *d, const Av1FrameHeader *fh,
     if (!d->ps.seq.valid || !fh || !fh->valid || n_tiles <= 0) return -1;
     const Av1SeqHeader *seq = &d->ps.seq;
 
-    /* Dynamic resolution / bit-depth growth: reopen surfaces BEFORE submitting
-     * so gf_drv_video.so never enters hantro_decoder_ensure_pp_data (0x4a6a8). */
+    /* Dynamic resolution / superres / bit-depth growth: reopen surfaces BEFORE
+     * submitting so gf_drv_video.so never enters hantro_decoder_ensure_pp_data
+     * (0x4a6a8). Per build_dec_reso (0x60998..0x609f5) and decode_frames
+     * (0x61bb1..0x61be7), PP sizing and pic.frame_width_minus1 use upscaled_width. */
     int req_bd = (seq->bit_depth > 8) ? 10 : 8;
-    if (fh->frame_width > d->coded_w || fh->frame_height > d->coded_h || req_bd != d->bit_depth) {
+    unsigned req_w = (fh->upscaled_width > fh->frame_width) ? fh->upscaled_width : fh->frame_width;
+    if (req_w > d->coded_w || fh->frame_height > d->coded_h || req_bd != d->bit_depth) {
         Av1ParserState saved_ps = d->ps;
         ls_va_av1_close(d);
-        if (ls_va_av1_open(d, fh->frame_width, fh->frame_height, req_bd) != 0) return -1;
+        if (ls_va_av1_open(d, req_w, fh->frame_height, req_bd) != 0) return -1;
         d->ps = saved_ps;
         seq = &d->ps.seq;
     }
@@ -495,7 +505,7 @@ static int submit_av1_frame(LsVaAv1Dec *d, const Av1FrameHeader *fh,
 
     pic.current_frame           = surf_id;
     pic.current_display_picture = surf_id;
-    pic.frame_width_minus1      = (uint16_t)(fh->frame_width - 1);
+    pic.frame_width_minus1      = (uint16_t)(req_w - 1);
     pic.frame_height_minus1     = (uint16_t)(fh->frame_height - 1);
 
     for (int i = 0; i < 8; i++) {

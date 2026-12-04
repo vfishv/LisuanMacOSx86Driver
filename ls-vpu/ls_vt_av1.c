@@ -208,10 +208,21 @@ static OSStatus av1_decode_frame(VTVideoDecoderRef dec,
         return noErr;
     }
 
+    unsigned out_w = (st->va.cur_w > 0) ? (unsigned)st->va.cur_w : (unsigned)st->width;
+    unsigned out_h = (st->va.cur_h > 0) ? (unsigned)st->va.cur_h : (unsigned)st->height;
+    bool full_range = (st->va.ps.seq.valid && st->va.ps.seq.color_range);
+    uint32_t out_pf = (st->va.bit_depth > 8)
+        ? (full_range ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                      : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        : (full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                      : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+
     CVPixelBufferRef pb = NULL;
-    CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(st->session);
     CVReturn cvr = kCVReturnError;
-    if (pool) cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+    if (out_w == (unsigned)st->width && out_h == (unsigned)st->height && out_pf == st->pixfmt) {
+        CVPixelBufferPoolRef pool = VTDecoderSessionGetPixelBufferPool(st->session);
+        if (pool) cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+    }
     if (cvr != kCVReturnSuccess || !pb) {
         CFDictionaryRef empty_io = CFDictionaryCreate(
             kCFAllocatorDefault, NULL, NULL, 0,
@@ -220,8 +231,8 @@ static OSStatus av1_decode_frame(VTVideoDecoderRef dec,
         CFDictionaryRef pb_attrs = CFDictionaryCreate(
             kCFAllocatorDefault, &k, &v, 1,
             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        cvr = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)st->width, (size_t)st->height,
-                                  st->pixfmt, pb_attrs, &pb);
+        cvr = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)out_w, (size_t)out_h,
+                                  out_pf, pb_attrs, &pb);
         CFRelease(pb_attrs);
         CFRelease(empty_io);
     }
@@ -238,7 +249,7 @@ static OSStatus av1_decode_frame(VTVideoDecoderRef dec,
 
     int copy_rc = ls_va_av1_copy_frame(&st->va, st->va.cur_surf,
                                        dst_y, y_str, dst_uv, uv_str,
-                                       (unsigned)st->width, (unsigned)st->height);
+                                       out_w, out_h);
     CVPixelBufferUnlockBaseAddress(pb, 0);
 
     if (copy_rc != 0) {

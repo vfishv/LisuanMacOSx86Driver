@@ -325,23 +325,83 @@ static int vpu_darwin_ioctl(unsigned long dreq, void *arg) {
 }
 
 /* ---- libdrm + POSIX shims for gf_drv_video.so ---- */
-typedef struct { unsigned long keys[1024]; void *vals[1024]; int used[1024]; } ls_drm_hash;
-static void *my_drmHashCreate(void) { return calloc(1, sizeof(ls_drm_hash)); }
-static int my_drmHashDestroy(void *t) { free(t); return 0; }
+/* Thread-safe, unbounded chained hash table (gf_drv_video.so calls drmHash*
+ * concurrently from both VA caller threads and decode_frames worker threads). */
+#define LS_DRM_HASH_BUCKETS 256
+typedef struct ls_drm_hash_node {
+    unsigned long key;
+    void *val;
+    struct ls_drm_hash_node *next;
+} ls_drm_hash_node;
+typedef struct {
+    pthread_mutex_t lock;
+    ls_drm_hash_node *buckets[LS_DRM_HASH_BUCKETS];
+} ls_drm_hash;
+
+static inline unsigned ls_drm_hash_idx(unsigned long k) {
+    return (unsigned)((k ^ (k >> 8) ^ (k >> 16)) & (LS_DRM_HASH_BUCKETS - 1));
+}
+static void *my_drmHashCreate(void) {
+    ls_drm_hash *h = calloc(1, sizeof(*h));
+    if (h) pthread_mutex_init(&h->lock, NULL);
+    return h;
+}
+static int my_drmHashDestroy(void *t) {
+    ls_drm_hash *h = t;
+    if (!h) return 0;
+    pthread_mutex_lock(&h->lock);
+    for (int i = 0; i < LS_DRM_HASH_BUCKETS; i++) {
+        ls_drm_hash_node *n = h->buckets[i];
+        while (n) { ls_drm_hash_node *nx = n->next; free(n); n = nx; }
+        h->buckets[i] = NULL;
+    }
+    pthread_mutex_unlock(&h->lock);
+    pthread_mutex_destroy(&h->lock);
+    free(h);
+    return 0;
+}
 static int my_drmHashInsert(void *t, unsigned long k, void *v) {
     ls_drm_hash *h = t;
-    for (int i = 0; i < 1024; i++) if (h->used[i] && h->keys[i] == k) { h->vals[i] = v; return 0; }
-    for (int i = 0; i < 1024; i++) if (!h->used[i]) { h->used[i] = 1; h->keys[i] = k; h->vals[i] = v; return 0; }
-    return -1;
+    if (!h) return -1;
+    unsigned b = ls_drm_hash_idx(k);
+    pthread_mutex_lock(&h->lock);
+    for (ls_drm_hash_node *n = h->buckets[b]; n; n = n->next) {
+        if (n->key == k) { n->val = v; pthread_mutex_unlock(&h->lock); return 0; }
+    }
+    ls_drm_hash_node *n = malloc(sizeof(*n));
+    if (!n) { pthread_mutex_unlock(&h->lock); return -1; }
+    n->key = k; n->val = v; n->next = h->buckets[b]; h->buckets[b] = n;
+    pthread_mutex_unlock(&h->lock);
+    return 0;
 }
 static int my_drmHashDelete(void *t, unsigned long k) {
     ls_drm_hash *h = t;
-    for (int i = 0; i < 1024; i++) if (h->used[i] && h->keys[i] == k) { h->used[i] = 0; return 0; }
+    if (!h) return -1;
+    unsigned b = ls_drm_hash_idx(k);
+    pthread_mutex_lock(&h->lock);
+    for (ls_drm_hash_node **pp = &h->buckets[b]; *pp; pp = &(*pp)->next) {
+        if ((*pp)->key == k) {
+            ls_drm_hash_node *n = *pp; *pp = n->next; free(n);
+            pthread_mutex_unlock(&h->lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
     return -1;
 }
 static int my_drmHashLookup(void *t, unsigned long k, void **v) {
     ls_drm_hash *h = t;
-    for (int i = 0; i < 1024; i++) if (h->used[i] && h->keys[i] == k) { if (v) *v = h->vals[i]; return 0; }
+    if (!h) return -1;
+    unsigned b = ls_drm_hash_idx(k);
+    pthread_mutex_lock(&h->lock);
+    for (ls_drm_hash_node *n = h->buckets[b]; n; n = n->next) {
+        if (n->key == k) {
+            if (v) *v = n->val;
+            pthread_mutex_unlock(&h->lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&h->lock);
     return -1;
 }
 
@@ -656,11 +716,11 @@ int ls_va_h264_open(LsVaH264Dec *d, unsigned coded_w, unsigned coded_h, int prof
     d->cur_surf = -1;
     d->verbose = (getenv("LS_VPU_VERBOSE") != NULL);
 
-    /* Align to 64 (VC9000D PP stride headroom) to avoid gf_drv_video.so
-     * hantro_decoder_ensure_pp_data (0x4a6a8) BO realloc deadlock on odd widths. */
-    coded_w = (coded_w + 63u) & ~63u;
+    /* Align width to 256 (VC9000D shaper 256B PP stride alignment even after an
+     * AV1 session mutates global hw_codec_info->w_align to 16 at 0x605c1). */
+    coded_w = (coded_w + 255u) & ~255u;
     coded_h = (coded_h + 63u) & ~63u;
-    if (coded_w < 64u) coded_w = 64u;
+    if (coded_w < 256u) coded_w = 256u;
     if (coded_h < 64u) coded_h = 64u;
     d->coded_w = coded_w;
     d->coded_h = coded_h;
