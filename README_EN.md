@@ -11,7 +11,7 @@
 ## Known Issues
 
 - Changing display resolution may cause a black screen or flickering (e.g. flickering observed when switching resolutions on a Dell monitor).
-- Heavy sustained 3D / WebGL workloads (e.g. Saltline `q=high`) can drop desktop compositing FPS or hang the GPU (root-caused to missing Ring0/kcmd backpressure and stubbed `drmSyncobjWait`; planned for `LsDRM 1.3.15`).
+- Heavy 3D / WebGL games (e.g. Saltline) now run without hangs or desktop freezes on `LsDRM 1.3.16`, but still exhibit horizontal screen tearing (upper/lower frame mismatch) and low frame rates (tracked in the roadmap for `IOSurface`/VSync sync audit, `zerocopy=1` ghosting fix, and scheduler/copy-path optimization).
 
 ---
 
@@ -39,10 +39,10 @@
 | ✅ | Rendering | Full App-Sandbox Direct Access (`LsAccel 1.1.10`) | `IOAccelerator` sandbox proxy; zero crashes across WindowServer / Safari / Chrome / WeChat / IDEs; live `PerformanceStatistics` GPU telemetry, per-process `IOAccelSubmitter2` stats (Activity Monitor `% GPU` / `GPU Time`), cross-process shared VRAM lifetime pinning, reverse DMA `pageoff`, pre-flip VSync wait, and 10-bit `X2R10G10B10` scanout handling (zero-copy DMA Blit for `l10r` + accurate `BGRA`/`RGhA` 8↔10-bit conversion) |
 | ✅ | VRAM | Full 12 GiB GDDR6 & Zero-Leak Resource Management | 128 concurrent VMs, dynamic 65,536 BO table per process, free-only interval allocator, 262K O(1) umap table, 100% zero leak on process exit / logout |
 | ✅ | Performance | On-Chip VRAM → BAR0 Zero-Copy Scanout | Live toggleable via `debug.lsdrm_zerocopy=0/1` (`LsDRM 1.3.14` defaults to `0` to avoid window-drag stale fragments; opt-in via `sysctl` at runtime) |
-| ✅ | Performance | App → WindowServer Cross-Process IOSurface VRAM Zero-Copy & Low-Latency Fences (`LsDRM 1.3.14` + `LsAccel 1.1.10`) | On-hardware A/B benchmark at 2560×1440 dual-process: **`34.8 → 651.0 FPS (+1771% / 18.7×)`**, `[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**; kernel `IOSurface` lifetime pinning across `4096` slots with exact zero leak (`pins - unpins == shared_surfs`); 3-stage adaptive sub-ms fence wait (`debug.lsdrm_fastwait=1`, 99.8% 200 µs hits), O(1) hashes, and stack Ring0 buffer verified; defaults to `debug.lsdrm_surfshare=0` and `debug.lsdrm_zerocopy=0` (both live-toggleable via `sysctl`) |
+| ✅ | Performance | App → WindowServer Cross-Process IOSurface VRAM Zero-Copy & Low-Latency Fences (`LsDRM 1.3.16` + `LsAccel 1.1.10`) | On-hardware A/B benchmark at 2560×1440 dual-process: **`34.8 → 651.0 FPS (+1771% / 18.7×)`**, `[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**; kernel `IOSurface` lifetime pinning across `4096` slots with exact zero leak (`pins - unpins == shared_surfs`); 3-stage adaptive sub-ms fence wait (`debug.lsdrm_fastwait=1`, 99.8% 200 µs hits), O(1) hashes, and stack Ring0 buffer verified; defaults to `debug.lsdrm_surfshare=0` and `debug.lsdrm_zerocopy=0` (both live-toggleable via `sysctl`) |
 | ✅ | Performance | `NVMTLDriver` `-O2` + Fused `SurfaceOut` + `HOST_CACHED` Readback Pool | Fuses app readback and WindowServer scanout detile into the tail of the main CommandBuffer (`-50%` Ring0 submissions), paired with a `HOST_CACHED` (`type[3]`) pool and skipping redundant `nvmtl_vram_gen` IPC; 2560×1440 IOSurface measured `189.9 → 272.9 FPS (+43.7%)`; device name streamlined to `Lisuan 7G100 Series` |
 | ✅ | Stability | GPU Hang Hardware Soft-Reset & VPU Recovery (`LsDRM 1.3.7`) | Full port of `gf_reset_hw` (92-step MMIO bit-verified); automatically rebuilds VC9000D/E VCMD after soft-reset; Blit timeout relaxed to 2000 ms; `1.3.7` adds `LsDRMGetTelemetry` |
-| ✅ | Monitoring | Activity Monitor Card + Per-Process GPU Stats & `LisuanMonitor.app` (`LsDRM 1.3.14` + `LsAccel 1.1.10`) | Native macOS Activity Monitor GPU tab / `⌘4` history graphs show live GPU utilization, temperature, fan, VRAM, and **per-process `% GPU` / `GPU Time`** (published via `LsVkProcSubmitter : IOAccelSubmitter2`, verified across 10 live processes, opt-out via `-lsprocstatsoff`); `LisuanMonitor.app` (`1.0.1`, gold 7G icon) provides 6 on-die thermal sensors, power, voltage, 7 clock domains, and 25 Hz utilization |
+| ✅ | Monitoring | Activity Monitor Card + Per-Process GPU Stats & `LisuanMonitor.app` (`LsDRM 1.3.16` + `LsAccel 1.1.10`) | Native macOS Activity Monitor GPU tab / `⌘4` history graphs show live GPU utilization, temperature, fan, VRAM, and **per-process `% GPU` / `GPU Time`** (published via `LsVkProcSubmitter : IOAccelSubmitter2`, verified across 11 live processes, opt-out via `-lsprocstatsoff`); `LisuanMonitor.app` (`1.0.1`, gold 7G icon) provides 6 on-die thermal sensors, power, voltage, 7 clock domains, and 25 Hz utilization |
 | ⬜ | Power | System S3 Sleep / Wake On-Hardware Verification | `LsDRM 1.3.0` `setPowerState` framework merged; pending on-hardware `pmset sleepnow` wake verification |
 | ⬜ | Performance | Further Reduce `WindowServer` Compositing CPU Overhead | Optimize ~20 per-frame compositing submissions (async `surface-in` upload and submission batching) |
 | ⬜ | Audio | DP / HDMI Hardware Audio Output (PCI `4c54:5010`) | Wire up the 7G100 onboard HDA audio controller |
@@ -52,7 +52,8 @@
 | ⬜ | Compatibility | Zero-Exclusion Allowlist (Clear Remaining 3 Entries in `nvmtl-allow.txt`) | Fix `-SecurityAgent` (`SCNMTLMorphDeformer`) and optimize `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | Display | HDR10 Metadata Output (`disp_hdr.c`) | 10-bit `X2R10G10B10` hardware scanout and `LsAccel` `l10r`/`BGRA`/`RGhA` conversion are wired; pending macOS HDR10 toggle and static HDR metadata signaling |
 | ✅ | Rendering | WebGL Single-Element Sampler Array Fix (`fps3ademo-saltline` White Screen, `libnvmtl_translate FF0EEC74`) | Patch [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) fixes `metal2vulkan` rejecting Three.js/ANGLE `array<sampler, 1>` (`byval([1 x ptr addrspace(2)])`), eliminating GPU process crashes and WebGL white screens; integrated into CI and verified on hardware |
-| ⬜ | Stability | `LsDRM` Ring0 Flow Control / `kcmd` Guard & Real `drm_syncobj` Wait (`LsDRM 1.3.15`) | Add Ring0 `mmio_head` free-space checks, larger tracked `kcmd` ring, safe `procid` eviction, and real `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT` synchronization |
+| ✅ | Stability | `LsDRM` Ring0 Flow Control / `kcmd` Guard / Real `drm_syncobj` & WindowServer Priority Scheduling (`LsDRM 1.3.16` + `libvulkan_lisuan 434F9B1A`) | Ring0 `mmio_head` free-space checks, 64 KiB `kcmd` (2048-slot) retirement guard, lock-free non-stealing `procid` eviction, real `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`, and WindowServer/Blit high-priority gate + `hw_limit=2` fairness (`debug.lsdrm_sched_prio` / `debug.lsdrm_hw_limit`); verified on hardware at 100% GPU Saltline load with 0 timeouts and 0 resets |
+| ⬜ | Display/Perf | Heavy WebGL/3D Horizontal Tearing & Frame-Rate Optimization | Audit `IOSurface` read/write races under `surfshare=0`, mixed-refresh VSync flip timing, `zerocopy=1` ghosting fix, and heavy-load submission budget |
 | ⬜ | Advanced | Overclock Toggle (Boost Mode: 1836 → 1998 MHz) | Pending extraction of the Windows driver MCU mailbox Boost command ID for `LsDRM` and `LisuanMonitor.app` |
 | ⬜ | UX | Silent Kernel Logs by Default (`-lsverbose` Opt-In) | Zero extraneous kernel log output during normal daily use |
 
@@ -73,7 +74,7 @@
 |   LsAccel.kext (1.1.10)         |                                 |
 |   IOAccelerator proxy/per-proc  |                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.14)                      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.16)                      |
 | (1.2.6)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync Flip/LUT |  Shared VRAM · MCU Sensors · GPU Reset · Stats   |
 +----------------+--------------------------------------------------+

@@ -59,7 +59,7 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 # 2) 加速与合成代理 LsAccel.kext (1.1.10)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.14)
+# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.16)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -73,18 +73,18 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 ```bash
 cd ls-drm
 
-# 1) 逐 MMIO / 逐字节差分校验（对照官方 gf_hw_misc.o & gf_hw_cmds.o，期望 29 PASSED, 0 FAILED）
+# 1) 逐 MMIO / 逐字节差分校验（对照官方 gf_hw_misc.o & gf_hw_cmds.o，期望 30 PASSED, 0 FAILED）
 rm -f verify_hw_primitives
-clang -O2 -Wall -Wextra -Wl,-pagezero_size,0x1000 \
+clang -O2 -Wall -Wextra -Wl,-pagezero_size,0x1000 -Wl,-no_pie \
     verify_hw_primitives.c ls_hw_primitives.c -o verify_hw_primitives
 ./verify_hw_primitives
 
-# 2) 渲染核心离线端到端回归（加载真实 libvulkan_gf.so，期望 CHECK A..F 0 failures）
+# 2) 渲染核心离线端到端回归（加载真实 libvulkan_gf.so，期望 CHECK A..K 0 failures）
 rm -f test_render_core_offline
 clang -O2 -I../ls-vk-bridge \
     test_render_core_offline.c ls_render_core.c ls_hw_primitives.c \
     ../ls-vk-bridge/elfhost.c ../ls-vk-bridge/lnxlibc.c \
-    -liconv -o test_render_core_offline
+    -liconv -lpthread -lm -o test_render_core_offline
 ./test_render_core_offline
 ```
 
@@ -143,8 +143,9 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.14 + LsAccel（自动备份旧 AuxKC 并通过 kmutil inspect 校验 3 个 kext）
-sudo bash ls-drm/install-lsdrm-1.3.14-lsaccel-1.1.9.sh
+# 安装 LsDRM 1.3.15 + libvulkan_lisuan.dylib（或在此基础上仅更新 LsDRM 1.3.16）
+sudo bash ls-drm/install-lsdrm-1.3.15-syncobj-ringguard.sh
+sudo bash ls-drm/install-lsdrm-1.3.16-ws-prio.sh
 
 # 或安装 LsGopFB 1.2.6 + LsAccel 1.1.10（4K@120Hz + 10-bit 扫描输出）
 sudo bash ls-gopfb/install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh

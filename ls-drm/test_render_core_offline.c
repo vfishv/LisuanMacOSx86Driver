@@ -403,13 +403,22 @@ static void *test_dlopen_hook(void *ctx, const char *file, int flags) {
 }
 
 static void preload_host_cxx(void) {
-    static const char *kLibs[] = {
+    static const char *kCxx[] = {
+        "/Library/GPUBundles/nvmtl/libstdc++.6.dylib",
         "/usr/local/opt/gcc/lib/gcc/current/libstdc++.6.dylib",
-        "/usr/local/opt/gcc/lib/gcc/current/libgcc_s.1.1.dylib",
-        "/usr/local/opt/expat/lib/libexpat.1.dylib",
     };
-    for (size_t i = 0; i < sizeof(kLibs)/sizeof(kLibs[0]); i++) {
-        if (access(kLibs[i], R_OK) == 0) (void)dlopen(kLibs[i], RTLD_NOW | RTLD_GLOBAL);
+    static const char *kGcc[] = {
+        "/Library/GPUBundles/nvmtl/libgcc_s.1.1.dylib",
+        "/usr/local/opt/gcc/lib/gcc/current/libgcc_s.1.1.dylib",
+    };
+    for (size_t i = 0; i < sizeof(kGcc)/sizeof(kGcc[0]); i++) {
+        if (access(kGcc[i], R_OK) == 0) { (void)dlopen(kGcc[i], RTLD_NOW | RTLD_GLOBAL); break; }
+    }
+    for (size_t i = 0; i < sizeof(kCxx)/sizeof(kCxx[0]); i++) {
+        if (access(kCxx[i], R_OK) == 0) { (void)dlopen(kCxx[i], RTLD_NOW | RTLD_GLOBAL); break; }
+    }
+    if (access("/usr/local/opt/expat/lib/libexpat.1.dylib", R_OK) == 0) {
+        (void)dlopen("/usr/local/opt/expat/lib/libexpat.1.dylib", RTLD_NOW | RTLD_GLOBAL);
     }
 }
 
@@ -772,6 +781,11 @@ int main(void) {
 
     /* Check E (Stage 5): 20 concurrent VMs sharing 13 hardware procids via LRU */
     {
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        ls_render_diag d0e;
+        ls_render_get_diag(g_rdev, &d0e);
+        *sim_fence = d0e.last_fence;
+        memcpy(g_mmio_base + 0x10004, &d0e.ring0_tail_bytes, 4);
         int ok20 = 1;
         for (int k = 0; k < 20; k++) {
             uint64_t ow = 0xEE000000ULL + (uint64_t)k;
@@ -783,8 +797,15 @@ int main(void) {
             if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm) != 0) { ok20 = 0; break; }
             /* Submit a minimal 1-DMA CS to exercise LRU procid acquisition beyond 13 */
             ls_dma_info_uapi dm = { .dma_gpu_va = gm.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
-            ls_submit_cmd_uapi cs = { .context = 1, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&dm };
+            ls_submit_cmd_uapi cs;
+            memset(&cs, 0, sizeof cs);
+            cs.context = 1; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
             if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) { ok20 = 0; break; }
+            /* Advance simulated GPU fence & Ring0 head so prior procids retire cleanly */
+            ls_render_diag dt;
+            ls_render_get_diag(g_rdev, &dt);
+            *sim_fence = dt.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
             int pid = ls_render_owner_procid(g_rdev, ow);
             if (pid < 1 || pid > 13) { ok20 = 0; break; }
         }
@@ -815,6 +836,471 @@ int main(void) {
                (unsigned long long)src_pa, (unsigned long long)dst_pa,
                blit_ok ? "PASS" : "FAIL");
         if (!blit_ok) fails++;
+    }
+
+    /* Check G (1.3.15 Fix A): Ring0 mmio_head free-space & wrap guard (never laps head) */
+    {
+        /* Temporarily disable 1.3.16 hw_submission_limit so this test saturates the 64KiB Ring0 itself */
+        ls_render_set_sched_config(g_rdev, 0, 0);
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        uint64_t ow = 0xAA000001ULL;
+        ls_render_set_owner(g_rdev, ow);
+        ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+        ls_gem_map_gpuva_uapi gm = { 0 };
+        ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc);
+        gm.buffer = gc.buffer;
+        ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm);
+        ls_dma_info_uapi dm = { .dma_gpu_va = gm.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+        ls_submit_cmd_uapi cs;
+        memset(&cs, 0, sizeof cs);
+        cs.context = 1; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
+
+        /* Freeze mmio_head = 0 and submit until wrap guard triggers -EAGAIN */
+        uint32_t zero_head = 0u;
+        memcpy(g_mmio_base + 0x10004, &zero_head, 4);
+        int saw_wrap_eagain = 0;
+        ls_render_diag dbef, daft;
+        for (int iter = 0; iter < 512; iter++) {
+            ls_render_get_diag(g_rdev, &dbef);
+            int r = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs);
+            if (r == -EAGAIN) {
+                ls_render_get_diag(g_rdev, &daft);
+                /* Verify tail & last_fence did NOT mutate on -EAGAIN */
+                if (daft.ring0_tail_bytes == dbef.ring0_tail_bytes &&
+                    daft.last_fence == dbef.last_fence &&
+                    daft.ring_wait_hits == dbef.ring_wait_hits + 1u) {
+                    saw_wrap_eagain = 1;
+                }
+                break;
+            }
+            if (r != 0) break;
+        }
+        /* Advance head to 0x4000 (16 KiB) -> wrap must now succeed cleanly with new tail < 0x4000 */
+        uint32_t head16k = 0x4000u;
+        memcpy(g_mmio_base + 0x10004, &head16k, 4);
+        int rc_wrap = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs);
+        ls_render_diag dw;
+        ls_render_get_diag(g_rdev, &dw);
+        int wrap_ok = (rc_wrap == 0 && dw.ring0_tail_bytes > 0u && dw.ring0_tail_bytes < head16k);
+
+        /* Continue submitting with head frozen at 0x4000 -> linear guard must return -EAGAIN before reaching 0x4000 */
+        int saw_lin_eagain = 0;
+        for (int iter = 0; iter < 256; iter++) {
+            int r = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs);
+            if (r == -EAGAIN) { saw_lin_eagain = 1; break; }
+            if (r != 0) break;
+        }
+        ls_render_diag dlin;
+        ls_render_get_diag(g_rdev, &dlin);
+        int lin_ok = (saw_lin_eagain && dlin.ring0_tail_bytes < head16k);
+
+        /* Advance head = tail -> retry succeeds */
+        memcpy(g_mmio_base + 0x10004, &dlin.ring0_tail_bytes, 4);
+        int rc_after = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs);
+        ls_render_diag dend;
+        ls_render_get_diag(g_rdev, &dend);
+        *sim_fence = dend.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dend.ring0_tail_bytes, 4);
+        ls_render_release_owner(g_rdev, ow);
+        ls_render_set_sched_config(g_rdev, 1, 2);
+
+        int g_ok = (saw_wrap_eagain && wrap_ok && lin_ok && rc_after == 0);
+        printf("  [CHECK G] 1.3.15 Fix A Ring0 mmio_head guard (wrap_eagain=%d wrap_tail=%u lin_eagain=%d ring_waits=%u): %s\n",
+               saw_wrap_eagain, dw.ring0_tail_bytes, saw_lin_eagain, dend.ring_wait_hits, g_ok ? "PASS" : "FAIL");
+        if (!g_ok) fails++;
+    }
+
+    /* Check H (1.3.15 Fix B): 64 KiB kcmd (2048 slots) + per-slot Ring0 retirement check */
+    {
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        uint64_t ow = 0xBB000001ULL;
+        ls_render_set_owner(g_rdev, ow);
+        ls_sync_create_uapi sc = { .ring_buffer = 0 };
+        int rc_sc = ls_render_gf_ioctl(g_rdev, LS_GF_SYNC_CREATE, &sc);
+        ls_render_diag dstart;
+        ls_render_get_diag(g_rdev, &dstart);
+        *sim_fence = dstart.last_fence; /* freeze hw_fence at dstart.last_fence */
+
+        int ok_2048 = (rc_sc == 0);
+        uint64_t slot0_fence = 0;
+        for (uint32_t i = 0; i < 2048u && ok_2048; i++) {
+            ls_sync_signal_uapi si = { .context = 1, .sync_object_handle = sc.sync_object_handle, .fence_value = i + 1u };
+            int r = ls_render_gf_ioctl(g_rdev, LS_GF_SYNC_SIGNAL, &si);
+            if (r != 0) { ok_2048 = 0; break; }
+            ls_render_diag dt;
+            ls_render_get_diag(g_rdev, &dt);
+            if (i == 0u) slot0_fence = dt.last_fence;
+            /* Keep Ring0 mmio_head caught up so we specifically test kcmd slot exhaustion, not Ring0 full */
+            memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+        }
+        /* 2049th signal wraps to slot 0, whose slot0_fence is NOT yet retired -> MUST return -EAGAIN */
+        ls_sync_signal_uapi si2049 = { .context = 1, .sync_object_handle = sc.sync_object_handle, .fence_value = 2049u };
+        int rc_2049_busy = ls_render_gf_ioctl(g_rdev, LS_GF_SYNC_SIGNAL, &si2049);
+        uint64_t wait_hint = ls_render_get_pending_wait_fence(g_rdev);
+        ls_render_diag dbusy;
+        ls_render_get_diag(g_rdev, &dbusy);
+
+        /* Advance hw_fence to slot0_fence -> 2049th signal MUST now succeed */
+        *sim_fence = slot0_fence;
+        int rc_2049_ok = ls_render_gf_ioctl(g_rdev, LS_GF_SYNC_SIGNAL, &si2049);
+        ls_render_diag dend;
+        ls_render_get_diag(g_rdev, &dend);
+        *sim_fence = dend.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dend.ring0_tail_bytes, 4);
+        ls_render_release_owner(g_rdev, ow);
+
+        int h_ok = (ok_2048 && rc_2049_busy == -EAGAIN && wait_hint == slot0_fence &&
+                    dbusy.kcmd_wait_hits == dstart.kcmd_wait_hits + 1u && rc_2049_ok == 0);
+        printf("  [CHECK H] 1.3.15 Fix B 64KiB kcmd 2048-slot guard (2048=%d 2049_busy=%d hint=%llu==%llu retry=%d kcmd_waits=%u): %s\n",
+               ok_2048, rc_2049_busy, (unsigned long long)wait_hint, (unsigned long long)slot0_fence,
+               rc_2049_ok, dend.kcmd_wait_hits, h_ok ? "PASS" : "FAIL");
+        if (!h_ok) fails++;
+    }
+
+    /* Check I (1.3.15 Fix C): Non-stealing lock-free hw procid eviction (>13 in-flight VMs) */
+    {
+        /* Temporarily disable 1.3.16 hw_submission_limit so all 13 hw procids can be held in-flight simultaneously */
+        ls_render_set_sched_config(g_rdev, 0, 0);
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        ls_render_diag d0i;
+        ls_render_get_diag(g_rdev, &d0i);
+        *sim_fence = d0i.last_fence;
+        memcpy(g_mmio_base + 0x10004, &d0i.ring0_tail_bytes, 4);
+
+        uint64_t f_vm[14] = {0};
+        int pid_vm[14] = {0};
+        int setup_ok = 1;
+        for (int k = 0; k < 13; k++) {
+            uint64_t ow = 0xCC000000ULL + (uint64_t)k;
+            ls_render_set_owner(g_rdev, ow);
+            ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi gm = { 0 };
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc) != 0) { setup_ok = 0; break; }
+            gm.buffer = gc.buffer;
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm) != 0) { setup_ok = 0; break; }
+            ls_dma_info_uapi dm = { .dma_gpu_va = gm.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi cs;
+            memset(&cs, 0, sizeof cs);
+            cs.context = 1; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) { setup_ok = 0; break; }
+            ls_render_diag dt;
+            ls_render_get_diag(g_rdev, &dt);
+            f_vm[k] = dt.last_fence;
+            pid_vm[k] = ls_render_owner_procid(g_rdev, ow);
+            memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+        }
+        /* 14th VM tries to submit while ALL 13 hw procids are still in-flight (hw_fence == d0i.last_fence < f_vm[0]) */
+        uint64_t ow13 = 0xCC00000DULL;
+        ls_render_set_owner(g_rdev, ow13);
+        ls_gem_create_uapi gc13 = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+        ls_gem_map_gpuva_uapi gm13 = { 0 };
+        ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc13);
+        gm13.buffer = gc13.buffer;
+        ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm13);
+        ls_dma_info_uapi dm13 = { .dma_gpu_va = gm13.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+        ls_submit_cmd_uapi cs13;
+        memset(&cs13, 0, sizeof cs13);
+        cs13.context = 1; cs13.dma_count = 1; cs13.dma_info = (uint64_t)(uintptr_t)&dm13;
+
+        int rc13_busy = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs13);
+        uint64_t hint13 = ls_render_get_pending_wait_fence(g_rdev);
+        /* Verify NO active procid was stolen! */
+        int none_stolen = 1;
+        for (int k = 0; k < 13; k++) {
+            if (ls_render_owner_procid(g_rdev, 0xCC000000ULL + (uint64_t)k) != pid_vm[k]) none_stolen = 0;
+        }
+        /* Retire ONLY earliest fence f_vm[0] -> VM 13 MUST now evict VM 0 cleanly and preserve VMs 1..12 */
+        *sim_fence = f_vm[0];
+        int rc13_ok = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs13);
+        int pid13 = ls_render_owner_procid(g_rdev, ow13);
+        int pid0_after = ls_render_owner_procid(g_rdev, 0xCC000000ULL);
+        int others_intact = 1;
+        for (int k = 1; k < 13; k++) {
+            if (ls_render_owner_procid(g_rdev, 0xCC000000ULL + (uint64_t)k) != pid_vm[k]) others_intact = 0;
+        }
+        ls_render_diag dend;
+        ls_render_get_diag(g_rdev, &dend);
+        *sim_fence = dend.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dend.ring0_tail_bytes, 4);
+        for (int k = 0; k < 14; k++) ls_render_release_owner(g_rdev, 0xCC000000ULL + (uint64_t)k);
+        ls_render_set_sched_config(g_rdev, 1, 2);
+
+        int i_ok = (setup_ok && rc13_busy == -EAGAIN && hint13 == f_vm[0] && none_stolen &&
+                    rc13_ok == 0 && pid13 == pid_vm[0] && pid0_after == 0 && others_intact &&
+                    dend.procid_wait_hits > d0i.procid_wait_hits);
+        printf("  [CHECK I] 1.3.15 Fix C non-stealing procid eviction (busy=%d hint=%llu==%llu intact=%d evicted_pid=%d waits=%u): %s\n",
+               rc13_busy, (unsigned long long)hint13, (unsigned long long)f_vm[0],
+               (none_stolen && others_intact), pid13, dend.procid_wait_hits, i_ok ? "PASS" : "FAIL");
+        if (!i_ok) fails++;
+    }
+
+    /* Check J (1.3.15 Fix D): Real DRM syncobj binary + timeline + CS signal_objects + recover_gpu + owner cleanup */
+    {
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        uint64_t ow = 0xDD000001ULL;
+        ls_render_set_owner(g_rdev, ow);
+        ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+        ls_gem_map_gpuva_uapi gm = { 0 };
+        ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc);
+        gm.buffer = gc.buffer;
+        ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm);
+        ls_dma_info_uapi dm = { .dma_gpu_va = gm.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+
+        ls_render_diag d0j;
+        ls_render_get_diag(g_rdev, &d0j);
+        *sim_fence = d0j.last_fence;
+        memcpy(g_mmio_base + 0x10004, &d0j.ring0_tail_bytes, 4);
+
+        uint32_t s_sig = 0, s_b1 = 0, s_b2 = 0, s_tl = 0, s_rst = 0;
+        int okj = 1;
+        if (ls_render_syncobj_create(g_rdev, LS_DRM_SYNCOBJ_CREATE_SIGNALED, &s_sig) != 0) okj = 0;
+        if (ls_render_syncobj_create(g_rdev, 0, &s_b1) != 0) okj = 0;
+        if (ls_render_syncobj_create(g_rdev, 0, &s_b2) != 0) okj = 0;
+        if (ls_render_syncobj_create(g_rdev, 0, &s_tl) != 0) okj = 0;
+        if (ls_render_syncobj_create(g_rdev, 0, &s_rst) != 0) okj = 0;
+
+        uint64_t wf = 0; uint32_t fs = 99;
+        /* 1. CREATE_SIGNALED must immediately pass WAIT_ALL (required by vk_drm_syncobj_get_type) */
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_sig, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_READY) okj = 0;
+        /* 2. Unsubmitted binary without WAIT_FOR_SUBMIT -> -EINVAL; with WAIT_FOR_SUBMIT -> WAIT_SUBMIT */
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_b1, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != -EINVAL) okj = 0;
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_b1, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_SUBMIT) okj = 0;
+
+        /* 3. CS with signal_objects={s_b1} (binary, points=NULL) -> WAIT_FENCE == f_b1 */
+        ls_submit_cmd_uapi cs;
+        memset(&cs, 0, sizeof cs);
+        cs.context = 1; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
+        cs.signal_objects.syncobj_count = 1;
+        cs.signal_objects.syncobj = (uint64_t)(uintptr_t)&s_b1;
+        cs.signal_objects.points  = 0;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) okj = 0;
+        ls_render_diag db1;
+        ls_render_get_diag(g_rdev, &db1);
+        uint64_t f_b1 = db1.last_fence;
+        memcpy(g_mmio_base + 0x10004, &db1.ring0_tail_bytes, 4);
+
+        /* 4. Fence-only CS (dma_count=0) with signal_objects={s_b2} -> binds to f_b1 */
+        memset(&cs, 0, sizeof cs);
+        cs.context = 1; cs.dma_count = 0;
+        cs.signal_objects.syncobj_count = 1;
+        cs.signal_objects.syncobj = (uint64_t)(uintptr_t)&s_b2;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) okj = 0;
+
+        uint32_t pair[2] = { s_b1, s_b2 };
+        if (ls_render_syncobj_eval_wait(g_rdev, pair, NULL, 2, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_FENCE || wf != f_b1) okj = 0;
+
+        /* Advance hw_fence -> both READY! */
+        *sim_fence = f_b1;
+        if (ls_render_syncobj_eval_wait(g_rdev, pair, NULL, 2, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_READY) okj = 0;
+
+        /* 5. Reset & CPU Signal */
+        if (ls_render_syncobj_reset(g_rdev, &s_b1, 1) != 0) okj = 0;
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_b1, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_SUBMIT) okj = 0;
+        if (ls_render_syncobj_signal(g_rdev, &s_b1, 1) != 0) okj = 0;
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_b1, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_READY) okj = 0;
+
+        /* 6. Timeline signal(5) -> query(5) -> CS timeline signal(10) -> query/WAIT_AVAILABLE/WAIT_FENCE -> retire -> query(10) */
+        uint64_t pt5 = 5, pt10 = 10, pt12 = 12, qv = 0;
+        if (ls_render_syncobj_timeline_signal(g_rdev, &s_tl, &pt5, 1) != 0) okj = 0;
+        if (ls_render_syncobj_query(g_rdev, &s_tl, &qv, 1, 0) != 0 || qv != 5) okj = 0;
+        memset(&cs, 0, sizeof cs);
+        cs.context = 1; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
+        cs.signal_objects.syncobj_count = 1;
+        cs.signal_objects.syncobj = (uint64_t)(uintptr_t)&s_tl;
+        cs.signal_objects.points  = (uint64_t)(uintptr_t)&pt10;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) okj = 0;
+        ls_render_diag dtl;
+        ls_render_get_diag(g_rdev, &dtl);
+        uint64_t f_tl = dtl.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dtl.ring0_tail_bytes, 4);
+
+        if (ls_render_syncobj_query(g_rdev, &s_tl, &qv, 1, 0) != 0 || qv != 5) okj = 0;
+        if (ls_render_syncobj_query(g_rdev, &s_tl, &qv, 1, LS_DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) != 0 || qv != 10) okj = 0;
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_tl, &pt10, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE, &wf, &fs) != LS_SYNCOBJ_EVAL_READY) okj = 0;
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_tl, &pt10, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_FENCE || wf != f_tl) okj = 0;
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_tl, &pt12, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_SUBMIT) okj = 0;
+
+        /* 7. WAIT_ANY across {s_rst(higher fence), s_tl(lower fence)} must pick lower fence (idx 1) */
+        memset(&cs, 0, sizeof cs);
+        cs.context = 1; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
+        cs.signal_objects.syncobj_count = 1;
+        cs.signal_objects.syncobj = (uint64_t)(uintptr_t)&s_rst;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &cs) != 0) okj = 0;
+        uint32_t any_h[2] = { s_rst, s_tl };
+        uint64_t any_p[2] = { 0, pt10 };
+        if (ls_render_syncobj_eval_wait(g_rdev, any_h, any_p, 2, 0 /* WAIT_ANY */, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_FENCE || wf != f_tl || fs != 1u) okj = 0;
+        *sim_fence = f_tl;
+        if (ls_render_syncobj_eval_wait(g_rdev, any_h, any_p, 2, 0 /* WAIT_ANY */, &wf, &fs) != LS_SYNCOBJ_EVAL_READY || fs != 1u) okj = 0;
+        if (ls_render_syncobj_query(g_rdev, &s_tl, &qv, 1, 0) != 0 || qv != 10) okj = 0;
+
+        /* 8. recover_gpu(0) must unblock still-pending s_rst cleanly */
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_rst, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_WAIT_FENCE) okj = 0;
+        ls_render_recover_gpu(g_rdev, 0);
+        if (ls_render_syncobj_eval_wait(g_rdev, &s_rst, NULL, 1, LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs) != LS_SYNCOBJ_EVAL_READY) okj = 0;
+
+        /* 9. release_owner must free ALL remaining syncobjs (zero leak!) */
+        ls_render_diag dbefore_rel, dafter_rel;
+        ls_render_get_diag(g_rdev, &dbefore_rel);
+        ls_render_release_owner(g_rdev, ow);
+        ls_render_get_diag(g_rdev, &dafter_rel);
+        if (dbefore_rel.syncobj_count != d0j.syncobj_count + 5u || dafter_rel.syncobj_count != d0j.syncobj_count) okj = 0;
+
+        printf("  [CHECK J] 1.3.15 Fix D DRM syncobj binary+timeline+CS+reset+cleanup (sobj=%u->%u->%u): %s\n",
+               d0j.syncobj_count, dbefore_rel.syncobj_count, dafter_rel.syncobj_count, okj ? "PASS" : "FAIL");
+        if (!okj) fails++;
+    }
+
+    /* Check K (1.3.16): WindowServer high-priority gate + Ring0 hw_submission_limit=2 + multi-process anti-hogging */
+    {
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        ls_render_set_sched_config(g_rdev, 1, 2);
+        ls_render_set_high_waiters(g_rdev, 0);
+
+        ls_render_diag d0k;
+        ls_render_get_diag(g_rdev, &d0k);
+        *sim_fence = d0k.last_fence;
+        memcpy(g_mmio_base + 0x10004, &d0k.ring0_tail_bytes, 4);
+
+        const uint64_t owA  = 0xEE100001ULL;
+        const uint64_t owB  = 0xEE100002ULL;
+        const uint64_t owC  = 0xEE100003ULL;
+        const uint64_t owWS = 0xEE100004ULL;
+        uint64_t vaA = 0, vaB = 0, vaC = 0, vaWS = 0;
+        int okk = 1;
+
+        /* Create BO + GPUVA for each owner (register owWS as WindowServer) */
+        const uint64_t ows[4] = { owA, owB, owC, owWS };
+        uint64_t *vas[4] = { &vaA, &vaB, &vaC, &vaWS };
+        for (int idx = 0; idx < 4; idx++) {
+            if (idx == 3) ls_render_set_owner_proc(g_rdev, ows[idx], 177, "WindowServer");
+            else          ls_render_set_owner_proc(g_rdev, ows[idx], 1000 + idx, "ChromeHelper");
+            ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi gm = { 0 };
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc) != 0) okk = 0;
+            gm.buffer = gc.buffer;
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm) != 0) okk = 0;
+            *vas[idx] = gm.gpu_va;
+        }
+        if (!ls_render_is_ws_owner(g_rdev, owWS) || ls_render_is_ws_owner(g_rdev, owA)) okk = 0;
+
+        /* 1. Solo normal owner (owA): 2 in-flight allowed, 3rd returns -EAGAIN with hint == fA1 */
+        ls_dma_info_uapi dmA = { .dma_gpu_va = vaA, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+        ls_submit_cmd_uapi csA;
+        memset(&csA, 0, sizeof csA);
+        csA.context = 1; csA.dma_count = 1; csA.dma_info = (uint64_t)(uintptr_t)&dmA;
+
+        ls_render_set_owner(g_rdev, owA);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA) != 0) okk = 0;
+        ls_render_diag dt;
+        ls_render_get_diag(g_rdev, &dt);
+        uint64_t fA1 = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA) != 0) okk = 0;
+        ls_render_get_diag(g_rdev, &dt);
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        uint32_t thr_before = dt.sched_throttles;
+        int rc_a3_busy = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA);
+        uint64_t hint_a3 = ls_render_get_pending_wait_fence(g_rdev);
+        ls_render_get_diag(g_rdev, &dt);
+        if (rc_a3_busy != -EAGAIN || hint_a3 != fA1 || dt.sched_throttles != thr_before + 1u) okk = 0;
+
+        /* Retire fA1 -> 3rd submit succeeds */
+        *sim_fence = fA1;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA) != 0) okk = 0;
+        ls_render_get_diag(g_rdev, &dt);
+        *sim_fence = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        /* 2. Multi-process contention: owWS submits once (marks active), then owA is capped to 1 in-flight,
+         *    owB gets the 2nd slot, owC hits global hw_limit=2, and owWS bypasses hw_limit=2! */
+        ls_dma_info_uapi dmB  = { .dma_gpu_va = vaB,  .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+        ls_dma_info_uapi dmC  = { .dma_gpu_va = vaC,  .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+        ls_dma_info_uapi dmWS = { .dma_gpu_va = vaWS, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+        ls_submit_cmd_uapi csB, csC, csWS;
+        memset(&csB, 0, sizeof csB);   csB.context = 1;  csB.dma_count = 1;  csB.dma_info  = (uint64_t)(uintptr_t)&dmB;
+        memset(&csC, 0, sizeof csC);   csC.context = 1;  csC.dma_count = 1;  csC.dma_info  = (uint64_t)(uintptr_t)&dmC;
+        memset(&csWS, 0, sizeof csWS); csWS.context = 1; csWS.dma_count = 1; csWS.dma_info = (uint64_t)(uintptr_t)&dmWS;
+
+        ls_render_set_owner(g_rdev, owWS);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csWS) != 0) okk = 0;
+        ls_render_get_diag(g_rdev, &dt);
+        *sim_fence = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        /* owA gets 1 slot, then 2nd submit MUST yield -EAGAIN(fA_cont) */
+        ls_render_set_owner(g_rdev, owA);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA) != 0) okk = 0;
+        ls_render_get_diag(g_rdev, &dt);
+        uint64_t fA_cont = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA) != -EAGAIN ||
+            ls_render_get_pending_wait_fence(g_rdev) != fA_cont) okk = 0;
+
+        /* owB gets the 2nd Ring0 slot immediately! */
+        ls_render_set_owner(g_rdev, owB);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csB) != 0) okk = 0;
+        ls_render_get_diag(g_rdev, &dt);
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        /* Ring0 now has 2 in-flight GFX jobs (fA_cont, fB): owC hits global hw_limit=2 */
+        ls_render_set_owner(g_rdev, owC);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csC) != -EAGAIN ||
+            ls_render_get_pending_wait_fence(g_rdev) != fA_cont) okk = 0;
+
+        /* WindowServer (owWS) MUST bypass hw_limit=2 and submit immediately! */
+        ls_render_set_owner(g_rdev, owWS);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csWS) != 0) okk = 0;
+        ls_render_get_diag(g_rdev, &dt);
+        *sim_fence = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        /* 3. High-priority waiter gate: high_waiters=1 blocks normal GFX (hint=0, sched_ws_yields++),
+         *    exempts LS_GF_SYNC_SIGNAL, and admits WindowServer GFX! */
+        uint32_t yld_before = dt.sched_ws_yields;
+        ls_render_set_high_waiters(g_rdev, 1);
+
+        ls_render_set_owner(g_rdev, owA);
+        int rc_yld = ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA);
+        uint64_t hint_yld = ls_render_get_pending_wait_fence(g_rdev);
+        ls_render_get_diag(g_rdev, &dt);
+        if (rc_yld != -EAGAIN || hint_yld != 0ULL || dt.sched_ws_yields != yld_before + 1u) okk = 0;
+
+        /* LS_GF_SYNC_SIGNAL on normal owner MUST still bypass while high_waiters=1 */
+        ls_sync_create_uapi sck = { .ring_buffer = 0 };
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_SYNC_CREATE, &sck) != 0) okk = 0;
+        ls_sync_signal_uapi sik = { .context = 1, .sync_object_handle = sck.sync_object_handle, .fence_value = 1u };
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_SYNC_SIGNAL, &sik) != 0) okk = 0;
+
+        /* WindowServer GFX MUST still bypass while high_waiters=1 */
+        ls_render_set_owner(g_rdev, owWS);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csWS) != 0) okk = 0;
+
+        ls_render_set_high_waiters(g_rdev, 0);
+        ls_render_get_diag(g_rdev, &dt);
+        *sim_fence = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+
+        /* 4. Runtime kill-switch (prio=0, hw_limit=0): 4 back-to-back GFX submits on owA all succeed */
+        ls_render_set_sched_config(g_rdev, 0, 0);
+        ls_render_set_owner(g_rdev, owA);
+        for (int k = 0; k < 4; k++) {
+            if (ls_render_gf_ioctl(g_rdev, LS_GF_CS, &csA) != 0) okk = 0;
+        }
+        ls_render_get_diag(g_rdev, &dt);
+        *sim_fence = dt.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+        ls_render_set_sched_config(g_rdev, 1, 2);
+
+        for (int idx = 0; idx < 4; idx++) ls_render_release_owner(g_rdev, ows[idx]);
+        if (ls_render_is_ws_owner(g_rdev, owWS) != 0) okk = 0;
+
+        printf("  [CHECK K] 1.3.16 WS prio + hw_limit=2 + anti-hogging (throttles=%u->%u yields=%u->%u): %s\n",
+               d0k.sched_throttles, dt.sched_throttles, d0k.sched_ws_yields, dt.sched_ws_yields,
+               okk ? "PASS" : "FAIL");
+        if (!okk) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

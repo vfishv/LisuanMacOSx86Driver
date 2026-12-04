@@ -67,7 +67,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261204";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.14)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.16)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -222,11 +222,18 @@ static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (defa
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
 static uint32_t  gPageoffBlits     = 0; /* RO sysctl debug.lsdrm_pageoffs */
 static uint32_t  gSurfUnpins       = 0; /* RO sysctl debug.lsdrm_unpins */
-static int       gFastWaitEnabled  = 1; /* RW sysctl debug.lsdrm_fastwait (1=adaptive 200us+sub-ms, 0=legacy 100us+IOSleep(1)) */
-static uint32_t  gWaitSpinHits     = 0; /* RO sysctl debug.lsdrm_wait_spin */
-static uint32_t  gWaitUsHits       = 0; /* RO sysctl debug.lsdrm_wait_us */
-static uint32_t  gWaitMsHits       = 0; /* RO sysctl debug.lsdrm_wait_ms */
-static int       gAutoResetOnHang  = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
+static int       gFastWaitEnabled    = 1; /* RW sysctl debug.lsdrm_fastwait (1=adaptive 200us+sub-ms, 0=legacy 100us+IOSleep(1)) */
+static uint32_t  gWaitSpinHits       = 0; /* RO sysctl debug.lsdrm_wait_spin */
+static uint32_t  gWaitUsHits         = 0; /* RO sysctl debug.lsdrm_wait_us */
+static uint32_t  gWaitMsHits         = 0; /* RO sysctl debug.lsdrm_wait_ms */
+static int       gSyncobjWaitEnabled = 1; /* RW sysctl debug.lsdrm_syncobj_wait (1=real fence wait, 0=immediate-return fallback) */
+static uint32_t  gSyncobjWaits       = 0; /* RO sysctl debug.lsdrm_syncobj_waits */
+static uint32_t  gSyncobjTimeouts    = 0; /* RO sysctl debug.lsdrm_syncobj_timeouts */
+static int       gSchedPrioEnabled   = 1; /* RW sysctl debug.lsdrm_sched_prio (1=WS priority + hw_limit, 0=1.3.15 passthrough) */
+static uint32_t  gSchedHwLimit       = 2; /* RW sysctl debug.lsdrm_hw_limit (default 2 per lisuan_ring.c:110; 0=unlimited) */
+static volatile SInt32 gHighPrioWaiters = 0; /* atomic live count of WindowServer / blit submits waiting to enter Ring0 */
+static volatile SInt32 gWsPid           = 0; /* cached WindowServer BSD PID for pre-lock high-priority yield */
+static int       gAutoResetOnHang    = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
 static uint32_t  gResetCount      = 0; /* RO sysctl debug.lsdrm_reset_count */
 static uint32_t  gWakeCount       = 0; /* RO sysctl debug.lsdrm_wake_count */
 /* VPU Phase 0 read-only HWID probe (VC9000D/subsys_cfg.h:57-66, VC9000E/vcx_vcmd_cfg.h:91,106) */
@@ -293,8 +300,29 @@ static void lsdrm_set_current_owner_locked(ls_render_dev *rdev) {
     char pname[32];
     pname[0] = '\0';
     if (pid > 0) proc_selfname(pname, (int)sizeof(pname));
-    ls_render_set_owner_proc(rdev, (uint64_t)(uintptr_t)current_task(), (int32_t)pid, pname);
+    uint64_t oid = (uint64_t)(uintptr_t)current_task();
+    ls_render_set_owner_proc(rdev, oid, (int32_t)pid, pname);
+    if (pid > 0 && ls_render_is_ws_owner(rdev, oid)) {
+        gWsPid = (SInt32)pid;
+    }
 }
+
+struct HighPrioGuard {
+    bool active = false;
+    void enter() {
+        if (!active) {
+            active = true;
+            OSIncrementAtomic(&gHighPrioWaiters);
+        }
+    }
+    void leave() {
+        if (active) {
+            active = false;
+            OSDecrementAtomic(&gHighPrioWaiters);
+        }
+    }
+    ~HighPrioGuard() { leave(); }
+};
 
 static void lsdrm_try_poll_gpu_time(int slot) {
     if (slot < 0 || slot >= kMaxDevices || !gLock) return;
@@ -381,6 +409,8 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
         LSDRM_LOG("ls_render_create failed");
         return ENOMEM;
     }
+    ls_render_bind_high_waiters(sl.rdev, (const volatile int32_t *)&gHighPrioWaiters);
+    ls_render_set_sched_config(sl.rdev, gSchedPrioEnabled, gSchedHwLimit);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
         LSDRM_LOG("ls_render_hw_init failed (%d)", rc);
@@ -582,6 +612,106 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
     return ETIMEDOUT;
 }
 
+/* Deadline-aware lock-free adaptive GPU fence wait (absolute uptime ns; UINT64_MAX capped by infCapMs).
+ * Respects short/sub-ms deadlines without overshooting, while keeping 0% CPU spin >200 us. */
+static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
+                                     uint64_t deadlineNs, uint32_t infCapMs,
+                                     const volatile bool *goneFlag, const uint32_t *startResetOpt) {
+    if (*fv >= target) {
+        OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits);
+        return 0;
+    }
+    uint64_t now = k_now_ns();
+    uint64_t effDeadline = (deadlineNs == UINT64_MAX)
+                         ? (now + (uint64_t)infCapMs * 1000000ULL)
+                         : deadlineNs;
+    if (effDeadline <= now) return ETIMEDOUT;
+
+    /* Stage 1 (0..200 us): 20 us spin */
+    uint64_t spinEnd = now + 200000ULL;
+    if (spinEnd > effDeadline) spinEnd = effDeadline;
+    while (k_now_ns() < spinEnd) {
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+        if (goneFlag && *goneFlag) return ENXIO;
+        IODelay(20);
+    }
+    if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+
+    /* Stage 2 (0.2..4.2 ms): 200 us sub-ms sleep (0% CPU spin) */
+    if (gFastWaitEnabled != 0) {
+        uint64_t usEnd = now + 4200000ULL;
+        if (usEnd > effDeadline) usEnd = effDeadline;
+        for (;;) {
+            if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitUsHits); return 0; }
+            if (startResetOpt && gResetCount != *startResetOpt) return 0;
+            if (goneFlag && *goneFlag) return ENXIO;
+            uint64_t t = k_now_ns();
+            if (t >= usEnd) break;
+            uint64_t remUs = (usEnd - t) / 1000ULL;
+            uint32_t stepUs = (remUs > 200ULL) ? 200u : (remUs > 0ULL ? (uint32_t)remUs : 1u);
+            uint64_t dl = 0;
+            clock_interval_to_deadline(stepUs, kMicrosecondScale, &dl);
+            clock_delay_until(dl);
+        }
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitUsHits); return 0; }
+    }
+
+    /* Stage 3 (>4.2 ms): 1 ms IOSleep up to effDeadline */
+    for (;;) {
+        if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
+        if (startResetOpt && gResetCount != *startResetOpt) return 0;
+        if (goneFlag && *goneFlag) return ENXIO;
+        uint64_t t = k_now_ns();
+        if (t >= effDeadline) break;
+        uint64_t remUs = (effDeadline - t) / 1000ULL;
+        if (remUs < 1000ULL) {
+            uint64_t dl = 0;
+            clock_interval_to_deadline((uint32_t)(remUs ? remUs : 1u), kMicrosecondScale, &dl);
+            clock_delay_until(dl);
+        } else {
+            IOSleep(1);
+        }
+    }
+    if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
+    return ETIMEDOUT;
+}
+
+/* Lock-free backpressure wait called OUTSIDE gLock when ls_render_* returns -EAGAIN
+ * (Ring0 head full, kcmd 2048-slot wrap busy, or all 13 hw procids in-flight). */
+static int lsdrm_backpressure_wait_unlocked(int s, volatile uint64_t *fv, uint64_t waitFence,
+                                            uint64_t budgetEndNs, uint32_t startReset,
+                                            bool *didReset) {
+    LsDRMSlot &sl = gSlots[s];
+    if (sl.gone) return ENXIO;
+    uint64_t now = k_now_ns();
+    if (now >= budgetEndNs) {
+        if (gAutoResetOnHang && !sl.suspended && didReset && !(*didReset)) {
+            *didReset = true;
+            lsdrm_do_soft_reset(s, "submit_backpressure_timeout");
+            return 0;
+        }
+        return ETIMEDOUT;
+    }
+    if (waitFence > 0ULL && fv) {
+        int wr = lsdrm_wait_fence_deadline(fv, waitFence, budgetEndNs, 5000u, &sl.gone, &startReset);
+        if (wr == ENXIO) return ENXIO;
+        if (wr == ETIMEDOUT) {
+            if (gAutoResetOnHang && !sl.suspended && didReset && !(*didReset)) {
+                *didReset = true;
+                lsdrm_do_soft_reset(s, "submit_backpressure_timeout");
+                return 0;
+            }
+            return ETIMEDOUT;
+        }
+        return 0;
+    }
+    /* Ring0 head space wait (waitFence == 0): 100 us sub-ms sleep without holding gLock */
+    uint64_t dl = 0;
+    clock_interval_to_deadline(100u, kMicrosecondScale, &dl);
+    clock_delay_until(dl);
+    return 0;
+}
+
 static void lsdrm_cleanup_task(int s, task_t t) {
     if (s < 0 || s >= kMaxDevices) return;
     IOMemoryMap *batch[64];
@@ -719,12 +849,309 @@ static int lsdrm_handle_surf_pin(int s, IOService *directAccel, task_t task,
     return 0;
 }
 
+static constexpr uint32_t kMaxSyncobjBatch = 512u;
+
+static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t data) {
+    /* Verify ioctl payload size before dereferencing `data` */
+    size_t len = (size_t)IOCPARM_LEN(cmd);
+    if (nr == 0xbf && len < sizeof(ls_drm_syncobj_create))         return EINVAL;
+    if (nr == 0xc0 && len < sizeof(ls_drm_syncobj_destroy))        return EINVAL;
+    if (nr == 0xc3 && len < sizeof(ls_drm_syncobj_wait))           return EINVAL;
+    if ((nr == 0xc4 || nr == 0xc5) && len < sizeof(ls_drm_syncobj_array)) return EINVAL;
+    if (nr == 0xca && len < sizeof(ls_drm_syncobj_timeline_wait))  return EINVAL;
+    if ((nr == 0xcb || nr == 0xcc) && len < sizeof(ls_drm_syncobj_timeline_array)) return EINVAL;
+
+    /* CREATE (0xbf) / DESTROY (0xc0) */
+    if (nr == 0xbf || nr == 0xc0) {
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) { IOLockUnlock(gLock); return ENXIO; }
+        if (sl.suspended)        { IOLockUnlock(gLock); return EAGAIN; }
+        if (sl.readOnly) {
+            if (nr == 0xbf) ((ls_drm_syncobj_create *)data)->handle = ++sl.nextSyncobj;
+            IOLockUnlock(gLock);
+            return 0;
+        }
+        int initErr = ensureRenderInitedLocked(sl);
+        if (initErr != 0) { IOLockUnlock(gLock); return initErr; }
+        lsdrm_set_current_owner_locked(sl.rdev);
+        int rc = 0;
+        if (nr == 0xbf) {
+            auto *a = (ls_drm_syncobj_create *)data;
+            rc = ls_render_syncobj_create(sl.rdev, a->flags, &a->handle);
+        } else {
+            auto *a = (ls_drm_syncobj_destroy *)data;
+            rc = ls_render_syncobj_destroy(sl.rdev, a->handle);
+        }
+        IOLockUnlock(gLock);
+        return rc < 0 ? -rc : 0;
+    }
+
+    /* RESET (0xc4) / SIGNAL (0xc5) */
+    if (nr == 0xc4 || nr == 0xc5) {
+        auto *a = (ls_drm_syncobj_array *)data;
+        if (a->count_handles == 0u) return 0;
+        if (a->count_handles > kMaxSyncobjBatch || !a->handles) return EINVAL;
+        uint32_t stackH[32];
+        uint32_t *handles = stackH;
+        size_t hbytes = (size_t)a->count_handles * sizeof(uint32_t);
+        if (a->count_handles > 32u) {
+            handles = (uint32_t *)IOMalloc(hbytes);
+            if (!handles) return ENOMEM;
+        }
+        int cerr = copyin((user_addr_t)a->handles, handles, hbytes);
+        if (cerr != 0) {
+            if (handles != stackH) IOFree(handles, hbytes);
+            return EFAULT;
+        }
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        int err = 0;
+        if (!sl.used || sl.gone) err = ENXIO;
+        else if (sl.suspended)   err = EAGAIN;
+        else if (!sl.readOnly) {
+            err = ensureRenderInitedLocked(sl);
+            if (err == 0) {
+                lsdrm_set_current_owner_locked(sl.rdev);
+                int rc = (nr == 0xc4)
+                       ? ls_render_syncobj_reset(sl.rdev, handles, a->count_handles)
+                       : ls_render_syncobj_signal(sl.rdev, handles, a->count_handles);
+                if (rc < 0) err = -rc;
+            }
+        }
+        IOLockUnlock(gLock);
+        if (handles != stackH) IOFree(handles, hbytes);
+        return err;
+    }
+
+    /* QUERY (0xcb) / TIMELINE_SIGNAL (0xcc) */
+    if (nr == 0xcb || nr == 0xcc) {
+        auto *a = (ls_drm_syncobj_timeline_array *)data;
+        if (a->count_handles == 0u) return 0;
+        if (a->count_handles > kMaxSyncobjBatch || !a->handles || !a->points) return EINVAL;
+        uint32_t stackH[32];
+        uint64_t stackP[32];
+        uint32_t *handles = stackH;
+        uint64_t *points  = stackP;
+        size_t hbytes = (size_t)a->count_handles * sizeof(uint32_t);
+        size_t pbytes = (size_t)a->count_handles * sizeof(uint64_t);
+        if (a->count_handles > 32u) {
+            handles = (uint32_t *)IOMalloc(hbytes);
+            points  = (uint64_t *)IOMalloc(pbytes);
+            if (!handles || !points) {
+                if (handles && handles != stackH) IOFree(handles, hbytes);
+                if (points  && points  != stackP) IOFree(points,  pbytes);
+                return ENOMEM;
+            }
+        }
+        int err = 0;
+        if (copyin((user_addr_t)a->handles, handles, hbytes) != 0) err = EFAULT;
+        if (err == 0 && nr == 0xcc) {
+            if (copyin((user_addr_t)a->points, points, pbytes) != 0) err = EFAULT;
+        } else if (err == 0) {
+            bzero(points, pbytes);
+        }
+        if (err == 0) {
+            IOLockLock(gLock);
+            LsDRMSlot &sl = gSlots[s];
+            if (!sl.used || sl.gone) err = ENXIO;
+            else if (sl.suspended)   err = EAGAIN;
+            else if (!sl.readOnly) {
+                err = ensureRenderInitedLocked(sl);
+                if (err == 0) {
+                    lsdrm_set_current_owner_locked(sl.rdev);
+                    int rc = (nr == 0xcb)
+                           ? ls_render_syncobj_query(sl.rdev, handles, points, a->count_handles, a->flags)
+                           : ls_render_syncobj_timeline_signal(sl.rdev, handles, points, a->count_handles);
+                    if (rc < 0) err = -rc;
+                }
+            }
+            IOLockUnlock(gLock);
+        }
+        if (err == 0 && nr == 0xcb) {
+            if (copyout(points, (user_addr_t)a->points, pbytes) != 0) err = EFAULT;
+        }
+        if (handles != stackH) IOFree(handles, hbytes);
+        if (points  != stackP) IOFree(points,  pbytes);
+        return err;
+    }
+
+    /* WAIT (0xc3) / TIMELINE_WAIT (0xca) */
+    bool isTimeline = (nr == 0xca);
+    uint64_t uHandles = 0, uPoints = 0;
+    int64_t  timeoutNs = 0;
+    uint32_t count = 0, flags = 0;
+    if (isTimeline) {
+        auto *a = (ls_drm_syncobj_timeline_wait *)data;
+        uHandles  = a->handles;
+        uPoints   = a->points;
+        timeoutNs = a->timeout_nsec;
+        count     = a->count_handles;
+        flags     = a->flags;
+        a->first_signaled = 0u;
+    } else {
+        auto *a = (ls_drm_syncobj_wait *)data;
+        uHandles  = a->handles;
+        timeoutNs = a->timeout_nsec;
+        count     = a->count_handles;
+        flags     = a->flags;
+        a->first_signaled = 0u;
+    }
+
+    OSIncrementAtomic((volatile SInt32 *)&gSyncobjWaits);
+    if (count == 0u || gSyncobjWaitEnabled == 0) return 0;
+    if (count > kMaxSyncobjBatch || !uHandles) return EINVAL;
+
+    uint32_t stackH[32];
+    uint64_t stackP[32];
+    uint32_t *handles = stackH;
+    uint64_t *points  = nullptr;
+    size_t hbytes = (size_t)count * sizeof(uint32_t);
+    size_t pbytes = (size_t)count * sizeof(uint64_t);
+    if (count > 32u) {
+        handles = (uint32_t *)IOMalloc(hbytes);
+        if (!handles) return ENOMEM;
+    }
+    if (isTimeline && uPoints) {
+        points = (count > 32u) ? (uint64_t *)IOMalloc(pbytes) : stackP;
+        if (!points) {
+            if (handles != stackH) IOFree(handles, hbytes);
+            return ENOMEM;
+        }
+    }
+    int err = 0;
+    if (copyin((user_addr_t)uHandles, handles, hbytes) != 0) err = EFAULT;
+    if (err == 0 && points && copyin((user_addr_t)uPoints, points, pbytes) != 0) err = EFAULT;
+
+    /* Compute uptime ns deadline (0 = immediate poll; UINT64_MAX = infinite wait) */
+    uint64_t startNs = k_now_ns();
+    uint64_t deadlineNs = 0ULL;
+    if (flags & LS_DRM_SYNCOBJ_WAIT_FLAGS_REL_TIMEOUT) {
+        if (timeoutNs <= 0)             deadlineNs = 0ULL;
+        else if (timeoutNs == INT64_MAX) deadlineNs = UINT64_MAX;
+        else                             deadlineNs = startNs + (uint64_t)timeoutNs;
+    } else {
+        if (timeoutNs <= 0)             deadlineNs = 0ULL;
+        else if (timeoutNs == INT64_MAX) deadlineNs = UINT64_MAX;
+        else                             deadlineNs = (uint64_t)timeoutNs;
+    }
+    uint32_t coreFlags = flags & ~LS_DRM_SYNCOBJ_WAIT_FLAGS_REL_TIMEOUT;
+    uint32_t firstSignaled = 0u;
+    uint32_t submitSpins = 0u;
+    bool     didWait = false;
+    bool     didReset = false;
+    bool     loggedWaitSubmit = false;
+
+    while (err == 0) {
+        uint64_t waitFence = 0ULL;
+        uint64_t fenceOff  = 0ULL;
+        const uint8_t *bar0 = nullptr;
+        int eval = LS_SYNCOBJ_EVAL_READY;
+        uint32_t startReset = gResetCount;
+
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) {
+            err = ENXIO;
+        } else if (sl.suspended) {
+            err = EAGAIN;
+        } else if (sl.readOnly) {
+            eval = LS_SYNCOBJ_EVAL_READY;
+        } else {
+            err = ensureRenderInitedLocked(sl);
+            if (err == 0) {
+                lsdrm_set_current_owner_locked(sl.rdev);
+                eval = ls_render_syncobj_eval_wait(sl.rdev, handles, points, count, coreFlags,
+                                                   &waitFence, &firstSignaled);
+                if (eval < 0) {
+                    err = -eval;
+                } else if (eval == LS_SYNCOBJ_EVAL_WAIT_FENCE) {
+                    fenceOff = ls_render_get_fence_vram_off(sl.rdev);
+                    bar0 = sl.bar0Map ? (const uint8_t *)sl.bar0Map->getVirtualAddress() : nullptr;
+                }
+            }
+        }
+        IOLockUnlock(gLock);
+
+        if (err != 0) break;
+        if (eval == LS_SYNCOBJ_EVAL_READY) break;
+
+        /* Immediate poll (timeout == 0): return ETIMEDOUT without blocking or incrementing hang timeout count */
+        if (deadlineNs == 0ULL) {
+            err = ETIMEDOUT;
+            break;
+        }
+
+        uint64_t now = k_now_ns();
+        if (deadlineNs != UINT64_MAX && now >= deadlineNs) {
+            OSIncrementAtomic((volatile SInt32 *)&gSyncobjTimeouts);
+            err = ETIMEDOUT;
+            break;
+        }
+
+        didWait = true;
+        if (eval == LS_SYNCOBJ_EVAL_WAIT_FENCE) {
+            if (!bar0) { err = ENXIO; break; }
+            volatile uint64_t *fv = (volatile uint64_t *)(bar0 + fenceOff);
+            int wr = lsdrm_wait_fence_deadline(fv, waitFence, deadlineNs, 5000u, &gSlots[s].gone, &startReset);
+            if (wr == ENXIO) { err = ENXIO; break; }
+            if (wr == ETIMEDOUT) {
+                uint64_t waitedMs = (k_now_ns() - startNs) / 1000000ULL;
+                if ((deadlineNs == UINT64_MAX || waitedMs >= 4500ULL) &&
+                    gAutoResetOnHang && !gSlots[s].suspended && !didReset) {
+                    didReset = true;
+                    lsdrm_do_soft_reset(s, "syncobj_wait_timeout");
+                    continue; /* re-evaluate: reset retired all pending syncobjs */
+                }
+                OSIncrementAtomic((volatile SInt32 *)&gSyncobjTimeouts);
+                err = ETIMEDOUT;
+                break;
+            }
+            continue; /* fence reached -> re-evaluate to latch state & compute first_signaled */
+        }
+
+        /* LS_SYNCOBJ_EVAL_WAIT_SUBMIT: wait for another thread to submit fence / CPU-signal */
+        if (gSlots[s].gone) { err = ENXIO; break; }
+        if (!loggedWaitSubmit && (now - startNs) >= 5000000000ULL) {
+            loggedWaitSubmit = true;
+            LSDRM_LOG("syncobj WAIT_SUBMIT >5s (pid=%d count=%u flags=0x%x)", proc_selfpid(), count, coreFlags);
+        }
+        uint64_t remUs = (deadlineNs == UINT64_MAX) ? 1000ULL : ((deadlineNs - now) / 1000ULL);
+        if (submitSpins < 20u || remUs < 1000ULL) {
+            uint32_t stepUs = (remUs > 200ULL) ? 200u : (remUs > 0ULL ? (uint32_t)remUs : 1u);
+            uint64_t dl = 0;
+            clock_interval_to_deadline(stepUs, kMicrosecondScale, &dl);
+            clock_delay_until(dl);
+            submitSpins++;
+        } else {
+            IOSleep(1);
+        }
+    }
+
+    if (err == 0) {
+        if (isTimeline) ((ls_drm_syncobj_timeline_wait *)data)->first_signaled = firstSignaled;
+        else            ((ls_drm_syncobj_wait *)data)->first_signaled          = firstSignaled;
+        if (didWait) lsdrm_try_poll_gpu_time(s);
+    }
+
+    if (handles != stackH) IOFree(handles, hbytes);
+    if (points && points != stackP) IOFree(points, pbytes);
+    return err;
+}
+
 static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *directAccel = nullptr) {
     if (s < 0 || s >= kMaxDevices) return ENXIO;
 
     const unsigned group = (unsigned)IOCGROUP(cmd);
     const unsigned nr    = (unsigned)(cmd & 0xffu);
     if (group != LS_DRM_IOCTL_BASE) return ENOTTY;
+
+    /* Standard DRM syncobj ioctls (0xbf/0xc0/0xc3/0xc4/0xc5/0xca/0xcb/0xcc):
+     * copyin/copyout and fence waits run OUTSIDE gLock! */
+    if (nr == 0xbf || nr == 0xc0 || nr == 0xc3 || nr == 0xc4 ||
+        nr == 0xc5 || nr == 0xca || nr == 0xcb || nr == 0xcc) {
+        return lsdrm_handle_syncobj_ioctl(s, nr, cmd, data);
+    }
 
     /* LS_DRM_IOCTL_SURF_DIRTY (0x3c): dispatch OUTSIDE gLock to preserve family-lock -> gLock ordering */
     if (nr == 0x3c) {
@@ -783,23 +1210,18 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
         }
     }
 
-    /* Render-mutating / mapping / syncobj ioctls */
+    /* High-priority yield hint: if WindowServer is entering LS_GF_CS, announce immediately
+     * BEFORE acquiring gLock so normal apps (e.g. Chrome WebGL) pause for 100 us to yield Ring0. */
+    HighPrioGuard wsCsGuard;
+    if (nr == (LS_DRM_COMMAND_BASE + LS_GF_CS) && gWsPid > 0 && proc_selfpid() == gWsPid) {
+        wsCsGuard.enter();
+    }
+
+    /* Render-mutating / mapping ioctls */
     IOLockLock(gLock);
     LsDRMSlot &sl = gSlots[s];
     if (!sl.used || sl.gone) { IOLockUnlock(gLock); return ENXIO; }
     if (sl.suspended) { IOLockUnlock(gLock); return EAGAIN; }
-
-    /* DRM syncobj create/destroy (0xbf / 0xc0 from drm_backend.c:582-593) */
-    if (nr == 0xbf) {
-        struct { uint32_t handle, flags; } *a = (decltype(a))data;
-        a->handle = ++sl.nextSyncobj;
-        IOLockUnlock(gLock);
-        return 0;
-    }
-    if (nr == 0xc0) {
-        IOLockUnlock(gLock);
-        return 0;
-    }
 
     int initErr = ensureRenderInitedLocked(sl);
     if (initErr != 0) { IOLockUnlock(gLock); return initErr; }
@@ -1080,8 +1502,33 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             return ETIMEDOUT;
         }
 
-        lsdrm_set_current_owner_locked(sl.rdev);
-        int rc = ls_render_gf_ioctl(sl.rdev, gfCmd, data);
+        ls_submit_cmd_uapi csTmp {};
+        void *ioData = (void *)data;
+        if (gfCmd == LS_GF_CS && (size_t)IOCPARM_LEN(cmd) < sizeof(ls_submit_cmd_uapi)) {
+            memcpy(&csTmp, data, (size_t)IOCPARM_LEN(cmd));
+            ioData = &csTmp;
+        }
+
+        uint64_t bpBudgetEnd = 0ULL;
+        bool     bpDidReset  = false;
+        int rc = 0;
+        for (;;) {
+            lsdrm_set_current_owner_locked(sl.rdev);
+            rc = ls_render_gf_ioctl(sl.rdev, gfCmd, ioData);
+            if (rc != -EAGAIN) break;
+            if (bpBudgetEnd == 0ULL) bpBudgetEnd = k_now_ns() + 5000000000ULL;
+            uint64_t waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+            uint64_t fenceOff  = ls_render_get_fence_vram_off(sl.rdev);
+            const uint8_t *bar0 = sl.bar0Map ? (const uint8_t *)sl.bar0Map->getVirtualAddress() : nullptr;
+            uint32_t startReset = gResetCount;
+            IOLockUnlock(gLock);
+            volatile uint64_t *fv = bar0 ? (volatile uint64_t *)(bar0 + fenceOff) : nullptr;
+            int berr = lsdrm_backpressure_wait_unlocked(s, fv, waitFence, bpBudgetEnd, startReset, &bpDidReset);
+            if (berr != 0) return berr;
+            IOLockLock(gLock);
+            if (!sl.used || sl.gone || !sl.rdev) { IOLockUnlock(gLock); return ENXIO; }
+            if (sl.suspended) { IOLockUnlock(gLock); return EAGAIN; }
+        }
         if (rc == -ENOMEM && sl.oomLogCount < 20) {
             sl.oomLogCount++;
             ls_render_diag dg {};
@@ -1406,6 +1853,9 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         int rc = -ENXIO;
         bool usedZeroCopy = false;
 
+        HighPrioGuard blitGuard;
+        blitGuard.enter();
+
         IOLockLock(gLock);
         if (fSlot >= 0 && fSlot < kMaxDevices) {
             LsDRMSlot &sl = gSlots[fSlot];
@@ -1459,23 +1909,42 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             if (prep != kIOReturnSuccess) return prep;
             mdPrepared = true;
 
-            IOLockLock(gLock);
-            if (fSlot >= 0 && fSlot < kMaxDevices) {
-                LsDRMSlot &sl = gSlots[fSlot];
-                if (sl.used && !sl.gone && sl.hwInited && sl.rdev && sl.bar0Map) {
-                    lsdrm_set_current_owner_locked(sl.rdev);
-                    rc = ls_render_blit_submit(sl.rdev, req->surface_id, (uint64_t)req->bytes,
-                                               req->dst_vram_off, k_md_page_pa, md,
-                                               &targetFence, &fenceOff);
-                    if (rc == 0) {
-                        fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+            uint64_t bpBudgetEnd = 0ULL;
+            bool     bpDidReset  = false;
+            for (;;) {
+                uint64_t waitFence = 0ULL, wfOff = 0ULL;
+                const uint8_t *bar0 = nullptr;
+                uint32_t startReset = gResetCount;
+                IOLockLock(gLock);
+                if (fSlot >= 0 && fSlot < kMaxDevices) {
+                    LsDRMSlot &sl = gSlots[fSlot];
+                    if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                        lsdrm_set_current_owner_locked(sl.rdev);
+                        rc = ls_render_blit_submit(sl.rdev, req->surface_id, (uint64_t)req->bytes,
+                                                   req->dst_vram_off, k_md_page_pa, md,
+                                                   &targetFence, &fenceOff);
+                        if (rc == 0) {
+                            fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                        } else if (rc == -EAGAIN) {
+                            waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+                            wfOff     = ls_render_get_fence_vram_off(sl.rdev);
+                            bar0      = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+                        }
+                    } else {
+                        rc = -ENXIO;
                     }
-                } else {
-                    rc = -EAGAIN;
+                }
+                IOLockUnlock(gLock);
+                if (rc != -EAGAIN) break;
+                if (bpBudgetEnd == 0ULL) bpBudgetEnd = k_now_ns() + 2000000000ULL;
+                volatile uint64_t *fv = bar0 ? (volatile uint64_t *)(bar0 + wfOff) : nullptr;
+                if (lsdrm_backpressure_wait_unlocked(fSlot, fv, waitFence, bpBudgetEnd, startReset, &bpDidReset) != 0) {
+                    break;
                 }
             }
-            IOLockUnlock(gLock);
         }
+
+        blitGuard.leave();
 
         if (rc != 0 || !fencePtr) {
             if (mdPrepared) md->complete(kIODirectionOut);
@@ -1539,22 +2008,42 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         uint64_t targetFence = 0, fenceOff = 0;
         volatile uint64_t *fencePtr = nullptr;
         int rc = -ENXIO;
-
-        IOLockLock(gLock);
-        {
-            LsDRMSlot &sl = gSlots[fSlot];
-            if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
-                lsdrm_set_current_owner_locked(sl.rdev);
-                rc = ls_render_pageoff_submit(sl.rdev, req->surface_id, req->plane, xfer,
-                                              k_md_page_pa, md, &targetFence, &fenceOff);
-                if (rc == 0) {
-                    fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+        HighPrioGuard poGuard;
+        poGuard.enter();
+        uint64_t bpBudgetEnd = 0ULL;
+        bool     bpDidReset  = false;
+        for (;;) {
+            uint64_t waitFence = 0ULL, wfOff = 0ULL;
+            const uint8_t *bar0 = nullptr;
+            uint32_t startReset = gResetCount;
+            IOLockLock(gLock);
+            {
+                LsDRMSlot &sl = gSlots[fSlot];
+                if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                    lsdrm_set_current_owner_locked(sl.rdev);
+                    rc = ls_render_pageoff_submit(sl.rdev, req->surface_id, req->plane, xfer,
+                                                  k_md_page_pa, md, &targetFence, &fenceOff);
+                    if (rc == 0) {
+                        fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                    } else if (rc == -EAGAIN) {
+                        waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+                        wfOff     = ls_render_get_fence_vram_off(sl.rdev);
+                        bar0      = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+                    }
+                } else {
+                    rc = -ENXIO;
                 }
-            } else {
-                rc = -EAGAIN;
+            }
+            IOLockUnlock(gLock);
+            if (rc != -EAGAIN) break;
+            if (bpBudgetEnd == 0ULL) bpBudgetEnd = k_now_ns() + 2000000000ULL;
+            volatile uint64_t *fv = bar0 ? (volatile uint64_t *)(bar0 + wfOff) : nullptr;
+            if (lsdrm_backpressure_wait_unlocked(fSlot, fv, waitFence, bpBudgetEnd, startReset, &bpDidReset) != 0) {
+                break;
             }
         }
-        IOLockUnlock(gLock);
+
+        poGuard.leave();
 
         if (rc != 0 || !fencePtr) {
             md->complete(kIODirectionIn);
@@ -1986,8 +2475,14 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
                 case 5: val = (uint32_t)(dg.invis_vram_used_bytes >> 20); break;
                 case 6: val = dg.invis_nspans; break;
                 case 8: val = ls_render_is_busy(gSlots[i].rdev); break;
-                case 9: val = (uint32_t)dg.submits; break;
+                case 9:  val = (uint32_t)dg.submits; break;
                 case 10: val = dg.shared_surf_count; break;
+                case 11: val = dg.ring_wait_hits; break;
+                case 12: val = dg.kcmd_wait_hits; break;
+                case 13: val = dg.procid_wait_hits; break;
+                case 14: val = dg.syncobj_count; break;
+                case 15: val = dg.sched_throttles; break;
+                case 16: val = dg.sched_ws_yields; break;
                 default: break;
                 }
             }
@@ -2162,8 +2657,41 @@ static int lsdrm_sysctl_surfshare SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_sched SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1;
+    int val = (arg2 == 0) ? gSchedPrioEnabled : (int)gSchedHwLimit;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (arg2 == 0) {
+        gSchedPrioEnabled = (val != 0) ? 1 : 0;
+    } else {
+        if (val < 0) val = 0;
+        if (val > 16) val = 16;
+        gSchedHwLimit = (uint32_t)val;
+    }
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_sched_config(gSlots[i].rdev, gSchedPrioEnabled, gSchedHwLimit);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("sched config updated: prio=%d hw_limit=%u", gSchedPrioEnabled, gSchedHwLimit);
+    return 0;
+}
+
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_submits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 9,  lsdrm_sysctl_stat, "IU", "LsDRM total Ring0 submits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 10, lsdrm_sysctl_stat, "IU", "LsDRM active cross-process shared VRAM IOSurfaces");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ring_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 11, lsdrm_sysctl_stat, "IU", "LsDRM Ring0 head space backpressure waits");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_kcmd_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 12, lsdrm_sysctl_stat, "IU", "LsDRM kcmd slot retirement waits");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_procid_waits, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 13, lsdrm_sysctl_stat, "IU", "LsDRM hw procid eviction fence waits");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_syncobjs,     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 14, lsdrm_sysctl_stat, "IU", "LsDRM active DRM syncobjs");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sched_throttles, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 15, lsdrm_sysctl_stat, "IU", "LsDRM normal submits paced by hw_limit/contention");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sched_ws_yields, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 16, lsdrm_sysctl_stat, "IU", "LsDRM normal submits yielded to WindowServer/blit");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sched_prio,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_sched, "I", "Enable WindowServer priority & Ring0 hw_limit scheduler (0/1)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_hw_limit,     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 1,  lsdrm_sysctl_sched, "IU", "Max concurrent in-flight GFX jobs in Ring0 (default 2, 0=unlimited)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_surfshare,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_surfshare, "I", "Enable cross-process IOSurface VRAM zero-copy sharing (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pageoffs,     CTLFLAG_RD | CTLFLAG_LOCKED, &gPageoffBlits,   0, "LsDRM VRAM->SysMem hardware DMA pageoffs");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_unpins,       CTLFLAG_RD | CTLFLAG_LOCKED, &gSurfUnpins,     0, "LsDRM kernel-pinned shared IOSurface unpins");
@@ -2171,6 +2699,9 @@ SYSCTL_INT (_debug, OID_AUTO, lsdrm_fastwait,     CTLFLAG_RW | CTLFLAG_LOCKED, &
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_spin,    CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitSpinHits,   0, "LsDRM fence waits completed in fast spin");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_us,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitUsHits,     0, "LsDRM fence waits completed in 200us sub-ms sleep");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_ms,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitMsHits,     0, "LsDRM fence waits completed in 1ms sleep");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_syncobj_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gSyncobjWaitEnabled, 0, "Enable real DRM syncobj GPU fence wait (1=real wait, 0=immediate-return fallback)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_syncobj_waits,    CTLFLAG_RD | CTLFLAG_LOCKED, &gSyncobjWaits,    0, "LsDRM total DRM syncobj wait ioctls");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_syncobj_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gSyncobjTimeouts, 0, "LsDRM DRM syncobj waits that timed out (timeout > 0)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_zerocopy,     CTLFLAG_RW | CTLFLAG_LOCKED, &gZeroCopyEnabled, 0, "Enable VRAM->BAR0 zero-copy scanout blit (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_blits,    CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyBlits,   0, "LsDRM zero-copy VRAM->BAR0 blits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
@@ -2219,6 +2750,14 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_ring_busy);
         sysctl_register_oid(&sysctl__debug_lsdrm_submits);
         sysctl_register_oid(&sysctl__debug_lsdrm_shared_surfs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_ring_waits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_kcmd_waits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_procid_waits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_syncobjs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_sched_throttles);
+        sysctl_register_oid(&sysctl__debug_lsdrm_sched_ws_yields);
+        sysctl_register_oid(&sysctl__debug_lsdrm_sched_prio);
+        sysctl_register_oid(&sysctl__debug_lsdrm_hw_limit);
         sysctl_register_oid(&sysctl__debug_lsdrm_surfshare);
         sysctl_register_oid(&sysctl__debug_lsdrm_pageoffs);
         sysctl_register_oid(&sysctl__debug_lsdrm_unpins);
@@ -2226,6 +2765,9 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_spin);
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_us);
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_ms);
+        sysctl_register_oid(&sysctl__debug_lsdrm_syncobj_wait);
+        sysctl_register_oid(&sysctl__debug_lsdrm_syncobj_waits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_syncobj_timeouts);
         sysctl_register_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_blits);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
@@ -2243,8 +2785,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.11 surfshare=0 default + adaptive sub-ms fence wait + O(1) umap/sync/surf hash + stack Ring0 + VPU, surfshare=%d, fastwait=%d, cdev major=%d)",
-              gSurfShareEnabled, gFastWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.16 WS-priority + hw_limit=%u + Ring0 head-guard + 64KiB kcmd + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+              gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -2265,6 +2807,14 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ring_busy);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_submits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_surfs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_ring_waits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_kcmd_waits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_procid_waits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_syncobjs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_sched_throttles);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_sched_ws_yields);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_sched_prio);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_hw_limit);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_surfshare);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pageoffs);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_unpins);
@@ -2272,6 +2822,9 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_spin);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_us);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_ms);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_syncobj_wait);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_syncobj_waits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_syncobj_timeouts);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_blits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
@@ -2296,4 +2849,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.14", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.16", lsdrm_kmod_start, lsdrm_kmod_stop) }

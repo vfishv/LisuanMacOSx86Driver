@@ -104,6 +104,67 @@ struct ls_drm_surf_publish {
 #define LS_DRM_IOCTL_MMAP_BO      _IOWR(LS_DRM_IOCTL_BASE, 0x3e, struct ls_drm_mmap_bo)
 #define LS_DRM_IOCTL_MUNMAP_BO    _IOW (LS_DRM_IOCTL_BASE, 0x3f, struct ls_drm_munmap_bo)
 
+/* ---- Standard DRM syncobj ioctls (Linux include/uapi/drm/drm.h) ---- */
+#define LS_DRM_SYNCOBJ_CREATE_SIGNALED            (1u << 0)
+#define LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL        (1u << 0)
+#define LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT (1u << 1)
+#define LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE  (1u << 2)
+/* Private bit31 flag: timeout_nsec is relative nanoseconds computed against
+ * userspace CLOCK_MONOTONIC (avoids any userspace/kernel clock-epoch drift). */
+#define LS_DRM_SYNCOBJ_WAIT_FLAGS_REL_TIMEOUT     (1u << 31)
+#define LS_DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED (1u << 0)
+
+struct ls_drm_syncobj_create {
+    uint32_t handle;
+    uint32_t flags;
+};
+
+struct ls_drm_syncobj_destroy {
+    uint32_t handle;
+    uint32_t pad;
+};
+
+struct ls_drm_syncobj_wait {
+    uint64_t handles;
+    int64_t  timeout_nsec;
+    uint32_t count_handles;
+    uint32_t flags;
+    uint32_t first_signaled;
+    uint32_t pad;
+};
+
+struct ls_drm_syncobj_array {
+    uint64_t handles;
+    uint32_t count_handles;
+    uint32_t pad;
+};
+
+struct ls_drm_syncobj_timeline_wait {
+    uint64_t handles;
+    uint64_t points;
+    int64_t  timeout_nsec;
+    uint32_t count_handles;
+    uint32_t flags;
+    uint32_t first_signaled;
+    uint32_t pad;
+};
+
+struct ls_drm_syncobj_timeline_array {
+    uint64_t handles;
+    uint64_t points;
+    uint32_t count_handles;
+    uint32_t flags;
+};
+
+#define LS_DRM_IOCTL_SYNCOBJ_CREATE          _IOWR(LS_DRM_IOCTL_BASE, 0xbf, struct ls_drm_syncobj_create)
+#define LS_DRM_IOCTL_SYNCOBJ_DESTROY         _IOWR(LS_DRM_IOCTL_BASE, 0xc0, struct ls_drm_syncobj_destroy)
+#define LS_DRM_IOCTL_SYNCOBJ_WAIT            _IOWR(LS_DRM_IOCTL_BASE, 0xc3, struct ls_drm_syncobj_wait)
+#define LS_DRM_IOCTL_SYNCOBJ_RESET           _IOWR(LS_DRM_IOCTL_BASE, 0xc4, struct ls_drm_syncobj_array)
+#define LS_DRM_IOCTL_SYNCOBJ_SIGNAL          _IOWR(LS_DRM_IOCTL_BASE, 0xc5, struct ls_drm_syncobj_array)
+#define LS_DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT   _IOWR(LS_DRM_IOCTL_BASE, 0xca, struct ls_drm_syncobj_timeline_wait)
+#define LS_DRM_IOCTL_SYNCOBJ_QUERY           _IOWR(LS_DRM_IOCTL_BASE, 0xcb, struct ls_drm_syncobj_timeline_array)
+#define LS_DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL _IOWR(LS_DRM_IOCTL_BASE, 0xcc, struct ls_drm_syncobj_timeline_array)
+
 /* ---- DRM capabilities ---- */
 #define LS_DRM_CAP_PRIME            0x05
 #define LS_DRM_CAP_SYNCOBJ          0x13
@@ -183,6 +244,12 @@ static_assert(sizeof(ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
 static_assert(sizeof(ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
 static_assert(sizeof(ls_drm_surf_open) == 32, "ls_drm_surf_open layout");
 static_assert(sizeof(ls_drm_surf_dirty) == 16, "ls_drm_surf_dirty layout");
+static_assert(sizeof(ls_drm_syncobj_create) == 8, "ls_drm_syncobj_create layout");
+static_assert(sizeof(ls_drm_syncobj_destroy) == 8, "ls_drm_syncobj_destroy layout");
+static_assert(sizeof(ls_drm_syncobj_wait) == 32, "ls_drm_syncobj_wait layout");
+static_assert(sizeof(ls_drm_syncobj_array) == 16, "ls_drm_syncobj_array layout");
+static_assert(sizeof(ls_drm_syncobj_timeline_wait) == 40, "ls_drm_syncobj_timeline_wait layout");
+static_assert(sizeof(ls_drm_syncobj_timeline_array) == 24, "ls_drm_syncobj_timeline_array layout");
 static_assert(sizeof(ls_adapter_info) == 224, "ls_adapter_info layout");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ls_drm_version) == 64, "ls_drm_version layout");
@@ -190,5 +257,11 @@ _Static_assert(sizeof(struct ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
 _Static_assert(sizeof(struct ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
 _Static_assert(sizeof(struct ls_drm_surf_open) == 32, "ls_drm_surf_open layout");
 _Static_assert(sizeof(struct ls_drm_surf_dirty) == 16, "ls_drm_surf_dirty layout");
+_Static_assert(sizeof(struct ls_drm_syncobj_create) == 8, "ls_drm_syncobj_create layout");
+_Static_assert(sizeof(struct ls_drm_syncobj_destroy) == 8, "ls_drm_syncobj_destroy layout");
+_Static_assert(sizeof(struct ls_drm_syncobj_wait) == 32, "ls_drm_syncobj_wait layout");
+_Static_assert(sizeof(struct ls_drm_syncobj_array) == 16, "ls_drm_syncobj_array layout");
+_Static_assert(sizeof(struct ls_drm_syncobj_timeline_wait) == 40, "ls_drm_syncobj_timeline_wait layout");
+_Static_assert(sizeof(struct ls_drm_syncobj_timeline_array) == 24, "ls_drm_syncobj_timeline_array layout");
 _Static_assert(sizeof(struct ls_adapter_info) == 224, "ls_adapter_info layout");
 #endif

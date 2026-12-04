@@ -81,9 +81,27 @@ typedef struct ls_dma_info_uapi {
     uint32_t reserved[16];
 } ls_dma_info_uapi;
 
+typedef struct ls_job_bo_list_uapi {
+    uint32_t bo_count;
+    uint32_t pad;
+    uint64_t bo_handle_list;
+    uint64_t bo_op_list;
+} ls_job_bo_list_uapi;
+
+typedef struct ls_syncobj_submit_uapi {
+    uint32_t syncobj_count;
+    uint32_t pad;
+    uint64_t syncobj; /* user/kernel ptr to uint32_t[syncobj_count] */
+    uint64_t points;  /* user/kernel ptr to uint64_t[syncobj_count] (optional) */
+} ls_syncobj_submit_uapi;
+
+/* Matches lisuan_drm.h:205-219 through wait_objects (+0x00..+0x5f = 96 B; full ioctl is 144 B with dec/enc_para) */
 typedef struct ls_submit_cmd_uapi {
-    uint32_t context, dma_count, dma_flag, pad;
-    uint64_t dma_info; /* user/kernel ptr to ls_dma_info_uapi[dma_count] */
+    uint32_t               context, dma_count, dma_flag, pad;
+    uint64_t               dma_info;       /* +0x10: user/kernel ptr to ls_dma_info_uapi[dma_count] */
+    ls_job_bo_list_uapi    bo_list_info;   /* +0x18..+0x2f */
+    ls_syncobj_submit_uapi signal_objects; /* +0x30..+0x47 */
+    ls_syncobj_submit_uapi wait_objects;   /* +0x48..+0x5f */
 } ls_submit_cmd_uapi;
 
 typedef struct ls_reserve_gpuva_uapi {
@@ -161,6 +179,34 @@ int ls_render_lookup_mmap(ls_render_dev *dev, uint64_t cookie, uint64_t *vram_of
 /* Lookup sync BO BAR0 VRAM offset for lock-free LS_GF_SYNC_WAIT polling */
 int ls_render_sync_vram_off(const ls_render_dev *dev, uint32_t sync_handle, uint64_t *vram_off_out);
 
+/* Ring0 hardware fence offset & backpressure wait hint (for lock-free -EAGAIN retries in lsdrm.cpp) */
+uint64_t ls_render_get_fence_vram_off(const ls_render_dev *dev);
+uint64_t ls_render_get_pending_wait_fence(const ls_render_dev *dev);
+
+/* 1.3.16 WindowServer high-priority gate & Ring0 hw_submission_limit scheduler
+ * (lisuan_ring.c:110 hw_submission_limit=2, lisuan_sched_main.c:608-648) */
+void ls_render_set_sched_config(ls_render_dev *dev, int prio_enabled, uint32_t hw_limit);
+void ls_render_bind_high_waiters(ls_render_dev *dev, const volatile int32_t *waiters_ptr);
+void ls_render_set_high_waiters(ls_render_dev *dev, int32_t waiters);
+int  ls_render_is_ws_owner(const ls_render_dev *dev, uint64_t owner_id);
+
+/* Real DRM syncobj lifecycle & wait evaluation (LsDRM 1.3.15, Linux drm_syncobj.c + lisuan_sync.c:514-616) */
+#define LS_SYNCOBJ_EVAL_READY       0
+#define LS_SYNCOBJ_EVAL_WAIT_FENCE  1
+#define LS_SYNCOBJ_EVAL_WAIT_SUBMIT 2
+
+int ls_render_syncobj_create(ls_render_dev *dev, uint32_t flags, uint32_t *handle_out);
+int ls_render_syncobj_destroy(ls_render_dev *dev, uint32_t handle);
+int ls_render_syncobj_reset(ls_render_dev *dev, const uint32_t *handles, uint32_t count);
+int ls_render_syncobj_signal(ls_render_dev *dev, const uint32_t *handles, uint32_t count);
+int ls_render_syncobj_timeline_signal(ls_render_dev *dev, const uint32_t *handles,
+                                      const uint64_t *points, uint32_t count);
+int ls_render_syncobj_query(ls_render_dev *dev, const uint32_t *handles,
+                            uint64_t *points_out, uint32_t count, uint32_t flags);
+int ls_render_syncobj_eval_wait(ls_render_dev *dev, const uint32_t *handles,
+                                const uint64_t *points, uint32_t count, uint32_t flags,
+                                uint64_t *wait_fence_out, uint32_t *first_signaled_out);
+
 /* Stage 5 Hardware DMA Blit: copy host sysmem surface pages -> BAR0 scanout VRAM [0..reserve_low)
  * via GFX Ring0 raw_blit + ifence_wait. Caller waits lock-free on *fence_vram_off_out >= *target_fence_out. */
 typedef uint64_t (*ls_page_pa_cb)(void *ctx, uint64_t page_index);
@@ -185,9 +231,11 @@ int ls_render_pageoff_submit(ls_render_dev *dev, uint32_t surf_id, uint32_t plan
 /* Diagnostic / offline verification inspection */
 typedef struct ls_render_diag {
     uint32_t bo_count, mapped_pages, pt_l1_count, pt_l2_count;
-    uint32_t ctx_count, sync_count;
+    uint32_t ctx_count, sync_count, syncobj_count;
     uint32_t active_vms, pt_free_pages;
     uint32_t vram_nspans, invis_nspans, pt_arena_used_pages, shared_surf_count;
+    uint32_t ring_wait_hits, kcmd_wait_hits, procid_wait_hits;
+    uint32_t sched_throttles, sched_ws_yields;
     uint64_t vram_used_bytes, invis_vram_used_bytes, submits, last_fence;
     uint32_t ring0_tail_bytes;
     uint64_t ring0_bypass_va;

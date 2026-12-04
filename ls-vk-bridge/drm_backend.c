@@ -822,7 +822,22 @@ static int b_drmCommandNone(int fd, unsigned long cmd_idx) {
     return darwin_ioctl_retry(fd, dreq, NULL);
 }
 
-/* Syncobj helpers: mock in mock mode; standard DRM syncobj ioctls on real fd */
+/* Syncobj helpers: mock in mock mode; real DRM syncobj ioctls (0xbf/0xc0/0xc3..0xcc) on real fd.
+ * Linux libvulkan_gf.so checks *__errno_location() == 0x3e (62, Linux ETIME) on wait timeout
+ * (verified at libvulkan_gf.so:0x14046c & 0x14066d). Darwin ETIMEDOUT=60 / ETIME=101 must be
+ * translated to 62 so Mesa maps fence poll timeouts to VK_TIMEOUT instead of VK_ERROR_UNKNOWN. */
+#define LS_LINUX_ETIME 62
+
+static int64_t syncobj_abs_to_rel_ns(int64_t abs_timeout_ns) {
+    if (abs_timeout_ns <= 0) return 0;
+    if (abs_timeout_ns == INT64_MAX) return INT64_MAX;
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return INT64_MAX;
+    int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    if (abs_timeout_ns <= now_ns) return 0;
+    return abs_timeout_ns - now_ns;
+}
+
 static int b_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle) {
     if (fd == MOCK_DRM_FD) {
         pthread_mutex_lock(&g_lock);
@@ -830,17 +845,116 @@ static int b_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle) {
         pthread_mutex_unlock(&g_lock);
         return 0;
     }
-    struct { uint32_t handle, flags; } a = { 0, flags };
-    unsigned long dreq = IOC_INOUT | ((sizeof a & IOCPARM_MASK) << 16) | ('d' << 8) | 0xbf;
-    if (darwin_ioctl_retry(fd, dreq, &a) != 0) return -errno;
+    struct ls_drm_syncobj_create a = { 0, flags };
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_CREATE, &a) != 0) return -errno;
     if (handle) *handle = a.handle;
     return 0;
 }
 static int b_drmSyncobjDestroy(int fd, uint32_t handle) {
     if (fd == MOCK_DRM_FD) return 0;
-    struct { uint32_t handle, pad; } a = { handle, 0 };
-    unsigned long dreq = IOC_INOUT | ((sizeof a & IOCPARM_MASK) << 16) | ('d' << 8) | 0xc0;
-    return darwin_ioctl_retry(fd, dreq, &a) == 0 ? 0 : -errno;
+    struct ls_drm_syncobj_destroy a = { handle, 0 };
+    return darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_DESTROY, &a) == 0 ? 0 : -errno;
+}
+static int b_drmSyncobjReset(int fd, const uint32_t *handles, uint32_t handle_count) {
+    if (fd == MOCK_DRM_FD || handle_count == 0u) return 0;
+    struct ls_drm_syncobj_array a = { (uint64_t)(uintptr_t)handles, handle_count, 0 };
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_RESET, &a) != 0) {
+        if (errno == ENOTSUP) return 0; /* graceful pre-reboot fallback on LsDRM <= 1.3.14 */
+        return -errno;
+    }
+    return 0;
+}
+static int b_drmSyncobjSignal(int fd, const uint32_t *handles, uint32_t handle_count) {
+    if (fd == MOCK_DRM_FD || handle_count == 0u) return 0;
+    struct ls_drm_syncobj_array a = { (uint64_t)(uintptr_t)handles, handle_count, 0 };
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_SIGNAL, &a) != 0) {
+        if (errno == ENOTSUP) return 0;
+        return -errno;
+    }
+    return 0;
+}
+static int b_drmSyncobjTimelineSignal(int fd, const uint32_t *handles, uint64_t *points, uint32_t handle_count) {
+    if (fd == MOCK_DRM_FD || handle_count == 0u) return 0;
+    struct ls_drm_syncobj_timeline_array a = {
+        (uint64_t)(uintptr_t)handles, (uint64_t)(uintptr_t)points, handle_count, 0
+    };
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) != 0) {
+        if (errno == ENOTSUP) return 0;
+        return -errno;
+    }
+    return 0;
+}
+static int b_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points, uint32_t handle_count) {
+    if (handle_count == 0u) return 0;
+    if (fd == MOCK_DRM_FD) {
+        if (points) for (uint32_t i = 0; i < handle_count; i++) points[i] = 1;
+        return 0;
+    }
+    struct ls_drm_syncobj_timeline_array a = {
+        (uint64_t)(uintptr_t)handles, (uint64_t)(uintptr_t)points, handle_count, 0
+    };
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_QUERY, &a) != 0) {
+        if (errno == ENOTSUP) {
+            if (points) for (uint32_t i = 0; i < handle_count; i++) points[i] = 0;
+            return 0;
+        }
+        return -errno;
+    }
+    return 0;
+}
+static int b_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
+                            int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled) {
+    if (fd == MOCK_DRM_FD || num_handles == 0u) {
+        if (first_signaled) *first_signaled = 0;
+        return 0;
+    }
+    struct ls_drm_syncobj_wait a;
+    memset(&a, 0, sizeof a);
+    a.handles       = (uint64_t)(uintptr_t)handles;
+    a.timeout_nsec  = syncobj_abs_to_rel_ns(timeout_nsec);
+    a.count_handles = (uint32_t)num_handles;
+    a.flags         = (uint32_t)flags | LS_DRM_SYNCOBJ_WAIT_FLAGS_REL_TIMEOUT;
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_WAIT, &a) != 0) {
+        if (errno == ENOTSUP) {
+            if (first_signaled) *first_signaled = 0;
+            return 0;
+        }
+        if (errno == ETIMEDOUT || errno == ETIME) {
+            errno = LS_LINUX_ETIME;
+            return -LS_LINUX_ETIME;
+        }
+        return -errno;
+    }
+    if (first_signaled) *first_signaled = a.first_signaled;
+    return 0;
+}
+static int b_drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points,
+                                    unsigned num_handles, int64_t timeout_nsec,
+                                    unsigned flags, uint32_t *first_signaled) {
+    if (fd == MOCK_DRM_FD || num_handles == 0u) {
+        if (first_signaled) *first_signaled = 0;
+        return 0;
+    }
+    struct ls_drm_syncobj_timeline_wait a;
+    memset(&a, 0, sizeof a);
+    a.handles       = (uint64_t)(uintptr_t)handles;
+    a.points        = (uint64_t)(uintptr_t)points;
+    a.timeout_nsec  = syncobj_abs_to_rel_ns(timeout_nsec);
+    a.count_handles = (uint32_t)num_handles;
+    a.flags         = (uint32_t)flags | LS_DRM_SYNCOBJ_WAIT_FLAGS_REL_TIMEOUT;
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &a) != 0) {
+        if (errno == ENOTSUP) {
+            if (first_signaled) *first_signaled = 0;
+            return 0;
+        }
+        if (errno == ETIMEDOUT || errno == ETIME) {
+            errno = LS_LINUX_ETIME;
+            return -LS_LINUX_ETIME;
+        }
+        return -errno;
+    }
+    if (first_signaled) *first_signaled = a.first_signaled;
+    return 0;
 }
 static int b_drmSyncobjZero(void) { return 0; }
 
@@ -1166,9 +1280,9 @@ static const struct { const char *name; void *addr; } g_syms[] = {
     {"drmCommandRead", (void *)b_drmCommandRead},
     {"drmCommandNone", (void *)b_drmCommandNone},
     {"drmSyncobjCreate", (void *)b_drmSyncobjCreate}, {"drmSyncobjDestroy", (void *)b_drmSyncobjDestroy},
-    {"drmSyncobjWait", (void *)b_drmSyncobjZero}, {"drmSyncobjReset", (void *)b_drmSyncobjZero},
-    {"drmSyncobjSignal", (void *)b_drmSyncobjZero}, {"drmSyncobjQuery", (void *)b_drmSyncobjZero},
-    {"drmSyncobjTimelineWait", (void *)b_drmSyncobjZero}, {"drmSyncobjTimelineSignal", (void *)b_drmSyncobjZero},
+    {"drmSyncobjWait", (void *)b_drmSyncobjWait}, {"drmSyncobjReset", (void *)b_drmSyncobjReset},
+    {"drmSyncobjSignal", (void *)b_drmSyncobjSignal}, {"drmSyncobjQuery", (void *)b_drmSyncobjQuery},
+    {"drmSyncobjTimelineWait", (void *)b_drmSyncobjTimelineWait}, {"drmSyncobjTimelineSignal", (void *)b_drmSyncobjTimelineSignal},
     {"drmSyncobjFDToHandle", (void *)b_drmSyncobjZero}, {"drmSyncobjHandleToFD", (void *)b_drmSyncobjZero},
     {"drmSyncobjImportSyncFile", (void *)b_drmSyncobjZero}, {"drmSyncobjExportSyncFile", (void *)b_drmSyncobjZero},
     {"drmPrimeFDToHandle", (void *)b_drmPrimeFDToHandle}, {"drmPrimeHandleToFD", (void *)b_drmSyncobjZero},

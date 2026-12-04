@@ -11,34 +11,50 @@
 #include "ls_hw_primitives.h"
 
 #include <string.h>
-
-#ifndef EEXIST
-#define ENOMEM   12
-#define EFAULT   14
-#define EINVAL   22
-#define ENOENT   2
-#define ETIMEDOUT 60
-#define ENOTSUP  45
+#ifdef KERNEL
+#include <sys/errno.h>
+#else
+#include <errno.h>
 #endif
 
-#define LS_PAGE_SIZE       4096ULL
-#define LS_PAGE_SHIFT      12u
-#define LS_RING_SIZE       (64u * 1024u)
-#define LS_HW_PROCID_MAX   13   /* Hardware procid 1..13 (lisuan_procid.h:13 GFGPU_NUM_PROCID=14, 0=KMD) */
-#define LS_MAX_VMS         128  /* Software per-process VMs multiplexed onto 13 hw procids via LRU */
-#define LS_PT_ARENA_BYTES  (32ULL * 1024ULL * 1024ULL) /* Dedicated [128..160 MiB) kernel/PT arena (8192 pages = 32 GiB live VA) */
-#define LS_PT_MAX_FREE     8192
+#ifndef EEXIST
+#define ENOMEM    12
+#define EFAULT    14
+#define EINVAL    22
+#define ENOENT    2
+#define EAGAIN    35
+#define ETIMEDOUT 60
+#define ENOTSUP   45
+#endif
+#ifndef EAGAIN
+#define EAGAIN    35
+#endif
 
-#define LS_MAX_VRAM_SPANS  16384
-#define LS_MAX_VM_VA_SPANS 16384
-#define LS_VM_BO_INIT_CAP  2048u  /* Per-VM initial BO table (2048 slots; grows dynamically up to 65536) */
-#define LS_VM_BO_MAX_CAP   65536u /* Per-VM compact handle range [1..65536] matching Linux drm_file idr */
-#define LS_MAX_CTXS          512
-#define LS_MAX_SYNCS         4096
-#define LS_SYNC_HASH_BUCKETS 4096u
-#define LS_MAX_PT_L1         2048
-#define LS_MAX_PT_L2         8192
-#define LS_MAX_DMA_PER_CS    64
+#define LS_PAGE_SIZE            4096ULL
+#define LS_PAGE_SHIFT           12u
+#define LS_RING_SIZE            (64u * 1024u)
+#define LS_KCMD_SIZE            (64u * 1024u) /* 16 pages = 2048 x 32B fence-signal slots (lisuan_ring.c:72) */
+#define LS_KCMD_SLOT_SIZE       32u
+#define LS_KCMD_SLOTS           (LS_KCMD_SIZE / LS_KCMD_SLOT_SIZE)
+#define LS_HW_PROCID_MAX        13   /* Hardware procid 1..13 (lisuan_procid.h:13 GFGPU_NUM_PROCID=14, 0=KMD) */
+#define LS_MAX_VMS              128  /* Software per-process VMs multiplexed onto 13 hw procids via LRU */
+#define LS_PT_ARENA_BYTES       (32ULL * 1024ULL * 1024ULL) /* Dedicated [128..160 MiB) kernel/PT arena (8192 pages = 32 GiB live VA) */
+#define LS_PT_MAX_FREE          8192
+
+#define LS_MAX_VRAM_SPANS       16384
+#define LS_MAX_VM_VA_SPANS      16384
+#define LS_VM_BO_INIT_CAP       2048u  /* Per-VM initial BO table (2048 slots; grows dynamically up to 65536) */
+#define LS_VM_BO_MAX_CAP        65536u /* Per-VM compact handle range [1..65536] matching Linux drm_file idr */
+#define LS_MAX_CTXS             512
+#define LS_MAX_SYNCS            4096
+#define LS_SYNC_HASH_BUCKETS    4096u
+#define LS_MAX_SYNCOBJS         4096u
+#define LS_SYNCOBJ_HASH_BUCKETS 4096u
+#define LS_MAX_CS_SYNCOBJS      64u
+#define LS_SYNCOBJ_TL_MAX       8u
+#define LS_MAX_PT_L1            2048
+#define LS_MAX_PT_L2            8192
+#define LS_MAX_DMA_PER_CS       64
 
 #define LS_BLIT_OWNER_ID     0x4C53424C4954ULL /* "LSBLIT" dedicated kernel Blit VM */
 #define LS_BLIT_SLOTS        8
@@ -53,6 +69,8 @@
 
 /* Per-process Ring0 GPU execution time accounting (for macOS Activity Monitor) */
 #define LS_GPU_JOB_Q_CAP           64u
+#define LS_GFX_FLIGHT_CAP          16u
+#define LS_SCHED_CONTEND_WIN_NS    250000000ULL /* 250 ms multi-process contention window */
 #define LS_GPU_JOB_GFX             0u
 #define LS_GPU_JOB_SYNC            1u
 #define LS_GPU_JOB_BLIT            2u
@@ -130,6 +148,22 @@ typedef struct ls_sync {
     int16_t  hash_next;     /* bucket chain next when used; freelist next when !used */
 } ls_sync;
 
+/* Real DRM syncobj entry (binary + timeline semaphore/fence tracking, per owner_id) */
+typedef struct ls_syncobj {
+    int      used;
+    uint32_t handle;
+    uint64_t owner_id;
+    uint8_t  signaled;
+    uint8_t  has_fence;
+    uint16_t pad;
+    uint64_t target_fence;
+    uint64_t signaled_point;
+    uint64_t tl_points[LS_SYNCOBJ_TL_MAX];
+    uint64_t tl_fences[LS_SYNCOBJ_TL_MAX];
+    uint32_t tl_count;
+    int16_t  hash_next;     /* O(1) hash bucket chain when used; freelist next when !used */
+} ls_syncobj;
+
 typedef struct ls_pt_l2 {
     int      used;
     uint8_t  vm_idx;
@@ -187,6 +221,11 @@ typedef struct ls_gpu_job {
     uint8_t  seen_busy;    /* 1 if hw_fence < fence was observed after submit */
     uint16_t pad;
 } ls_gpu_job;
+
+typedef struct ls_gfx_flight {
+    uint64_t fence;
+    uint64_t owner_id;
+} ls_gfx_flight;
 
 struct ls_render_dev {
     ls_render_env env;
@@ -252,11 +291,18 @@ struct ls_render_dev {
     uint32_t        shared_surf_count;
     uint64_t        pageoff_last_fence;
 
+    /* Real DRM syncobj table (dynamically allocated [LS_MAX_SYNCOBJS]) + O(1) hash */
+    ls_syncobj     *syncobjs;
+    int16_t        *syncobj_buckets;
+    int16_t         syncobj_free_head;
+    uint32_t        syncobj_count;
+    uint32_t        next_syncobj_handle;
+
     /* GFX Ring0 & hardware command state */
     void         *cmd_tmpl;
     uint64_t      ring0_vram_off;
     uint64_t      ring0_bypass_va;
-    uint32_t      ring0_tail; /* in bytes, 0..LS_RING_SIZE */
+    uint32_t      ring0_tail; /* in bytes, 0..LS_RING_SIZE-4 */
     uint8_t      *ring0_mmio_start;
     uint8_t      *ring0_mmio_size;
     uint8_t      *ring0_mmio_head;
@@ -271,7 +317,27 @@ struct ls_render_dev {
 
     uint64_t      kcmd_vram_off;
     uint64_t      kcmd_bypass_va;
-    uint32_t      kcmd_cursor; /* rotating offset inside 4KB kcmd page */
+    uint32_t      kcmd_cursor; /* rotating offset inside 64 KiB kcmd ring (2048 x 32 B slots) */
+    uint64_t     *kcmd_slot_fence; /* [LS_KCMD_SLOTS] Ring0 fence that retires each 32 B slot */
+
+    /* Backpressure hint & telemetry for lock-free -EAGAIN retries in lsdrm.cpp */
+    uint64_t      pending_wait_fence;
+    uint32_t      ring_wait_hits;
+    uint32_t      kcmd_wait_hits;
+    uint32_t      procid_wait_hits;
+
+    /* 1.3.16 WindowServer priority & hw_submission_limit scheduler
+     * (lisuan_ring.c:110 hw_submission_limit=2, lisuan_sched_main.c:608-648) */
+    ls_gfx_flight gfx_flight[LS_GFX_FLIGHT_CAP];
+    uint32_t      gfx_flight_pos;
+    int           sched_prio_enabled;
+    uint32_t      sched_hw_limit;
+    const volatile int32_t *sched_high_waiters_ptr;
+    int32_t       sched_high_waiters_local;
+    uint64_t      sched_recent_owner[2];
+    uint64_t      sched_recent_ts[2];
+    uint32_t      sched_throttles;
+    uint32_t      sched_ws_yields;
 
     uint64_t      submits;
     int           hw_inited;
@@ -358,6 +424,154 @@ static void sync_unlink_and_free(ls_render_dev *d, int16_t slot) {
     d->syncs[slot].handle    = 0;
     d->syncs[slot].hash_next = d->sync_free_head;
     d->sync_free_head        = slot;
+}
+
+static inline uint64_t ls_hw_fence_now(const ls_render_dev *d) {
+    if (!d || !d->hw_inited || !d->env.vram_cpu_base) return d ? d->last_fence : 0ULL;
+    return *(volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
+}
+
+/* ---- O(1) intrusive hash helpers for real DRM syncobjs[] (per owner_id + handle) ---- */
+static inline uint32_t syncobj_hash_idx(uint64_t owner_id, uint32_t handle) {
+    uint64_t k = (owner_id >> 4) ^ ((uint64_t)handle * 2654435761ULL);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    return (uint32_t)(k & (uint64_t)(LS_SYNCOBJ_HASH_BUCKETS - 1u));
+}
+
+static int16_t syncobj_find_slot(const ls_render_dev *d, uint64_t owner_id, uint32_t handle) {
+    if (!d || !d->syncobjs || !d->syncobj_buckets || !handle) return -1;
+    int16_t cur = d->syncobj_buckets[syncobj_hash_idx(owner_id, handle)];
+    while (cur >= 0) {
+        const ls_syncobj *so = &d->syncobjs[cur];
+        if (so->used && so->owner_id == owner_id && so->handle == handle) return cur;
+        cur = so->hash_next;
+    }
+    return -1;
+}
+
+static int16_t syncobj_alloc_insert(ls_render_dev *d, uint64_t owner_id, uint32_t handle) {
+    if (!d || !d->syncobjs || !d->syncobj_buckets || d->syncobj_free_head < 0) return -1;
+    int16_t slot = d->syncobj_free_head;
+    d->syncobj_free_head = d->syncobjs[slot].hash_next;
+    ls_syncobj *so = &d->syncobjs[slot];
+    memset(so, 0, sizeof *so);
+    uint32_t b = syncobj_hash_idx(owner_id, handle);
+    so->used      = 1;
+    so->handle    = handle;
+    so->owner_id  = owner_id;
+    so->hash_next = d->syncobj_buckets[b];
+    d->syncobj_buckets[b] = slot;
+    d->syncobj_count++;
+    return slot;
+}
+
+static void syncobj_unlink_and_free(ls_render_dev *d, int16_t slot) {
+    if (!d || !d->syncobjs || !d->syncobj_buckets ||
+        slot < 0 || slot >= (int16_t)LS_MAX_SYNCOBJS || !d->syncobjs[slot].used) return;
+    ls_syncobj *so = &d->syncobjs[slot];
+    uint32_t b = syncobj_hash_idx(so->owner_id, so->handle);
+    int16_t *pp = &d->syncobj_buckets[b];
+    while (*pp >= 0) {
+        if (*pp == slot) {
+            *pp = so->hash_next;
+            break;
+        }
+        pp = &d->syncobjs[*pp].hash_next;
+    }
+    so->used      = 0;
+    so->handle    = 0;
+    so->owner_id  = 0;
+    so->hash_next = d->syncobj_free_head;
+    d->syncobj_free_head = slot;
+    if (d->syncobj_count > 0u) d->syncobj_count--;
+}
+
+static void syncobj_retire_locked(ls_syncobj *so, uint64_t hw_f) {
+    if (!so || !so->used) return;
+    if (so->has_fence && hw_f >= so->target_fence) {
+        so->signaled     = 1;
+        so->has_fence    = 0;
+        so->target_fence = 0;
+    }
+    uint32_t w = 0u;
+    for (uint32_t i = 0u; i < so->tl_count; i++) {
+        if (hw_f >= so->tl_fences[i]) {
+            if (so->tl_points[i] > so->signaled_point) so->signaled_point = so->tl_points[i];
+        } else {
+            if (w != i) {
+                so->tl_points[w] = so->tl_points[i];
+                so->tl_fences[w] = so->tl_fences[i];
+            }
+            w++;
+        }
+    }
+    so->tl_count = w;
+}
+
+static void syncobj_bind_signal_batch(ls_render_dev *d, uint64_t owner_id,
+                                      const uint32_t *handles, const uint64_t *points,
+                                      uint32_t count, uint64_t submit_fence) {
+    if (!d || !d->syncobjs || !handles || count == 0u) return;
+    uint64_t hw_f = ls_hw_fence_now(d);
+    for (uint32_t i = 0u; i < count; i++) {
+        int16_t slot = syncobj_find_slot(d, owner_id, handles[i]);
+        if (slot < 0) continue;
+        ls_syncobj *so = &d->syncobjs[slot];
+        syncobj_retire_locked(so, hw_f);
+        uint64_t pt = points ? points[i] : 0ULL;
+        if (pt == 0ULL) {
+            /* Binary syncobj (lisuan_sync.c:604 drm_syncobj_replace_fence) */
+            if (submit_fence == 0ULL || hw_f >= submit_fence) {
+                so->signaled     = 1;
+                so->has_fence    = 0;
+                so->target_fence = 0;
+            } else {
+                so->signaled     = 0;
+                so->has_fence    = 1;
+                so->target_fence = submit_fence;
+            }
+        } else {
+            /* Timeline syncobj (lisuan_sync.c:602 drm_syncobj_add_point) */
+            if (submit_fence == 0ULL || hw_f >= submit_fence) {
+                if (pt > so->signaled_point) so->signaled_point = pt;
+            } else {
+                if (so->tl_count < LS_SYNCOBJ_TL_MAX) {
+                    so->tl_points[so->tl_count] = pt;
+                    so->tl_fences[so->tl_count] = submit_fence;
+                    so->tl_count++;
+                } else {
+                    /* Queue full (>8 in-flight points on one syncobj): fold oldest two conservatively */
+                    if (so->tl_points[1] > so->tl_points[0]) so->tl_points[0] = so->tl_points[1];
+                    if (so->tl_fences[1] > so->tl_fences[0]) so->tl_fences[0] = so->tl_fences[1];
+                    for (uint32_t k = 1u; k + 1u < LS_SYNCOBJ_TL_MAX; k++) {
+                        so->tl_points[k] = so->tl_points[k + 1u];
+                        so->tl_fences[k] = so->tl_fences[k + 1u];
+                    }
+                    so->tl_points[LS_SYNCOBJ_TL_MAX - 1u] = pt;
+                    so->tl_fences[LS_SYNCOBJ_TL_MAX - 1u] = submit_fence;
+                }
+            }
+        }
+    }
+}
+
+static void syncobj_retire_all_on_reset(ls_render_dev *d) {
+    if (!d || !d->syncobjs) return;
+    for (uint32_t i = 0u; i < LS_MAX_SYNCOBJS; i++) {
+        ls_syncobj *so = &d->syncobjs[i];
+        if (!so->used) continue;
+        if (so->has_fence) {
+            so->signaled     = 1;
+            so->has_fence    = 0;
+            so->target_fence = 0;
+        }
+        for (uint32_t k = 0u; k < so->tl_count; k++) {
+            if (so->tl_points[k] > so->signaled_point) so->signaled_point = so->tl_points[k];
+        }
+        so->tl_count = 0u;
+    }
 }
 
 static inline uint32_t surf_hash_idx(uint32_t surface_id, uint32_t plane) {
@@ -566,17 +780,34 @@ static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
         if (d->hw_pid_vm[pid] < 0) { chosen = pid; break; }
     }
     if (chosen < 0) {
-        /* Evict least-recently-used hardware procid (lisuan_procid.c:159-190) */
-        chosen = 1;
-        uint64_t best_lru = d->hw_pid_lru[1];
-        for (int pid = 2; pid <= LS_HW_PROCID_MAX; pid++) {
-            if (d->hw_pid_lru[pid] < best_lru) {
-                best_lru = d->hw_pid_lru[pid];
-                chosen = pid;
+        /* Evict an ALREADY-IDLE least-recently-used hw procid (lisuan_procid.c:159-203).
+         * NEVER busy-wait under gLock and NEVER steal an in-flight hw procid: if all 13
+         * slots are still executing on GPU, return -EAGAIN + earliest in-flight fence so
+         * caller waits lock-free outside gLock and retries. */
+        uint64_t hw_f = ls_hw_fence_now(d);
+        int idle_pid = -1;
+        uint64_t idle_lru = ~0ULL;
+        int earliest_pid = 1;
+        uint64_t earliest_fence = d->hw_pid_fence[1];
+        for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
+            uint64_t pf = d->hw_pid_fence[pid];
+            if (pf == 0ULL || hw_f >= pf) {
+                if (idle_pid < 0 || d->hw_pid_lru[pid] < idle_lru) {
+                    idle_pid = pid;
+                    idle_lru = d->hw_pid_lru[pid];
+                }
+            } else if (pf < earliest_fence || earliest_fence == 0ULL) {
+                earliest_fence = pf;
+                earliest_pid = pid;
             }
         }
+        if (idle_pid < 0) {
+            d->procid_wait_hits++;
+            d->pending_wait_fence = d->hw_pid_fence[earliest_pid];
+            return -EAGAIN;
+        }
+        chosen = idle_pid;
         int old_vm = d->hw_pid_vm[chosen];
-        wait_ring0_fence(d, d->hw_pid_fence[chosen]);
         if (old_vm >= 0 && old_vm < LS_MAX_VMS && d->vms[old_vm].used && d->vms[old_vm].procid == chosen) {
             d->vms[old_vm].procid = 0;
         }
@@ -827,21 +1058,45 @@ int ls_render_owner_procid(const ls_render_dev *d, uint64_t owner_id) {
     return vm ? vm->procid : -ENOENT;
 }
 
-/* ---- Ring0 write & tail push ---- */
+/* ---- Ring0 free-space check & tail push (gf_ringbuffer.c:263-310) ---- */
+static int ring0_check_space(ls_render_dev *d, uint32_t bytes) {
+    if (bytes > LS_RING_SIZE - 64u) return -EINVAL;
+    if (!d->hw_inited || !d->ring0_mmio_head) return 0;
+    uint32_t head = g_core_ops.mmio_r32(d->ring0_mmio_head);
+    if (head >= LS_RING_SIZE) head %= LS_RING_SIZE;
+    if (d->ring0_tail + bytes >= LS_RING_SIZE) {
+        /* Wrap-to-zero requires head <= tail AND strictly bytes < head (gf_ringbuffer.c:272-278)
+         * so we never overwrite unread tail bytes nor land on tail == head (empty). */
+        if (head > d->ring0_tail || bytes >= head) {
+            d->ring_wait_hits++;
+            d->pending_wait_fence = 0ULL;
+            return -EAGAIN;
+        }
+    } else {
+        /* Linear advance must never reach or lap head when head > tail (gf_ringbuffer.c:301-306). */
+        if (head > d->ring0_tail && d->ring0_tail + bytes >= head) {
+            d->ring_wait_hits++;
+            d->pending_wait_fence = 0ULL;
+            return -EAGAIN;
+        }
+    }
+    return 0;
+}
+
 static void ring0_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t bytes) {
-    if (bytes > LS_RING_SIZE - 64) return;
-    /* Simple wrap-to-zero if packet won't fit before ring end */
-    if (d->ring0_tail + bytes > LS_RING_SIZE) {
+    if (bytes > LS_RING_SIZE - 64u) return;
+    /* Wrap-to-zero when packet reaches or exceeds ring end (matches gf_ringbuffer.c:272 >=) */
+    if (d->ring0_tail + bytes >= LS_RING_SIZE) {
         uint32_t rem = LS_RING_SIZE - d->ring0_tail;
-        if (rem >= 4) {
+        if (rem >= 4u) {
             uint32_t *p = (uint32_t *)(d->env.vram_cpu_base + d->ring0_vram_off + d->ring0_tail);
-            for (uint32_t i = 0; i < rem / 4; i++) p[i] = 0x00000001u; /* NOP */
+            for (uint32_t i = 0; i < rem / 4u; i++) p[i] = 0x00000001u; /* NOP */
         }
         d->ring0_tail = 0;
     }
     memcpy(d->env.vram_cpu_base + d->ring0_vram_off + d->ring0_tail, pkt, bytes);
     d->ring0_tail += bytes;
-    if (d->ring0_tail == LS_RING_SIZE) d->ring0_tail = 0;
+    if (d->ring0_tail >= LS_RING_SIZE) d->ring0_tail = 0;
     /* Full multi-channel MHB write-flush barrier (barrier_rw_local in lisuan_ring.h:76-89, gf_job.c:343) */
     uint32_t mhb = d->env.mhb_num ? d->env.mhb_num : 1u;
     if (mhb > 16u) mhb = 16u; /* 16 * 0x100 = 4096 B fits inside dummy_vram_off 4KB page */
@@ -1003,13 +1258,106 @@ static void ls_gpu_time_enqueue(ls_render_dev *d, uint64_t fence, uint64_t owner
     d->job_q_count++;
 }
 
+/* 1.3.16 GFX Ring0 priority & hw_submission_limit admission (lisuan_ring.c:110, lisuan_sched_main.c:608-648).
+ * - High-priority jobs (WindowServer GFX, kernel scanout blits/pageoffs, bare 20B SYNC_SIGNAL) ALWAYS bypass.
+ * - Normal GFX jobs yield immediately when WindowServer/blit high_waiters > 0, cap global in-flight GFX to
+ *   sched_hw_limit (default 2), and cap any single normal process to 1 in-flight GFX job while another
+ *   process or WindowServer is active within LS_SCHED_CONTEND_WIN_NS (250 ms). */
+static int ring0_sched_admit(ls_render_dev *d, uint64_t owner_id, uint8_t job_kind) {
+    if (!d || !d->hw_inited || !d->sched_prio_enabled) return 0;
+    if (job_kind != LS_GPU_JOB_GFX) return 0;
+    if (d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) return 0;
+
+    int32_t hw = d->sched_high_waiters_ptr ? *d->sched_high_waiters_ptr : d->sched_high_waiters_local;
+    if (hw > 0) {
+        d->sched_ws_yields++;
+        d->pending_wait_fence = 0ULL;
+        return -EAGAIN;
+    }
+
+    uint32_t limit = d->sched_hw_limit;
+    if (limit == 0u) return 0;
+
+    uint64_t hw_f = ls_hw_fence_now(d);
+    uint32_t n_inflight = 0u, n_mine = 0u;
+    uint64_t oldest_any = ~0ULL, oldest_mine = ~0ULL;
+    for (uint32_t i = 0u; i < LS_GFX_FLIGHT_CAP; i++) {
+        uint64_t f = d->gfx_flight[i].fence;
+        if (f > hw_f) {
+            n_inflight++;
+            if (f < oldest_any) oldest_any = f;
+            if (d->gfx_flight[i].owner_id == owner_id) {
+                n_mine++;
+                if (f < oldest_mine) oldest_mine = f;
+            }
+        }
+    }
+
+    int other_active = (n_inflight > n_mine) ? 1 : 0;
+    if (!other_active) {
+        uint64_t now = core_now_abs(d);
+        for (int k = 0; k < 2; k++) {
+            uint64_t ro = d->sched_recent_owner[k];
+            if (ro != 0ULL && ro != owner_id) {
+                if (now == 0ULL || (now >= d->sched_recent_ts[k] && (now - d->sched_recent_ts[k]) <= LS_SCHED_CONTEND_WIN_NS)) {
+                    other_active = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint32_t per_owner_cap = (limit > 1u) ? (limit / 2u) : 1u;
+    if (other_active && n_mine >= per_owner_cap) {
+        d->sched_throttles++;
+        d->pending_wait_fence = (oldest_mine != ~0ULL) ? oldest_mine : 0ULL;
+        return -EAGAIN;
+    }
+    if (n_inflight >= limit) {
+        d->sched_throttles++;
+        d->pending_wait_fence = (oldest_any != ~0ULL) ? oldest_any : 0ULL;
+        return -EAGAIN;
+    }
+    return 0;
+}
+
+static void ring0_sched_note_submit(ls_render_dev *d, uint64_t fence, uint64_t owner_id, uint8_t job_kind) {
+    if (!d) return;
+    if (job_kind == LS_GPU_JOB_GFX) {
+        d->gfx_flight[d->gfx_flight_pos].fence    = fence;
+        d->gfx_flight[d->gfx_flight_pos].owner_id = owner_id;
+        d->gfx_flight_pos = (d->gfx_flight_pos + 1u) % LS_GFX_FLIGHT_CAP;
+    }
+    if ((job_kind == LS_GPU_JOB_GFX || job_kind == LS_GPU_JOB_BLIT) && owner_id != 0ULL) {
+        uint64_t now = core_now_abs(d);
+        if (d->sched_recent_owner[0] == owner_id) {
+            d->sched_recent_ts[0] = now;
+        } else if (d->sched_recent_owner[1] == owner_id) {
+            d->sched_recent_owner[1] = d->sched_recent_owner[0];
+            d->sched_recent_ts[1]    = d->sched_recent_ts[0];
+            d->sched_recent_owner[0] = owner_id;
+            d->sched_recent_ts[0]    = now;
+        } else {
+            d->sched_recent_owner[1] = d->sched_recent_owner[0];
+            d->sched_recent_ts[1]    = d->sched_recent_ts[0];
+            d->sched_recent_owner[0] = owner_id;
+            d->sched_recent_ts[0]    = now;
+        }
+    }
+}
+
 static int ring0_submit_dmas_ex(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
                                 const ls_dma_info_uapi *dmas, uint32_t dma_count,
                                 uint64_t acct_owner_id, uint8_t job_kind, uint32_t weight_override) {
     if (!vm) return -EINVAL;
-    int pid = vm_acquire_hw_procid(d, vm, vm_idx);
+    int sch_rc = ring0_sched_admit(d, acct_owner_id, job_kind);
+    if (sch_rc != 0) return sch_rc;
     uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(dma_count, false, LS_GF_CMD_TYPE_GFX);
     uint32_t rb_bytes  = rb_dwords * 4u;
+    int sp_rc = ring0_check_space(d, rb_bytes);
+    if (sp_rc != 0) return sp_rc;
+    int pid = vm_acquire_hw_procid(d, vm, vm_idx);
+    if (pid < 0) return pid;
     uint8_t stack_buf[1024];
     uint8_t *buf = (rb_bytes <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)g_core_ops.zalloc(rb_bytes);
     if (!buf) return -ENOMEM;
@@ -1044,6 +1392,7 @@ static int ring0_submit_dmas_ex(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
     if (buf != stack_buf) g_core_ops.zfree(buf);
     d->hw_pid_fence[pid] = d->last_fence;
     d->submits++;
+    ring0_sched_note_submit(d, d->last_fence, acct_owner_id, job_kind);
 
     uint32_t weight = weight_override;
     if (weight == 0u) {
@@ -1219,6 +1568,25 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
         g_core_ops.zfree(d);
         return NULL;
     }
+    d->syncobjs = (ls_syncobj *)g_core_ops.zalloc(sizeof(ls_syncobj) * LS_MAX_SYNCOBJS);
+    d->syncobj_buckets = (int16_t *)g_core_ops.zalloc(sizeof(int16_t) * LS_SYNCOBJ_HASH_BUCKETS);
+    d->kcmd_slot_fence = (uint64_t *)g_core_ops.zalloc(sizeof(uint64_t) * LS_KCMD_SLOTS);
+    if (!d->syncobjs || !d->syncobj_buckets || !d->kcmd_slot_fence) {
+        if (d->kcmd_slot_fence) g_core_ops.zfree(d->kcmd_slot_fence);
+        if (d->syncobj_buckets) g_core_ops.zfree(d->syncobj_buckets);
+        if (d->syncobjs)        g_core_ops.zfree(d->syncobjs);
+        g_core_ops.zfree(d->shared_surf_buckets);
+        g_core_ops.zfree(d->shared_surfs);
+        g_core_ops.zfree(d->pt_l2);
+        g_core_ops.zfree(d);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < LS_SYNCOBJ_HASH_BUCKETS; i++) d->syncobj_buckets[i] = -1;
+    for (uint32_t i = 0; i < LS_MAX_SYNCOBJS; i++) {
+        d->syncobjs[i].hash_next = (i + 1u < LS_MAX_SYNCOBJS) ? (int16_t)(i + 1u) : -1;
+    }
+    d->syncobj_free_head   = 0;
+    d->next_syncobj_handle = 1u;
     for (uint32_t i = 0; i < LS_SURF_HASH_BUCKETS; i++) d->shared_surf_buckets[i] = -1;
     for (uint32_t i = 0; i < LS_MAX_SHARED_SURFS; i++) {
         d->shared_surfs[i].hash_next = (i + 1u < LS_MAX_SHARED_SURFS) ? (int16_t)(i + 1u) : -1;
@@ -1274,9 +1642,11 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
         d->invis_nspans    = 0;
     }
 
-    d->bo_gen           = 1;
-    d->next_ctx_handle  = 1;
-    d->next_sync_handle = 1;
+    d->bo_gen             = 1;
+    d->next_ctx_handle    = 1;
+    d->next_sync_handle   = 1;
+    d->sched_prio_enabled = 1;
+    d->sched_hw_limit     = 2u;
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
         d->hw_pid_vm[pid]    = -1;
         d->hw_pid_fence[pid] = 0;
@@ -1298,6 +1668,18 @@ void ls_render_destroy(ls_render_dev *d) {
     if (d->shared_surfs) {
         g_core_ops.zfree(d->shared_surfs);
         d->shared_surfs = NULL;
+    }
+    if (d->kcmd_slot_fence) {
+        g_core_ops.zfree(d->kcmd_slot_fence);
+        d->kcmd_slot_fence = NULL;
+    }
+    if (d->syncobj_buckets) {
+        g_core_ops.zfree(d->syncobj_buckets);
+        d->syncobj_buckets = NULL;
+    }
+    if (d->syncobjs) {
+        g_core_ops.zfree(d->syncobjs);
+        d->syncobjs = NULL;
     }
     for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
         if (d->vms[i].bos) {
@@ -1339,6 +1721,7 @@ int ls_render_get_owner_vm_mmu(ls_render_dev *d, uint64_t owner_id,
     ls_vm *vm = vm_get_or_alloc(d, owner_id, &vm_idx);
     if (!vm) return -ENOMEM;
     int pid = vm_acquire_hw_procid(d, vm, vm_idx);
+    if (pid < 0) return pid;
     *proc_id_out     = pid;
     *l0_off_shr9_out = (uint32_t)(vm->pt_l0_vram_off >> 9);
     return 0;
@@ -1347,17 +1730,17 @@ int ls_render_get_owner_vm_mmu(ls_render_dev *d, uint64_t owner_id,
 int ls_render_hw_init(ls_render_dev *d) {
     if (!d || d->hw_inited) return 0;
 
-    /* 1. Allocate fixed internal kernel pages from dedicated PT arena [32..48 MiB) */
+    /* 1. Allocate fixed internal kernel pages from dedicated PT arena [128..160 MiB) */
     if (pt_arena_alloc(d, LS_RING_SIZE, 65536ULL,     &d->ring0_vram_off) != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->fence_vram_off) != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->dummy_vram_off) != 0) return -ENOMEM;
-    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->kcmd_vram_off)  != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_KCMD_SIZE, LS_PAGE_SIZE, &d->kcmd_vram_off)  != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->blit_cmd_vram_off) != 0) return -ENOMEM;
 
     memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
     memset(d->env.vram_cpu_base + d->fence_vram_off, 0, LS_PAGE_SIZE);
     memset(d->env.vram_cpu_base + d->dummy_vram_off, 0, LS_PAGE_SIZE);
-    memset(d->env.vram_cpu_base + d->kcmd_vram_off,  0, LS_PAGE_SIZE);
+    memset(d->env.vram_cpu_base + d->kcmd_vram_off,  0, LS_KCMD_SIZE);
     memset(d->env.vram_cpu_base + d->blit_cmd_vram_off, 0, LS_PAGE_SIZE);
 
     d->ring0_bypass_va    = d->bypass_start + d->ring0_vram_off;
@@ -1543,24 +1926,38 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         int16_t slot = sync_find_slot(d, si->sync_object_handle);
         if (slot < 0) return -ENOENT;
         ls_sync *sy = &d->syncs[slot];
-        if (si->fence_value > sy->last_signaled_val) sy->last_signaled_val = si->fence_value;
-        /* Emit 20-byte monitor-fence write packet into kcmd page and submit on Ring0 (lisuan_sync.c:248-291) */
-        if (d->kcmd_cursor + 32 > LS_PAGE_SIZE) d->kcmd_cursor = 0;
-        uint8_t *kptr = d->env.vram_cpu_base + d->kcmd_vram_off + d->kcmd_cursor;
+        /* Emit 20-byte monitor-fence write packet into 64 KiB kcmd ring (2048 x 32 B slots)
+         * with per-slot Ring0 retirement check (lisuan_ring.c:72, lisuan_sync.c:248-291). */
+        uint32_t cur = d->kcmd_cursor;
+        if (cur + LS_KCMD_SLOT_SIZE > LS_KCMD_SIZE) cur = 0u;
+        uint32_t kslot = cur / LS_KCMD_SLOT_SIZE;
+        if (d->kcmd_slot_fence && d->kcmd_slot_fence[kslot] > 0ULL) {
+            uint64_t hw_f = ls_hw_fence_now(d);
+            if (hw_f < d->kcmd_slot_fence[kslot]) {
+                d->kcmd_wait_hits++;
+                d->pending_wait_fence = d->kcmd_slot_fence[kslot];
+                return -EAGAIN;
+            }
+        }
+        uint8_t *kptr = d->env.vram_cpu_base + d->kcmd_vram_off + cur;
         uint8_t *kp = kptr;
         ls_gf_hw_get_job_run_fence_cmds(&kp, true, sy->bypass_va, si->fence_value,
                                         d->cmd_tmpl, LS_GF_CMD_TYPE_GFX);
         ls_dma_info_uapi dma;
         memset(&dma, 0, sizeof dma);
-        dma.dma_gpu_va = d->kcmd_bypass_va + d->kcmd_cursor;
+        dma.dma_gpu_va = d->kcmd_bypass_va + cur;
         dma.dma_size_in_byte = 20;
         dma.idb_type = 0;
         dma.idb1_index = (uint32_t)-1;
-        d->kcmd_cursor += 32;
         uint8_t vm_idx = 0;
         ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
         if (!vm) return -ENOMEM;
-        return ring0_submit_dmas_ex(d, vm, vm_idx, &dma, 1, vm->owner_id, LS_GPU_JOB_SYNC, 64u);
+        int rc = ring0_submit_dmas_ex(d, vm, vm_idx, &dma, 1, vm->owner_id, LS_GPU_JOB_SYNC, 64u);
+        if (rc != 0) return rc;
+        if (si->fence_value > sy->last_signaled_val) sy->last_signaled_val = si->fence_value;
+        if (d->kcmd_slot_fence) d->kcmd_slot_fence[kslot] = d->last_fence;
+        d->kcmd_cursor = (cur + LS_KCMD_SLOT_SIZE >= LS_KCMD_SIZE) ? 0u : (cur + LS_KCMD_SLOT_SIZE);
+        return 0;
     }
 
     case LS_GF_SYNC_WAIT: {
@@ -1590,19 +1987,54 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
 
     case LS_GF_CS: {
         ls_submit_cmd_uapi *cs = (ls_submit_cmd_uapi *)data;
-        if (cs->dma_count == 0) return 0;
+        uint32_t sig_cnt = cs->signal_objects.syncobj_count;
         if (cs->dma_count > LS_MAX_DMA_PER_CS) return -EINVAL;
-        ls_dma_info_uapi dmas[LS_MAX_DMA_PER_CS];
-        size_t bytes = (size_t)cs->dma_count * sizeof(ls_dma_info_uapi);
-        if (d->env.copyin_fn) {
-            if (d->env.copyin_fn(cs->dma_info, dmas, bytes) != 0) return -EFAULT;
-        } else {
-            memcpy(dmas, (const void *)(uintptr_t)cs->dma_info, bytes);
+        if (sig_cnt > LS_MAX_CS_SYNCOBJS) return -EINVAL;
+        if (cs->dma_count == 0 && sig_cnt == 0) return 0;
+
+        uint32_t sig_handles[LS_MAX_CS_SYNCOBJS];
+        uint64_t sig_points[LS_MAX_CS_SYNCOBJS];
+        if (sig_cnt > 0u) {
+            if (!cs->signal_objects.syncobj) return -EINVAL;
+            size_t hbytes = (size_t)sig_cnt * sizeof(uint32_t);
+            if (d->env.copyin_fn) {
+                if (d->env.copyin_fn(cs->signal_objects.syncobj, sig_handles, hbytes) != 0) return -EFAULT;
+            } else {
+                memcpy(sig_handles, (const void *)(uintptr_t)cs->signal_objects.syncobj, hbytes);
+            }
+            if (cs->signal_objects.points) {
+                size_t pbytes = (size_t)sig_cnt * sizeof(uint64_t);
+                if (d->env.copyin_fn) {
+                    if (d->env.copyin_fn(cs->signal_objects.points, sig_points, pbytes) != 0) return -EFAULT;
+                } else {
+                    memcpy(sig_points, (const void *)(uintptr_t)cs->signal_objects.points, pbytes);
+                }
+            } else {
+                memset(sig_points, 0, (size_t)sig_cnt * sizeof(uint64_t));
+            }
         }
-        uint8_t vm_idx = 0;
-        ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
-        if (!vm) return -ENOMEM;
-        return ring0_submit_dmas(d, vm, vm_idx, dmas, cs->dma_count);
+
+        if (cs->dma_count > 0u) {
+            ls_dma_info_uapi dmas[LS_MAX_DMA_PER_CS];
+            size_t bytes = (size_t)cs->dma_count * sizeof(ls_dma_info_uapi);
+            if (d->env.copyin_fn) {
+                if (d->env.copyin_fn(cs->dma_info, dmas, bytes) != 0) return -EFAULT;
+            } else {
+                memcpy(dmas, (const void *)(uintptr_t)cs->dma_info, bytes);
+            }
+            uint8_t vm_idx = 0;
+            ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
+            if (!vm) return -ENOMEM;
+            int rc = ring0_submit_dmas(d, vm, vm_idx, dmas, cs->dma_count);
+            if (rc != 0) return rc;
+        }
+
+        if (sig_cnt > 0u) {
+            /* Bind signal_objects (lisuan_context.c:226, lisuan_sync.c:558-616) to Ring0 fence.
+             * Also handles dma_count==0 fence-only vkQueueSubmit cleanly against prior Ring0 FIFO. */
+            syncobj_bind_signal_batch(d, d->cur_owner_id, sig_handles, sig_points, sig_cnt, d->last_fence);
+        }
+        return 0;
     }
 
     case LS_GF_RESERVE_GPUVA: {
@@ -1833,6 +2265,19 @@ static void gem_close_bo_in_vm(ls_render_dev *d, ls_vm *vm, uint32_t handle) {
 
 void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
     if (!d) return;
+    for (int k = 0; k < 2; k++) {
+        if (d->sched_recent_owner[k] == owner_id) {
+            d->sched_recent_owner[k] = 0ULL;
+            d->sched_recent_ts[k]    = 0ULL;
+        }
+    }
+    if (d->syncobjs) {
+        for (uint32_t i = 0; i < LS_MAX_SYNCOBJS; i++) {
+            if (d->syncobjs[i].used && d->syncobjs[i].owner_id == owner_id) {
+                syncobj_unlink_and_free(d, (int16_t)i);
+            }
+        }
+    }
     for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
         if (d->syncs[i].used && d->syncs[i].owner_id == owner_id) {
             sync_unlink_and_free(d, (int16_t)i);
@@ -1910,6 +2355,250 @@ int ls_render_sync_vram_off(const ls_render_dev *d, uint32_t sync_handle, uint64
     return 0;
 }
 
+uint64_t ls_render_get_fence_vram_off(const ls_render_dev *d) {
+    return d ? d->fence_vram_off : 0ULL;
+}
+
+uint64_t ls_render_get_pending_wait_fence(const ls_render_dev *d) {
+    return d ? d->pending_wait_fence : 0ULL;
+}
+
+void ls_render_set_sched_config(ls_render_dev *d, int prio_enabled, uint32_t hw_limit) {
+    if (!d) return;
+    d->sched_prio_enabled = prio_enabled ? 1 : 0;
+    d->sched_hw_limit     = (hw_limit > LS_GFX_FLIGHT_CAP) ? LS_GFX_FLIGHT_CAP : hw_limit;
+}
+
+void ls_render_bind_high_waiters(ls_render_dev *d, const volatile int32_t *waiters_ptr) {
+    if (!d) return;
+    d->sched_high_waiters_ptr = waiters_ptr;
+}
+
+void ls_render_set_high_waiters(ls_render_dev *d, int32_t waiters) {
+    if (!d) return;
+    d->sched_high_waiters_local = (waiters > 0) ? waiters : 0;
+}
+
+int ls_render_is_ws_owner(const ls_render_dev *d, uint64_t owner_id) {
+    return (d && d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) ? 1 : 0;
+}
+
+int ls_render_syncobj_create(ls_render_dev *d, uint32_t flags, uint32_t *handle_out) {
+    if (!d || !handle_out) return -EINVAL;
+    uint32_t h = d->next_syncobj_handle++;
+    if (h == 0u) h = d->next_syncobj_handle++;
+    int16_t slot = syncobj_alloc_insert(d, d->cur_owner_id, h);
+    if (slot < 0) return -ENOMEM;
+    ls_syncobj *so = &d->syncobjs[slot];
+    if (flags & LS_DRM_SYNCOBJ_CREATE_SIGNALED) {
+        so->signaled = 1;
+    }
+    *handle_out = h;
+    return 0;
+}
+
+int ls_render_syncobj_destroy(ls_render_dev *d, uint32_t handle) {
+    if (!d) return -EINVAL;
+    if (!handle) return 0;
+    int16_t slot = syncobj_find_slot(d, d->cur_owner_id, handle);
+    if (slot >= 0) syncobj_unlink_and_free(d, slot);
+    return 0;
+}
+
+int ls_render_syncobj_reset(ls_render_dev *d, const uint32_t *handles, uint32_t count) {
+    if (!d) return -EINVAL;
+    if (count == 0u) return 0;
+    if (!handles) return -EINVAL;
+    for (uint32_t i = 0u; i < count; i++) {
+        int16_t slot = syncobj_find_slot(d, d->cur_owner_id, handles[i]);
+        if (slot < 0) return -ENOENT;
+        ls_syncobj *so = &d->syncobjs[slot];
+        so->signaled       = 0;
+        so->has_fence      = 0;
+        so->target_fence   = 0;
+        so->signaled_point = 0;
+        so->tl_count       = 0;
+    }
+    return 0;
+}
+
+int ls_render_syncobj_signal(ls_render_dev *d, const uint32_t *handles, uint32_t count) {
+    if (!d) return -EINVAL;
+    if (count == 0u) return 0;
+    if (!handles) return -EINVAL;
+    for (uint32_t i = 0u; i < count; i++) {
+        int16_t slot = syncobj_find_slot(d, d->cur_owner_id, handles[i]);
+        if (slot < 0) return -ENOENT;
+        ls_syncobj *so = &d->syncobjs[slot];
+        so->signaled     = 1;
+        so->has_fence    = 0;
+        so->target_fence = 0;
+    }
+    return 0;
+}
+
+int ls_render_syncobj_timeline_signal(ls_render_dev *d, const uint32_t *handles,
+                                      const uint64_t *points, uint32_t count) {
+    if (!d) return -EINVAL;
+    if (count == 0u) return 0;
+    if (!handles || !points) return -EINVAL;
+    uint64_t hw_f = ls_hw_fence_now(d);
+    for (uint32_t i = 0u; i < count; i++) {
+        int16_t slot = syncobj_find_slot(d, d->cur_owner_id, handles[i]);
+        if (slot < 0) return -ENOENT;
+        ls_syncobj *so = &d->syncobjs[slot];
+        syncobj_retire_locked(so, hw_f);
+        uint64_t pt = points[i];
+        if (pt == 0ULL) {
+            so->signaled     = 1;
+            so->has_fence    = 0;
+            so->target_fence = 0;
+        } else {
+            if (pt > so->signaled_point) so->signaled_point = pt;
+            /* Prune any pending entries now covered by signaled_point */
+            uint32_t w = 0u;
+            for (uint32_t k = 0u; k < so->tl_count; k++) {
+                if (so->tl_points[k] > so->signaled_point) {
+                    if (w != k) {
+                        so->tl_points[w] = so->tl_points[k];
+                        so->tl_fences[w] = so->tl_fences[k];
+                    }
+                    w++;
+                }
+            }
+            so->tl_count = w;
+        }
+    }
+    return 0;
+}
+
+int ls_render_syncobj_query(ls_render_dev *d, const uint32_t *handles,
+                            uint64_t *points_out, uint32_t count, uint32_t flags) {
+    if (!d) return -EINVAL;
+    if (count == 0u) return 0;
+    if (!handles || !points_out) return -EINVAL;
+    uint64_t hw_f = ls_hw_fence_now(d);
+    int want_submitted = (flags & LS_DRM_SYNCOBJ_QUERY_FLAGS_LAST_SUBMITTED) ? 1 : 0;
+    for (uint32_t i = 0u; i < count; i++) {
+        int16_t slot = syncobj_find_slot(d, d->cur_owner_id, handles[i]);
+        if (slot < 0) return -ENOENT;
+        ls_syncobj *so = &d->syncobjs[slot];
+        syncobj_retire_locked(so, hw_f);
+        uint64_t val = so->signaled_point;
+        if (want_submitted) {
+            for (uint32_t k = 0u; k < so->tl_count; k++) {
+                if (so->tl_points[k] > val) val = so->tl_points[k];
+            }
+        }
+        points_out[i] = val;
+    }
+    return 0;
+}
+
+int ls_render_syncobj_eval_wait(ls_render_dev *d, const uint32_t *handles,
+                                const uint64_t *points, uint32_t count, uint32_t flags,
+                                uint64_t *wait_fence_out, uint32_t *first_signaled_out) {
+    if (!d) return -EINVAL;
+    if (wait_fence_out)     *wait_fence_out     = 0ULL;
+    if (first_signaled_out) *first_signaled_out = 0u;
+    if (count == 0u) return LS_SYNCOBJ_EVAL_READY;
+    if (!handles) return -EINVAL;
+
+    uint64_t hw_f = ls_hw_fence_now(d);
+    int wait_all        = (flags & LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)        ? 1 : 0;
+    int wait_for_submit = (flags & LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) ? 1 : 0;
+    int wait_available  = (flags & LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)  ? 1 : 0;
+
+    int      any_unsubmitted = 0;
+    int      any_pending     = 0;
+    uint64_t max_fence       = 0ULL;
+    uint64_t min_fence       = ~0ULL;
+    uint32_t min_idx         = 0u;
+    uint32_t ready_cnt       = 0u;
+    int      first_ready     = -1;
+
+    for (uint32_t i = 0u; i < count; i++) {
+        int16_t slot = syncobj_find_slot(d, d->cur_owner_id, handles[i]);
+        if (slot < 0) return -ENOENT;
+        ls_syncobj *so = &d->syncobjs[slot];
+        syncobj_retire_locked(so, hw_f);
+
+        uint64_t req_pt = points ? points[i] : 0ULL;
+        int      is_ready = 0;
+        int      has_pending = 0;
+        uint64_t need_fence = 0ULL;
+
+        if (req_pt == 0ULL) {
+            /* Binary syncobj check */
+            if (wait_available) {
+                is_ready = (so->signaled || so->has_fence) ? 1 : 0;
+            } else if (so->signaled) {
+                is_ready = 1;
+            } else if (so->has_fence) {
+                has_pending = 1;
+                need_fence  = so->target_fence;
+            }
+        } else {
+            /* Timeline syncobj check at point req_pt */
+            if (so->signaled_point >= req_pt) {
+                is_ready = 1;
+            } else {
+                uint64_t best_f = ~0ULL;
+                for (uint32_t k = 0u; k < so->tl_count; k++) {
+                    if (so->tl_points[k] >= req_pt && so->tl_fences[k] < best_f) {
+                        best_f = so->tl_fences[k];
+                    }
+                }
+                if (best_f != ~0ULL) {
+                    if (wait_available) {
+                        is_ready = 1;
+                    } else {
+                        has_pending = 1;
+                        need_fence  = best_f;
+                    }
+                }
+            }
+        }
+
+        if (is_ready) {
+            ready_cnt++;
+            if (first_ready < 0) first_ready = (int)i;
+        } else if (has_pending) {
+            any_pending = 1;
+            if (need_fence > max_fence) max_fence = need_fence;
+            if (need_fence < min_fence) {
+                min_fence = need_fence;
+                min_idx   = i;
+            }
+        } else {
+            any_unsubmitted = 1;
+        }
+    }
+
+    if (wait_all) {
+        if (ready_cnt == count) {
+            if (first_signaled_out) *first_signaled_out = 0u;
+            return LS_SYNCOBJ_EVAL_READY;
+        }
+        if (any_unsubmitted) {
+            return wait_for_submit ? LS_SYNCOBJ_EVAL_WAIT_SUBMIT : -EINVAL;
+        }
+        if (wait_fence_out) *wait_fence_out = max_fence;
+        return LS_SYNCOBJ_EVAL_WAIT_FENCE;
+    } else {
+        if (first_ready >= 0) {
+            if (first_signaled_out) *first_signaled_out = (uint32_t)first_ready;
+            return LS_SYNCOBJ_EVAL_READY;
+        }
+        if (any_pending) {
+            if (wait_fence_out)     *wait_fence_out     = min_fence;
+            if (first_signaled_out) *first_signaled_out = min_idx;
+            return LS_SYNCOBJ_EVAL_WAIT_FENCE;
+        }
+        return wait_for_submit ? LS_SYNCOBJ_EVAL_WAIT_SUBMIT : -EINVAL;
+    }
+}
+
 int ls_render_lookup_mmap(ls_render_dev *d, uint64_t cookie, uint64_t *vram_off_out,
                           uint64_t *size_out, int *is_sysmem_out, void **sys_handle_out) {
     uint32_t h = (uint32_t)(cookie >> 32);
@@ -1937,6 +2626,12 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
         }
     }
     out->pt_free_pages       = d->pt_free_count;
+    out->syncobj_count       = d->syncobj_count;
+    out->ring_wait_hits      = d->ring_wait_hits;
+    out->kcmd_wait_hits      = d->kcmd_wait_hits;
+    out->procid_wait_hits    = d->procid_wait_hits;
+    out->sched_throttles     = d->sched_throttles;
+    out->sched_ws_yields     = d->sched_ws_yields;
     out->mapped_pages        = d->mapped_pages;
     out->vram_nspans         = d->nspans;
     out->invis_nspans        = d->invis_nspans;
@@ -2039,12 +2734,22 @@ int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
 
     /* Mark Ring0 fence caught up so subsequent waits/blits proceed cleanly */
     *(volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off) = d->last_fence;
+    d->kcmd_cursor = 0u;
+    if (d->kcmd_slot_fence) memset(d->kcmd_slot_fence, 0, sizeof(uint64_t) * LS_KCMD_SLOTS);
+    memset(d->gfx_flight, 0, sizeof d->gfx_flight);
+    d->gfx_flight_pos = 0u;
+    d->sched_recent_owner[0] = 0ULL;
+    d->sched_recent_owner[1] = 0ULL;
+    d->sched_recent_ts[0]    = 0ULL;
+    d->sched_recent_ts[1]    = 0ULL;
+    d->pending_wait_fence = 0ULL;
     ls_gpu_time_retire(d);
     d->job_q_head  = 0u;
     d->job_q_count = 0u;
 
-    /* Advance all pending user sync objects so waiters (e.g. WindowServer / Vulkan)
+    /* Advance all pending user sync objects & DRM syncobjs so waiters (e.g. WindowServer / Vulkan)
      * unblock immediately after GPU soft-reset instead of hitting a 40s watchdog timeout. */
+    syncobj_retire_all_on_reset(d);
     for (uint32_t i = 0; i < LS_MAX_SYNCS; i++) {
         if (d->syncs[i].used && d->syncs[i].last_signaled_val > 0) {
             volatile uint64_t *fv = (volatile uint64_t *)(d->env.vram_cpu_base + d->syncs[i].vram_off);
