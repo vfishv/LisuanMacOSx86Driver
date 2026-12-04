@@ -37,6 +37,7 @@ typedef struct LsDdmMode {
     uint8_t  preferred;   /* 1 if DISP_MODE_TYPE_PREFERRED */
     uint8_t  hsync_pos;   /* 1 if +hsync */
     uint8_t  vsync_pos;   /* 1 if +vsync */
+    uint8_t  bpc10;       /* 1 if mode supports RGB444 10-bpc (DISP_COLOR_DEPTH_10) */
     uint16_t ddm_idx;     /* index in conn->mode_list.modes, or 0xFFFF for synthesized GOP mode */
 } LsDdmMode;
 
@@ -78,9 +79,10 @@ uint32_t ls_ddm_get_port_modes(LsDdmCtx *ctx, uint32_t port,
                                uint32_t max_w, uint32_t max_h, uint64_t max_fb_bytes);
 
 /* Per-port atomic hardware modeset: programs ONLY `port` (CRTC + PLNS + DP Encoder + PLL + LT).
- * NEVER touches other ports. Re-arms Epl0_Sw_Flip_En for atomic page flipping. */
+ * NEVER touches other ports. Re-arms Epl0_Sw_Flip_En for atomic page flipping.
+ * bpc: 8 (X8R8G8B8, 8 bpc) or 10 (X2R10G10B10, 10 bpc). */
 int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
-                    uint64_t fb_vram_off, uint32_t fb_pitch);
+                    uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc);
 
 /* Per-port DPMS power control (enable=0: sleep/blank, enable=1: wake/re-train). */
 int ls_ddm_dpms(LsDdmCtx *ctx, uint32_t port, int enable);

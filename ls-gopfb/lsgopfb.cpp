@@ -68,6 +68,7 @@ static constexpr uint32_t kMaxHeads        = 4u;
 #define LS_GOPFB_ABI_VERSION   1u
 #define LS_GOPFB_ABI_VERSION2  2u
 #define LS_GOPFB_ABI_VERSION3  3u
+#define LS_GOPFB_ABI_VERSION4  4u
 
 struct LsGopScanoutInfo {
     uint32_t version;
@@ -94,11 +95,13 @@ struct LsGopScanoutInfo {
     uint32_t hsync_pos;
     uint32_t vsync_pos;
     uint32_t connected;
+    /* version >= 4 (10-bit X2R10G10B10 scanout indicator for LsAccel) */
+    uint32_t scanout_30bit;
 };
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.4", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.6", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -222,6 +225,8 @@ class LsGopFB : public IOFramebuffer {
     LsDdmMode         fModes[LS_DDM_MAX_MODES] = {};
     uint32_t          fModeCount = 0;
     IODisplayModeID   fCurModeId = 1;
+    IOIndex           fCurDepth = 0;
+    bool              fAllow10Bit = true;
     IODisplayModeID   fDefaultModeId = 1;
     uint8_t           fLastHpdMask = 0;
 
@@ -491,7 +496,7 @@ class LsGopFB : public IOFramebuffer {
             mmioW32(fb->fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
         } else if (fModesetEnabled) {
             /* Newly hotplugged port not lit by UEFI: bring up via DDM modeset! */
-            int rc = ls_ddm_set_mode(fDdm, portIdx, &fb->fModes[0], slotBaseOff, initPitch);
+            int rc = ls_ddm_set_mode(fDdm, portIdx, &fb->fModes[0], slotBaseOff, initPitch, 8u);
             fb->fHwModeApplied = (rc == 0);
             fb->fModeSwitchedByDdm = (rc == 0);
         }
@@ -548,7 +553,7 @@ class LsGopFB : public IOFramebuffer {
             const LsDdmMode &m = fModes[target - 1];
             uint32_t pitch = alignPitch(m.hdisplay);
             if ((uint64_t)pitch * m.vdisplay <= fSlotBytes) {
-                if (ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, pitch) == 0) {
+                if (ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, pitch, 8u) == 0) {
                     updateDoubleBufferGeometry(m.hdisplay, m.vdisplay, pitch);
                     fCurModeId = target;
                     fHwModeApplied = true;
@@ -636,7 +641,7 @@ class LsGopFB : public IOFramebuffer {
             bool plnsAlive = (fMmio && fPlnsOff) ? ((mmioR32(fPlnsOff + 0x40u) & 1u) != 0) : false;
             if ((!plnsAlive || fModeSwitchedByDdm) && fModesetEnabled && fCurModeId >= 1 && fCurModeId <= fModeCount) {
                 const LsDdmMode &m = fModes[fCurModeId - 1];
-                ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, fRowBytes);
+                ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, fRowBytes, (fCurDepth == 1) ? 10u : 8u);
                 fHwModeApplied = true;
             } else {
                 ls_ddm_dpms(fDdm, fPortIdx, 1);
@@ -785,6 +790,7 @@ public:
         if (!pci) return false;
         fPci = pci;
         fModesetEnabled = !PE_parse_boot_argn("-lsmodesetoff", nullptr, 0);
+        fAllow10Bit     = !PE_parse_boot_argn("-lsno10bit", nullptr, 0);
         fDpmsEnabled    = !PE_parse_boot_argn("-lsdpmsoff", nullptr, 0);
         fGammaEnabled   = !PE_parse_boot_argn("-lsnogamma", nullptr, 0);
         if (PE_parse_boot_argn("-lsvsyncoff", nullptr, 0)) gLsGopVsyncFlip = 0;
@@ -875,11 +881,11 @@ public:
         }
         armVbl();
         registerPowerDriver(this, kPowerStates, 2);
-        LSFB_LOG("v1.2.4 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d vsync=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d)",
+        LSFB_LOG("v1.2.6 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d vsync=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, gLsGopVsyncFlip,
                  (unsigned long long)fFrameNs, fActivePlnsCount,
-                 fModesetEnabled ? 1 : 0, fDpmsEnabled ? 1 : 0);
+                 fModesetEnabled ? 1 : 0, fDpmsEnabled ? 1 : 0, fAllow10Bit ? 1 : 0);
 
         /* Spawn secondary heads for all remaining UEFI-lit OR DDM-connected DP ports */
         fNextHotplugBarOff = fSlotBytes;
@@ -959,7 +965,14 @@ public:
         return IODeviceMemory::withRange(fPhys, (IOPhysicalLength)(fSlotBytes ? fSlotBytes : fBytes));
     }
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
-    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    bool modeSupports10Bit(const LsDdmMode &m) const {
+        return fAllow10Bit && fModesetEnabled && fDdm && m.bpc10 != 0u;
+    }
+
+    const char *getPixelFormats() override {
+        return fAllow10Bit ? (IO32BitDirectPixels "\0" kIO30BitDirectPixels "\0")
+                           : (IO32BitDirectPixels "\0");
+    }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
 
     IOItemCount getDisplayModeCount() override {
@@ -975,30 +988,33 @@ public:
 
     IOReturn getCurrentDisplayMode(IODisplayModeID *m, IOIndex *d) override {
         if (m) *m = fCurModeId;
-        if (d) *d = 0;
+        if (d) *d = fCurDepth;
         return kIOReturnSuccess;
     }
 
     IOReturn getStartupDisplayMode(IODisplayModeID *m, IOIndex *d) override {
-        /* Boot safely on Mode 1 (UEFI GOP), then let macOS switch to default/preferred mode */
+        /* Boot safely on Mode 1 depth 0 (UEFI GOP 8-bit), then let macOS switch to preferred mode/depth */
         if (m) *m = 1;
         if (d) *d = 0;
         return kIOReturnSuccess;
     }
 
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
-        if (depth != 0 || mode < 1 || mode > (IODisplayModeID)fModeCount)
+        if (mode < 1 || mode > (IODisplayModeID)fModeCount)
             return kIOReturnUnsupportedMode;
-        if (mode == fCurModeId && fHwModeApplied) return kIOReturnSuccess;
-        if (mode == 1 && !fHwModeApplied) {
+        const LsDdmMode m = fModes[mode - 1];
+        const IOIndex maxDepth = modeSupports10Bit(m) ? 1 : 0;
+        if (depth < 0 || depth > maxDepth)
+            return kIOReturnUnsupportedMode;
+        if (mode == fCurModeId && depth == fCurDepth && fHwModeApplied) return kIOReturnSuccess;
+        if (mode == 1 && depth == 0 && !fHwModeApplied) {
             fHwModeApplied = true;
-            return kIOReturnSuccess; /* already live on UEFI GOP mode 1 */
+            return kIOReturnSuccess; /* already live on UEFI GOP mode 1 (8-bit) */
         }
         if (!fModesetEnabled || !fDdm) {
-            return (mode == fCurModeId) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+            return (mode == fCurModeId && depth == fCurDepth) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
         }
 
-        const LsDdmMode m = fModes[mode - 1];
         const uint32_t newPitch = alignPitch(m.hdisplay);
         const uint64_t newBytes = (uint64_t)newPitch * (uint64_t)m.vdisplay;
         if (newBytes > fSlotBytes) {
@@ -1022,21 +1038,23 @@ public:
             bzero((void *)fSurfMap->getVirtualAddress(), (size_t)clearBytes);
             __sync_synchronize();
         }
-        int rc = ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, newPitch);
+        const uint8_t bpc = (depth == 1) ? 10u : 8u;
+        int rc = ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, newPitch, bpc);
         if (rc != 0) {
             if (fStateLock) IOLockLock(fStateLock);
             updateDoubleBufferGeometry(fWidth, fHeight, fRowBytes);
             fVblPaused = false;
             if (fStateLock) IOLockUnlock(fStateLock);
-            LSFB_LOG("head %u (DP_%c): setDisplayMode(%u=%ux%u@%uHz) FAILED rc=%d",
+            LSFB_LOG("head %u (DP_%c): setDisplayMode(%u=%ux%u@%uHz %ubpc) FAILED rc=%d",
                      fHeadIndex, 'A' + (int)fPortIdx, (unsigned)mode,
-                     m.hdisplay, m.vdisplay, m.vrefresh, rc);
+                     m.hdisplay, m.vdisplay, m.vrefresh, (unsigned)bpc, rc);
             return kIOReturnError;
         }
 
         if (fStateLock) IOLockLock(fStateLock);
         updateDoubleBufferGeometry(m.hdisplay, m.vdisplay, newPitch);
         fCurModeId = mode;
+        fCurDepth  = depth;
         fHwModeApplied = true;
         fModeSwitchedByDdm = true;
         applyVsyncOnFlip(gLsGopVsyncFlip != 0);
@@ -1046,9 +1064,9 @@ public:
         uint32_t hz = m.vrefresh ? m.vrefresh : 60u;
         if (fStateLock) IOLockUnlock(fStateLock);
 
-        LSFB_LOG("head %u (DP_%c): switched to mode %u = %ux%u@%uHz (pitch=%u, double=%d)",
+        LSFB_LOG("head %u (DP_%c): switched to mode %u = %ux%u@%uHz %ubpc (pitch=%u, double=%d)",
                  fHeadIndex, 'A' + (int)fPortIdx, (unsigned)mode,
-                 fWidth, fHeight, hz, fRowBytes, fFlipReady ? 1 : 0);
+                 fWidth, fHeight, hz, (unsigned)bpc, fRowBytes, fFlipReady ? 1 : 0);
         return kIOReturnSuccess;
     }
 
@@ -1058,7 +1076,7 @@ public:
         if (!info || mode < 1 || mode > (IODisplayModeID)fModeCount) return kIOReturnBadArgument;
         const LsDdmMode &m = fModes[mode - 1];
         bzero(info, sizeof *info);
-        info->maxDepthIndex = 0;
+        info->maxDepthIndex = modeSupports10Bit(m) ? 1 : 0;
         info->nominalWidth  = m.hdisplay;
         info->nominalHeight = m.vdisplay;
         info->refreshRate   = ((UInt32)(m.vrefresh ? m.vrefresh : 60u)) << 16;
@@ -1068,15 +1086,24 @@ public:
     }
 
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture ap, IOPixelInformation *pi) override {
-        if (depth != 0 || ap != kIOFBSystemAperture || !pi || mode < 1 || mode > (IODisplayModeID)fModeCount)
+        if (ap != kIOFBSystemAperture || !pi || mode < 1 || mode > (IODisplayModeID)fModeCount)
             return kIOReturnUnsupportedMode;
         const LsDdmMode &m = fModes[mode - 1];
-        const uint32_t pitch = (mode == 1 && !fModeSwitchedByDdm) ? fGopRowBytes : alignPitch(m.hdisplay);
+        if (depth < 0 || depth > (modeSupports10Bit(m) ? 1 : 0))
+            return kIOReturnUnsupportedMode;
+        const uint32_t pitch = (mode == 1 && depth == 0 && !fModeSwitchedByDdm) ? fGopRowBytes : alignPitch(m.hdisplay);
         bzero(pi, sizeof *pi);
         pi->bytesPerRow = pitch; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
-        pi->componentCount = 3; pi->bitsPerComponent = 8;
-        pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
-        strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof pi->pixelFormat);
+        pi->componentCount = 3;
+        if (depth == 1) {
+            pi->bitsPerComponent = 10;
+            pi->componentMasks[0] = 0x3FF00000; pi->componentMasks[1] = 0x000FFC00; pi->componentMasks[2] = 0x000003FF;
+            strlcpy(pi->pixelFormat, kIO30BitDirectPixels, sizeof pi->pixelFormat);
+        } else {
+            pi->bitsPerComponent = 8;
+            pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
+            strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof pi->pixelFormat);
+        }
         pi->activeWidth = m.hdisplay; pi->activeHeight = m.vdisplay;
         return kIOReturnSuccess;
     }
@@ -1273,7 +1300,8 @@ public:
             auto *r = (LsGopScanoutInfo *)p1;
             if (!r || (r->version != LS_GOPFB_ABI_VERSION &&
                        r->version != LS_GOPFB_ABI_VERSION2 &&
-                       r->version != LS_GOPFB_ABI_VERSION3))
+                       r->version != LS_GOPFB_ABI_VERSION3 &&
+                       r->version != LS_GOPFB_ABI_VERSION4))
                 return kIOReturnBadArgument;
             if (!fSurfMap) return kIOReturnNotReady;
             if (fStateLock) IOLockLock(fStateLock);
@@ -1304,6 +1332,9 @@ public:
                 r->hsync_pos   = m.hsync_pos;
                 r->vsync_pos   = m.vsync_pos;
                 r->connected   = fConnected ? 1u : 0u;
+            }
+            if (r->version >= LS_GOPFB_ABI_VERSION4) {
+                r->scanout_30bit = (fCurDepth == 1) ? 1u : 0u;
             }
             if (fStateLock) IOLockUnlock(fStateLock);
             return kIOReturnSuccess;

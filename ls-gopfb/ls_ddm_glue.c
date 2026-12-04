@@ -361,6 +361,7 @@ uint32_t ls_ddm_get_port_modes(LsDdmCtx *ctx, uint32_t port,
                     modes_out[dup].preferred   = 1u;
                     modes_out[dup].hsync_pos   = (m->flags & DISP_MODE_FLAG_PHSYNC) ? 1u : 0u;
                     modes_out[dup].vsync_pos   = (m->flags & DISP_MODE_FLAG_PVSYNC) ? 1u : 0u;
+                    modes_out[dup].bpc10       = (m->output_444_bpc_mask & (1u << DISP_COLOR_DEPTH_10)) ? 1u : 0u;
                     modes_out[dup].ddm_idx     = (uint16_t)i;
                 }
                 continue;
@@ -381,6 +382,7 @@ uint32_t ls_ddm_get_port_modes(LsDdmCtx *ctx, uint32_t port,
             dst->preferred   = isPref;
             dst->hsync_pos   = (m->flags & DISP_MODE_FLAG_PHSYNC) ? 1u : 0u;
             dst->vsync_pos   = (m->flags & DISP_MODE_FLAG_PVSYNC) ? 1u : 0u;
+            dst->bpc10       = (m->output_444_bpc_mask & (1u << DISP_COLOR_DEPTH_10)) ? 1u : 0u;
             dst->ddm_idx     = (uint16_t)i;
         }
     }
@@ -402,8 +404,9 @@ static void ensure_port_hw_inited_locked(LsDdmCtx *ctx, uint32_t port) {
 }
 
 int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
-                    uint64_t fb_vram_off, uint32_t fb_pitch) {
+                    uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc) {
     if (!ctx || !ctx->dd || !mode || port >= LS_DDM_MAX_PORTS) return -1;
+    const uint8_t want_bpc = (bpc == 10u) ? 10u : 8u;
 
     IOLockLock(ctx->lock);
     pdisp_device_t dd = ctx->dd;
@@ -445,7 +448,7 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     cm.hw_mode       = dm;
     cm.output_signal = DISP_COLOR_FORMAT_RGB444;
     cm.colorimetry   = DISP_COLORIMETRY_SRGB;
-    cm.bpc           = 8;
+    cm.bpc           = want_bpc;
     DISP_STATUS st = display_crtc_set_mode(dd, cm);
     if (st != DISP_OK) {
         IOLog("LsGopFB/DDM: port %u display_crtc_set_mode(%ux%u@%uHz) failed (%d)\n",
@@ -463,7 +466,8 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     pp.src.x = 0; pp.src.y = 0; pp.src.w = mode->hdisplay; pp.src.h = mode->vdisplay;
     pp.dst.x = 0; pp.dst.y = 0; pp.dst.w = mode->hdisplay; pp.dst.h = mode->vdisplay;
     pp.fb.address     = fb_vram_off;
-    pp.fb.format      = DISP_FB_FMT_X8R8G8B8;
+    /* disp_plane.c:163-166: DISP_FB_FMT_X2R10G10B10 -> PLNS ARGB2101010 NORMAL = macOS kIO30BitDirectPixels */
+    pp.fb.format      = (want_bpc == 10u) ? DISP_FB_FMT_X2R10G10B10 : DISP_FB_FMT_X8R8G8B8;
     pp.fb.bit_cnt     = 32;
     pp.fb.pitch       = fb_pitch;
     pp.fb.width       = mode->hdisplay;
@@ -498,9 +502,9 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     disp_u32_t r1 = cb_read_u32(&ctx->adapter, plns_off + 0x04u);
     cb_write_u32(&ctx->adapter, plns_off + 0x04u, r1 | (1u << 16) | 1u);
 
-    IOLog("LsGopFB/DDM: DP_%c modeset %ux%u@%uHz (pclk=%u kHz, fb=0x%llx pitch=%u) -> st=%d\n",
+    IOLog("LsGopFB/DDM: DP_%c modeset %ux%u@%uHz %ubpc (pclk=%u kHz, fb=0x%llx pitch=%u) -> st=%d\n",
           'A' + (int)port, mode->hdisplay, mode->vdisplay, mode->vrefresh,
-          mode->clock_khz, (unsigned long long)fb_vram_off, fb_pitch, (int)st);
+          (unsigned)want_bpc, mode->clock_khz, (unsigned long long)fb_vram_off, fb_pitch, (int)st);
 
     IOLockUnlock(ctx->lock);
     return (st == DISP_OK) ? 0 : -(int)st;

@@ -51,6 +51,7 @@
 #include "IOAccel2DContext2.h"
 #include "IOAccelCLContext2.h"
 #include "IOAccelVideoContext2.h"
+#include "IOAccelSubmitter2.h"
 #include "nvres_fields.h"
 #include "nv_iop_pixel.h"
 #include "nm_hybrid.h"
@@ -70,6 +71,7 @@ static constexpr uint16_t kLisuan7G100  = 0x5006u;
 #define LS_GOPFB_ABI_VERSION  1u
 #define LS_GOPFB_ABI_VERSION2 2u
 #define LS_GOPFB_ABI_VERSION3 3u
+#define LS_GOPFB_ABI_VERSION4 4u
 struct LsGopScanoutInfo {
     uint32_t version;
     uint32_t width;
@@ -95,15 +97,47 @@ struct LsGopScanoutInfo {
     uint32_t hsync_pos;
     uint32_t vsync_pos;
     uint32_t connected;
+    /* version >= 4 (10-bit X2R10G10B10 scanout indicator from LsGopFB 1.2.6+) */
+    uint32_t scanout_30bit;
 };
+
+static inline uint32_t ls_bgra_to_x2r10g10b10(uint32_t v) {
+    uint32_t r = nv_iop_c8_to_c10((v >> 16) & 0xffu);
+    uint32_t g = nv_iop_c8_to_c10((v >>  8) & 0xffu);
+    uint32_t b = nv_iop_c8_to_c10( v        & 0xffu);
+    return 0xC0000000u | (r << 20) | (g << 10) | b;
+}
+
+static void ls_convert_row_x2r10g10b10(volatile uint32_t *dp, const volatile uint32_t *sp,
+                                       uint32_t px, uint32_t srcFmt) {
+    if (srcFmt == NV_IOP_FMT_L10R) {
+        /* Exact bit-for-bit match: l10r == DISP_FB_FMT_X2R10G10B10 (R[29:20] G[19:10] B[9:0]) */
+        for (uint32_t i = 0; i < px; i++) dp[i] = sp[i];
+    } else if (srcFmt == NV_IOP_FMT_BGRA) {
+        for (uint32_t i = 0; i < px; i++) dp[i] = ls_bgra_to_x2r10g10b10(sp[i]);
+    } else if (srcFmt == NV_IOP_FMT_RGHA) {
+        const volatile uint16_t *h = (const volatile uint16_t *)sp;
+        for (uint32_t i = 0; i < px; i++) {
+            uint32_t r = nv_iop_half_to_unorm10(h[4 * i]);
+            uint32_t g = nv_iop_half_to_unorm10(h[4 * i + 1]);
+            uint32_t b = nv_iop_half_to_unorm10(h[4 * i + 2]);
+            dp[i] = 0xC0000000u | (r << 20) | (g << 10) | b;
+        }
+    }
+}
 
 static IOReturn queryFbScanout(IOService *fb, LsGopScanoutInfo *out) {
     if (!fb || !out) return kIOReturnNotReady;
     const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_SCANOUT);
     if (!sym) return kIOReturnNoMemory;
     bzero(out, sizeof *out);
-    out->version = LS_GOPFB_ABI_VERSION3;
+    out->version = LS_GOPFB_ABI_VERSION4;
     IOReturn r = fb->callPlatformFunction(sym, false, out, nullptr, nullptr, nullptr);
+    if (r == kIOReturnBadArgument) {
+        bzero(out, sizeof *out);
+        out->version = LS_GOPFB_ABI_VERSION3;
+        r = fb->callPlatformFunction(sym, false, out, nullptr, nullptr, nullptr);
+    }
     if (r == kIOReturnBadArgument) {
         bzero(out, sizeof *out);
         out->version = LS_GOPFB_ABI_VERSION2;
@@ -185,6 +219,7 @@ static SInt64   gCntPageoffFail  = 0;
 static SInt64   gCntSurfPins     = 0;
 static SInt64   gCntSurfUnpins   = 0;
 static int      gLsAccelGpuUtil  = 0;
+static int      gLsAccelProcSubmitters = 0;
 static IOService *volatile gLsSurfRoot = nullptr;
 
 /* macOS 15.7.9 KDK verified IOSurface / IOAcceleratorFamily2 symbols (matches nvrm-accel.cpp:1991-2033) */
@@ -242,10 +277,12 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_unpins, CTLFLAG_RD | CTLFLAG_LOCKED |
             &gCntSurfUnpins, "Cross-process IOSurface kernel-pinned VRAM unpins on resource free");
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelGpuUtil, 0, "Real-time 7G100 GPU utilization percent (0-100)");
+SYSCTL_INT(_debug, OID_AUTO, lsaccel_proc_submitters, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAccelProcSubmitters, 0, "Active per-PID IOAccelSubmitter2 nodes for Activity Monitor");
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.8", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.10", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -466,6 +503,69 @@ class LsVkVideoContext : public IOAccelVideoContext2 {
     OSDeclareDefaultStructors(LsVkVideoContext)
 };
 OSDefineMetaClassAndStructors(LsVkVideoContext, IOAccelVideoContext2)
+
+/*
+ * Lightweight kernel-owned IOAccelSubmitter2 child publishing per-PID GPU time for
+ * macOS 15 Activity Monitor (SafeEjectGPU apps_under_service 0x7ffa0a556859..0x7ffa0a556b2a
+ * + KDK 15.7.9 IOAccelSubmitter2::start 0x18820 / stop 0x188b8).
+ * Never registers with IOAccelChannel2 / IOAccelFenceMachine / graphics workloop.
+ */
+class LsVkProcSubmitter : public IOAccelSubmitter2 {
+    OSDeclareDefaultStructors(LsVkProcSubmitter)
+    OSNumber *fAccumNum = nullptr;
+    OSNumber *fLastNum  = nullptr;
+    int32_t   fPid      = 0;
+    bool      fStarted  = false;
+public:
+    void *getOwningTask() const APPLE_KEXT_OVERRIDE { return nullptr; }
+    void *getGPUTask() const APPLE_KEXT_OVERRIDE { return nullptr; }
+    void  getOwningTaskPid() const APPLE_KEXT_OVERRIDE {}
+    void  affectedByHardwareReset(bool, unsigned int) APPLE_KEXT_OVERRIDE {}
+    void  retireCommandBuffer(IOAccelEventFence *) APPLE_KEXT_OVERRIDE {}
+    bool  shouldHardwareCommandNooped() APPLE_KEXT_OVERRIDE { return false; }
+    void  setSubmissionError(unsigned int) APPLE_KEXT_OVERRIDE {}
+    bool  isOpportunisticWorkload() const APPLE_KEXT_OVERRIDE { return false; }
+
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (!IOAccelSubmitter2::start(provider)) return false;
+        fStarted = true;
+        if (OSObject *o = copyProperty("accumulatedGPUTime")) {
+            fAccumNum = OSDynamicCast(OSNumber, o);
+            if (!fAccumNum) o->release();
+        }
+        if (OSObject *o = copyProperty("lastSubmittedTime")) {
+            fLastNum = OSDynamicCast(OSNumber, o);
+            if (!fLastNum) o->release();
+        }
+        return true;
+    }
+
+    void stop(IOService *provider) APPLE_KEXT_OVERRIDE {
+        if (!fStarted) return;
+        fStarted = false;
+        OSSafeReleaseNULL(fAccumNum);
+        OSSafeReleaseNULL(fLastNum);
+        IOAccelSubmitter2::stop(provider);
+    }
+
+    void setCreatorInfo(int32_t pid, const char *procName) {
+        fPid = pid;
+        char buf[96];
+        snprintf(buf, sizeof(buf), "pid %d, %s", (int)pid,
+                 (procName && procName[0]) ? procName : "unknown");
+        setProperty("IOUserClientCreator", buf);
+    }
+
+    void updateStats(uint64_t accumulatedNs, uint64_t lastSubmitAbs) {
+        if (fAccumNum) fAccumNum->setValue(accumulatedNs);
+        else setProperty("accumulatedGPUTime", accumulatedNs, 64);
+        if (fLastNum) fLastNum->setValue(lastSubmitAbs);
+        else setProperty("lastSubmittedTime", lastSubmitAbs, 64);
+    }
+
+    int32_t trackedPid() const { return fPid; }
+};
+OSDefineMetaClassAndStructors(LsVkProcSubmitter, IOAccelSubmitter2)
 
 /* ---- Stage 3 Display Pipe: WC dirty-pixel copy from IOSurface into LsGopFB ---- */
 
@@ -710,6 +810,117 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
     uint64_t                  fVramUsed          = 0;
     uint64_t                  fVramTotal         = 0;
 
+    /* Per-process IOAccelSubmitter2 table for Activity Monitor (owned solely by fUtilWL) */
+    struct ProcStatSlot {
+        int32_t            pid;
+        uint64_t           lastGpuNs;
+        uint64_t           lastSubmitAbs;
+        LsVkProcSubmitter *sub;
+    };
+    ProcStatSlot              fProcSlots[LS_DRM_MAX_PROC_USAGE] = {};
+    LsDRMProcUsageEntry       fProcSnap[LS_DRM_MAX_PROC_USAGE]  = {};
+    bool                      fProcStatsEnabled  = true;
+    bool                      fProcStatsLogged   = false;
+
+    void destroyProcSubmitter(LsVkProcSubmitter *&sub) {
+        if (!sub) return;
+        sub->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        if (sub->getProvider() == this) {
+            sub->stop(this);
+            sub->detach(this);
+        }
+        sub->release();
+        sub = nullptr;
+    }
+
+    void teardownAllProcSubmitters() {
+        for (uint32_t i = 0; i < LS_DRM_MAX_PROC_USAGE; i++) {
+            if (fProcSlots[i].sub) destroyProcSubmitter(fProcSlots[i].sub);
+            fProcSlots[i].pid           = 0;
+            fProcSlots[i].lastGpuNs     = 0;
+            fProcSlots[i].lastSubmitAbs = 0;
+        }
+        gLsAccelProcSubmitters = 0;
+    }
+
+    void syncProcStats(IOService *drm) {
+        if (!fProcStatsEnabled || !drm || drm->isInactive()) return;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_GET_PROC_USAGE_FN);
+        if (!sym) return;
+        LsDRMProcUsageReq req {};
+        req.abi_version = LS_DRM_PROC_USAGE_ABI_VER;
+        req.max_entries = LS_DRM_MAX_PROC_USAGE;
+        req.entries     = fProcSnap;
+        IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
+        sym->release();
+        if (r != kIOReturnSuccess) return;
+
+        const uint32_t n = (req.count <= LS_DRM_MAX_PROC_USAGE) ? req.count : LS_DRM_MAX_PROC_USAGE;
+        bool matched[LS_DRM_MAX_PROC_USAGE];
+        bzero(matched, sizeof(matched));
+
+        /* Pass 1: update live slots and retire exited PIDs */
+        for (uint32_t i = 0; i < LS_DRM_MAX_PROC_USAGE; i++) {
+            if (!fProcSlots[i].sub) continue;
+            uint32_t hit = n;
+            for (uint32_t k = 0; k < n; k++) {
+                if (!matched[k] && fProcSnap[k].pid == fProcSlots[i].pid) {
+                    hit = k;
+                    break;
+                }
+            }
+            if (hit >= n) {
+                destroyProcSubmitter(fProcSlots[i].sub);
+                fProcSlots[i].pid           = 0;
+                fProcSlots[i].lastGpuNs     = 0;
+                fProcSlots[i].lastSubmitAbs = 0;
+                continue;
+            }
+            matched[hit] = true;
+            uint64_t gns = fProcSnap[hit].accumulated_gpu_ns;
+            uint64_t lts = fProcSnap[hit].last_submit_abs;
+            if (gns < fProcSlots[i].lastGpuNs)     gns = fProcSlots[i].lastGpuNs;
+            if (lts < fProcSlots[i].lastSubmitAbs) lts = fProcSlots[i].lastSubmitAbs;
+            if (gns != fProcSlots[i].lastGpuNs || lts != fProcSlots[i].lastSubmitAbs) {
+                fProcSlots[i].sub->updateStats(gns, lts);
+                fProcSlots[i].lastGpuNs     = gns;
+                fProcSlots[i].lastSubmitAbs = lts;
+            }
+        }
+
+        /* Pass 2: spawn IOAccelSubmitter2 child for newly active PIDs */
+        for (uint32_t k = 0; k < n; k++) {
+            if (matched[k] || fProcSnap[k].pid <= 0) continue;
+            if (fProcSnap[k].accumulated_gpu_ns == 0ULL && fProcSnap[k].last_submit_abs == 0ULL) continue;
+            uint32_t freeIdx = LS_DRM_MAX_PROC_USAGE;
+            for (uint32_t i = 0; i < LS_DRM_MAX_PROC_USAGE; i++) {
+                if (!fProcSlots[i].sub) { freeIdx = i; break; }
+            }
+            if (freeIdx >= LS_DRM_MAX_PROC_USAGE) break;
+            LsVkProcSubmitter *sub = OSTypeAlloc(LsVkProcSubmitter);
+            if (!sub) break;
+            if (!sub->init(nullptr)) { sub->release(); continue; }
+            sub->setCreatorInfo(fProcSnap[k].pid, fProcSnap[k].proc_name);
+            if (!sub->attach(this)) { sub->release(); continue; }
+            if (!sub->start(this)) { sub->detach(this); sub->release(); continue; }
+            sub->updateStats(fProcSnap[k].accumulated_gpu_ns, fProcSnap[k].last_submit_abs);
+            fProcSlots[freeIdx].pid           = fProcSnap[k].pid;
+            fProcSlots[freeIdx].lastGpuNs     = fProcSnap[k].accumulated_gpu_ns;
+            fProcSlots[freeIdx].lastSubmitAbs = fProcSnap[k].last_submit_abs;
+            fProcSlots[freeIdx].sub           = sub;
+        }
+
+        int active = 0;
+        for (uint32_t i = 0; i < LS_DRM_MAX_PROC_USAGE; i++) {
+            if (fProcSlots[i].sub) active++;
+        }
+        gLsAccelProcSubmitters = active;
+        if (!fProcStatsLogged && active > 0) {
+            fProcStatsLogged = true;
+            LSACCEL_LOG("per-process GPU stats online (active IOAccelSubmitter2 nodes=%d)", active);
+        }
+    }
+
     static void utilTimerFired(OSObject *owner, IOTimerEventSource *sender) {
         auto *me = (LsVkAccel *)owner;
         if (!me) return;
@@ -739,6 +950,7 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
             fUtilTimer = nullptr;
         }
         if (fUtilWL) { fUtilWL->release(); fUtilWL = nullptr; }
+        teardownAllProcSubmitters();
         fUtilValid = false;
         gLsAccelGpuUtil = 0;
     }
@@ -817,6 +1029,9 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
                     ok = true;
                 }
             }
+        }
+        if (ok && (fUtilTicks == 1u || (fUtilTicks % kUtilPublishStride) == 0u)) {
+            syncProcStats(drm);
         }
         if (drm) drm->release();
 
@@ -1238,6 +1453,7 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_pins);
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_unpins);
             sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
+            sysctl_register_oid(&sysctl__debug_lsaccel_proc_submitters);
             fSysctlInstalled = true;
         }
 
@@ -1256,10 +1472,11 @@ public:
             armDisplayPipe();
         }
         const bool utilOn = !PE_parse_boot_argn("-lsutiloff", nullptr, 0);
+        fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.8 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, surfshare=1-pinned, vsync-wait=1)",
-                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0);
+        LSACCEL_LOG("started v1.1.9 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1)",
+                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0);
         return true;
     }
 
@@ -1287,6 +1504,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_pins);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_unpins);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_proc_submitters);
             fSysctlInstalled = false;
         }
         if (gLsAccel == this) gLsAccel = nullptr;
@@ -1742,8 +1960,13 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
     if (useFlip) a->waitFlipReady(fb);
 
     /* Stage 5 fast path: 7G100 hardware DMA raw_blit (IOSurface sysmem -> BAR0 scanout)
-     * Zero CPU surface map, zero CPU shadow diff, zero CPU WC pixel copy! */
-    if (gLsAccelHwBlit != 0 && fmt == NV_IOP_FMT_BGRA && P == q.pitch && a->hasDRMBlit()) {
+     * Zero CPU surface map, zero CPU shadow diff, zero CPU WC pixel copy!
+     * Exact pixel-layout match:
+     *   - 8-bit scanout  (X8R8G8B8)    <-> BGRA
+     *   - 10-bit scanout (X2R10G10B10) <-> l10r (ARGB2101010) */
+    const bool dst30 = (q.scanout_30bit != 0u);
+    const bool rawMatch = dst30 ? (fmt == NV_IOP_FMT_L10R) : (fmt == NV_IOP_FMT_BGRA);
+    if (gLsAccelHwBlit != 0 && rawMatch && P == q.pitch && a->hasDRMBlit()) {
         uint64_t frameBytes = H * P;
         if (frameBytes > 0 && frameBytes <= 0x04000000ULL) {
             IOReturn br = a->blitSurface(s->getSurfaceID(), md, flipOff, (uint32_t)frameBytes);
@@ -1777,7 +2000,7 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
         return kIOReturnVMError;
     }
 
-    if (fmt == NV_IOP_FMT_BGRA || from10) {
+    if (!dst30 && (fmt == NV_IOP_FMT_BGRA || from10)) {
         struct nmh_shadow *sh = ensureShadow(targetIdx, (uint32_t)W, (uint32_t)H);
         if (sh) {
             struct nmh_stats st {};
@@ -1801,10 +2024,18 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
             }
         }
     }
-    /* Fallback: full-frame converted copy (HDR RGhA or shadow alloc failure) */
+    /* Converted copy path (30-bit X2R10G10B10 widening/passthrough, HDR RGhA, or shadow fallback) */
     const uint32_t spr = (uint32_t)(P / 4), dpr = q.pitch / 4;
-    for (uint32_t y = 0; y < (uint32_t)H; y++) {
-        (void)nv_iop_convert_row(dst + (size_t)y * dpr, src + (size_t)y * spr, (uint32_t)W, fmt, 0);
+    if (dst30) {
+        fShadow[0].valid = 0;
+        fShadow[1].valid = 0;
+        for (uint32_t y = 0; y < (uint32_t)H; y++) {
+            ls_convert_row_x2r10g10b10(dst + (size_t)y * dpr, src + (size_t)y * spr, (uint32_t)W, fmt);
+        }
+    } else {
+        for (uint32_t y = 0; y < (uint32_t)H; y++) {
+            (void)nv_iop_convert_row(dst + (size_t)y * dpr, src + (size_t)y * spr, (uint32_t)W, fmt, 0);
+        }
     }
     if (useFlip) {
         __sync_synchronize();

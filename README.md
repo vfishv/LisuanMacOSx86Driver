@@ -32,17 +32,17 @@
 
 | 状态 | 类别 | 功能项 | 说明 |
 | :---: |---|---|---|
-| ✅ | 显示 | 纯单卡混刷双屏（4K@120Hz + 2K@60Hz）& 硬件 10-bit Gamma LUT（`LsGopFB 1.2.4`） | 拔掉副卡独立启动，支持双屏扩展、原生 **4K@120Hz（HBR3 + DSC + 1C4P PLL）+ 2K@60Hz 混刷双屏**、HiDPI 动态切分辨率（modeset 期间暂停并发 Flip/VBL + 双缓冲清零防闪烁）、每头 256×30-bit 硬件 CRTC Gamma LUT（ColorSync / Night Shift，支持 `-lsnogamma`）、`Reg_Sr_2f.Epl0_Vsync_On_Flip` 硬件 VSync 边沿翻页、`LsGopFBWaitFlip` 锁存等待与 `Rback_Vcounter` 硬件锁相 VBL |
+| ✅ | 显示 | 纯单卡混刷双屏（4K@120Hz + 2K@60Hz）& 10-bit 硬件管线 / Gamma LUT（`LsGopFB 1.2.6`） | 拔掉副卡独立启动，支持双屏扩展、原生 **4K@120Hz（HBR3 + DSC + 1C4P PLL）+ 2K@60Hz 混刷双屏**、HiDPI 动态切分辨率（modeset 静音 Flip/VBL + 双缓冲清零防闪烁）、10-bit 硬件扫描（`DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`，支持 `-lsno10bit`）、每头 256×30-bit 硬件 CRTC Gamma LUT、`Reg_Sr_2f.Epl0_Vsync_On_Flip` 硬件 VSync 边沿翻页、`LsGopFBWaitFlip` 锁存等待与 `Rback_Vcounter` 硬件锁相 VBL |
 | ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲 VSync 原子硬 Flip | 100% 硬件呈现，Blit 前确认上一帧翻页已锁存，消除拖动撕裂锯齿 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
-| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.8`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff` 与翻页前 VSync 等待 |
+| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.10`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待，以及 10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换） |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
-| ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | `debug.lsdrm_zerocopy=1`，消除显示路径 PCIe 搬运，支持热开关，实测 11,000+ 帧 0 花屏 |
-| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.11` + `LsAccel 1.1.8`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；`1.3.11` 已实机冷启验通三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段，消除 `IOSleep(1)` 2.6–3.4 ms 尾部毛刺）、`umaps`/`syncs`/`shared_surfs` O(1) 哈希与 Ring0 栈缓冲，同时将开机默认 `debug.lsdrm_surfshare` 保持为 `0`（规避登录期 `ControlCenter` 首次共享触发挂死，进桌面后可按需 `sysctl` 热开启） |
+| ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | 支持热开关 `debug.lsdrm_zerocopy=0/1`（`LsDRM 1.3.14` 起默认 `0` 以避免窗口拖动原位置残影，可按需 `sysctl` 热启 `=1`） |
+| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.14` + `LsAccel 1.1.9`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0` / `debug.lsdrm_zerocopy=0`（均支持 `sysctl` 热切换） |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + 融合 `SurfaceOut` + `HOST_CACHED` 读回池 | 融合 App 读回与 WindowServer 扫描 detile 进主 CommandBuffer 尾部（Ring0 提交精确减半 `-50%`），配合 `HOST_CACHED`（`type[3]`）池与跳过无用 `nvmtl_vram_gen` IPC，2560×1440 IOSurface 实测 `189.9 → 272.9 FPS (+43.7%)`；设备名精简为 `Lisuan 7G100 Series` |
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
-| ✅ | 监控 | 活动监视器 GPU 遥测 & `LisuanMonitor.app` | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持实时 GPU 核心/显存/视频编解码占用率、温度、风扇与 VRAM；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
+| ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.13+` + `LsAccel 1.1.9`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 10 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
 | ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
 | ⬜ | 性能 | 进一步降低 `WindowServer` 合成 CPU 占用 | 优化每帧 ~20 次窗口合成提交（异步 `surface-in` 上传与提交合批） |
 | ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
@@ -50,7 +50,7 @@
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
-| ⬜ | 显示 | 10-bit 像素深度（30-Bit Color / `ARGB2101010`）与 HDR 输出 | 在已验通 4K@120Hz + 2K@60Hz 混刷双屏基础上，进一步接入 10-bit 帧缓冲与 HDR 元数据 |
+| ⬜ | 显示 | HDR10 元数据输出（`disp_hdr.c`） | 10-bit `X2R10G10B10` 硬件扫描与 `LsAccel` `l10r`/`BGRA`/`RGhA` 转换已打通，待接入 macOS HDR10 开关与静态元数据下发 |
 | ⬜ | 渲染 | WebGL 兼容性排查（`fps3ademo-saltline` 白屏问题） | 排查 Chrome/WebGL（ANGLE Metal 后端）渲染 `https://realskyrin.github.io/fps3ademo-saltline/` 画面大面积呈白色的问题 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
@@ -69,11 +69,11 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.8)          |                                 |
-|   IOAccelerator 代理/遥测/钉住  |                                 |
+|   LsAccel.kext (1.1.10)         |                                 |
+|   IOAccelerator 代理/遥测/逐进程|                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.11)                      |
-| (1.2.4)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
+| LsGopFB.kext   |         LsDRM.kext (1.3.14)                      |
+| (1.2.6)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync硬Flip/LUT|  跨进程共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+
 |         Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006)           |
