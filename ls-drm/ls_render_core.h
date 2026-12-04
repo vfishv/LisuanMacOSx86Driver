@@ -190,6 +190,10 @@ void ls_render_bind_high_waiters(ls_render_dev *dev, const volatile int32_t *wai
 void ls_render_set_high_waiters(ls_render_dev *dev, int32_t waiters);
 int  ls_render_is_ws_owner(const ls_render_dev *dev, uint64_t owner_id);
 
+/* 1.3.19 Independent GCE Copy Ring1 (RB_INDEX_GCE) toggle & per-VM VA unmap generation */
+void     ls_render_set_gce_blit(ls_render_dev *dev, int enabled);
+uint64_t ls_render_owner_va_gen(const ls_render_dev *dev, uint64_t owner_id);
+
 /* Real DRM syncobj lifecycle & wait evaluation (LsDRM 1.3.15, Linux drm_syncobj.c + lisuan_sync.c:514-616) */
 #define LS_SYNCOBJ_EVAL_READY       0
 #define LS_SYNCOBJ_EVAL_WAIT_FENCE  1
@@ -242,6 +246,9 @@ typedef struct ls_render_diag {
     uint32_t ring0_tail_bytes;
     uint64_t ring0_bypass_va;
     uint64_t pt_l0_vram_off;
+    uint64_t gce_submits, gce_last_fence;
+    uint32_t ring1_tail_bytes;
+    uint64_t ring1_bypass_va;
 } ls_render_diag;
 
 void ls_render_get_diag(const ls_render_dev *dev, ls_render_diag *out);

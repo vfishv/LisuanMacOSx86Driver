@@ -750,33 +750,184 @@ int ls_gf_get_tlb_inv_cmd(uint32_t **dma_ptr, uint32_t rb_index, int procid,
     return 0;
 }
 
-/* gf_hw_get_raw_blit_cmds (cmds.dis:1212-1270, rb_index=0 RB_INDEX_GFX):
- * Emits 5 dwords (20 bytes) per <= 0x1fffffc (~32 MiB) linear DMA copy chunk. */
+/* cmds.dis:0x17c0..0x17da + .rodata[0..2] = { 80, 64, 88 } */
+uint32_t ls_gf_hw_get_gce_cmd_size(uint32_t kind) {
+    static const uint32_t kSizes[3] = { 0x50u, 0x40u, 0x58u };
+    return (kind <= 2u) ? kSizes[kind] : 0u;
+}
+
+/* cmds.dis:0x06f0..0x07c8 - populate 88-byte (0x58) GCE 2D raw-blit command template */
+void ls_gf_hw_init_gce_blt_cmds(void **p_gce_blt) {
+    if (!p_gce_blt || !*p_gce_blt) return;
+    uint8_t *b = (uint8_t *)(*p_gce_blt);
+    uint64_t q00 = 0x18800001b0600000ULL;
+    uint64_t q08 = 0x1880180600000010ULL;
+    memcpy(b + 0x00, &q00, 8);
+    memcpy(b + 0x08, &q08, 8);
+
+    uint64_t q15, q31;
+    memcpy(&q15, b + 0x15, 8);
+    memcpy(&q31, b + 0x31, 8);
+    q15 = (q15 & 0x00fc000000c0007fULL) | 0x0000004000000080ULL;
+    q31 = (q31 & 0x00fc000000c0007fULL) | 0x0000004000000080ULL;
+    memcpy(b + 0x15, &q15, 8);
+    memcpy(b + 0x31, &q31, 8);
+
+    uint64_t q1d, q39;
+    memcpy(&q1d, b + 0x1d, 8);
+    memcpy(&q39, b + 0x39, 8);
+    q1d = (q1d & 0x7f00000000000000ULL) | 0x800000000000003cULL;
+    q39 = (q39 & 0x7f00000000000000ULL) | 0x800000000000003cULL;
+    memcpy(b + 0x1d, &q1d, 8);
+    memcpy(b + 0x39, &q39, 8);
+
+    uint32_t d25;
+    memcpy(&d25, b + 0x25, 4);
+    d25 = (d25 & 0x00ffff00u) | 0x06000000u;
+    memcpy(b + 0x25, &d25, 4);
+
+    uint16_t w29 = 0x8030u;
+    memcpy(b + 0x29, &w29, 2);
+    b[0x2b] = 0x18u;
+
+    uint64_t q41;
+    memcpy(&q41, b + 0x41, 8);
+    q41 = (q41 & 0xff00000000ffff00ULL) | 0x00b8820003000000ULL;
+    memcpy(b + 0x41, &q41, 8);
+
+    uint64_t z64 = 0ULL;
+    uint32_t z32 = 0u;
+    uint16_t w56 = 0xb070u;
+    memcpy(b + 0x4a, &z64, 8);
+    memcpy(b + 0x52, &z32, 4);
+    memcpy(b + 0x56, &w56, 2);
+}
+
+/* gf_hw_get_raw_blit_cmds (cmds.dis:0x11d0..0x14da):
+ *   - rb_index=0 (RB_INDEX_GFX): 20 B per <= 0x1fffffc (~32 MiB) linear DMA copy chunk
+ *   - rb_index=1 (RB_INDEX_GCE): 88 B per 2D DMA block (256 MiB / rows*16 KiB / 1..16383 B tail);
+ *                                requires 256-byte aligned src_va & dst_va and 88 B gce_blt template */
 void ls_gf_hw_get_raw_blit_cmds(uint32_t **ppCmd, uint32_t rb_index,
                                 uint64_t src_va, uint64_t dst_va,
                                 uint32_t size, void *gce_blt, bool enable_gl2) {
-    (void)gce_blt;
-    if (!ppCmd || !*ppCmd || rb_index != 0 || size == 0) return;
+    if (!ppCmd || !*ppCmd || size == 0) return;
     uint8_t *p = (uint8_t *)(*ppCmd);
-    uint32_t rem = size;
-    while (rem > 0) {
-        uint32_t chunk = (rem > 0x1fffffcu) ? 0x1fffffcu : rem;
-        uint32_t dw0 = 0x80000000u | (chunk & 0x01ffffffu);
-        uint32_t dw1 = (uint32_t)(src_va & 0xffffffffu);
-        uint32_t dw2 = ((uint32_t)(enable_gl2 ? 1u : 0u) << 23) |
-                       (((uint32_t)(src_va >> 32) & 0xffu) << 24);
-        uint32_t dw3 = (uint32_t)(dst_va & 0xffffffffu);
-        uint32_t dw4 = (((uint32_t)(dst_va >> 32) & 0xffu) << 24);
-        memcpy(p + 0,  &dw0, 4);
-        memcpy(p + 4,  &dw1, 4);
-        memcpy(p + 8,  &dw2, 4);
-        memcpy(p + 12, &dw3, 4);
-        memcpy(p + 16, &dw4, 4);
-        p += 20;
-        src_va += chunk;
-        dst_va += chunk;
-        rem    -= chunk;
+
+    if (rb_index == 0) {
+        uint32_t rem = size;
+        while (rem > 0) {
+            uint32_t chunk = (rem > 0x1fffffcu) ? 0x1fffffcu : rem;
+            uint32_t dw0 = 0x80000000u | (chunk & 0x01ffffffu);
+            uint32_t dw1 = (uint32_t)(src_va & 0xffffffffu);
+            uint32_t dw2 = ((uint32_t)(enable_gl2 ? 1u : 0u) << 23) |
+                           (((uint32_t)(src_va >> 32) & 0xffu) << 24);
+            uint32_t dw3 = (uint32_t)(dst_va & 0xffffffffu);
+            uint32_t dw4 = (((uint32_t)(dst_va >> 32) & 0xffu) << 24);
+            memcpy(p + 0,  &dw0, 4);
+            memcpy(p + 4,  &dw1, 4);
+            memcpy(p + 8,  &dw2, 4);
+            memcpy(p + 12, &dw3, 4);
+            memcpy(p + 16, &dw4, 4);
+            p += 20;
+            src_va += chunk;
+            dst_va += chunk;
+            rem    -= chunk;
+        }
+        *ppCmd = (uint32_t *)p;
+        return;
     }
+
+    if (rb_index != 1 || !gce_blt || (((src_va | dst_va) & 0xffULL) != 0ULL)) return;
+
+    uint32_t rem = size;
+    while (rem > 0x10000000u) {
+        memcpy(p, gce_blt, 0x58);
+        uint32_t d14, d30;
+        uint16_t w24, w40;
+        uint64_t q48;
+        memcpy(&d14, p + 0x14, 4);
+        d14 = (d14 & 0xc0000000u) | 0x20004000u;
+        memcpy(p + 0x14, &d14, 4);
+        memcpy(&w24, p + 0x24, 2);
+        w24 = (uint16_t)((w24 & 0x7fu) | 0x80u);
+        memcpy(p + 0x24, &w24, 2);
+        memcpy(&d30, p + 0x30, 4);
+        d30 = (d30 & 0xc0000000u) | 0x20004000u;
+        memcpy(p + 0x30, &d30, 4);
+        memcpy(&q48, p + 0x48, 8);
+        q48 = (q48 & 0xffff0000ffff0000ULL) | 0x00003fff00003fffULL;
+        memcpy(p + 0x48, &q48, 8);
+        memcpy(&w40, p + 0x40, 2);
+        w40 = (uint16_t)((w40 & 0x7fu) | 0x80u);
+        memcpy(p + 0x40, &w40, 2);
+        uint32_t src_sh = (uint32_t)(src_va >> 8);
+        uint32_t dst_sh = (uint32_t)(dst_va >> 8);
+        memcpy(p + 0x2c, &src_sh, 4);
+        memcpy(p + 0x10, &dst_sh, 4);
+        p      += 0x58;
+        src_va += 0x10000000ULL;
+        dst_va += 0x10000000ULL;
+        rem    -= 0x10000000u;
+    }
+
+    if (rem > 0x3fffu) {
+        uint32_t rows = rem >> 14;
+        uint32_t rbits = (rows & 0x7fffu) << 15;
+        memcpy(p, gce_blt, 0x58);
+        uint32_t d14, d30;
+        uint16_t w24, w40;
+        uint16_t w48 = 0x3fffu;
+        uint16_t w4c = (uint16_t)(rows - 1u);
+        memcpy(&d14, p + 0x14, 4);
+        d14 = (d14 & 0xc0000000u) | 0x4000u | rbits;
+        memcpy(p + 0x14, &d14, 4);
+        memcpy(&w24, p + 0x24, 2);
+        w24 = (uint16_t)((w24 & 0x7fu) | 0x80u);
+        memcpy(p + 0x24, &w24, 2);
+        memcpy(&d30, p + 0x30, 4);
+        d30 = (d30 & 0xc0000000u) | 0x4000u | rbits;
+        memcpy(p + 0x30, &d30, 4);
+        memcpy(p + 0x48, &w48, 2);
+        memcpy(p + 0x4c, &w4c, 2);
+        memcpy(&w40, p + 0x40, 2);
+        w40 = (uint16_t)((w40 & 0x7fu) | 0x80u);
+        memcpy(p + 0x40, &w40, 2);
+        uint32_t src_sh = (uint32_t)(src_va >> 8);
+        uint32_t dst_sh = (uint32_t)(dst_va >> 8);
+        memcpy(p + 0x2c, &src_sh, 4);
+        memcpy(p + 0x10, &dst_sh, 4);
+        p += 0x58;
+        uint32_t adv = rem & 0xffffc000u;
+        src_va += adv;
+        dst_va += adv;
+        rem    &= 0x3fffu;
+    }
+
+    if (rem > 0u) {
+        memcpy(p, gce_blt, 0x58);
+        uint32_t src_sh = (uint32_t)(src_va >> 8);
+        uint32_t dst_sh = (uint32_t)(dst_va >> 8);
+        uint16_t w14, w24, w30, w40;
+        uint16_t w48 = (uint16_t)(rem - 1u);
+        uint16_t r15 = (uint16_t)(rem & 0x7fffu);
+        memcpy(p + 0x10, &dst_sh, 4);
+        memcpy(p + 0x2c, &src_sh, 4);
+        memcpy(p + 0x48, &w48, 2);
+        memcpy(&w14, p + 0x14, 2);
+        w14 = (uint16_t)((w14 & 0x8000u) | r15);
+        memcpy(p + 0x14, &w14, 2);
+        memcpy(&w24, p + 0x24, 2);
+        w24 = (uint16_t)((w24 & 0x7fu) | 0x80u);
+        memcpy(p + 0x24, &w24, 2);
+        memcpy(&w30, p + 0x30, 2);
+        w30 = (uint16_t)((w30 & 0x8000u) | r15);
+        memcpy(p + 0x30, &w30, 2);
+        memcpy(&w40, p + 0x40, 2);
+        w40 = (uint16_t)((w40 & 0x7fu) | 0x80u);
+        memcpy(p + 0x40, &w40, 2);
+        p += 0x58;
+    }
+
     *ppCmd = (uint32_t *)p;
 }
 
@@ -785,34 +936,72 @@ void ls_gf_reset_ifence_seq(void) {
     g_ifence_seq[0] = g_ifence_seq[1] = g_ifence_seq[2] = 0;
 }
 
-/* gf_hw_get_ifence_wait_cmds (cmds.dis:657-717, rb_index=0, enable_gl2=false):
- * Emits 14 dwords (56 bytes) pipe-drain internal fence write + wait to dummy_va. */
+/* gf_hw_get_ifence_wait_cmds (cmds.dis:0x08e0..0x0de8):
+ *   - rb_index=0, enable_gl2=false: 14 dwords (56 B) GFX pipe-drain internal fence
+ *   - rb_index=1, enable_gl2=false: 28 dwords (112 B) GCE 4-stage pipe-drain internal fence
+ *   - rb_index=1, enable_gl2=true : 47 dwords (188 B) GCE GL2 flush (0xb7851004) + 4-stage pipe-drain */
 void ls_gf_hw_get_ifence_wait_cmds(uint32_t **dma_ptr, uint32_t rb_index,
                                    uint64_t dummy_va, bool enable_gl2) {
-    if (!dma_ptr || !*dma_ptr || rb_index != 0 || enable_gl2) return;
-    g_ifence_seq[0] = (g_ifence_seq[0] + 1u) & 0xffu;
-    uint16_t t1 = (uint16_t)(0x200u + g_ifence_seq[0] + 1u);
-    uint16_t t2 = (uint16_t)(0x200u + g_ifence_seq[0] + 2u);
-    uint8_t  hi = (uint8_t)((dummy_va >> 32) & 0xffu);
-    uint32_t lo = (uint32_t)(dummy_va & 0xffffffffu);
-    uint32_t dw[14] = {
-        0x2a001101u,
-        (uint32_t)t1,
-        0x1001be02u,
-        lo,
-        0x00000200u | ((uint32_t)hi << 24),
-        (uint32_t)t1 | (0x3a00u << 16),
-        (uint32_t)t1 | (0x3a01u << 16),
-        0x2a001101u,
-        (uint32_t)t2,
-        0x1001be02u,
-        lo,
-        0x00000200u | ((uint32_t)hi << 24),
-        (uint32_t)t2 | (0x3a00u << 16),
-        (uint32_t)t2 | (0x3a01u << 16),
-    };
-    memcpy(*dma_ptr, dw, sizeof dw);
-    *dma_ptr += 14;
+    if (!dma_ptr || !*dma_ptr) return;
+    uint8_t  hi   = (uint8_t)((dummy_va >> 32) & 0xffu);
+    uint32_t lo   = (uint32_t)(dummy_va & 0xffffffffu);
+    uint32_t w_hi = 0x00000200u | ((uint32_t)hi << 24);
+
+    if (rb_index == 0 && !enable_gl2) {
+        g_ifence_seq[0] = (g_ifence_seq[0] + 1u) & 0xffu;
+        uint16_t t1 = (uint16_t)(0x200u + g_ifence_seq[0] + 1u);
+        uint16_t t2 = (uint16_t)(0x200u + g_ifence_seq[0] + 2u);
+        uint32_t dw[14] = {
+            0x2a001101u, (uint32_t)t1, 0x1001be02u, lo, w_hi,
+            (uint32_t)t1 | (0x3a00u << 16), (uint32_t)t1 | (0x3a01u << 16),
+            0x2a001101u, (uint32_t)t2, 0x1001be02u, lo, w_hi,
+            (uint32_t)t2 | (0x3a00u << 16), (uint32_t)t2 | (0x3a01u << 16),
+        };
+        memcpy(*dma_ptr, dw, sizeof dw);
+        *dma_ptr += 14;
+        return;
+    }
+
+    if (rb_index == 1) {
+        g_ifence_seq[1] = (g_ifence_seq[1] + 1u) & 0xffu;
+        uint32_t base = 0x200u + g_ifence_seq[1];
+        uint32_t *out = *dma_ptr;
+
+        if (enable_gl2) {
+            uint16_t g0 = (uint16_t)base;
+            uint16_t g1 = (uint16_t)(base + 1u);
+            uint32_t gl2_dw[19] = {
+                0x1001be02u, lo, w_hi,
+                0x2ab01101u, (uint32_t)g0,
+                (uint32_t)g0 | (0x3a80u << 16), (uint32_t)g0 | (0x3a81u << 16),
+                0xb7851004u, 0u, 0u, 0xffffffffu, 0u,
+                0x1001be02u, lo, w_hi,
+                0x2ab01101u, (uint32_t)g1,
+                (uint32_t)g1 | (0x3a80u << 16), (uint32_t)g1 | (0x3a81u << 16),
+            };
+            memcpy(out, gl2_dw, sizeof gl2_dw);
+            out  += 19;
+            base += 2u;
+        }
+
+        uint16_t t1 = (uint16_t)(base + 1u);
+        uint16_t t2 = (uint16_t)(base + 2u);
+        uint16_t t3 = (uint16_t)(base + 3u);
+        uint16_t t4 = (uint16_t)(base + 4u);
+        uint32_t dw[28] = {
+            0x2ab01101u, (uint32_t)t1, 0x1001be02u, lo, w_hi,
+            (uint32_t)t1 | (0x3a80u << 16), (uint32_t)t1 | (0x3a81u << 16),
+            0x2ab01101u, (uint32_t)t2, 0x1001be02u, lo, w_hi,
+            (uint32_t)t2 | (0x3a80u << 16), (uint32_t)t2 | (0x3a81u << 16),
+            0x2a801101u, (uint32_t)t3, 0x1001be02u, lo, w_hi,
+            (uint32_t)t3 | (0x3a80u << 16), (uint32_t)t3 | (0x3a81u << 16),
+            0x2a801101u, (uint32_t)t4, 0x1001be02u, lo, w_hi,
+            (uint32_t)t4 | (0x3a80u << 16), (uint32_t)t4 | (0x3a81u << 16),
+        };
+        memcpy(out, dw, sizeof dw);
+        out += 28;
+        *dma_ptr = out;
+    }
 }
 
 /* Exact port of gf_hw_cmds.o:0x1920..0x1a34 (gf_hw_get_vcmd_fill_indicator_and_end_cmds) */

@@ -56,10 +56,10 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 # 1) 显示驱动 LsGopFB.kext (1.2.6)
 (cd ls-gopfb && ./build.sh)
 
-# 2) 加速与合成代理 LsAccel.kext (1.1.11)
+# 2) 加速与合成代理 LsAccel.kext (1.1.12)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.18)
+# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.19)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -143,9 +143,8 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.17/1.3.18 + LsAccel 1.1.11 + NVMTLDriver（含 zerocopy=1 一致性修复与开机默认开启）
-sudo bash ls-drm/install-lsdrm-1.3.17-lsaccel-1.1.11-zerocopy.sh
-sudo bash ls-drm/install-lsdrm-1.3.18-zerocopy-default-on.sh
+# 安装 LsDRM 1.3.19 + LsAccel 1.1.12（独立硬件拷贝环 Ring1 RB_INDEX_GCE + PT/OSSymbol 缓存）
+sudo bash ls-drm/install-lsdrm-1.3.19-lsaccel-1.1.12-gce-ring1.sh
 
 # 或安装 LsGopFB 1.2.6 + LsAccel 1.1.10（4K@120Hz + 10-bit 扫描输出）
 sudo bash ls-gopfb/install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh
@@ -174,7 +173,7 @@ open ls-gpu-monitor/build/LisuanMonitor.app
 
 # 直接读取内核 sysctl 计数器
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
-       debug.lsdrm_zerocopy debug.lsdrm_zc_blits \
+       debug.lsdrm_gce_blit debug.lsdrm_gce_blits debug.lsdrm_zerocopy debug.lsdrm_zc_blits debug.lsdrm_pub_cache_hits \
        debug.lsdrm_vms debug.lsdrm_bos debug.lsdrm_umaps debug.lsdrm_pt_l2 debug.lsdrm_invis_spans \
        debug.lsdrm_reset_count debug.lsdrm_wake_count
 ```
@@ -191,7 +190,8 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 
 | 场景 | 命令 / 启动参数 |
 |---|---|
-| 运行期热开关零拷贝扫描输出（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_zerocopy=1`（或 `=0`） |
+| 运行期热开关 Ring1 GCE 拷贝环（免重启，默认 `1`，启动急停 `-lsgceoff`） | `sudo sysctl -w debug.lsdrm_gce_blit=0`（或 `=1`） |
+| 运行期热开关零拷贝扫描输出（免重启，默认 `1`，启动急停 `-lszerocopyoff`） | `sudo sysctl -w debug.lsdrm_zerocopy=0`（或 `=1`） |
 | 运行期热开关跨进程共享 VRAM（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`） |
 | 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` |
 | 手动触发 GPU 硬件软复位（免拔电） | `sudo sysctl -w debug.lsdrm_gpu_reset=1` |

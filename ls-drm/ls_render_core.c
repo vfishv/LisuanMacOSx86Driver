@@ -36,6 +36,9 @@
 #define LS_KCMD_SIZE            (64u * 1024u) /* 16 pages = 2048 x 32B fence-signal slots (lisuan_ring.c:72) */
 #define LS_KCMD_SLOT_SIZE       32u
 #define LS_KCMD_SLOTS           (LS_KCMD_SIZE / LS_KCMD_SLOT_SIZE)
+#define LS_GCE_CMD_SLOT_SIZE    512u          /* 16 x 512 B GCE IDB slots (max 2*88B raw_blit + 188B ifence = 364 B) */
+#define LS_GCE_CMD_SLOTS        16u
+#define LS_GCE_CMD_SIZE         (LS_GCE_CMD_SLOTS * LS_GCE_CMD_SLOT_SIZE)
 #define LS_HW_PROCID_MAX        13   /* Hardware procid 1..13 (lisuan_procid.h:13 GFGPU_NUM_PROCID=14, 0=KMD) */
 #define LS_MAX_VMS              128  /* Software per-process VMs multiplexed onto 13 hw procids via LRU */
 #define LS_PT_ARENA_BYTES       (32ULL * 1024ULL * 1024ULL) /* Dedicated [128..160 MiB) kernel/PT arena (8192 pages = 32 GiB live VA) */
@@ -209,6 +212,7 @@ typedef struct ls_vm {
     uint32_t   bo_cap;
     uint32_t   bo_count;
     uint32_t   bo_alloc_cursor;
+    uint64_t   va_unmap_gen;    /* incremented on any VA unmap / VM reset (invalidates SURF_PUBLISH PT cache) */
     uint8_t    dirty_l0, dirty_l1, dirty_l2, dirty_bypass;
 } ls_vm;
 
@@ -311,6 +315,26 @@ struct ls_render_dev {
     uint64_t      fence_vram_off;
     uint64_t      fence_bypass_va;
     uint64_t      last_fence;
+
+    /* GCE Copy Ring1 (RB_INDEX_GCE, 0x10010..0x1001c; gf_ringbuffer.c:86-166, gf_job.c:353-434, gf_trans.c:93-160) */
+    void         *gce_blt_tmpl;
+    uint64_t      ring1_vram_off;
+    uint64_t      ring1_bypass_va;
+    uint32_t      ring1_tail; /* in bytes, 0..LS_RING_SIZE-4 */
+    uint8_t      *ring1_mmio_start;
+    uint8_t      *ring1_mmio_size;
+    uint8_t      *ring1_mmio_head;
+    uint8_t      *ring1_mmio_tail;
+    uint64_t      gce_fence_vram_off;
+    uint64_t      gce_fence_bypass_va;
+    uint64_t      gce_last_fence;
+    uint64_t      gce_cmd_vram_off;
+    uint64_t      gce_cmd_bypass_va;
+    uint32_t      gce_cmd_slot;
+    uint64_t      gce_cmd_slot_fence[LS_GCE_CMD_SLOTS];
+    uint64_t      gce_submits;
+    int           gce_blit_enabled;
+    int           gce_inited;
 
     uint64_t      dummy_vram_off;
     uint64_t      dummy_bypass_va;
@@ -769,6 +793,19 @@ static void wait_ring0_fence(ls_render_dev *d, uint64_t target) {
     }
 }
 
+static inline uint64_t ls_gce_fence_now(const ls_render_dev *d) {
+    if (!d || !d->gce_inited || !d->env.vram_cpu_base) return 0ULL;
+    return *(volatile uint64_t *)(d->env.vram_cpu_base + d->gce_fence_vram_off);
+}
+
+static void wait_ring1_fence(ls_render_dev *d, uint64_t target) {
+    if (!d || !d->gce_inited || target == 0 || !d->env.udelay_fn || !d->env.vram_cpu_base) return;
+    volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->gce_fence_vram_off);
+    for (uint32_t tries = 0; tries < 5000 && *fp < target; tries++) {
+        d->env.udelay_fn(100);
+    }
+}
+
 static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
     if (vm->procid >= 1 && vm->procid <= LS_HW_PROCID_MAX &&
         d->hw_pid_vm[vm->procid] == (int)vm_idx) {
@@ -856,6 +893,7 @@ static ls_vm *vm_get_or_alloc(ls_render_dev *d, uint64_t owner_id, uint8_t *idx_
             vm->va_nspans      = 1;
             vm->va_used        = 0;
             vm->next_gpuva     = 0x2000000000ULL;
+            vm->va_unmap_gen   = 1ULL;
             /* First submit on this procid loads L0 base & flushes any stale TLB from prior tenant */
             vm->dirty_l0       = 1;
             vm->dirty_l1       = 1;
@@ -1018,6 +1056,10 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
         vm->dirty_l2 = 1;
     }
     if (unmap && pt2) maybe_reclaim_l2(d, vm, pt2);
+    if (unmap) {
+        vm->va_unmap_gen++;
+        if (vm->va_unmap_gen == 0ULL) vm->va_unmap_gen = 1ULL;
+    }
     return 0;
 }
 
@@ -1056,6 +1098,12 @@ int ls_render_owner_procid(const ls_render_dev *d, uint64_t owner_id) {
     if (!d) return -EINVAL;
     const ls_vm *vm = vm_find_const(d, owner_id, NULL);
     return vm ? vm->procid : -ENOENT;
+}
+
+uint64_t ls_render_owner_va_gen(const ls_render_dev *d, uint64_t owner_id) {
+    if (!d) return 0ULL;
+    const ls_vm *vm = vm_find_const(d, owner_id, NULL);
+    return vm ? vm->va_unmap_gen : 0ULL;
 }
 
 /* ---- Ring0 free-space check & tail push (gf_ringbuffer.c:263-310) ---- */
@@ -1112,6 +1160,98 @@ static void ring0_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t byte
     if (d->env.mmio_base) ls_gf_clear_fence_irq(d->env.mmio_base);
     /* Push hardware tail register in BYTES (gf_job.c:340-345) */
     if (d->ring0_mmio_tail) g_core_ops.mmio_w32(d->ring0_mmio_tail, d->ring0_tail);
+}
+
+/* ---- GCE Ring1 (RB_INDEX_GCE) free-space check & tail push (gf_ringbuffer.c:263-310, gf_job.c:413-430) ---- */
+static int ring1_check_space(ls_render_dev *d, uint32_t bytes) {
+    if (bytes > LS_RING_SIZE - 64u) return -EINVAL;
+    if (!d->gce_inited || !d->ring1_mmio_head) return 0;
+    uint32_t head = g_core_ops.mmio_r32(d->ring1_mmio_head);
+    if (head >= LS_RING_SIZE) head %= LS_RING_SIZE;
+    if (d->ring1_tail + bytes >= LS_RING_SIZE) {
+        if (head > d->ring1_tail || bytes >= head) return -EAGAIN;
+    } else {
+        if (head > d->ring1_tail && d->ring1_tail + bytes >= head) return -EAGAIN;
+    }
+    return 0;
+}
+
+static void ring1_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t bytes) {
+    if (bytes > LS_RING_SIZE - 64u) return;
+    if (d->ring1_tail + bytes >= LS_RING_SIZE) {
+        uint32_t rem = LS_RING_SIZE - d->ring1_tail;
+        if (rem >= 4u) {
+            uint32_t *p = (uint32_t *)(d->env.vram_cpu_base + d->ring1_vram_off + d->ring1_tail);
+            for (uint32_t i = 0; i < rem / 4u; i++) p[i] = 0x00000001u; /* NOP */
+        }
+        d->ring1_tail = 0;
+    }
+    memcpy(d->env.vram_cpu_base + d->ring1_vram_off + d->ring1_tail, pkt, bytes);
+    d->ring1_tail += bytes;
+    if (d->ring1_tail >= LS_RING_SIZE) d->ring1_tail = 0;
+    /* MHB write-flush barrier with engine_offset = RB_INDEX_GCE = 1 -> +8 B/channel (lisuan_ring.h:79, gf_job.c:428) */
+    uint32_t mhb = d->env.mhb_num ? d->env.mhb_num : 1u;
+    if (mhb > 16u) mhb = 16u;
+    uint64_t wait_val = d->gce_last_fence ? d->gce_last_fence : 0xFFULL;
+    for (uint32_t ch = 0; ch < mhb; ch++) {
+        volatile uint64_t *p = (volatile uint64_t *)(d->env.vram_cpu_base + d->dummy_vram_off + 8ULL + (uint64_t)ch * 0x100ULL);
+        __sync_synchronize();
+        *p = wait_val;
+        for (uint32_t sp = 0; sp < 1000000u && *p != wait_val; sp++) {}
+        __sync_synchronize();
+    }
+    if (d->env.mmio_base) ls_gf_clear_fence_irq(d->env.mmio_base);
+    if (d->ring1_mmio_tail) g_core_ops.mmio_w32(d->ring1_mmio_tail, d->ring1_tail);
+}
+
+/* Submit a 1:1 bypass VRAM->VRAM blit onto Ring1 (RB_INDEX_GCE, procid=0; gf_trans.c:93-160, gf_job.c:353-434).
+ * Zero blit_vm PT updates, zero TLB invalidations, zero Ring0/procid contention! */
+static int ring1_submit_gce_bypass_blit(ls_render_dev *d, uint64_t src_vram_off,
+                                        uint64_t dst_vram_off, uint64_t bytes,
+                                        uint64_t *target_fence_out, uint64_t *fence_vram_off_out) {
+    if (!d || !d->gce_inited || !d->gce_blt_tmpl || !d->gce_blit_enabled) return -ENOTSUP;
+    if (bytes == 0ULL || bytes > (256ULL << 20)) return -EINVAL;
+    uint64_t src_va = d->bypass_start + src_vram_off;
+    uint64_t dst_va = d->bypass_start + dst_vram_off;
+    if (((src_va | dst_va) & 0xffULL) != 0ULL) return -EINVAL; /* cmds.dis:0x129a requires 256B align */
+
+    uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(1u, false, LS_GF_CMD_TYPE_GCE);
+    uint32_t rb_bytes  = rb_dwords * 4u;
+    if (rb_bytes > 512u) return -EINVAL;
+    int sp_rc = ring1_check_space(d, rb_bytes);
+    if (sp_rc != 0) return sp_rc;
+
+    uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
+    if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
+        return -EAGAIN;
+    }
+
+    uint32_t cmd_off = slot * LS_GCE_CMD_SLOT_SIZE;
+    uint32_t *cp  = (uint32_t *)(d->env.vram_cpu_base + d->gce_cmd_vram_off + cmd_off);
+    uint32_t *cp0 = cp;
+    /* Linux default enable_gl2=0 (lisuan_drv.c:124, gf_trans.c:52,103); Ring0 producer already flushed GL2. */
+    ls_gf_hw_get_raw_blit_cmds(&cp, 1u, src_va, dst_va, (uint32_t)bytes, d->gce_blt_tmpl, false);
+    ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, false);
+    uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+    if (cmd_bytes == 0u || cmd_bytes > LS_GCE_CMD_SLOT_SIZE) return -EINVAL;
+
+    uint8_t buf[512];
+    memset(buf, 0, rb_bytes);
+    uint8_t *p = buf;
+    ls_gf_hw_get_job_run_begin_cmds(&p, 0 /* KMD procid=0 */, d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    ls_gf_hw_get_job_run_dma_cmds(&p, -1, 0u, cmd_bytes, d->gce_cmd_bypass_va + cmd_off, false, d->cmd_tmpl);
+    d->gce_last_fence++;
+    ls_gf_hw_get_job_run_fence_cmds(&p, false, d->gce_fence_bypass_va, d->gce_last_fence,
+                                    d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    ls_gf_hw_get_job_run_end_cmds(&p, 0, buf, rb_dwords, d->cmd_tmpl);
+
+    ring1_push_bytes(d, buf, rb_bytes);
+    d->gce_cmd_slot_fence[slot] = d->gce_last_fence;
+    d->gce_cmd_slot = (slot + 1u) & (LS_GCE_CMD_SLOTS - 1u);
+    d->gce_submits++;
+    if (target_fence_out)   *target_fence_out   = d->gce_last_fence;
+    if (fence_vram_off_out) *fence_vram_off_out = d->gce_fence_vram_off;
+    return 0;
 }
 
 static ls_vm *find_vm_by_owner(ls_render_dev *d, uint64_t owner_id);
@@ -1647,6 +1787,7 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->next_sync_handle   = 1;
     d->sched_prio_enabled = 1;
     d->sched_hw_limit     = 2u;
+    d->gce_blit_enabled   = 1;
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
         d->hw_pid_vm[pid]    = -1;
         d->hw_pid_fence[pid] = 0;
@@ -1699,6 +1840,10 @@ void ls_render_destroy(ls_render_dev *d) {
             d->vms[i].va_spans = NULL;
         }
     }
+    if (d->gce_blt_tmpl) {
+        g_core_ops.zfree(d->gce_blt_tmpl);
+        d->gce_blt_tmpl = NULL;
+    }
     if (d->cmd_tmpl) ls_gf_deinit_cmd_template(&d->cmd_tmpl);
     g_core_ops.zfree(d);
 }
@@ -1736,22 +1881,34 @@ int ls_render_hw_init(ls_render_dev *d) {
     if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->dummy_vram_off) != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_KCMD_SIZE, LS_PAGE_SIZE, &d->kcmd_vram_off)  != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->blit_cmd_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_RING_SIZE, 65536ULL,     &d->ring1_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->gce_fence_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_GCE_CMD_SIZE, LS_PAGE_SIZE, &d->gce_cmd_vram_off) != 0) return -ENOMEM;
 
     memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
     memset(d->env.vram_cpu_base + d->fence_vram_off, 0, LS_PAGE_SIZE);
     memset(d->env.vram_cpu_base + d->dummy_vram_off, 0, LS_PAGE_SIZE);
     memset(d->env.vram_cpu_base + d->kcmd_vram_off,  0, LS_KCMD_SIZE);
     memset(d->env.vram_cpu_base + d->blit_cmd_vram_off, 0, LS_PAGE_SIZE);
+    memset(d->env.vram_cpu_base + d->ring1_vram_off, 0, LS_RING_SIZE);
+    memset(d->env.vram_cpu_base + d->gce_fence_vram_off, 0, LS_PAGE_SIZE);
+    memset(d->env.vram_cpu_base + d->gce_cmd_vram_off, 0, LS_GCE_CMD_SIZE);
 
-    d->ring0_bypass_va    = d->bypass_start + d->ring0_vram_off;
-    d->fence_bypass_va    = d->bypass_start + d->fence_vram_off;
-    d->dummy_bypass_va    = d->bypass_start + d->dummy_vram_off;
-    d->kcmd_bypass_va     = d->bypass_start + d->kcmd_vram_off;
-    d->blit_cmd_bypass_va = d->bypass_start + d->blit_cmd_vram_off;
+    d->ring0_bypass_va     = d->bypass_start + d->ring0_vram_off;
+    d->fence_bypass_va     = d->bypass_start + d->fence_vram_off;
+    d->dummy_bypass_va     = d->bypass_start + d->dummy_vram_off;
+    d->kcmd_bypass_va      = d->bypass_start + d->kcmd_vram_off;
+    d->blit_cmd_bypass_va  = d->bypass_start + d->blit_cmd_vram_off;
+    d->ring1_bypass_va     = d->bypass_start + d->ring1_vram_off;
+    d->gce_fence_bypass_va = d->bypass_start + d->gce_fence_vram_off;
+    d->gce_cmd_bypass_va   = d->bypass_start + d->gce_cmd_vram_off;
 
-    /* 2. Build 100-byte command template (cmds.dis:0x3d0) */
+    /* 2. Build 100-byte RB command template (cmds.dis:0x3d0) + 88-byte GCE blit template (cmds.dis:0x6f0) */
     ls_gf_init_cmd_template(&d->cmd_tmpl, d->env.slc_mask ? d->env.slc_mask : 0x00FFFFFFu);
     if (!d->cmd_tmpl) return -ENOMEM;
+    d->gce_blt_tmpl = g_core_ops.zalloc(ls_gf_hw_get_gce_cmd_size(LS_GF_GCE_BLT_CMDS));
+    if (!d->gce_blt_tmpl) return -ENOMEM;
+    ls_gf_hw_init_gce_blt_cmds(&d->gce_blt_tmpl);
 
     /* 3. MHB + PCIe memory controller init (lisuan_device.c:635-643, 673-674)
      *    CRITICAL: cl_base MUST point to dedicated CF pool at top of VRAM (0x2FC000000 >> 17 = 0x17E00),
@@ -1772,13 +1929,19 @@ int ls_render_hw_init(ls_render_dev *d) {
     ls_gf_mmu_bypass_inv(d->env.mmio_base);
     ls_gf_set_mhb_fb_vf(d->env.mmio_base, 0, (uint32_t)(d->env.total_vram_size >> 20));
 
-    /* 4. Initialize GFX Ring0 hardware registers (gf_ringbuffer.c:249) */
+    /* 4. Initialize GFX Ring0 & GCE Copy Ring1 hardware registers (gf_ringbuffer.c:249) */
     ls_gf_init_rb_hw(0, d->env.mmio_base, false,
                      d->ring0_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
                      &d->ring0_mmio_start, &d->ring0_mmio_size,
                      &d->ring0_mmio_head, &d->ring0_mmio_tail);
 
-    /* 5. Emit initial GPU state packet into Ring0 padded to 48 dwords = 192 B (gf_ringbuffer.c:318-333) */
+    ls_gf_init_rb_hw(1, d->env.mmio_base, false,
+                     d->ring1_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
+                     &d->ring1_mmio_start, &d->ring1_mmio_size,
+                     &d->ring1_mmio_head, &d->ring1_mmio_tail);
+    d->gce_inited = 1;
+
+    /* 5. Emit initial GPU state packet into Ring0 ONLY padded to 48 dwords = 192 B (gf_ringbuffer.c:318-333, lisuan_ring.c:262) */
     uint32_t init_buf[48];
     memset(init_buf, 0, sizeof init_buf);
     uint32_t *ip = init_buf;
@@ -2217,8 +2380,9 @@ static void shared_surf_release_ref(ls_render_dev *d, ls_shared_surf *ss) {
     ss->refcount--;
     if (ss->refcount == 0u) {
         int16_t slot = (int16_t)(ss - d->shared_surfs);
-        /* Wait for any in-flight pageoff or scanout blit touching this VRAM before freeing */
+        /* Wait for any in-flight pageoff or scanout blit (Ring0 or Ring1 GCE) touching this VRAM before freeing */
         if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
+        if (d->gce_inited && d->gce_last_fence > 0u) wait_ring1_fence(d, d->gce_last_fence);
         uint32_t vkey = ss->surface_id | 0x80000000u;
         for (int k = 0; k < LS_BLIT_SLOTS; k++) {
             if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {
@@ -2292,12 +2456,15 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
     for (uint8_t idx = 0; idx < LS_MAX_VMS; idx++) {
         ls_vm *vm = &d->vms[idx];
         if (!vm->used || vm->owner_id != owner_id) continue;
-        /* Drain any in-flight Ring0 jobs before recycling BOs & PT pages */
+        /* Drain any in-flight Ring0 & Ring1 GCE jobs before recycling BOs & PT pages */
         if (d->hw_inited && d->last_fence > 0 && d->env.udelay_fn && d->env.vram_cpu_base) {
             volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
             for (uint32_t tries = 0; tries < 2000 && *fp < d->last_fence; tries++) {
                 d->env.udelay_fn(100);
             }
+        }
+        if (d->gce_inited && d->gce_last_fence > 0) {
+            wait_ring1_fence(d, d->gce_last_fence);
         }
         ls_gpu_time_retire(d);
         if (d->ws_owner_id == owner_id) d->ws_owner_id = 0ULL;
@@ -2381,6 +2548,11 @@ void ls_render_set_high_waiters(ls_render_dev *d, int32_t waiters) {
 
 int ls_render_is_ws_owner(const ls_render_dev *d, uint64_t owner_id) {
     return (d && d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) ? 1 : 0;
+}
+
+void ls_render_set_gce_blit(ls_render_dev *d, int enabled) {
+    if (!d) return;
+    d->gce_blit_enabled = enabled ? 1 : 0;
 }
 
 int ls_render_syncobj_create(ls_render_dev *d, uint32_t flags, uint32_t *handle_out) {
@@ -2644,18 +2816,35 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->last_fence       = d->last_fence;
     out->ring0_tail_bytes = d->ring0_tail;
     out->ring0_bypass_va  = d->ring0_bypass_va;
+    out->gce_submits      = d->gce_submits;
+    out->gce_last_fence   = d->gce_last_fence;
+    out->ring1_tail_bytes = d->ring1_tail;
+    out->ring1_bypass_va  = d->ring1_bypass_va;
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
-    if (!d || !d->hw_inited || !d->env.vram_cpu_base || d->last_fence == 0) return 0u;
-    volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
-    return (*fp < d->last_fence) ? 1u : 0u;
+    if (!d || !d->hw_inited || !d->env.vram_cpu_base) return 0u;
+    if (d->last_fence > 0u) {
+        volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
+        if (*fp < d->last_fence) return 1u;
+    }
+    if (d->gce_inited && d->gce_last_fence > 0u) {
+        volatile uint64_t *gp = (volatile uint64_t *)(d->env.vram_cpu_base + d->gce_fence_vram_off);
+        if (*gp < d->gce_last_fence) return 1u;
+    }
+    return 0u;
 }
 
 void ls_render_drain_idle(ls_render_dev *d, uint32_t max_ms) {
-    if (!d || !d->hw_inited || !d->env.vram_cpu_base || d->last_fence == 0) return;
+    if (!d || !d->hw_inited || !d->env.vram_cpu_base) return;
     volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
-    for (uint32_t ms = 0; ms < max_ms && *fp < d->last_fence; ms++) {
+    volatile uint64_t *gp = d->gce_inited
+                          ? (volatile uint64_t *)(d->env.vram_cpu_base + d->gce_fence_vram_off)
+                          : NULL;
+    for (uint32_t ms = 0; ms < max_ms; ms++) {
+        int r0_busy = (d->last_fence > 0u && *fp < d->last_fence);
+        int r1_busy = (gp != NULL && d->gce_last_fence > 0u && *gp < d->gce_last_fence);
+        if (!r0_busy && !r1_busy) break;
         if (g_core_ops.msleep) g_core_ops.msleep(1u);
         else if (d->env.udelay_fn) d->env.udelay_fn(1000u);
         else break;
@@ -2711,10 +2900,12 @@ int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
             d->vms[i].dirty_l1     = 1;
             d->vms[i].dirty_l2     = 1;
             d->vms[i].dirty_bypass = 1;
+            d->vms[i].va_unmap_gen++;
+            if (d->vms[i].va_unmap_gen == 0ULL) d->vms[i].va_unmap_gen = 1ULL;
         }
     }
 
-    /* Re-init GFX Ring0 — EXACT match to ls_render_hw_init:978-988 (bypass_va >> 12, 48-dword pad!) */
+    /* Re-init GFX Ring0 & GCE Copy Ring1 (lisuan_ring.c:259-262, gf_ringbuffer.c:257-261) */
     memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
     d->ring0_tail = 0;
     ls_gf_reset_tlb_seq();
@@ -2723,6 +2914,18 @@ int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
                      d->ring0_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
                      &d->ring0_mmio_start, &d->ring0_mmio_size,
                      &d->ring0_mmio_head,  &d->ring0_mmio_tail);
+
+    if (d->gce_inited) {
+        memset(d->env.vram_cpu_base + d->ring1_vram_off, 0, LS_RING_SIZE);
+        d->ring1_tail = 0;
+        ls_gf_init_rb_hw(1, d->env.mmio_base, false,
+                         d->ring1_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
+                         &d->ring1_mmio_start, &d->ring1_mmio_size,
+                         &d->ring1_mmio_head,  &d->ring1_mmio_tail);
+        *(volatile uint64_t *)(d->env.vram_cpu_base + d->gce_fence_vram_off) = d->gce_last_fence;
+        d->gce_cmd_slot = 0u;
+        memset(d->gce_cmd_slot_fence, 0, sizeof d->gce_cmd_slot_fence);
+    }
 
     if (d->cmd_tmpl) {
         uint32_t init_buf[48];
@@ -2904,6 +3107,15 @@ int ls_render_blit_vram_submit(ls_render_dev *d, uint32_t surf_id, uint64_t src_
     if (src_vram_off + bytes > total_vram) return -EINVAL;
     if (dst_vram_off + bytes > d->env.vram_reserve_low) return -EINVAL;
 
+    /* 1.3.19 Fast path: offload VRAM->BAR0 scanout copy onto independent hardware GCE Copy Ring1
+     * (RB_INDEX_GCE, procid=0, 1:1 bypass VAs) — runs in full hardware parallel with Ring0 3D/Compute! */
+    if (d->gce_blit_enabled && d->gce_inited && (((src_vram_off | dst_vram_off) & 0xffULL) == 0ULL)) {
+        if (ring1_submit_gce_bypass_blit(d, src_vram_off, dst_vram_off, bytes,
+                                         target_fence_out, fence_vram_off_out) == 0) {
+            return 0;
+        }
+    }
+
     int rc = blit_ensure_vm(d);
     if (rc != 0) return rc;
     ls_vm *vm = &d->vms[d->blit_vm_idx];
@@ -3006,6 +3218,7 @@ int ls_render_blit_vram_submit(ls_render_dev *d, uint32_t surf_id, uint64_t src_
 
 void ls_render_blit_vram_invalidate(ls_render_dev *d, uint32_t surf_id) {
     if (!d || !surf_id) return;
+    if (d->gce_inited && d->gce_last_fence > 0u) wait_ring1_fence(d, d->gce_last_fence);
     uint32_t vkey = surf_id | 0x80000000u;
     for (int k = 0; k < LS_BLIT_SLOTS; k++) {
         if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {
@@ -3120,7 +3333,8 @@ int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) 
     shared_surf_release_ref(d, &d->shared_surfs[i]);
     if (d->shared_surfs[i].used) {
         /* Kernel IOSurface died while a dying GEM BO still holds a ref:
-         * flush cached scanout blit slot and detach from hash + clear surface_id so a recycled ID cannot collide. */
+         * flush cached scanout blit slot (Ring0 & Ring1) and detach from hash + clear surface_id so a recycled ID cannot collide. */
+        if (d->gce_inited && d->gce_last_fence > 0u) wait_ring1_fence(d, d->gce_last_fence);
         uint32_t vkey = d->shared_surfs[i].surface_id | 0x80000000u;
         for (int k = 0; k < LS_BLIT_SLOTS; k++) {
             if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {

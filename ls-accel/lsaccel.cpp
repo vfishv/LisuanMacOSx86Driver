@@ -126,9 +126,9 @@ static void ls_convert_row_x2r10g10b10(volatile uint32_t *dp, const volatile uin
     }
 }
 
-static IOReturn queryFbScanout(IOService *fb, LsGopScanoutInfo *out) {
+static IOReturn queryFbScanout(IOService *fb, LsGopScanoutInfo *out, const OSSymbol *cachedSym = nullptr) {
     if (!fb || !out) return kIOReturnNotReady;
-    const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_SCANOUT);
+    const OSSymbol *sym = cachedSym ? cachedSym : OSSymbol::withCStringNoCopy(LS_GOPFB_FN_SCANOUT);
     if (!sym) return kIOReturnNoMemory;
     bzero(out, sizeof *out);
     out->version = LS_GOPFB_ABI_VERSION4;
@@ -148,7 +148,7 @@ static IOReturn queryFbScanout(IOService *fb, LsGopScanoutInfo *out) {
         out->version = LS_GOPFB_ABI_VERSION;
         r = fb->callPlatformFunction(sym, false, out, nullptr, nullptr, nullptr);
     }
-    sym->release();
+    if (!cachedSym) sym->release();
     return r;
 }
 
@@ -283,7 +283,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_proc_submitters, CTLFLAG_RD | CTLFLAG_LOCKE
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.11", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.12", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -785,6 +785,41 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
     uint32_t                  fFBRegisteredMask = 0;
     bool                      fSysctlInstalled = false;
 
+    /* Pre-cached platform-function OSSymbols (avoids ~750 pool lookup+retain/release ops/s at 120Hz+60Hz) */
+    const OSSymbol           *fSymScanout   = nullptr;
+    const OSSymbol           *fSymWaitFlip  = nullptr;
+    const OSSymbol           *fSymFlip      = nullptr;
+    const OSSymbol           *fSymBlit      = nullptr;
+    const OSSymbol           *fSymPageoff   = nullptr;
+    const OSSymbol           *fSymUnpin     = nullptr;
+    const OSSymbol           *fSymTelemetry = nullptr;
+    const OSSymbol           *fSymProcUsage = nullptr;
+    const OSSymbol           *fSymNewClient = nullptr;
+
+    void initCachedSymbols() {
+        if (!fSymScanout)   fSymScanout   = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_SCANOUT);
+        if (!fSymWaitFlip)  fSymWaitFlip  = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_WAIT_FLIP);
+        if (!fSymFlip)      fSymFlip      = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_FLIP);
+        if (!fSymBlit)      fSymBlit      = OSSymbol::withCStringNoCopy(LS_DRM_BLIT_FN_NAME);
+        if (!fSymPageoff)   fSymPageoff   = OSSymbol::withCStringNoCopy(LS_DRM_PAGEOFF_FN_NAME);
+        if (!fSymUnpin)     fSymUnpin     = OSSymbol::withCStringNoCopy(LS_DRM_UNPIN_FN_NAME);
+        if (!fSymTelemetry) fSymTelemetry = OSSymbol::withCStringNoCopy(LS_DRM_GET_TELEMETRY_FN);
+        if (!fSymProcUsage) fSymProcUsage = OSSymbol::withCStringNoCopy(LS_DRM_GET_PROC_USAGE_FN);
+        if (!fSymNewClient) fSymNewClient = OSSymbol::withCStringNoCopy(LS_DRM_NEW_ACCEL_CLIENT_FN);
+    }
+
+    void releaseCachedSymbols() {
+        OSSafeReleaseNULL(fSymScanout);
+        OSSafeReleaseNULL(fSymWaitFlip);
+        OSSafeReleaseNULL(fSymFlip);
+        OSSafeReleaseNULL(fSymBlit);
+        OSSafeReleaseNULL(fSymPageoff);
+        OSSafeReleaseNULL(fSymUnpin);
+        OSSafeReleaseNULL(fSymTelemetry);
+        OSSafeReleaseNULL(fSymProcUsage);
+        OSSafeReleaseNULL(fSymNewClient);
+    }
+
     /* Dedicated telemetry workloop (mirrors nvrm-accel.cpp:1003-1131; never touches graphics WL) */
     static constexpr uint32_t kUtilRingN         = 25u; /* 25 x 40 ms = 1.0 s window (4% steps) */
     static constexpr uint32_t kUtilIntervalMs    = 40u; /* 25 Hz Ring0 busy sampling */
@@ -846,14 +881,14 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
 
     void syncProcStats(IOService *drm) {
         if (!fProcStatsEnabled || !drm || drm->isInactive()) return;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_GET_PROC_USAGE_FN);
+        const OSSymbol *sym = fSymProcUsage ? fSymProcUsage : OSSymbol::withCStringNoCopy(LS_DRM_GET_PROC_USAGE_FN);
         if (!sym) return;
         LsDRMProcUsageReq req {};
         req.abi_version = LS_DRM_PROC_USAGE_ABI_VER;
         req.max_entries = LS_DRM_MAX_PROC_USAGE;
         req.entries     = fProcSnap;
         IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
-        sym->release();
+        if (sym != fSymProcUsage) sym->release();
         if (r != kIOReturnSuccess) return;
 
         const uint32_t n = (req.count <= LS_DRM_MAX_PROC_USAGE) ? req.count : LS_DRM_MAX_PROC_USAGE;
@@ -1021,11 +1056,11 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
         bool ok = false;
         LsDRMTelemetry tel {};
         if (drm && !drm->isInactive()) {
-            const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_GET_TELEMETRY_FN);
+            const OSSymbol *sym = fSymTelemetry ? fSymTelemetry : OSSymbol::withCStringNoCopy(LS_DRM_GET_TELEMETRY_FN);
             if (sym) {
                 tel.abi_version = LS_DRM_TELEMETRY_ABI_VERSION;
                 IOReturn r = drm->callPlatformFunction(sym, false, &tel, nullptr, nullptr, nullptr);
-                sym->release();
+                if (sym != fSymTelemetry) sym->release();
                 if (r == kIOReturnSuccess && (tel.valid_mask & LS_DRM_TEL_VALID_POOL)) {
                     ok = true;
                 }
@@ -1194,7 +1229,7 @@ public:
     IOReturn blitSurface(uint32_t surfID, uint32_t surfSeed, IOMemoryDescriptor *md, uint64_t dstVramOff, uint32_t bytes) {
         IOService *drm = fDRM;
         if (!drm || !md || !bytes) return kIOReturnNotReady;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_BLIT_FN_NAME);
+        const OSSymbol *sym = fSymBlit ? fSymBlit : OSSymbol::withCStringNoCopy(LS_DRM_BLIT_FN_NAME);
         if (!sym) return kIOReturnNoMemory;
         LsDRMBlitReq req {};
         req.abi_version  = LS_DRM_BLIT_ABI_VERSION2;
@@ -1204,7 +1239,7 @@ public:
         req.md           = md;
         req.dst_vram_off = dstVramOff;
         IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
-        sym->release();
+        if (sym != fSymBlit) sym->release();
         return r;
     }
 
@@ -1212,7 +1247,7 @@ public:
                             uint32_t bytes, uint32_t *timedOut) {
         IOService *drm = locateDRM();
         if (!drm || !md || !surfID) return kIOReturnNotReady;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_PAGEOFF_FN_NAME);
+        const OSSymbol *sym = fSymPageoff ? fSymPageoff : OSSymbol::withCStringNoCopy(LS_DRM_PAGEOFF_FN_NAME);
         if (!sym) return kIOReturnNoMemory;
         LsDRMPageoffReq req {};
         req.abi_version = LS_DRM_PAGEOFF_ABI_VERSION;
@@ -1221,7 +1256,7 @@ public:
         req.bytes       = bytes;
         req.md          = md;
         IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
-        sym->release();
+        if (sym != fSymPageoff) sym->release();
         if (timedOut) *timedOut = req.timed_out;
         return r;
     }
@@ -1235,14 +1270,14 @@ public:
         if (fLock) IOLockUnlock(fLock);
         if (!drm) return;
         if (!drm->isInactive()) {
-            const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_UNPIN_FN_NAME);
+            const OSSymbol *sym = fSymUnpin ? fSymUnpin : OSSymbol::withCStringNoCopy(LS_DRM_UNPIN_FN_NAME);
             if (sym) {
                 LsDRMUnpinReq req {};
                 req.abi_version = LS_DRM_UNPIN_ABI_VERSION;
                 req.surface_id  = surfID;
                 req.plane       = plane;
                 IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
-                sym->release();
+                if (sym != fSymUnpin) sym->release();
                 if (r == kIOReturnSuccess) OSAddAtomic64(1, &gCntSurfUnpins);
             }
         }
@@ -1254,25 +1289,25 @@ public:
 
     IOReturn queryScanout(IOService *fb, LsGopScanoutInfo *out) {
         if (!fb) fb = fFBs[0];
-        return queryFbScanout(fb, out);
+        return queryFbScanout(fb, out, fSymScanout);
     }
 
     void waitFlipReady(IOService *fb) {
         if (!fb) fb = fFBs[0];
         if (!fb) return;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_WAIT_FLIP);
+        const OSSymbol *sym = fSymWaitFlip ? fSymWaitFlip : OSSymbol::withCStringNoCopy(LS_GOPFB_FN_WAIT_FLIP);
         if (!sym) return;
         (void)fb->callPlatformFunction(sym, false, nullptr, nullptr, nullptr, nullptr);
-        sym->release();
+        if (sym != fSymWaitFlip) sym->release();
     }
 
     IOReturn flipScanout(IOService *fb, uint64_t vramOff) {
         if (!fb) fb = fFBs[0];
         if (!fb) return kIOReturnNotReady;
-        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_GOPFB_FN_FLIP);
+        const OSSymbol *sym = fSymFlip ? fSymFlip : OSSymbol::withCStringNoCopy(LS_GOPFB_FN_FLIP);
         if (!sym) return kIOReturnNoMemory;
         IOReturn r = fb->callPlatformFunction(sym, false, &vramOff, nullptr, nullptr, nullptr);
-        sym->release();
+        if (sym != fSymFlip) sym->release();
         return r;
     }
 
@@ -1427,7 +1462,9 @@ public:
             }
         }
         fLock = IOLockAlloc();
+        initCachedSymbols();
         if (!IOGraphicsAccelerator2::start(provider)) {
+            releaseCachedSymbols();
             if (fLock) { IOLockFree(fLock); fLock = nullptr; }
             return false;
         }
@@ -1477,7 +1514,7 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.11 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1)",
+        LSACCEL_LOG("started v1.1.12 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1, symcache=1)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0);
         return true;
     }
@@ -1514,6 +1551,7 @@ public:
         OSSafeReleaseNULL(fDRM);
         OSSafeReleaseNULL(fStamps);
         for (unsigned i = 0; i < 32; i++) OSSafeReleaseNULL(fRanges[i]);
+        releaseCachedSymbols();
         if (fLock) { IOLockFree(fLock); fLock = nullptr; }
         IOGraphicsAccelerator2::stop(provider);
     }
@@ -1528,11 +1566,11 @@ public:
                 LSACCEL_LOG("newUserClient(0x%x): LsDRMDevice not ready", (unsigned)type);
                 return kIOReturnNotReady;
             }
-            const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_NEW_ACCEL_CLIENT_FN);
+            const OSSymbol *sym = fSymNewClient ? fSymNewClient : OSSymbol::withCStringNoCopy(LS_DRM_NEW_ACCEL_CLIENT_FN);
             if (!sym) return kIOReturnNoMemory;
             IOUserClient *uc = nullptr;
             IOReturn r = drm->callPlatformFunction(sym, false, (void *)owningTask, &uc, securityID, nullptr);
-            sym->release();
+            if (sym != fSymNewClient) sym->release();
             if (r != kIOReturnSuccess || !uc) {
                 LSACCEL_LOG("newUserClient(0x%x): LsDRMNewAccelClient failed (0x%x)", (unsigned)type, (unsigned)r);
                 return (r != kIOReturnSuccess) ? r : kIOReturnNoResources;

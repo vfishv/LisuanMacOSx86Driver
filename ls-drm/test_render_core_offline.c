@@ -1303,8 +1303,9 @@ int main(void) {
         if (!okk) fails++;
     }
 
-    /* Check L (1.3.17): 16-slot ping-pong VRAM blit cache + ls_render_blit_vram_invalidate coherence */
+    /* Check L (1.3.17): 16-slot ping-pong VRAM blit cache (Ring0 fallback) + ls_render_blit_vram_invalidate coherence */
     {
+        ls_render_set_gce_blit(g_rdev, 0); /* explicitly exercise Ring0 blit_vm 16-slot PT cache */
         volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
         ls_render_diag d0l;
         ls_render_get_diag(g_rdev, &d0l);
@@ -1350,10 +1351,135 @@ int main(void) {
         ls_render_get_diag(g_rdev, &dend);
         *sim_fence = dend.last_fence;
         memcpy(g_mmio_base + 0x10004, &dend.ring0_tail_bytes, 4);
+        ls_render_set_gce_blit(g_rdev, 1);
 
         printf("  [CHECK L] 1.3.17 16-slot ping-pong VRAM blit cache + invalidate (12-surf hit l2=%u==%u remap_f=%llu): %s\n",
                d_pre_hit.pt_l2_count, d_post_hit.pt_l2_count, (unsigned long long)f_new, okl ? "PASS" : "FAIL");
         if (!okl) fails++;
+    }
+
+    /* Check M (1.3.19): Independent GCE Copy Ring1 (RB_INDEX_GCE) bypass blit + fallback + reset + va_unmap_gen */
+    {
+        int okm = 1;
+        uint64_t r0_foff = ls_render_get_fence_vram_off(g_rdev);
+        volatile uint64_t *r0_fence = (volatile uint64_t *)(g_vram_base + r0_foff);
+        ls_render_diag dm0;
+        ls_render_get_diag(g_rdev, &dm0);
+        *r0_fence = dm0.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dm0.ring0_tail_bytes, 4);
+
+        /* 1. Verify Ring1 MMIO registers (0x10010..0x1001c) initialized with enable bit29 and 64 KiB size */
+        uint32_t rb1_start = 0, rb1_head = 0, rb1_tail = 0, rb1_size = 0;
+        memcpy(&rb1_start, g_mmio_base + 0x10010, 4);
+        memcpy(&rb1_head,  g_mmio_base + 0x10014, 4);
+        memcpy(&rb1_tail,  g_mmio_base + 0x10018, 4);
+        memcpy(&rb1_size,  g_mmio_base + 0x1001c, 4);
+        if ((rb1_start & 0x20000000u) == 0u || rb1_size != 65536u || rb1_head != 0u || rb1_tail != 0u) okm = 0;
+        if (dm0.ring1_bypass_va == 0ULL || dm0.gce_submits != 0ULL) okm = 0;
+
+        /* 2. Submit full 2K (14,745,600 B = 900*16384 B) zero-copy VRAM->BAR0 blit on Ring1 (gce_blit=1) */
+        ls_render_set_gce_blit(g_rdev, 1);
+        uint64_t gf1 = 0, gfoff1 = 0;
+        int rc1 = ls_render_blit_vram_submit(g_rdev, 0x6001u, (384ULL << 20), 2560u * 1440u * 4u, 0x0ULL, &gf1, &gfoff1);
+        ls_render_diag dm1;
+        ls_render_get_diag(g_rdev, &dm1);
+        memcpy(&rb1_tail, g_mmio_base + 0x10018, 4);
+        /* Must route to Ring1 (Ring0 submits & PT L2 untouched, distinct fence offset, tail == 384 B, GF_CMD_TYPE_GCE) */
+        if (rc1 != 0 || gf1 != 1ULL || gfoff1 == r0_foff) okm = 0;
+        if (dm1.gce_submits != 1ULL || dm1.gce_last_fence != 1ULL || dm1.submits != dm0.submits || dm1.pt_l2_count != dm0.pt_l2_count) okm = 0;
+        if (dm1.ring1_tail_bytes != 384u || rb1_tail != 384u) okm = 0;
+        /* Verify first dword of Ring1 packet has procid=0 and GF_CMD_TYPE_GCE (byte[2] bits[3:2] == 0x08) */
+        uint64_t r1_vram_off = dm1.ring1_bypass_va - (dm1.ring0_bypass_va - (dm1.ring0_bypass_va & ((1ULL << 32) - 1ULL)));
+        if (r1_vram_off < SIM_VRAM_SIZE) {
+            const uint8_t *rpkt = g_vram_base + r1_vram_off;
+            if ((rpkt[0] & 0x78u) != 0u || (rpkt[2] & 0x0cu) != 0x08u) okm = 0;
+        }
+        /* Ring1 busy check: busy while *gce_fence < gf1, idle once retired */
+        volatile uint64_t *r1_fence = (volatile uint64_t *)(g_vram_base + gfoff1);
+        if (ls_render_is_busy(g_rdev) != 1u) okm = 0;
+        *r1_fence = gf1;
+        memcpy(g_mmio_base + 0x10014, &dm1.ring1_tail_bytes, 4);
+        if (ls_render_is_busy(g_rdev) != 0u) okm = 0;
+
+        /* 3. Exercise 18 sequential Ring1 blits (wraps 16-slot GCE IDB ring) + odd non-16K tail size */
+        for (int k = 0; k < 18 && okm; k++) {
+            uint64_t f = 0, fo = 0;
+            uint64_t sz = (k & 1) ? (36864u + 1280u) : (256u * 1024u);
+            if (ls_render_blit_vram_submit(g_rdev, 0x6002u, (400ULL << 20), sz, 0x00100000ULL, &f, &fo) != 0 || fo != gfoff1) {
+                okm = 0;
+                break;
+            }
+            ls_render_diag dtmp;
+            ls_render_get_diag(g_rdev, &dtmp);
+            *r1_fence = f;
+            memcpy(g_mmio_base + 0x10014, &dtmp.ring1_tail_bytes, 4);
+        }
+        ls_render_diag dm2;
+        ls_render_get_diag(g_rdev, &dm2);
+        if (dm2.gce_submits != 19ULL || dm2.submits != dm0.submits) okm = 0;
+
+        /* 4. Runtime fallback: gce_blit=0 AND unaligned dst_vram_off=0x104 must seamlessly fall back to Ring0 */
+        ls_render_set_gce_blit(g_rdev, 0);
+        uint64_t ff0 = 0, ffo0 = 0;
+        if (ls_render_blit_vram_submit(g_rdev, 0x6003u, (420ULL << 20), 65536u, 0x0ULL, &ff0, &ffo0) != 0 || ffo0 != r0_foff) okm = 0;
+        ls_render_diag dm3;
+        ls_render_get_diag(g_rdev, &dm3);
+        *r0_fence = dm3.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dm3.ring0_tail_bytes, 4);
+        if (dm3.submits != dm2.submits + 1ULL || dm3.gce_submits != 19ULL) okm = 0;
+
+        ls_render_set_gce_blit(g_rdev, 1);
+        uint64_t ff1 = 0, ffo1 = 0;
+        if (ls_render_blit_vram_submit(g_rdev, 0x6004u, (424ULL << 20), 65536u, 0x104ULL, &ff1, &ffo1) != 0 || ffo1 != r0_foff) okm = 0;
+        ls_render_diag dm4;
+        ls_render_get_diag(g_rdev, &dm4);
+        *r0_fence = dm4.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dm4.ring0_tail_bytes, 4);
+        if (dm4.submits != dm3.submits + 1ULL || dm4.gce_submits != 19ULL) okm = 0;
+
+        /* 5. Verify ls_render_owner_va_gen increments on UNMAP_VA, GEM_CLOSE, and GPU reset */
+        uint64_t owM = 0xAA131900ULL;
+        ls_render_set_owner(g_rdev, owM);
+        ls_gem_create_uapi gc1 = { .sizeInByte = 65536, .align = 4096, .preferredDomain = 2 };
+        ls_gem_create_uapi gc2 = { .sizeInByte = 65536, .align = 4096, .preferredDomain = 2 };
+        ls_gem_map_gpuva_uapi gm1 = { 0 }, gm2 = { 0 };
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc1) != 0) okm = 0;
+        gm1.buffer = gc1.buffer;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm1) != 0) okm = 0;
+        uint64_t vgen0 = ls_render_owner_va_gen(g_rdev, owM);
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc2) != 0) okm = 0;
+        gm2.buffer = gc2.buffer;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gm2) != 0) okm = 0;
+        uint64_t vgen1 = ls_render_owner_va_gen(g_rdev, owM);
+        ls_gem_free_gpuva_uapi gfva = { .map_buffer = gc1.buffer };
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_FREE_VA, &gfva) != 0) okm = 0;
+        uint64_t vgen2 = ls_render_owner_va_gen(g_rdev, owM);
+        ls_render_gem_close(g_rdev, gc2.buffer);
+        uint64_t vgen3 = ls_render_owner_va_gen(g_rdev, owM);
+        if (vgen0 == 0ULL || vgen1 != vgen0 || vgen2 <= vgen1 || vgen3 <= vgen2) okm = 0;
+
+        /* 6. GPU reset must re-init Ring1, bump va_unmap_gen, and allow post-reset Ring1 GCE blit */
+        if (ls_render_recover_gpu(g_rdev, 1) != 0) okm = 0;
+        uint64_t vgen4 = ls_render_owner_va_gen(g_rdev, owM);
+        ls_render_diag dmr;
+        ls_render_get_diag(g_rdev, &dmr);
+        memcpy(&rb1_start, g_mmio_base + 0x10010, 4);
+        memcpy(&rb1_tail,  g_mmio_base + 0x10018, 4);
+        if (vgen4 <= vgen3 || dmr.ring1_tail_bytes != 0u || rb1_tail != 0u || (rb1_start & 0x20000000u) == 0u) okm = 0;
+        uint64_t f_post = 0, fo_post = 0;
+        if (ls_render_blit_vram_submit(g_rdev, 0x6005u, (432ULL << 20), 65536u, 0x0ULL, &f_post, &fo_post) != 0 || fo_post != gfoff1) okm = 0;
+        ls_render_diag dmp;
+        ls_render_get_diag(g_rdev, &dmp);
+        *r1_fence = f_post;
+        memcpy(g_mmio_base + 0x10014, &dmp.ring1_tail_bytes, 4);
+        if (dmp.gce_submits != 20ULL) okm = 0;
+        ls_render_release_owner(g_rdev, owM);
+
+        printf("  [CHECK M] 1.3.19 GCE Ring1 bypass blit + fallback + reset + va_gen (gce=%llu r0_delta=%llu vgen=%llu->%llu->%llu->%llu): %s\n",
+               (unsigned long long)dmp.gce_submits, (unsigned long long)(dm2.submits - dm0.submits),
+               (unsigned long long)vgen0, (unsigned long long)vgen2, (unsigned long long)vgen3, (unsigned long long)vgen4,
+               okm ? "PASS" : "FAIL");
+        if (!okm) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

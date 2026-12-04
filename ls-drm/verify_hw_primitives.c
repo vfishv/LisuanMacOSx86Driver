@@ -466,6 +466,59 @@ int main(void) {
         ls_gf_hw_get_ifence_wait_cmds(&cp, 0, 0x3000002000ULL, false);
         check_bytes("gf_hw_get_ifence_wait_cmds (rb=0, 2x seq)", rb, (size_t)((uint8_t*)rp - (uint8_t*)rb),
                     cb, (size_t)((uint8_t*)cp - (uint8_t*)cb));
+
+        /* GCE Ring1 (rb_index=1) primitives: size + gce_blt + raw_blit(rb=1) + ifence_wait(rb=1, gl2=0/1) + GCE job pkt */
+        uint32_t (*r_gce_sz)(uint32_t) = obj_sym(cmds, "gf_hw_get_gce_cmd_size");
+        void (*r_gce_init)(void **) = obj_sym(cmds, "gf_hw_init_gce_blt_cmds");
+        uint32_t rsz[4], csz[4];
+        for (uint32_t k = 0; k < 4; k++) { rsz[k] = r_gce_sz(k); csz[k] = ls_gf_hw_get_gce_cmd_size(k); }
+        check_bytes("gf_hw_get_gce_cmd_size (0..3)", rsz, sizeof rsz, csz, sizeof csz);
+
+        uint8_t rgce[128] = {0}, cgce[128] = {0};
+        void *rgcep = rgce, *cgcep = cgce;
+        r_gce_init(&rgcep);
+        ls_gf_hw_init_gce_blt_cmds(&cgcep);
+        check_bytes("gf_hw_init_gce_blt_cmds (88 B)", rgce, 0x58, cgce, 0x58);
+
+        uint32_t grb[256] = {0}, gcb[256] = {0};
+        uint32_t *grp = grb, *gcp = gcb;
+        /* Cover all 3 GCE raw_blit branches: 4K exact (33 MiB), odd tail (4K+4096+1280), and >256 MiB */
+        r_blit(&grp, 1, 0x000180000000ULL, 0x000002000000ULL, 3840u * 2160u * 4u, rgce, false);
+        r_blit(&grp, 1, 0x000210000100ULL, 0x000004000200ULL, 36864u + 1280u, rgce, true);
+        r_blit(&grp, 1, 0x000020000000ULL, 0x000100000000ULL, 0x10004500u, rgce, false);
+        ls_gf_hw_get_raw_blit_cmds(&gcp, 1, 0x000180000000ULL, 0x000002000000ULL, 3840u * 2160u * 4u, cgce, false);
+        ls_gf_hw_get_raw_blit_cmds(&gcp, 1, 0x000210000100ULL, 0x000004000200ULL, 36864u + 1280u, cgce, true);
+        ls_gf_hw_get_raw_blit_cmds(&gcp, 1, 0x000020000000ULL, 0x000100000000ULL, 0x10004500u, cgce, false);
+        check_bytes("gf_hw_get_raw_blit_cmds (rb=1 GCE all)", grb, (size_t)((uint8_t*)grp - (uint8_t*)grb),
+                    gcb, (size_t)((uint8_t*)gcp - (uint8_t*)gcb));
+
+        memset(grb, 0, sizeof grb); memset(gcb, 0, sizeof gcb);
+        grp = grb; gcp = gcb;
+        r_ifence(&grp, 1, 0x000008002000ULL, false);
+        r_ifence(&grp, 1, 0x000008002000ULL, true);
+        r_ifence(&grp, 1, 0x000008002000ULL, false);
+        ls_gf_hw_get_ifence_wait_cmds(&gcp, 1, 0x000008002000ULL, false);
+        ls_gf_hw_get_ifence_wait_cmds(&gcp, 1, 0x000008002000ULL, true);
+        ls_gf_hw_get_ifence_wait_cmds(&gcp, 1, 0x000008002000ULL, false);
+        check_bytes("gf_hw_get_ifence_wait_cmds (rb=1 gl2=0/1)", grb, (size_t)((uint8_t*)grp - (uint8_t*)grb),
+                    gcb, (size_t)((uint8_t*)gcp - (uint8_t*)gcb));
+
+        void (*r_beg)(uint8_t **, int, void *, int) = obj_sym(cmds, "gf_hw_get_job_run_begin_cmds");
+        void (*r_dma)(uint8_t **, int, uint32_t, uint32_t, uint64_t, bool, void *) = obj_sym(cmds, "gf_hw_get_job_run_dma_cmds");
+        void (*r_fen)(uint8_t **, bool, uint64_t, uint64_t, void *, int) = obj_sym(cmds, "gf_hw_get_job_run_fence_cmds");
+        void (*r_end)(uint8_t **, int, uint8_t *, uint32_t, void *) = obj_sym(cmds, "gf_hw_get_job_run_end_cmds");
+        uint8_t jrb[512] = {0}, jcb[512] = {0};
+        uint8_t *jrp = jrb, *jcp = jcb;
+        uint32_t gsz = ls_gf_hw_get_job_run_rb_size(1, false, LS_GF_CMD_TYPE_GCE);
+        r_beg(&jrp, 0, rtmpl, 1);
+        r_dma(&jrp, -1, 0, 200, 0x000008014000ULL, false, rtmpl);
+        r_fen(&jrp, false, 0x000008013000ULL, 0x0000000000001234ULL, rtmpl, 1);
+        r_end(&jrp, 0, jrb, gsz, rtmpl);
+        ls_gf_hw_get_job_run_begin_cmds(&jcp, 0, ctmpl, LS_GF_CMD_TYPE_GCE);
+        ls_gf_hw_get_job_run_dma_cmds(&jcp, -1, 0, 200, 0x000008014000ULL, false, ctmpl);
+        ls_gf_hw_get_job_run_fence_cmds(&jcp, false, 0x000008013000ULL, 0x0000000000001234ULL, ctmpl, LS_GF_CMD_TYPE_GCE);
+        ls_gf_hw_get_job_run_end_cmds(&jcp, 0, jcb, gsz, ctmpl);
+        check_bytes("Full GCE Job Packet (procid=0, TYPE_GCE)", jrb, (size_t)gsz * 4, jcb, (size_t)gsz * 4);
     }
 
     /* ---- MCU Mailbox Sensor Primitives (misc.dis:0x07c0..0x0ed0) ---- */

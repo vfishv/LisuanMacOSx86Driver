@@ -36,15 +36,15 @@
 | ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲 VSync 原子硬 Flip | 100% 硬件呈现，Blit 前确认上一帧翻页已锁存，消除拖动撕裂锯齿 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
-| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.11`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待、`IOSurface::getLockSeed()` ABI v2 零拷贝一致性传递，以及 10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换） |
+| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.12`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待、`IOSurface::getLockSeed()` ABI v2 零拷贝一致性传递、10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换），以及 `start()` 静态预缓存 9 个高频平台函数 `OSSymbol *` |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
-| ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出（`LsDRM 1.3.18` + `LsAccel 1.1.11` + `NVMTLDriver 13C1764F`） | 开机默认开启 `debug.lsdrm_zerocopy=1`（支持 `-lszerocopyoff` 与 `sysctl` 秒级关闭）；16 槽双缓冲乒乓 + 片上 GDDR6 局部脏区恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 一致性校验，消除窗口拖动原位置残影与碎片，实机 `6,935/6,954` 帧 99.7% 零拷贝、`[WS-5]` `190.6 FPS` |
-| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.18` + `LsAccel 1.1.11`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0` / `debug.lsdrm_zerocopy=1`（均支持 `sysctl` 热切换） |
+| ✅ | 性能 | 独立硬件拷贝环 Ring1（`RB_INDEX_GCE`）+ 片上 VRAM → BAR0 零拷贝扫描输出（`LsDRM 1.3.19` + `LsAccel 1.1.12` + `NVMTLDriver C3F0CB5F`） | 启用 7G100 独立硬件拷贝环 **Ring1（`RB_INDEX_GCE`, BAR2 `0x10010..0x1001c`）** 走 `procid=0` + Bypass 窗口与 3D/Compute Ring0 硬件并行承接 4K@120Hz 零拷贝扫描输出 Blit（支持 `debug.lsdrm_gce_blit=0/1` 热切与 `-lsgceoff` 急停）；叠加 `SURF_PUBLISH` 双槽乒乓 PT 缓存、16 槽双缓冲乒乓 + 片上 GDDR6 局部脏区恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 校验，实机 `gce_blits/zc_blits = 13,073/13,073（100%）`、`WindowServer` Ring0 GPU 占用 **`297.9 → 120.2 ms/s（-59.6%）`**、Ring0 `submits/s` **`-28.9%`**、双屏无花屏无撕裂无闪烁（开机默认 `zerocopy=1` / `gce_blit=1`） |
+| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.19` + `LsAccel 1.1.12`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0`（4K 桌面实测 `LINEAR` 退化反降速）/ `debug.lsdrm_zerocopy=1` / `debug.lsdrm_gce_blit=1`（均支持 `sysctl` 热切换） |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + Compute PSO 缓存 + 异步上传池 + 融合 `SurfaceOut` + `HOST_CACHED` 读回池 | SHA-256 内容寻址 Compute PSO 内存 LRU 缓存 + 日志门控（重复创建+dispatch 提速 **`6.9×`**，消除缩略图/图像处理多核编译风暴）；16 槽可复用 `HOST_CACHED` 异步上传池 `g_up_pool` + SSE4.1 流式拷贝 + `64 MiB` 保留上限 + `200 ms` `LS_ZC_OP_QUERY` 缓存 + `didModifyData` 直通（2K 异步上传 **`23.88 → 8.82 ms/帧（2.71×）`**，`didModifyData` **`920×`**）；融合 App 读回与 WindowServer 扫描 detile 进主 CommandBuffer 尾部（Ring0 提交 `-50%`），2560×1440 IOSurface 读回 `189.9 → 272.9 FPS (+43.7%)` |
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
 | ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
-| ⬜ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化 | 启用 7G100 独立硬件拷贝环 `RB_INDEX_GCE`（Ring1）分流扫描输出 DMA 与内核预缓存 `pa0`/`OSSymbol`（注：实测 `surfshare=1` 在 4K 桌面因强制 `LINEAR` 布局反降速，保持默认 `0`） |
+| ✅ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化（P1-A + P1-B + P3） | 已完成 Compute PSO 缓存（`6.9×`）、异步上传池与查询缓存（`2.71×`）、独立硬件拷贝环 Ring1（`RB_INDEX_GCE`，`WindowServer` Ring0 GPU **`-59.6%`**）及内核 `pa0`/`OSSymbol` 预缓存（注：`surfshare=1` 因 4K 强制 `LINEAR` 退化保持默认 `0`） |
 | ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
 | ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复 Chrome 多标签页暂停切换与动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
@@ -71,12 +71,12 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.11)         |                                 |
+|   LsAccel.kext (1.1.12)         |                                 |
 |   IOAccelerator 代理/遥测/逐进程|                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.18)                      |
-| (1.2.6)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
-| VSync硬Flip/LUT|  跨进程共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
+| LsGopFB.kext   |         LsDRM.kext (1.3.19)                      |
+| (1.2.6)        |  MMU/PT · Ring0(GFX) + Ring1(GCE) · Zero-Copy    |
+| VSync硬Flip/LUT|  VPU · 共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+
 |         Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006)           |
 +-------------------------------------------------------------------+

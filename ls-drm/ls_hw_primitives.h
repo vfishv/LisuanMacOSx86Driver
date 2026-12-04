@@ -121,6 +121,14 @@ int      ls_gf_get_tlb_inv_cmd(uint32_t **dma_ptr, uint32_t rb_index, int procid
                                uint32_t cur_vm_L0_dirty, uint32_t cur_vm_L1_dirty,
                                uint32_t cur_vm_L2_dirty, uint32_t bypass_L2_dirty);
 void     ls_gf_reset_tlb_seq(void);
+enum ls_gf_gce_cmd_kind {
+    LS_GF_GCE_HOST_DATA_UPLOAD = 0,
+    LS_GF_GCE_CLR_CMDS         = 1,
+    LS_GF_GCE_BLT_CMDS         = 2,
+};
+
+uint32_t ls_gf_hw_get_gce_cmd_size(uint32_t kind);
+void     ls_gf_hw_init_gce_blt_cmds(void **p_gce_blt);
 void     ls_gf_hw_get_raw_blit_cmds(uint32_t **ppCmd, uint32_t rb_index,
                                     uint64_t src_va, uint64_t dst_va,
                                     uint32_t size, void *gce_blt, bool enable_gl2);
