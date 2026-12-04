@@ -139,5 +139,5 @@ jobs:
               "$ARCHIVE" "$SUMS" "$MANIFEST" \
               --title "Lisuan LX 7G100 macOS 15 Driver ${REL_TAG}" \
               --notes-file "$NOTES" \
-              "${EXTRA_ARGS[@]}"
+              ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
           fi
