@@ -44,7 +44,7 @@
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
 | ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
-| ⬜ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化 | 修复登录期 `ControlCenter` 边界以默认开启 `surfshare=1`、内核预缓存 `pa0`/`OSSymbol` 及调研独立硬件拷贝环 `RB_INDEX_GCE` |
+| ⬜ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化 | 启用 7G100 独立硬件拷贝环 `RB_INDEX_GCE`（Ring1）分流扫描输出 DMA 与内核预缓存 `pa0`/`OSSymbol`（注：实测 `surfshare=1` 在 4K 桌面因强制 `LINEAR` 布局反降速，保持默认 `0`） |
 | ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
 | ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复 Chrome 多标签页暂停切换与动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
