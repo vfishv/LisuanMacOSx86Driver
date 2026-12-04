@@ -53,13 +53,13 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 ### 2.1 构建内核扩展（3 个 kext）
 
 ```bash
-# 1) 显示驱动 LsGopFB.kext (1.2.1)
+# 1) 显示驱动 LsGopFB.kext (1.2.6)
 (cd ls-gopfb && ./build.sh)
 
-# 2) 加速与合成代理 LsAccel.kext (1.1.4)
+# 2) 加速与合成代理 LsAccel.kext (1.1.10)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.0)
+# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.14)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -143,11 +143,14 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.0（自动备份旧 AuxKC 并通过 kmutil inspect 校验 3 个 kext）
-sudo bash ls-drm/install-lsdrm-1.3.0.sh
+# 安装 LsDRM 1.3.14 + LsAccel（自动备份旧 AuxKC 并通过 kmutil inspect 校验 3 个 kext）
+sudo bash ls-drm/install-lsdrm-1.3.14-lsaccel-1.1.9.sh
+
+# 或安装 LsGopFB 1.2.6 + LsAccel 1.1.10（4K@120Hz + 10-bit 扫描输出）
+sudo bash ls-gopfb/install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh
 ```
 
-> 如需同时更新 `LsGopFB.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新运行上述 `install-lsdrm-1.3.0.sh` 即可一并打包进新 AuxKC。
+> 如需全栈一并更新 `LsDRM.kext` / `LsGopFB.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新执行 `kmutil create`（或直接运行 Release 包中的 `sudo bash ./install.sh`）即可打包进新 AuxKC。
 
 ---
 
@@ -187,7 +190,9 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 
 | 场景 | 命令 / 启动参数 |
 |---|---|
-| 运行期热开关零拷贝扫描输出（免重启） | `sudo sysctl -w debug.lsdrm_zerocopy=0`（或 `=1`） |
+| 运行期热开关零拷贝扫描输出（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_zerocopy=1`（或 `=0`） |
+| 运行期热开关跨进程共享 VRAM（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`） |
+| 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` |
 | 手动触发 GPU 硬件软复位（免拔电） | `sudo sysctl -w debug.lsdrm_gpu_reset=1` |
 | 开启详细内核/Metal 日志 | boot-arg 加 `-lsverbose`；用户态加 `NVMTL_VERBOSE=1` |
 | 彻底禁用 `LsDRM` 应急进桌面 | OpenCore boot-arg 加 `-lsdrmoff`（或 `lsdrm_ro=1` 仅只读探针） |

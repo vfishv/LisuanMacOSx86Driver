@@ -298,7 +298,7 @@ cp "$ROOT/tools/release-install.sh"   "$STAGE/install.sh"
 cp "$ROOT/tools/release-uninstall.sh" "$STAGE/uninstall.sh"
 chmod 755 "$STAGE/install.sh" "$STAGE/uninstall.sh"
 
-for doc in LICENSE README.md how2Build.md; do
+for doc in LICENSE README.md README_EN.md how2Build.md; do
     [ -f "$ROOT/$doc" ] && cp "$ROOT/$doc" "$STAGE/$doc"
 done
 
@@ -430,20 +430,20 @@ cp "$MANIFEST" "$DIST_DIR/BUILD_MANIFEST.txt"
 cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 ## Lisuan LX 7G100 macOS 15 (x86_64) Driver — \`${RELEASE_VERSION}\`
 
-> **基于稳定基线提交** \`${SHORT_SHA}\`（2026-12-03 稳定代码，全组件经真机冷启动验证）自动交叉编译打包。
+> **基于稳定基线提交** \`${SHORT_SHA}\`（2026-12-04 稳定代码，全组件经真机冷启动验证）自动交叉编译打包。
 
 ### 包含组件（全部为 \`x86_64\`）
 
 | 组件 | 版本 | 说明 |
 |---|---|---|
-| \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、Ring0、片上 VRAM→BAR0 零拷贝扫描输出、GPU 硬件软复位、MCU 传感器、VC9000D/E VPU VCMD（2000 ms Blit 超时 + 复位恢复 VPU） |
-| \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、4K/HiDPI、DP 热插拔、DPMS 息屏唤醒、256×30-bit 硬件 Gamma LUT |
-| \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理与 7G100 硬件 DMA Blit 呈现管线 |
-| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（含 \`nvmtl-air-dis\` 与 \`usleep(50)\` 稳定 witness 机制） |
+| \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、Ring0、逐进程 GPU 时间统计（\`LsDRMGetProcUsage\`）、三段亚毫秒 \`fastwait\`、O(1) 哈希索引、跨进程共享 VRAM / 零拷贝热开关（默认 \`zerocopy=0\` / \`surfshare=0\`）、GPU 硬件软复位、MCU 传感器、VC9000D/E VPU VCMD |
+| \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、**4K@120Hz（HBR3+DSC+1C4P）+ 2K@60Hz 混刷双屏**、**10-bit \`X2R10G10B10\` 硬件扫描（ABI v4，支持 \`-lsno10bit\`）**、DP 热插拔、DPMS 息屏唤醒、\`Reg_Sr_2f\` 硬件 VSync 边沿翻页 + \`Rback_Vcounter\` 锁相 VBL、256×30-bit 硬件 Gamma LUT |
+| \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、活动监视器整卡遥测 + **逐进程 \`IOAccelSubmitter2\`（\`% GPU\` / \`GPU 时间\`，支持 \`-lsprocstatsoff\`）**、10-bit \`l10r\` 零拷贝 DMA Blit / \`BGRA\`/\`RGhA\` 转换、跨进程共享显存钉住与硬件 DMA Blit 呈现管线 |
+| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（融合 \`SurfaceOut\` + \`HOST_CACHED\` 读回池、\`Lisuan 7G100 Series\`、含 \`nvmtl-air-dis\` 与 \`usleep(50)\` 稳定 witness 机制） |
 | \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器 |
 | \`libvulkan_lisuan.dylib\` | IOKit-first | Vulkan 1.3 桥接与 ELF 宿主加载器（退出 0 泄漏） |
 | \`liblsvt_h264.dylib\` | VC9000D + VC9000E | VideoToolbox 硬件解码（H.264 / HEVC / AV1 8/10-bit）+ 硬件编码（H.264 / HEVC） |
-| \`LisuanMonitor.app\` | **\`${MON_VER}\`** | 原生菜单栏 + 仪表盘 + \`--once\` CLI 硬件监控应用 |
+| \`LisuanMonitor.app\` | **\`${MON_VER}\`** | 原生菜单栏 + 仪表盘 + \`--once\` CLI 硬件监控应用（金色 7G 图标） |
 
 > ⚠️ **合规说明**：依据 [LICENSE](https://github.com/vfishv/LisuanMacOSx86Driver/blob/main/LICENSE)，本 Release **不包含** 砺算官方闭源 Linux 用户态库（\`libvulkan_gf.so\`、\`libSC.so\`、\`gf_drv_video.so\`）。请从 [砺算科技驱动下载中心（Linux / Ubuntu）](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) 自行下载官方 Ubuntu 驱动压缩包。
 

@@ -12,6 +12,9 @@
 #define LS_DRM_ACCEL_CLIENT_TYPE     0x4C530001u /* 'LS' userclient type on LsVkAccel (IOAccelerator) */
 #define LS_DRM_TELEMETRY_ABI_VERSION 1u
 #define LS_DRM_GET_TELEMETRY_FN      "LsDRMGetTelemetry"
+#define LS_DRM_PROC_USAGE_ABI_VER    1u
+#define LS_DRM_GET_PROC_USAGE_FN     "LsDRMGetProcUsage"
+#define LS_DRM_MAX_PROC_USAGE        64u
 #define LS_DRM_PAGEOFF_ABI_VERSION   1u
 #define LS_DRM_PAGEOFF_FN_NAME       "LsDRMPageoffSurface"
 #define LS_DRM_UNPIN_ABI_VERSION     1u
@@ -87,3 +90,19 @@ typedef struct LsDRMTelemetry {
     uint32_t valid_mask;        /* LS_DRM_TEL_VALID_* */
     uint32_t reserved;
 } LsDRMTelemetry;
+
+typedef struct LsDRMProcUsageEntry {
+    int32_t  pid;                   /* BSD PID (> 0) */
+    uint32_t reserved;
+    uint64_t accumulated_gpu_ns;    /* monotonic accumulated GPU time (mach_absolute_time ticks == ns on x86_64) */
+    uint64_t last_submit_abs;       /* last GPU submission timestamp (mach_absolute_time ticks) */
+    char     proc_name[32];         /* BSD p_comm for IOUserClientCreator ("pid %d, %s") */
+} LsDRMProcUsageEntry;
+
+typedef struct LsDRMProcUsageReq {
+    uint32_t abi_version;           /* input: LS_DRM_PROC_USAGE_ABI_VER */
+    uint32_t max_entries;           /* input: caller array capacity (<= LS_DRM_MAX_PROC_USAGE) */
+    uint32_t count;                 /* output: number of entries populated */
+    uint32_t reserved;
+    LsDRMProcUsageEntry *entries;   /* caller buffer (kept on heap/member, never kernel stack) */
+} LsDRMProcUsageReq;

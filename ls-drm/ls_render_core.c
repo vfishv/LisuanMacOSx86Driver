@@ -51,6 +51,18 @@
 #define LS_PAGEOFF_SRC_VA    0x3000000000ULL   /* [192 GiB .. 192.125 GiB) shared high-VRAM source */
 #define LS_PAGEOFF_DST_VA    0x3008000000ULL   /* [192.125 GiB .. 192.25 GiB) host SysMem dest */
 
+/* Per-process Ring0 GPU execution time accounting (for macOS Activity Monitor) */
+#define LS_GPU_JOB_Q_CAP           64u
+#define LS_GPU_JOB_GFX             0u
+#define LS_GPU_JOB_SYNC            1u
+#define LS_GPU_JOB_BLIT            2u
+#define LS_GPU_UNOBS_GFX_CAP_NS    500000ULL    /* 500 us max for unobserved quick GFX submit */
+#define LS_GPU_UNOBS_SYNC_CAP_NS   50000ULL     /* 50 us max for unobserved bare SYNC_SIGNAL */
+#define LS_GPU_UNOBS_BLIT_CAP_NS   1000000ULL   /* 1 ms max for unobserved display blit/pageoff */
+#define LS_GPU_UNOBS_BATCH_MAX_NS  50000000ULL  /* 50 ms cap for unobserved batch sum */
+#define LS_GPU_BUSY_TAIL_CAP_NS    20000000ULL  /* 20 ms half-tick cap after seen_busy on idle */
+#define LS_GPU_MAX_STEP_NS         500000000ULL /* 500 ms sanity ceiling (guards S3 sleep jump) */
+
 /* Global ops copy from ls_hw_primitives (we keep a local helper pointer via env/ops) */
 static ls_hw_ops g_core_ops;
 
@@ -150,6 +162,10 @@ typedef struct ls_vm {
     int        used;
     int        procid;          /* 0 = unbound, 1..LS_HW_PROCID_MAX = bound hw procid */
     uint64_t   owner_id;
+    int32_t    bsd_pid;         /* BSD PID (> 0 for user processes; 0 for kernel/unset) */
+    char       proc_name[32];   /* BSD p_comm for IOUserClientCreator */
+    uint64_t   gpu_time_ns;     /* monotonic accumulated GPU time (mach_absolute_time ticks / ns) */
+    uint64_t   last_submit_abs; /* last GPU submit timestamp (mach_absolute_time ticks / ns) */
     uint64_t   pt_l0_vram_off;
     vram_span *va_spans;        /* dynamically allocated [LS_MAX_VM_VA_SPANS] per active VM */
     uint32_t   va_nspans;
@@ -161,6 +177,16 @@ typedef struct ls_vm {
     uint32_t   bo_alloc_cursor;
     uint8_t    dirty_l0, dirty_l1, dirty_l2, dirty_bypass;
 } ls_vm;
+
+typedef struct ls_gpu_job {
+    uint64_t fence;        /* Ring0 fence value for this submission */
+    uint64_t submit_abs;   /* timestamp when pushed to Ring0 */
+    uint64_t owner_id;     /* owning VM owner_id (or LS_BLIT_OWNER_ID -> WindowServer) */
+    uint32_t weight;       /* weighted DMA bytes (>= 64) for multi-job batch split */
+    uint8_t  kind;         /* LS_GPU_JOB_GFX / SYNC / BLIT */
+    uint8_t  seen_busy;    /* 1 if hw_fence < fence was observed after submit */
+    uint16_t pad;
+} ls_gpu_job;
 
 struct ls_render_dev {
     ls_render_env env;
@@ -249,7 +275,41 @@ struct ls_render_dev {
 
     uint64_t      submits;
     int           hw_inited;
+
+    /* Per-process GPU time accounting state (strictly monotonic Ring0 execution cursor) */
+    ls_gpu_job    job_q[LS_GPU_JOB_Q_CAP];
+    uint32_t      job_q_head;
+    uint32_t      job_q_count;
+    uint64_t      gpu_cursor_abs;
+    uint64_t      total_gpu_ns;
+    int32_t       cur_bsd_pid;
+    char          cur_proc_name[32];
+    uint64_t      ws_owner_id;
 };
+
+static void copy_proc_name(char dst[32], const char *src) {
+    if (!dst) return;
+    if (!src || !src[0]) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t i = 0;
+    for (; i < 31u && src[i] != '\0'; i++) dst[i] = src[i];
+    dst[i] = '\0';
+}
+
+static int is_windowserver_name(const char *s) {
+    static const char kWS[] = "WindowServer";
+    if (!s) return 0;
+    for (size_t i = 0; kWS[i] != '\0'; i++) {
+        if (s[i] != kWS[i]) return 0;
+    }
+    return s[sizeof(kWS) - 1u] == '\0';
+}
+
+static inline uint64_t core_now_abs(const ls_render_dev *d) {
+    return (d && d->env.now_ns_fn) ? d->env.now_ns_fn() : 0ULL;
+}
 
 static uint64_t align_up(uint64_t v, uint64_t a) {
     if (a <= 1) return v;
@@ -554,6 +614,11 @@ static ls_vm *vm_get_or_alloc(ls_render_dev *d, uint64_t owner_id, uint8_t *idx_
             vm->used           = 1;
             vm->procid         = 0; /* bound lazily or immediately if a hw procid is free */
             vm->owner_id       = owner_id;
+            if (owner_id == d->cur_owner_id && d->cur_bsd_pid > 0) {
+                vm->bsd_pid = d->cur_bsd_pid;
+                copy_proc_name(vm->proc_name, d->cur_proc_name);
+                if (is_windowserver_name(vm->proc_name)) d->ws_owner_id = owner_id;
+            }
             vm->pt_l0_vram_off = l0_off;
             vm->va_spans       = va_sp;
             vm->va_spans[0]    = (vram_span){ 0x1000000000ULL, 64ULL << 30, 1 };
@@ -794,8 +859,153 @@ static void ring0_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t byte
     if (d->ring0_mmio_tail) g_core_ops.mmio_w32(d->ring0_mmio_tail, d->ring0_tail);
 }
 
-static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
-                             const ls_dma_info_uapi *dmas, uint32_t dma_count) {
+static ls_vm *find_vm_by_owner(ls_render_dev *d, uint64_t owner_id);
+
+static uint64_t job_unobs_cap_ns(uint8_t kind) {
+    if (kind == LS_GPU_JOB_SYNC) return LS_GPU_UNOBS_SYNC_CAP_NS;
+    if (kind == LS_GPU_JOB_BLIT) return LS_GPU_UNOBS_BLIT_CAP_NS;
+    return LS_GPU_UNOBS_GFX_CAP_NS;
+}
+
+static ls_vm *resolve_acct_vm(ls_render_dev *d, uint64_t owner_id) {
+    if (!d) return NULL;
+    ls_vm *vm = (owner_id != 0ULL && owner_id != LS_BLIT_OWNER_ID)
+              ? find_vm_by_owner(d, owner_id) : NULL;
+    if (!vm && owner_id == LS_BLIT_OWNER_ID && d->ws_owner_id != 0ULL) {
+        vm = find_vm_by_owner(d, d->ws_owner_id);
+    }
+    return (vm && vm->bsd_pid > 0) ? vm : NULL;
+}
+
+static void credit_owner_gpu_time(ls_render_dev *d, uint64_t owner_id, uint64_t dt_ns, uint64_t ts_abs) {
+    if (!d || dt_ns == 0ULL) return;
+    ls_vm *vm = resolve_acct_vm(d, owner_id);
+    if (vm) {
+        vm->gpu_time_ns += dt_ns;
+        if (ts_abs > vm->last_submit_abs) vm->last_submit_abs = ts_abs;
+    }
+    d->total_gpu_ns += dt_ns;
+}
+
+static void ls_gpu_time_retire(ls_render_dev *d) {
+    if (!d || d->job_q_count == 0u) return;
+    uint64_t now = core_now_abs(d);
+    if (now == 0ULL) return;
+
+    uint64_t hw_fence = (d->hw_inited && d->env.vram_cpu_base)
+                      ? *(volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off)
+                      : d->last_fence;
+
+    uint32_t done_cnt = 0u;
+    while (done_cnt < d->job_q_count) {
+        const ls_gpu_job *j = &d->job_q[(d->job_q_head + done_cnt) % LS_GPU_JOB_Q_CAP];
+        if (j->fence <= hw_fence) done_cnt++;
+        else break;
+    }
+
+    /* Phase A: retire completed Ring0 jobs as one contiguous execution window [win_start, win_end] */
+    if (done_cnt > 0u) {
+        const ls_gpu_job *j0    = &d->job_q[d->job_q_head];
+        const ls_gpu_job *jlast = &d->job_q[(d->job_q_head + done_cnt - 1u) % LS_GPU_JOB_Q_CAP];
+        uint64_t win_start = (j0->submit_abs > d->gpu_cursor_abs) ? j0->submit_abs : d->gpu_cursor_abs;
+        uint64_t win_end   = now;
+
+        /* If Ring0 drained completely idle before this poll, cap unobserved idle tail */
+        if (done_cnt == d->job_q_count) {
+            if (!jlast->seen_busy) {
+                uint64_t cap_ns = 0ULL;
+                for (uint32_t k = 0u; k < done_cnt; k++) {
+                    const ls_gpu_job *jk = &d->job_q[(d->job_q_head + k) % LS_GPU_JOB_Q_CAP];
+                    cap_ns += job_unobs_cap_ns(jk->kind);
+                    if (cap_ns >= LS_GPU_UNOBS_BATCH_MAX_NS) {
+                        cap_ns = LS_GPU_UNOBS_BATCH_MAX_NS;
+                        break;
+                    }
+                }
+                uint64_t base = (jlast->submit_abs > win_start) ? jlast->submit_abs : win_start;
+                uint64_t max_end = base + cap_ns;
+                if (win_end > max_end) win_end = max_end;
+            } else {
+                uint64_t max_end = win_start + LS_GPU_BUSY_TAIL_CAP_NS;
+                if (win_end > max_end) win_end = max_end;
+            }
+        }
+
+        if (win_end > win_start) {
+            uint64_t win_dt = win_end - win_start;
+            if (win_dt > LS_GPU_MAX_STEP_NS) win_dt = LS_GPU_MAX_STEP_NS;
+
+            if (done_cnt == 1u) {
+                credit_owner_gpu_time(d, j0->owner_id, win_dt, win_end);
+            } else {
+                uint64_t total_w = 0ULL;
+                for (uint32_t k = 0u; k < done_cnt; k++) {
+                    total_w += d->job_q[(d->job_q_head + k) % LS_GPU_JOB_Q_CAP].weight;
+                }
+                uint64_t distributed = 0ULL;
+                for (uint32_t k = 0u; k < done_cnt; k++) {
+                    const ls_gpu_job *jk = &d->job_q[(d->job_q_head + k) % LS_GPU_JOB_Q_CAP];
+                    uint64_t share = (k + 1u == done_cnt)
+                                   ? (win_dt - distributed)
+                                   : ((total_w > 0ULL) ? ((win_dt * (uint64_t)jk->weight) / total_w) : 0ULL);
+                    distributed += share;
+                    credit_owner_gpu_time(d, jk->owner_id, share, win_end);
+                }
+            }
+        }
+        if (win_end > d->gpu_cursor_abs) d->gpu_cursor_abs = win_end;
+        d->job_q_head   = (d->job_q_head + done_cnt) % LS_GPU_JOB_Q_CAP;
+        d->job_q_count -= done_cnt;
+    }
+
+    /* Phase B: if Ring0 is still executing the head job, credit live active time up to now */
+    if (d->job_q_count > 0u) {
+        ls_gpu_job *cur = &d->job_q[d->job_q_head];
+        cur->seen_busy = 1u;
+        uint64_t active_start = (cur->submit_abs > d->gpu_cursor_abs) ? cur->submit_abs : d->gpu_cursor_abs;
+        if (now > active_start) {
+            uint64_t dt = now - active_start;
+            if (dt > LS_GPU_MAX_STEP_NS) dt = LS_GPU_MAX_STEP_NS;
+            credit_owner_gpu_time(d, cur->owner_id, dt, now);
+            d->gpu_cursor_abs = now;
+        }
+    }
+}
+
+static void ls_gpu_time_enqueue(ls_render_dev *d, uint64_t fence, uint64_t owner_id,
+                                uint32_t weight, uint8_t kind) {
+    if (!d) return;
+    uint64_t now = core_now_abs(d);
+    if (now == 0ULL) return;
+
+    ls_gpu_time_retire(d);
+
+    /* Immediately mark submitting VM active so lastSubmittedTime reflects live activity */
+    ls_vm *acct_vm = resolve_acct_vm(d, owner_id);
+    if (acct_vm && now > acct_vm->last_submit_abs) {
+        acct_vm->last_submit_abs = now;
+    }
+
+    /* If queue is saturated (64 in-flight Ring0 jobs), drop oldest slot (already credited via Phase B) */
+    if (d->job_q_count >= LS_GPU_JOB_Q_CAP) {
+        d->job_q_head = (d->job_q_head + 1u) % LS_GPU_JOB_Q_CAP;
+        d->job_q_count--;
+    }
+    uint32_t tail = (d->job_q_head + d->job_q_count) % LS_GPU_JOB_Q_CAP;
+    ls_gpu_job *slot = &d->job_q[tail];
+    slot->fence      = fence;
+    slot->submit_abs = now;
+    slot->owner_id   = owner_id;
+    slot->weight     = (weight >= 64u) ? weight : 64u;
+    slot->kind       = kind;
+    slot->seen_busy  = 0u;
+    slot->pad        = 0u;
+    d->job_q_count++;
+}
+
+static int ring0_submit_dmas_ex(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
+                                const ls_dma_info_uapi *dmas, uint32_t dma_count,
+                                uint64_t acct_owner_id, uint8_t job_kind, uint32_t weight_override) {
     if (!vm) return -EINVAL;
     int pid = vm_acquire_hw_procid(d, vm, vm_idx);
     uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(dma_count, false, LS_GF_CMD_TYPE_GFX);
@@ -817,7 +1027,9 @@ static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
         vm->dirty_l0 = vm->dirty_l1 = vm->dirty_l2 = vm->dirty_bypass = 0;
     }
 
+    uint64_t dma_bytes_sum = 0ULL;
     for (uint32_t i = 0; i < dma_count; i++) {
+        dma_bytes_sum += dmas[i].dma_size_in_byte;
         ls_gf_hw_get_job_run_dma_cmds(&p, (int)dmas[i].idb1_index, dmas[i].idb_type,
                                       dmas[i].dma_size_in_byte, dmas[i].dma_gpu_va,
                                       false, d->cmd_tmpl);
@@ -832,7 +1044,21 @@ static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
     if (buf != stack_buf) g_core_ops.zfree(buf);
     d->hw_pid_fence[pid] = d->last_fence;
     d->submits++;
+
+    uint32_t weight = weight_override;
+    if (weight == 0u) {
+        if (dma_bytes_sum < 64ULL) weight = 64u;
+        else if (dma_bytes_sum > (16ULL << 20)) weight = (16u << 20);
+        else weight = (uint32_t)dma_bytes_sum;
+    }
+    ls_gpu_time_enqueue(d, d->last_fence, acct_owner_id, weight, job_kind);
     return 0;
+}
+
+static int ring0_submit_dmas(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
+                             const ls_dma_info_uapi *dmas, uint32_t dma_count) {
+    return ring0_submit_dmas_ex(d, vm, vm_idx, dmas, dma_count,
+                                vm ? vm->owner_id : 0ULL, LS_GPU_JOB_GFX, 0u);
 }
 
 /* ---- Per-VM BO handle helpers (O(1) direct slot indexing, compact 1..65536 per process,
@@ -1334,7 +1560,7 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         uint8_t vm_idx = 0;
         ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
         if (!vm) return -ENOMEM;
-        return ring0_submit_dmas(d, vm, vm_idx, &dma, 1);
+        return ring0_submit_dmas_ex(d, vm, vm_idx, &dma, 1, vm->owner_id, LS_GPU_JOB_SYNC, 64u);
     }
 
     case LS_GF_SYNC_WAIT: {
@@ -1478,7 +1704,80 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
 }
 
 void ls_render_set_owner(ls_render_dev *d, uint64_t owner_id) {
-    if (d) d->cur_owner_id = owner_id;
+    if (!d) return;
+    d->cur_owner_id     = owner_id;
+    d->cur_bsd_pid      = 0;
+    d->cur_proc_name[0] = '\0';
+}
+
+void ls_render_set_owner_proc(ls_render_dev *d, uint64_t owner_id, int32_t bsd_pid, const char *proc_name) {
+    if (!d) return;
+    d->cur_owner_id = owner_id;
+    d->cur_bsd_pid  = bsd_pid;
+    copy_proc_name(d->cur_proc_name, proc_name);
+    if (bsd_pid > 0) {
+        ls_vm *vm = find_vm_by_owner(d, owner_id);
+        if (vm) {
+            vm->bsd_pid = bsd_pid;
+            if (!vm->proc_name[0] && proc_name && proc_name[0]) {
+                copy_proc_name(vm->proc_name, proc_name);
+            }
+            if (is_windowserver_name(vm->proc_name)) d->ws_owner_id = owner_id;
+        }
+    }
+}
+
+void ls_render_poll_gpu_time(ls_render_dev *d) {
+    ls_gpu_time_retire(d);
+}
+
+void ls_render_note_vpu_submit(ls_render_dev *d, uint64_t owner_id, uint64_t duration_ns) {
+    if (!d) return;
+    uint64_t now = core_now_abs(d);
+    if (now == 0ULL) return;
+    ls_vm *vm = find_vm_by_owner(d, owner_id);
+    if (!vm && owner_id == d->cur_owner_id && d->cur_bsd_pid > 0) {
+        vm = vm_get_or_alloc(d, owner_id, NULL);
+    }
+    if (vm && vm->bsd_pid > 0) {
+        if (duration_ns > 0ULL) vm->gpu_time_ns += duration_ns;
+        if (now > vm->last_submit_abs) vm->last_submit_abs = now;
+    }
+}
+
+uint32_t ls_render_get_proc_usage(ls_render_dev *d, ls_proc_usage *out, uint32_t max_entries) {
+    if (!d || !out || max_entries == 0u) return 0u;
+    ls_gpu_time_retire(d);
+
+    uint32_t count = 0u;
+    for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+        const ls_vm *vm = &d->vms[i];
+        if (!vm->used || vm->bsd_pid <= 0) continue;
+        if (vm->gpu_time_ns == 0ULL && vm->last_submit_abs == 0ULL) continue;
+
+        /* Aggregate by BSD PID in case multiple VMs ever map to the same PID */
+        uint32_t found = count;
+        for (uint32_t j = 0u; j < count; j++) {
+            if (out[j].pid == vm->bsd_pid) { found = j; break; }
+        }
+        if (found < count) {
+            out[found].accumulated_gpu_ns += vm->gpu_time_ns;
+            if (vm->last_submit_abs > out[found].last_submit_abs) {
+                out[found].last_submit_abs = vm->last_submit_abs;
+            }
+            if (!out[found].proc_name[0] && vm->proc_name[0]) {
+                copy_proc_name(out[found].proc_name, vm->proc_name);
+            }
+        } else if (count < max_entries) {
+            memset(&out[count], 0, sizeof(out[count]));
+            out[count].pid                = vm->bsd_pid;
+            out[count].accumulated_gpu_ns = vm->gpu_time_ns;
+            out[count].last_submit_abs    = vm->last_submit_abs;
+            copy_proc_name(out[count].proc_name, vm->proc_name);
+            count++;
+        }
+    }
+    return count;
 }
 
 static void shared_surf_release_ref(ls_render_dev *d, ls_shared_surf *ss) {
@@ -1555,6 +1854,8 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
                 d->env.udelay_fn(100);
             }
         }
+        ls_gpu_time_retire(d);
+        if (d->ws_owner_id == owner_id) d->ws_owner_id = 0ULL;
         if (vm->bos) {
             for (uint32_t i = 0; i < vm->bo_cap; i++) {
                 if (vm->bos[i].used) gem_close_bo_in_vm(d, vm, i + 1u);
@@ -1738,6 +2039,9 @@ int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
 
     /* Mark Ring0 fence caught up so subsequent waits/blits proceed cleanly */
     *(volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off) = d->last_fence;
+    ls_gpu_time_retire(d);
+    d->job_q_head  = 0u;
+    d->job_q_count = 0u;
 
     /* Advance all pending user sync objects so waiters (e.g. WindowServer / Vulkan)
      * unblock immediately after GPU soft-reset instead of hitting a 40s watchdog timeout. */
@@ -1875,7 +2179,9 @@ int ls_render_blit_submit(ls_render_dev *d, uint32_t surf_id, uint64_t bytes, ui
     dma.idb_type         = 0;
     dma.idb1_index       = (uint32_t)-1;
 
-    rc = ring0_submit_dmas(d, vm, d->blit_vm_idx, &dma, 1);
+    uint64_t acct_owner = (d->cur_bsd_pid > 0 && d->cur_owner_id != 0ULL && find_vm_by_owner(d, d->cur_owner_id))
+                        ? d->cur_owner_id : LS_BLIT_OWNER_ID;
+    rc = ring0_submit_dmas_ex(d, vm, d->blit_vm_idx, &dma, 1, acct_owner, LS_GPU_JOB_BLIT, 4096u);
     if (rc != 0) return rc;
 
     d->blit_slots[slot_idx].last_fence = d->last_fence;
@@ -1982,7 +2288,9 @@ int ls_render_blit_vram_submit(ls_render_dev *d, uint32_t surf_id, uint64_t src_
     dma.idb_type         = 0;
     dma.idb1_index       = (uint32_t)-1;
 
-    rc = ring0_submit_dmas(d, vm, d->blit_vm_idx, &dma, 1);
+    uint64_t acct_owner = (d->cur_bsd_pid > 0 && d->cur_owner_id != 0ULL && find_vm_by_owner(d, d->cur_owner_id))
+                        ? d->cur_owner_id : LS_BLIT_OWNER_ID;
+    rc = ring0_submit_dmas_ex(d, vm, d->blit_vm_idx, &dma, 1, acct_owner, LS_GPU_JOB_BLIT, 4096u);
     if (rc != 0) return rc;
 
     d->blit_slots[slot_idx].last_fence = d->last_fence;
@@ -2203,7 +2511,9 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
     dma.idb_type         = 0;
     dma.idb1_index       = (uint32_t)-1;
 
-    rc = ring0_submit_dmas(d, vm, d->blit_vm_idx, &dma, 1);
+    uint64_t acct_owner = (d->cur_bsd_pid > 0 && d->cur_owner_id != 0ULL && find_vm_by_owner(d, d->cur_owner_id))
+                        ? d->cur_owner_id : LS_BLIT_OWNER_ID;
+    rc = ring0_submit_dmas_ex(d, vm, d->blit_vm_idx, &dma, 1, acct_owner, LS_GPU_JOB_BLIT, 4096u);
     if (rc != 0) return rc;
 
     d->pageoff_last_fence = d->last_fence;

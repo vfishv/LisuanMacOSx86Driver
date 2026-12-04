@@ -34,6 +34,7 @@
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/ioccom.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <miscfs/devfs/devfs.h>
@@ -66,7 +67,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261204";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.10)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.14)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -215,9 +216,9 @@ static IOLock   *gLock = nullptr;
 static IOLock   *gMailboxLock = nullptr;
 static int       gMajor = -1;
 static SInt32    gOpenCount = 0;
-static int       gZeroCopyEnabled  = 1; /* verified 28600+ clean frames; live kill-switch: sysctl debug.lsdrm_zerocopy=0 */
+static int       gZeroCopyEnabled  = 0; /* default 0 to avoid window-drag stale fragments; live opt-in: sysctl debug.lsdrm_zerocopy=1 */
 static uint32_t  gZeroCopyBlits    = 0; /* RO sysctl debug.lsdrm_zc_blits */
-static int       gSurfShareEnabled = 1; /* RW sysctl debug.lsdrm_surfshare (default 1 since 1.3.10; kill-switch: 0 or -lssurfshareoff) */
+static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0 in 1.3.11: isolate 1.3.10 login hang; live RW 0/1) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
 static uint32_t  gPageoffBlits     = 0; /* RO sysctl debug.lsdrm_pageoffs */
 static uint32_t  gSurfUnpins       = 0; /* RO sysctl debug.lsdrm_unpins */
@@ -284,6 +285,25 @@ static bool lsdrm_is_scanout_surf_locked(const LsDRMSlot &sl, uint32_t sid) {
         if (sl.scanoutSurfIds[i] == sid) return true;
     }
     return false;
+}
+
+static void lsdrm_set_current_owner_locked(ls_render_dev *rdev) {
+    if (!rdev) return;
+    int pid = proc_selfpid();
+    char pname[32];
+    pname[0] = '\0';
+    if (pid > 0) proc_selfname(pname, (int)sizeof(pname));
+    ls_render_set_owner_proc(rdev, (uint64_t)(uintptr_t)current_task(), (int32_t)pid, pname);
+}
+
+static void lsdrm_try_poll_gpu_time(int slot) {
+    if (slot < 0 || slot >= kMaxDevices || !gLock) return;
+    if (!IOLockTryLock(gLock)) return;
+    LsDRMSlot &sl = gSlots[slot];
+    if (sl.used && !sl.gone && !sl.suspended && sl.rdev) {
+        ls_render_poll_gpu_time(sl.rdev);
+    }
+    IOLockUnlock(gLock);
 }
 
 static void lsdrm_task_acquire_locked(LsDRMSlot &sl, task_t t) {
@@ -783,7 +803,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
 
     int initErr = ensureRenderInitedLocked(sl);
     if (initErr != 0) { IOLockUnlock(gLock); return initErr; }
-    ls_render_set_owner(sl.rdev, (uint64_t)(uintptr_t)current_task());
+    lsdrm_set_current_owner_locked(sl.rdev);
 
     /* LS_DRM_IOCTL_GEM_CLOSE */
     if (nr == 0x09) {
@@ -978,12 +998,14 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
                 if (decSz > 0u) {
                     int rc = ls_vpu_ioctl(sl.vpu, LS_VCMD_DEC_LINK_RUN_CMDBUF, decPara, ownerId);
                     gVpuDecJobs = sl.vpu->dec_jobs;
+                    if (rc == 0 && sl.rdev) ls_render_note_vpu_submit(sl.rdev, ownerId, 200000ULL);
                     IOLockUnlock(gLock);
                     return rc < 0 ? -rc : rc;
                 }
                 if (encSz > 0u) {
                     int rc = ls_vpu_ioctl(sl.vpu, LS_VCMD_ENC_LINK_RUN_CMDBUF, encPara, ownerId);
                     gVpuEncJobs = sl.vpu->enc_jobs;
+                    if (rc == 0 && sl.rdev) ls_render_note_vpu_submit(sl.rdev, ownerId, 200000ULL);
                     IOLockUnlock(gLock);
                     return rc < 0 ? -rc : rc;
                 }
@@ -1048,6 +1070,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             uint32_t startReset = gResetCount;
             volatile uint64_t *fv = (volatile uint64_t *)(bar0 + syncOff);
             int wr = lsdrm_wait_fence(fv, wi->fence_value, 5000u, &sl.gone, &startReset);
+            if (wr == 0) lsdrm_try_poll_gpu_time(s);
             if (wr == 0 || wr == ENXIO) return wr;
             if (gAutoResetOnHang && !sl.suspended) {
                 lsdrm_do_soft_reset(s, "sync_wait_timeout");
@@ -1057,7 +1080,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             return ETIMEDOUT;
         }
 
-        ls_render_set_owner(sl.rdev, (uint64_t)(uintptr_t)current_task());
+        lsdrm_set_current_owner_locked(sl.rdev);
         int rc = ls_render_gf_ioctl(sl.rdev, gfCmd, data);
         if (rc == -ENOMEM && sl.oomLogCount < 20) {
             sl.oomLogCount++;
@@ -1275,6 +1298,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                 req->vpu_dec_jobs     = gVpuDecJobs;
                 req->vpu_enc_jobs     = gVpuEncJobs;
                 if (sl.rdev) {
+                    ls_render_poll_gpu_time(sl.rdev);
                     ls_render_diag dg {};
                     ls_render_get_diag(sl.rdev, &dg);
                     req->vram_used_bytes = dg.vram_used_bytes + dg.invis_vram_used_bytes;
@@ -1345,6 +1369,29 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         }
         return kIOReturnSuccess;
     }
+    if (functionName && functionName->isEqualTo(LS_DRM_GET_PROC_USAGE_FN) && param1) {
+        auto *req = (LsDRMProcUsageReq *)param1;
+        if (req->abi_version != LS_DRM_PROC_USAGE_ABI_VER || !req->entries || req->max_entries == 0u)
+            return kIOReturnBadArgument;
+        req->count = 0u;
+        if (fSlot < 0 || fSlot >= kMaxDevices || !gLock)
+            return kIOReturnNotReady;
+        uint32_t cap = (req->max_entries <= LS_DRM_MAX_PROC_USAGE) ? req->max_entries : LS_DRM_MAX_PROC_USAGE;
+        bool active = false;
+        IOLockLock(gLock);
+        {
+            LsDRMSlot &sl = gSlots[fSlot];
+            if (sl.used && !sl.gone && !sl.suspended) {
+                active = true;
+                if (sl.rdev) {
+                    static_assert(sizeof(ls_proc_usage) == sizeof(LsDRMProcUsageEntry), "proc usage ABI mismatch");
+                    req->count = ls_render_get_proc_usage(sl.rdev, (ls_proc_usage *)req->entries, cap);
+                }
+            }
+        }
+        IOLockUnlock(gLock);
+        return active ? kIOReturnSuccess : kIOReturnNotReady;
+    }
     if (functionName && functionName->isEqualTo(LS_DRM_BLIT_FN_NAME) && param1) {
         auto *req = (LsDRMBlitReq *)param1;
         if (req->abi_version != LS_DRM_BLIT_ABI_VERSION || !req->md || !req->bytes)
@@ -1363,6 +1410,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         if (fSlot >= 0 && fSlot < kMaxDevices) {
             LsDRMSlot &sl = gSlots[fSlot];
             if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                lsdrm_set_current_owner_locked(sl.rdev);
                 lsdrm_record_scanout_surf_locked(sl, req->surface_id);
                 if (gZeroCopyEnabled != 0) {
                     /* Prefer live cross-process shared VRAM first when surfshare is active */
@@ -1415,6 +1463,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             if (fSlot >= 0 && fSlot < kMaxDevices) {
                 LsDRMSlot &sl = gSlots[fSlot];
                 if (sl.used && !sl.gone && sl.hwInited && sl.rdev && sl.bar0Map) {
+                    lsdrm_set_current_owner_locked(sl.rdev);
                     rc = ls_render_blit_submit(sl.rdev, req->surface_id, (uint64_t)req->bytes,
                                                req->dst_vram_off, k_md_page_pa, md,
                                                &targetFence, &fenceOff);
@@ -1436,6 +1485,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         /* Lock-free hardware DMA completion wait (3-stage adaptive sub-ms wait) */
         bool done = (lsdrm_wait_fence(fencePtr, targetFence, 2000u, nullptr, nullptr) == 0);
         if (mdPrepared) md->complete(kIODirectionOut);
+        if (done) lsdrm_try_poll_gpu_time(fSlot);
         if (!done) {
             static uint32_t sBlitTo = 0;
             if (sBlitTo++ < 8) {
@@ -1494,6 +1544,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         {
             LsDRMSlot &sl = gSlots[fSlot];
             if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                lsdrm_set_current_owner_locked(sl.rdev);
                 rc = ls_render_pageoff_submit(sl.rdev, req->surface_id, req->plane, xfer,
                                               k_md_page_pa, md, &targetFence, &fenceOff);
                 if (rc == 0) {
@@ -1527,6 +1578,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             return kIOReturnTimeout;
         }
         md->complete(kIODirectionIn);
+        lsdrm_try_poll_gpu_time(fSlot);
         gPageoffBlits++;
         return kIOReturnSuccess;
     }
@@ -2191,7 +2243,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.10 surfshare=1 default + adaptive sub-ms fence wait + O(1) umap/sync/surf hash + stack Ring0 + VPU, surfshare=%d, fastwait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.11 surfshare=0 default + adaptive sub-ms fence wait + O(1) umap/sync/surf hash + stack Ring0 + VPU, surfshare=%d, fastwait=%d, cdev major=%d)",
               gSurfShareEnabled, gFastWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -2244,4 +2296,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.10", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.14", lsdrm_kmod_start, lsdrm_kmod_stop) }

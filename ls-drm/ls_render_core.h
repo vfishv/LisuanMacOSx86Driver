@@ -136,9 +136,23 @@ int ls_render_get_owner_vm_mmu(ls_render_dev *dev, uint64_t owner_id,
 int ls_render_gf_ioctl(ls_render_dev *dev, uint32_t cmd_idx, void *data);
 int ls_render_gem_close(ls_render_dev *dev, uint32_t handle);
 
-/* Per-process ownership for automatic cleanup on close() */
+/* Per-process ownership for automatic cleanup on close() + Activity Monitor GPU time attribution */
 void ls_render_set_owner(ls_render_dev *dev, uint64_t owner_id);
+void ls_render_set_owner_proc(ls_render_dev *dev, uint64_t owner_id, int32_t bsd_pid, const char *proc_name);
 void ls_render_release_owner(ls_render_dev *dev, uint64_t owner_id);
+
+/* Per-PID GPU execution time accounting (for macOS Activity Monitor via IOAccelSubmitter2) */
+typedef struct ls_proc_usage {
+    int32_t  pid;
+    uint32_t reserved;
+    uint64_t accumulated_gpu_ns;
+    uint64_t last_submit_abs;
+    char     proc_name[32];
+} ls_proc_usage;
+
+void     ls_render_poll_gpu_time(ls_render_dev *dev);
+void     ls_render_note_vpu_submit(ls_render_dev *dev, uint64_t owner_id, uint64_t duration_ns);
+uint32_t ls_render_get_proc_usage(ls_render_dev *dev, ls_proc_usage *out, uint32_t max_entries);
 
 /* Lookup BO VRAM/sysmem backing & size by mmap cookie (for LS_DRM_IOCTL_MMAP_BO) */
 int ls_render_lookup_mmap(ls_render_dev *dev, uint64_t cookie, uint64_t *vram_off_out,
