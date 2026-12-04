@@ -32,7 +32,7 @@
 
 | 状态 | 类别 | 功能项 | 说明 |
 | :---: |---|---|---|
-| ✅ | 显示 | 纯单卡双屏原生显示 & 硬件 10-bit Gamma LUT（`LsGopFB 1.2.3`） | 拔掉副卡独立启动，支持双屏扩展、原生 4K / HiDPI 动态切分辨率、每头 256×30-bit 硬件 CRTC Gamma LUT（ColorSync / Night Shift，支持 `-lsnogamma`）；`1.2.3` 补齐 `Reg_Sr_2f.Epl0_Vsync_On_Flip` 硬件 VSync 边沿翻页、`LsGopFBWaitFlip` 防覆写锁存等待与 `Rback_Vcounter` 硬件锁相 VBL |
+| ✅ | 显示 | 纯单卡混刷双屏（4K@120Hz + 2K@60Hz）& 硬件 10-bit Gamma LUT（`LsGopFB 1.2.4`） | 拔掉副卡独立启动，支持双屏扩展、原生 **4K@120Hz（HBR3 + DSC + 1C4P PLL）+ 2K@60Hz 混刷双屏**、HiDPI 动态切分辨率（modeset 期间暂停并发 Flip/VBL + 双缓冲清零防闪烁）、每头 256×30-bit 硬件 CRTC Gamma LUT（ColorSync / Night Shift，支持 `-lsnogamma`）、`Reg_Sr_2f.Epl0_Vsync_On_Flip` 硬件 VSync 边沿翻页、`LsGopFBWaitFlip` 锁存等待与 `Rback_Vcounter` 硬件锁相 VBL |
 | ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲 VSync 原子硬 Flip | 100% 硬件呈现，Blit 前确认上一帧翻页已锁存，消除拖动撕裂锯齿 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
@@ -50,7 +50,7 @@
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
-| ⬜ | 显示 | 4K@120Hz HiDPI / 10-bit HDR + 2K@60Hz 混刷双屏与切分辨率稳定验收 | 排查 Dell U2725QE（4K@120Hz）+ 副屏（2K@60Hz）混刷双屏、切分辨率闪烁/偶发黑屏，以及高带宽 HBR3/DSC 与 10-bit 广色域验收 |
+| ⬜ | 显示 | 10-bit 像素深度（30-Bit Color / `ARGB2101010`）与 HDR 输出 | 在已验通 4K@120Hz + 2K@60Hz 混刷双屏基础上，进一步接入 10-bit 帧缓冲与 HDR 元数据 |
 | ⬜ | 渲染 | WebGL 兼容性排查（`fps3ademo-saltline` 白屏问题） | 排查 Chrome/WebGL（ANGLE Metal 后端）渲染 `https://realskyrin.github.io/fps3ademo-saltline/` 画面大面积呈白色的问题 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
@@ -73,7 +73,7 @@
 |   IOAccelerator 代理/遥测/钉住  |                                 |
 +----------------+----------------+----------------+----------------+
 | LsGopFB.kext   |         LsDRM.kext (1.3.11)                      |
-| (1.2.3)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
+| (1.2.4)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync硬Flip/LUT|  跨进程共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+
 |         Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006)           |

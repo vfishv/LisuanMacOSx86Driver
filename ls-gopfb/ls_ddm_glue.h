@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define LS_DDM_MAX_PORTS 4
-#define LS_DDM_MAX_MODES 32
+#define LS_DDM_MAX_MODES 64
 
 typedef struct LsDdmMode {
     uint32_t clock_khz;

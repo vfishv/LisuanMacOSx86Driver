@@ -328,7 +328,8 @@ uint32_t ls_ddm_get_port_modes(LsDdmCtx *ctx, uint32_t port,
             if (m->flags & (DISP_MODE_FLAG_INTERLACE | DISP_MODE_FLAG_DBLSCAN)) continue;
             if (m->hdisplay < 640 || m->vdisplay < 480) continue;
             if (m->hdisplay > max_w || m->vdisplay > max_h) continue;
-            if (m->clock <= 0 || m->clock > 600000) continue; /* CRTC max_pixel_clock = 600 MHz */
+            /* disp_encoder.c:34: max_encoder_clock = 600 MHz, 1c4p supports up to 2400 MHz pixel clock (4K@120Hz+ with HBR3/DSC) */
+            if (m->clock <= 0 || m->clock > 2400000) continue;
             if (m->htotal <= m->hdisplay || m->vtotal <= m->vdisplay) continue;
             uint32_t pitch = ((uint32_t)m->hdisplay * 4u + 255u) & ~255u;
             if ((uint64_t)pitch * (uint64_t)m->vdisplay > max_fb_bytes) continue;

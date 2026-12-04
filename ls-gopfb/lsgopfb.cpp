@@ -98,7 +98,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.3", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.4", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -875,7 +875,7 @@ public:
         }
         armVbl();
         registerPowerDriver(this, kPowerStates, 2);
-        LSFB_LOG("v1.2.3 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d vsync=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d)",
+        LSFB_LOG("v1.2.4 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d vsync=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, gLsGopVsyncFlip,
                  (unsigned long long)fFrameNs, fActivePlnsCount,
@@ -1008,12 +1008,26 @@ public:
             return kIOReturnUnsupportedMode;
         }
 
+        /* Quiesce concurrent LsAccel flips & VBL while DDM resets PIPE/PLNS and retrains DP link
+         * (prevents race where flipToOffset writes old-geometry PLNS registers mid-modeset). */
+        if (fStateLock) IOLockLock(fStateLock);
+        fFlipReady = false;
+        fVblPaused = true;
+        if (fStateLock) IOLockUnlock(fStateLock);
+        IODelay(200);
+
         if (fSurfMap) {
-            bzero((void *)fSurfMap->getVirtualAddress(), (size_t)newBytes);
+            const uint64_t slice = (newBytes + 0xFFFFFULL) & ~0xFFFFFULL;
+            const uint64_t clearBytes = (2ULL * slice <= fSlotBytes) ? (2ULL * slice) : newBytes;
+            bzero((void *)fSurfMap->getVirtualAddress(), (size_t)clearBytes);
             __sync_synchronize();
         }
         int rc = ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, newPitch);
         if (rc != 0) {
+            if (fStateLock) IOLockLock(fStateLock);
+            updateDoubleBufferGeometry(fWidth, fHeight, fRowBytes);
+            fVblPaused = false;
+            if (fStateLock) IOLockUnlock(fStateLock);
             LSFB_LOG("head %u (DP_%c): setDisplayMode(%u=%ux%u@%uHz) FAILED rc=%d",
                      fHeadIndex, 'A' + (int)fPortIdx, (unsigned)mode,
                      m.hdisplay, m.vdisplay, m.vrefresh, rc);
@@ -1028,6 +1042,7 @@ public:
         applyVsyncOnFlip(gLsGopVsyncFlip != 0);
         reapplyCachedGamma();
         updateTimingLocked(m);
+        fVblPaused = false;
         uint32_t hz = m.vrefresh ? m.vrefresh : 60u;
         if (fStateLock) IOLockUnlock(fStateLock);
 

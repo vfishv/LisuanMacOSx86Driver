@@ -32,7 +32,7 @@
 
 | Status | Category | Feature | Details |
 | :---: |---|---|---|
-| ✅ | Display | Pure Single-GPU Dual-Display & Hardware 10-bit Gamma LUT (`LsGopFB 1.2.3`) | Boots standalone without a secondary GPU; supports extended dual displays, native 4K / HiDPI dynamic resolution switching, and per-head 256×30-bit hardware CRTC Gamma LUT (ColorSync / Night Shift, `-lsnogamma` override). `1.2.3` adds `Reg_Sr_2f.Epl0_Vsync_On_Flip` hardware VSync-edge page flip, `LsGopFBWaitFlip` latch wait, and `Rback_Vcounter` hardware phase-locked VBL |
+| ✅ | Display | Pure Single-GPU Mixed-Refresh Dual-Display (4K@120Hz + 2K@60Hz) & Hardware 10-bit Gamma LUT (`LsGopFB 1.2.4`) | Boots standalone without a secondary GPU; supports extended dual displays, native **4K@120Hz (HBR3 + DSC + 1C4P PLL) + 2K@60Hz mixed-refresh**, HiDPI dynamic resolution switching (flip/VBL quiesce + dual-buffer clear during modeset), per-head 256×30-bit hardware CRTC Gamma LUT (ColorSync / Night Shift, `-lsnogamma` override), `Reg_Sr_2f.Epl0_Vsync_On_Flip` hardware VSync-edge page flip, `LsGopFBWaitFlip` latch wait, and `Rback_Vcounter` hardware phase-locked VBL |
 | ✅ | Display | DP Hot-Plug & DPMS Sleep/Wake | Stable recovery across monitor hot-plug and display sleep/wake cycles |
 | ✅ | Display | 7G100 Hardware DMA Blit + Double-Buffered Atomic VSync Flip | 100% hardware presentation; waits for the previous frame's flip latch before blitting, eliminating window-drag tearing |
 | ✅ | Rendering | Metal 3 / Vulkan 1.3 / OpenCL Hardware Acceleration | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`; Geekbench 7 Metal `12010` / OpenCL passes |
@@ -50,7 +50,7 @@
 | ✅ | Media | VideoToolbox Hardware Video Decoder Plugin (`liblsvt_h264.dylib`) | Auto-registered via `NVMTLDriver.bundle`; supports **H.264** (1080p `149.3 FPS`), **HEVC 8/10-bit** (720p `228.9/176.9 FPS`, 4K Main10 `40.5 FPS`), and **AV1 8/10-bit** (720p `290.7/185.9 FPS`, 4K 10-bit `48.7 FPS`, dynamic resolution-change deadlock fixed); NV12/P010 output matches FFmpeg software decode with **0 error (`max_diff=0`)** |
 | ✅ | Media | VideoToolbox Hardware Video Encoder Engine (VC9000E, H.264 / HEVC) | Bundled into `liblsvt_h264.dylib` (auto-registered, opt-out via `LS_NO_VPU_ENC=1`); `VTCompressionSession` hits hardware natively (`UsingHardwareAcceleratedVideoEncoder=TRUE`); verified **H.264** (1080p `127.1 FPS` / 720p BGRA screen-record pipeline `135.0 FPS`) and **HEVC** (1080p `92.9 FPS` / 720p BGRA `146.9 FPS`) encode-decode round-trip with zero errors (note: official `gf_drv_video.so` does not expose AV1 encode) |
 | ⬜ | Compatibility | Zero-Exclusion Allowlist (Clear Remaining 3 Entries in `nvmtl-allow.txt`) | Fix `-SecurityAgent` (`SCNMTLMorphDeformer`) and optimize `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
-| ⬜ | Display | 4K@120Hz HiDPI / 10-bit HDR + 2K@60Hz Mixed-Refresh Dual-Display & Resolution-Switch Stability | Investigate flickering / occasional black screen when switching resolutions on Dell U2725QE (4K@120Hz) + secondary 2K@60Hz mixed-refresh setup, and validate HBR3/DSC & 10-bit wide-gamut modes |
+| ⬜ | Display | 10-bit Color Depth (30-Bit Color / `ARGB2101010`) & HDR Output | Build on verified 4K@120Hz + 2K@60Hz mixed-refresh support to add 10-bit framebuffer pixel format and HDR metadata |
 | ⬜ | Rendering | WebGL Compatibility Investigation (`fps3ademo-saltline` White Screen) | Diagnose Chrome/WebGL (ANGLE Metal backend) rendering mostly white on `https://realskyrin.github.io/fps3ademo-saltline/` |
 | ⬜ | Advanced | Overclock Toggle (Boost Mode: 1836 → 1998 MHz) | Pending extraction of the Windows driver MCU mailbox Boost command ID for `LsDRM` and `LisuanMonitor.app` |
 | ⬜ | UX | Silent Kernel Logs by Default (`-lsverbose` Opt-In) | Zero extraneous kernel log output during normal daily use |
@@ -73,7 +73,7 @@
 |   IOAccelerator proxy/telemetry |                                 |
 +----------------+----------------+----------------+----------------+
 | LsGopFB.kext   |         LsDRM.kext (1.3.11)                      |
-| (1.2.3)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
+| (1.2.4)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync Flip/LUT |  Shared VRAM · MCU Sensors · GPU Reset · Stats   |
 +----------------+--------------------------------------------------+
 |       Lisuan LX 7G100 Founders Edition Hardware (4c54:5006)       |
