@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-02 16:46  
-> **当前分支 / 提交**：`main`（`LsDRM 1.3.6` + `LsGopFB 1.2.2` + `LsAccel 1.1.4` + VC9000D 全通 + VC9000E Phase 1 跑通）  
+> **最后更新**：2026-12-04 11:27  
+> **当前分支 / 提交**：`main`（`LsDRM 1.3.7` + `LsGopFB 1.2.2` + `LsAccel 1.1.5` + 活动监视器 GPU 标签页/实时遥测全通 + VC9000D/E 硬编硬解全通）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -10,13 +10,13 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.6`** (`EA55941D`) | **`1.3.6`** (`EA55941D`) | ✅ GPU 软复位 + MCU 邮箱传感器 + VC9000D/VC9000E VCMD；`1.3.6` 将 Blit 超时放宽至 2000ms 并在软复位后自动恢复 VPU VCMD |
+| `LsDRM.kext` | **`1.3.7`** (`6EA6A6B1`) | **`1.3.7`** (`6EA6A6B1`) | ✅ 新增 `LsDRMGetTelemetry` 内核遥测接口（25 Hz Ring0/VRAM/VPU + 2s 节流 MCU 温度/风扇缓存），保留 2000ms Blit 超时与软复位后 VPU VCMD 自动恢复 |
 | `LsGopFB.kext` | **`1.2.2`** (`C3F4910B`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` + 每头 256×30-bit 硬件 CRTC Gamma LUT 已冷启加载 |
-| `LsAccel.kext` | `1.1.4` (`CC990149`) | `1.1.4` (`CC990149`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip 已验通 |
+| `LsAccel.kext` | **`1.1.5`** (`64AA4C25`) | **`1.1.5`** (`64AA4C25`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip + 独立 `IOWorkLoop` 实时写入 `PerformanceStatistics`（支持活动监视器 GPU 标签页 & `⌘4` GPU 历史记录，含 `-lsutiloff` 开关） |
 | `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`9FCD87EA`** | ✅ 全进程优先 `IOAccelLsDRMClient`，退出/注销 100% 零泄漏已实证 |
-| `liblsvt_h264.dylib` | **`5452F39E`** | **`D86FB498`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`653C329D`** | **`653C329D`** | ✅ `-O2` + 32 槽 `VkFence` 池 + 零拷贝扫描发布 + 自动注册 H.264/HEVC/AV1 VideoToolbox 硬解器 |
-| `LisuanMonitor.app` | **`1.0.0`** | **`1.0.0`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI 已实测全传感器正常 |
+| `liblsvt_h264.dylib` | **`6CF38819`** | **`6CF38819`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
+| `NVMTLDriver.bundle` | **`917285EE`** | **`A05C03B4`** | ✅ `-O2` + 32 槽 `VkFence` 池 + `nvmtl_keep_verdict` `usleep(50)` 降 CPU + 自动注册 VPU 编解码器；`A05C03B4` 精简 `MTLDevice.name` 为 `Lisuan 7G100 Series`（待安装，免重启） |
+| `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
 
 ---
 
@@ -44,8 +44,12 @@
 - [x] **零拷贝扫描输出 + 内核去自旋 + `VkFence` 复用池（`v1.2.9-zerocopy-sensors-pass` 全线验通）**
   - **阶段 A（`527e42c`）**：`NVMTLDriver` 32 槽 `VkFence` 池 + 紧致行 `image_read` 整块复制，实测 `[WS-5]` `209.8 → 290.5 FPS (+38.5%)`。
   - **阶段 B（`6cf585b`）**：`LsDRM 1.2.9` 去自旋 + 片上 VRAM→BAR0 零拷贝直出（修复 `pfn<<2` + GL2 屏障），实测 **3,081+ 帧 0 花屏 0 错帧**，显示 PCIe 搬运清零（支持热开关 `debug.lsdrm_zerocopy=0/1`）。
-- [ ] **进一步压低 `WindowServer` 合成 CPU（热点已定位：`nvmtl_keep_verdict` 38% + `surface-in/out` 47%）**
-  - **负结果记录（2026-12-02）**：尝试在 7G100 上跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `stage2_metal_test --ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚至 `653C329D`）。证明 7G100 上 `vkWaitForFences` 返回早于管线完全排空，witness barrier 不可绕过；后续应改为将 `nvmtl_keep_verdict` 的 `sched_yield()` 忙等替换为短暂休眠，或排查 `vkWaitForFences` 提前返回根因。
+- [x] **`LsDRM 1.3.7` + `LsAccel 1.1.5` 活动监视器 GPU 遥测全通（2026-12-04）**：
+  - `LsDRM 1.3.7`（`6EA6A6B1`）提供 `LsDRMGetTelemetry`（Ring0 / VRAM / VPU + 2 秒节流 MCU 缓存）；`LsAccel 1.1.5`（`64AA4C25`）在独立 `IOWorkLoop` 25 Hz 采样并每 240 ms 合并发布 `IOAccelerator::PerformanceStatistics`；
+  - 开启 `defaults write com.apple.ActivityMonitor ShowGPUTab -bool true` 后活动监视器顶部 `GPU` 标签页与 `⌘4` GPU 历史记录实机验通（`Device Utilization %` / `Temperature(C)` / `Fan Speed(RPM)` / `vramUsedBytes` 实时跳动）。
+- [ ] **进一步压低 `WindowServer` 合成 CPU（已从 `79–91%` 降至 `~66%`，继续排查剩余热点）**
+  - **有效优化（2026-12-02，`917285EE`）**：在 `nvmtl_keep_verdict` 保留 100% witness 机制的前提下，仅将 `sched_yield()` 忙等替换为 `usleep(50)`，冷启验通无卡死，`WindowServer` CPU 降至 `~66%`。
+  - **负结果记录（2026-12-02）**：尝试跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `--ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚）。证明 witness barrier 不可绕过。
 - [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
   - **已实机验通**：`sudo sysctl -w debug.lsdrm_gpu_reset=1` 触发 `GPU soft-reset #1 complete (reason=sysctl)`，`debug.lsdrm_reset_count=1`，复位后桌面零卡死零花屏，`debug.lsdrm_zc_blits` 从 `7156` 平滑继续增至 `11097`。
@@ -75,8 +79,8 @@
 # 核对已加载 kext 版本与 UUID
 kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB'
 
-# 查看硬件呈现计数器
-sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips
+# 查看硬件呈现与实时 GPU 利用率计数器
+sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips debug.lsaccel_gpu_util
 
 # 查看 LsDRM 1.2.7 资源池实时水位
 sysctl debug.lsdrm_bos debug.lsdrm_vms debug.lsdrm_pt_l2 debug.lsdrm_pt_free \

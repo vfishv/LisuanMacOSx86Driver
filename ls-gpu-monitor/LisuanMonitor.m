@@ -822,6 +822,11 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        NSString *icnsPath = [[NSBundle mainBundle] pathForResource:@"LisuanMonitor" ofType:@"icns"];
+        if (icnsPath) {
+            NSImage *appIcon = [[NSImage alloc] initWithContentsOfFile:icnsPath];
+            if (appIcon) [app setApplicationIconImage:appIcon];
+        }
         LisuanMonitorApp *delegate = [[LisuanMonitorApp alloc] init];
         app.delegate = delegate;
         [app run];

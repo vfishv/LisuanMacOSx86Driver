@@ -8,7 +8,7 @@
 
 # 目前的问题
 
-调整显示器分辨率可能导致黑屏等小问题。WebGL支持很差。不建议作为生产使用。
+调整显示器分辨率可能导致黑屏等小问题
 
 ---
 
@@ -33,12 +33,12 @@
 | ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲原子硬 Flip | 100% 硬件呈现，零错帧 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
-| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.4`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃 |
+| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.5`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；`1.1.5` 新增实时 `PerformanceStatistics` GPU 遥测（活动监视器 GPU 标签页 & `⌘4` GPU 历史记录全通） |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
 | ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | `debug.lsdrm_zerocopy=1`，消除显示路径 PCIe 搬运，支持热开关，实测 11,000+ 帧 0 花屏 |
-| ✅ | 性能 | `NVMTLDriver` `-O2` + 32 槽 `VkFence` 池 + 内核去自旋 | `[WS-5]` 2560×1440 合成达 `290.5 FPS`（+38.5%） |
-| ✅ | 稳定性 | GPU Hang 硬件软复位（免拔电恢复） | `LsDRM 1.3.0` 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），`debug.lsdrm_gpu_reset=1` 实机热恢复零卡死 |
-| ✅ | 监控 | 原生硬件传感器 & `LisuanMonitor.app` | 6 路片上温度、风扇 RPM、整卡/核心/显存功耗、电压、7 路模块频率、固件版本、25 Hz Ring0 占用率（带防毛刺校验） |
+| ✅ | 性能 | `NVMTLDriver` `-O2` + 32 槽 `VkFence` 池 + 去自旋休眠 | `[WS-5]` 2560×1440 合成达 `290.5 FPS`（+38.5%）；`nvmtl_keep_verdict` 替换 `sched_yield` 为 `usleep(50)`，实测 `WindowServer` CPU 从 `79–91%` 降至 `~66%`；设备名精简为 `Lisuan 7G100 Series` |
+| ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
+| ✅ | 监控 | 活动监视器 GPU 遥测 & `LisuanMonitor.app` | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持实时 GPU 核心/显存/视频编解码占用率、温度、风扇与 VRAM；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
 | ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
 | ⬜ | 性能 | 进一步降低 `WindowServer` 合成 CPU 占用 | 优化每帧 ~20 次窗口合成提交（异步 `surface-in` 上传与提交合批） |
 | ⬜ | 音频 | DP / HDMI 硬件音频输出（PCI `4c54:5010`） | 接入 7G100 板载 HDA 音频控制器 |
@@ -64,12 +64,12 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.4)          |                                 |
-|   IOAccelerator 代理 & 显示合成 |                                 |
+|   LsAccel.kext (1.1.5)          |                                 |
+|   IOAccelerator 代理 & GPU 遥测 |                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.0)                       |
-| (1.2.1)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · S3 PM   |
-| 显示/EDID/Flip |  MCU 传感器 · GPU 软复位 (gf_reset_hw)           |
+| LsGopFB.kext   |         LsDRM.kext (1.3.7)                       |
+| (1.2.2)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
+| 显示/Gamma/Flip|  MCU 传感器 · GPU 软复位 · LsDRMGetTelemetry     |
 +----------------+--------------------------------------------------+
 |         Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006)           |
 +-------------------------------------------------------------------+
