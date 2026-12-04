@@ -8,8 +8,11 @@
 
 # 目前的问题
 
-调整显示器分辨率可能导致黑屏等小问题
+压力测试偶尔死机，跑webgl可能死机。调整显示器分辨率可能导致黑屏等小问题。WebGL支持很差。不建议作为生产使用。常用app倒是稳定。后面需要打磨到稳定！
 
+## Geekbench 7.1.0 for macOS AVX2
+Metal Score:https://browser.geekbench.com/v7/gpu/463764
+OpenCL Score:https://browser.geekbench.com/v7/gpu/463776
 ---
 
 ## 实测软硬件环境
