@@ -335,7 +335,11 @@ void nvmtl_vk_pre_hold(void *retained);
 extern void (*nvmtl_pre_release_hook)(void *);
 extern void (*nvmtl_pre_submit_hook)(void);
 int  nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_bytes);
-int  nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id, size_t row_bytes);
+int  nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id, uint32_t surf_seed, size_t row_bytes, uint64_t *gen_out);
+int  nvmtl_ls_scanout_try_restore(nvk_queue *q, nvk_image *img, uint32_t surf_id, uint32_t surf_seed, size_t row_bytes, uint64_t *gen_out);
+uint64_t nvmtl_ls_scanout_current_gen(uint32_t surf_id, uint32_t surf_seed);
+int  nvmtl_ls_scanout_has_slot(uint32_t surf_id);
+void nvmtl_ls_scanout_invalidate(uint32_t surf_id);
 /* Fused SurfaceOut (0x4c54): record scanout detile or HOST_CACHED readback into the main command buffer
  * before its single vkQueueSubmit + nvmtl_keep_verdict, halving submits & eliminating lock-held GPU waits. */
 typedef struct {
@@ -351,11 +355,13 @@ typedef struct {
     uint64_t  zc_gva;         /* GPU VA of linear scanout buffer (kind==2) */
     size_t    zc_need;        /* byte length (kind==2) */
     uint32_t  zc_row_bytes;   /* pitch (kind==2) */
-    int       zc_already_pub; /* 1 if already published to LsDRM (kind==2) */
+    int       zc_already_pub; /* unused legacy field (kept zeroed) */
+    int       zc_sub;         /* ping-pong sub-buffer index 0 or 1 (kind==2) */
+    uint32_t  zc_seed;        /* IOSurfaceGetSeed() at fuse_begin (kind==2) */
 } nvmtl_fused_out;
 int  nvmtl_ls_fuse_surfout_on(void);
-int  nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id, size_t row_bytes, nvmtl_fused_out *out);
-int  nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine);
+int  nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id, uint32_t surf_seed, size_t row_bytes, nvmtl_fused_out *out);
+int  nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine, uint32_t cur_seed, uint64_t *gen_out);
 int  nvmtl_ls_readback_fuse_begin(nvk_cmdbuf *c, nvk_image *img, size_t row_bytes, nvmtl_fused_out *out);
 void nvmtl_ls_readback_fuse_release(nvmtl_fused_out *fo, int quarantine);
 int  nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t row_bytes);

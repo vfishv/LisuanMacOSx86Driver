@@ -193,6 +193,7 @@ public:
     unsigned long long  getBytesPerRow() const;
     unsigned int        getPixelFormat() const;
     unsigned int        getSurfaceID() const;
+    unsigned int        getLockSeed() const;
 };
 class IOAccelDisplayPipeTransaction2 {
 public:
@@ -282,7 +283,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_proc_submitters, CTLFLAG_RD | CTLFLAG_LOCKE
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.10", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.11", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -1190,15 +1191,16 @@ public:
         return fDRM;
     }
 
-    IOReturn blitSurface(uint32_t surfID, IOMemoryDescriptor *md, uint64_t dstVramOff, uint32_t bytes) {
+    IOReturn blitSurface(uint32_t surfID, uint32_t surfSeed, IOMemoryDescriptor *md, uint64_t dstVramOff, uint32_t bytes) {
         IOService *drm = fDRM;
         if (!drm || !md || !bytes) return kIOReturnNotReady;
         const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_BLIT_FN_NAME);
         if (!sym) return kIOReturnNoMemory;
         LsDRMBlitReq req {};
-        req.abi_version  = LS_DRM_BLIT_ABI_VERSION;
+        req.abi_version  = LS_DRM_BLIT_ABI_VERSION2;
         req.surface_id   = surfID;
         req.bytes        = bytes;
+        req.surf_seed    = surfSeed;
         req.md           = md;
         req.dst_vram_off = dstVramOff;
         IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
@@ -1475,7 +1477,7 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.9 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1)",
+        LSACCEL_LOG("started v1.1.11 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0);
         return true;
     }
@@ -1969,7 +1971,7 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
     if (gLsAccelHwBlit != 0 && rawMatch && P == q.pitch && a->hasDRMBlit()) {
         uint64_t frameBytes = H * P;
         if (frameBytes > 0 && frameBytes <= 0x04000000ULL) {
-            IOReturn br = a->blitSurface(s->getSurfaceID(), md, flipOff, (uint32_t)frameBytes);
+            IOReturn br = a->blitSurface(s->getSurfaceID(), s->getLockSeed(), md, flipOff, (uint32_t)frameBytes);
             if (br == kIOReturnSuccess) {
                 fShadow[0].valid = 0;
                 fShadow[1].valid = 0;

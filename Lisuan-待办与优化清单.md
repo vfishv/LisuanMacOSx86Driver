@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-04 21:58  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.16`** `74A3BD6A` + **`libvulkan_lisuan.dylib 434F9B1A`** + **`LsAccel 1.1.10`** `6059132B` + **`LsGopFB 1.2.6`** `369EA144` + `NVMTLDriver 76B45CD4` + **`libnvmtl_translate FF0EEC74`** + **`liblsvt_h264 A6000B43`**：真实 DRM `syncobj` 围栏、Ring0 `mmio_head` 防套圈 + 64 KiB `kcmd` + 非强抢 LRU `procid` + WindowServer 高优门禁与 `hw_limit=2`、4K@120Hz + 2K@60Hz 混刷双屏、10-bit `X2R10G10B10` 硬件扫描、Chrome AV1 硬解与 Saltline WebGL 3D 出画全通，实机 `313,981+` 提交、`151,331+` syncobj waits、`0` 超时、`0` 复位）  
+> **最后更新**：2026-12-04 23:11  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.18`** `44262953` + **`LsAccel 1.1.11`** `E9EFF2AE` + **`NVMTLDriver 13C1764F`** + **`libvulkan_lisuan.dylib 434F9B1A`** + **`LsGopFB 1.2.6`** `369EA144` + **`libnvmtl_translate FF0EEC74`** + **`liblsvt_h264 A6000B43`**：开机默认 `debug.lsdrm_zerocopy=1` 双缓冲乒乓 + 片上 GDDR6 恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 校验全通，实机 `6,935 / 6,954` 帧 99.7% 零拷贝、`unpublishes=11`、`[WS-5]` `190.6 FPS`、`syncobj_timeouts=0`、`reset_count=0`，窗口拖动原位置残影消除）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -10,13 +10,13 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.16`** (`74A3BD6A`) | **`1.3.16`** (`74A3BD6A`) | ✅ 已冷启验通！在 `1.3.14` 基础上叠加 `1.3.15`（Ring0 `mmio_head` 防套圈、64 KiB `kcmd` 2048 槽回收、非强抢无锁 `procid` 驱逐、真实 DRM `syncobj` 4096 槽表与 `LS_GF_CS signal_objects`）+ `1.3.16`（WindowServer/Blit/Pageoff 高优直通与 `HighPrioGuard` 让路、Ring0 `hw_limit=2` 与多进程防独占，支持 `debug.lsdrm_sched_prio` / `debug.lsdrm_hw_limit` 零重启热调），实机 `reset_count=0`、`syncobj_timeouts=0` |
+| `LsDRM.kext` | **`1.3.18`** (`44262953`) | **`1.3.18`** (`44262953`) | ✅ 已冷启验通！开机默认 `debug.lsdrm_zerocopy=1`（支持 `-lszerocopyoff` 与运行时 `sysctl` 急停）+ `SURF_PUBLISH` `UNPUBLISH`/`FLAG_SEED` + `LsDRMBlitReq` ABI v2 seed 校验 + 16 槽 `LS_BLIT_SLOTS` + WindowServer 高优门禁与 `hw_limit=2` + 真实 DRM `syncobj`，实机 `6,935/6,954` 帧 99.7% 零拷贝、`unpublishes=11`、`syncobj_timeouts=0`、`reset_count=0` |
 | `LsGopFB.kext` | **`1.2.6`** (`369EA144`) | **`1.2.6`** (`369EA144`) | ✅ 已冷启验通！4K@120Hz（HBR3+DSC+1C4P PLL）+ 2K@60Hz 混刷双屏、10-bit `X2R10G10B10` 硬件扫描（`kIO30BitDirectPixels` + ABI v4 `scanout_30bit`，支持 `-lsno10bit`）、modeset 静音 Flip/VBL、256×30-bit 硬件 Gamma LUT、`Reg_Sr_2f` VSync 边沿翻页、`LsGopFBWaitFlip`（`181` 次命中 `0` 超时）与 `Rback_Vcounter` 锁相 VBL |
-| `LsAccel.kext` | **`1.1.10`** (`6059132B`) | **`1.1.10`** (`6059132B`) | ✅ 已冷启验通！`LsVkProcSubmitter : IOAccelSubmitter2` 独立 workloop 每 240 ms 更新活动监视器逐进程 GPU 统计（实测 11 活跃进程，`debug.lsaccel_proc_submitters=11`，支持 `-lsprocstatsoff`）+ 10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换），实机 `24,849/24,849` 帧 HW-BLIT + Flip 零错误 |
+| `LsAccel.kext` | **`1.1.11`** (`E9EFF2AE`) | **`1.1.11`** (`E9EFF2AE`) | ✅ 已冷启验通！在 `1.1.10` 基础上接入 `IOSurface::getLockSeed()`（`IOSurface.kext` `0xfbd8`/`0x84f3` 实证）经 `LsDRMBlitReq` ABI v2 传入实机 seed 供 `zerocopy=1` 一致性校验，实机 `6,954/6,954` 帧 HW-BLIT + Flip 零错误 |
 | `libvulkan_lisuan.dylib` | **`434F9B1A`** | **`434F9B1A`** | ✅ 已加载，接入真实 `drmSyncobjWait`/`TimelineWait`/`Reset`/`Signal`/`Query`/`TimelineSignal`（相对 `CLOCK_MONOTONIC` 超时 + Darwin `ETIMEDOUT/ETIME` → Linux `ETIME=62` 转换 + 旧内核 `ENOTSUP` 优雅降级），保留 `ls_nvk_stage_import` / `ls_nvk_surface_dirty` 与 `b_drmPrimeFDToHandle` |
 | `libnvmtl_translate.dylib` | **`FF0EEC74`** | **`FF0EEC74`** | ✅ NullMoth `v3.1` + `patches/translator-single-element-sampler-array.patch`（修复 `array<sampler, 1>` byval 采样器数组翻译失败导致的 WebGL 白屏，64/64 单测 + `spirv-val` + Chrome 实机验通） |
 | `liblsvt_h264.dylib` | **`A6000B43`** | **`A6000B43`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1，已根治 Chrome 多标签页 AV1 暂停切页死锁 & 动态分辨率输出）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`76B45CD4`** | **`6749EB7D`** | 🔄 `6749EB7D` 对 `0x4c54` 默认开启 `NVMTL_SURF_IMPORT_CACHE`（实测 `1024×768` IOSurface 封装 `1.427 → 0.007 ms`，204× 加速，`[WS-5]` `1036.1 FPS`；保留 `=0` 覆盖，随 `LsDRM 1.3.10` 一并部署） |
+| `NVMTLDriver.bundle` | **`13C1764F`** | **`13C1764F`** | ✅ 已装机冷启验通！`LS_ZC_SLOTS` 8 → 16 双缓冲乒乓 `buf[2]` + 片上 GDDR6 恢复 `nvmtl_ls_scanout_try_restore()` + 单调世代 `_zcGen` + 回退/淘汰 `UNPUBLISH` + `nvmtl_zc_ioctl` `errOut` 校验（并含 `0x4c54` 默认 `NVMTL_SURF_IMPORT_CACHE=1`） |
 | `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
 
 ---
@@ -55,9 +55,9 @@
 - [x] **4K@120Hz 混刷双屏 & 10-bit `X2R10G10B10` 硬件扫描全通（`LsGopFB 1.2.4 → 1.2.6` + `LsAccel 1.1.10`，2026-12-04）**：
   - `LsGopFB 1.2.4` 解锁 HBR3 + DSC + 2400 MHz 1C4P PLL（64 档模式）与 modeset 静音 Flip/VBL，实现 **4K@120Hz + 2K@60Hz** 混刷双屏；
   - `LsGopFB 1.2.6`（`369EA144`）+ `LsAccel 1.1.10`（`6059132B`）新增 10-bit `DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`（支持 `-lsno10bit`），并打通 `l10r` 零拷贝 DMA Blit 与 `BGRA`/`RGhA` 8↔10-bit 无色偏转换，已冷启验通（`15,209/15,209` 帧 HW-BLIT + Flip、`flip_wait_timeouts=0`）；安装脚本：[install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh](ls-gopfb/install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh)。
-- [ ] **修复 `debug.lsdrm_zerocopy=1` 窗口拖动原位置残影 & Safari 视频播放横线撕裂**
-  - `zerocopy=1` 残影已 100% 隔离归因于 `LsDRM` / `NVMTLDriver` 零拷贝路径的扫描输出脏区与围栏同步（`zerocopy=0` 下完全消失），待修复后重新评估默认开启零拷贝；
-  - Safari 视频播放横线撕裂待后续专项定位（`LsGopFB` VSync 翻页时序 vs 视频播放合成路径）。
+- [ ] **收口 `debug.lsdrm_zerocopy=1` 偶发轻微闪烁 & Safari 视频播放横线撕裂（原位置残影已于 `LsDRM 1.3.17/1.3.18` + `LsAccel 1.1.11` + `NVMTLDriver 13C1764F` 消除并默认开启！）**
+  - **2026-12-04 残影根治与开机默认开启已验通（`1.3.18` + `1.1.11` + `13C1764F`）**：通过 `LS_ZC_SLOTS` 16 槽双缓冲乒乓 `buf[2]`、片上 GDDR6 恢复 `nvmtl_ls_scanout_try_restore()` + `_zcGen`、回退/淘汰 `UNPUBLISH`、`LS_BLIT_SLOTS=16` 与 `IOSurface::getLockSeed()` ABI v2 校验，冷启默认 `zerocopy=1` 一次进桌面（`6,935/6,954` 帧 99.7% 零拷贝、`unpublishes=11` 有效拦截切换期旧槽、`[WS-5]` `147.0 → 190.6 FPS (+29.7%)`、`reset_count=0`，窗口拖动原位置残影/错位碎片消除，保留 `-lszerocopyoff` 与 `sysctl` 急停）。安装脚本：[install-lsdrm-1.3.17-lsaccel-1.1.11-zerocopy.sh](ls-drm/install-lsdrm-1.3.17-lsaccel-1.1.11-zerocopy.sh)、[install-lsdrm-1.3.18-zerocopy-default-on.sh](ls-drm/install-lsdrm-1.3.18-zerocopy-default-on.sh)。
+  - **剩余细项**：① `zerocopy=1` 下偶发轻微闪烁待后续排查（核查 `NVMTLDriver` 首帧发布时序与 `LsGopFB` VSync 翻页对齐）；② Safari 视频播放横线撕裂待与 Saltline 画面断裂一并定位。
 - [ ] **进一步压低 `WindowServer` 合成 CPU（已从 `79–91%` 降至 `~66%`，`CDE2734C` 纯用户态融合提交已就绪，后续可进一步做跨进程 VRAM 零拷贝）**
   - **有效优化 1（2026-12-02，`917285EE`）**：在 `nvmtl_keep_verdict` 保留 100% witness 机制的前提下，将 `sched_yield()` 忙等替换为 `usleep(50)`，冷启验通无卡死，`WindowServer` CPU 降至 `~66%`。
   - **有效优化 2（2026-12-04，`CDE2734C`，纯用户态免重启）**：

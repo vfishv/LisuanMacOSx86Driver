@@ -217,6 +217,8 @@ int ls_render_blit_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t bytes, 
 int ls_render_blit_vram_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t src_vram_off,
                                uint64_t bytes, uint64_t dst_vram_off,
                                uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
+/* Drain & drop cached VRAM blit PTE slots for surf_id before unpublish / buffer destruction */
+void ls_render_blit_vram_invalidate(ls_render_dev *dev, uint32_t surf_id);
 
 /* Cross-process IOSurface shared high-VRAM pool + kernel pin/unpin + VRAM->SysMem hardware DMA pageoff */
 int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,

@@ -79,14 +79,20 @@ struct ls_drm_surf_dirty {
     uint32_t status;        /* [out] 0=ok, 0x80000007=BUSY, else refused */
 };
 
-/* Private macOS-only ioctl: WindowServer zero-copy VRAM scanout surface publish/query */
+/* Private macOS-only ioctl: WindowServer zero-copy VRAM scanout surface query/publish/unpublish */
+#define LS_SURF_PUB_QUERY         0u
+#define LS_SURF_PUB_PUBLISH       1u
+#define LS_SURF_PUB_UNPUBLISH     2u
+#define LS_SURF_PUB_OP_MASK       0xffu
+#define LS_SURF_PUB_FLAG_SEED     (1u << 8) /* publish passes IOSurfaceGetSeed() in is_scanout */
+
 struct ls_drm_surf_publish {
     uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
-    uint32_t flags;         /* [in]  0=query is_scanout, 1=publish linear VRAM gpu_va */
+    uint32_t flags;         /* [in]  low 8b: 0=query, 1=publish, 2=unpublish; bit8=has_seed */
     uint64_t gpu_va;        /* [in]  caller VM GPUVA of contiguous linear VRAM buffer */
     uint64_t bytes;         /* [in]  buffer byte size */
     uint32_t row_bytes;     /* [in]  linear bytesPerRow */
-    uint32_t is_scanout;    /* [out] 1 if surface_id is active scanout & zerocopy enabled */
+    uint32_t is_scanout;    /* [in]  surf_seed when PUBLISH|FLAG_SEED; [out] 1 if active scanout & zerocopy enabled */
 };
 
 #define LS_DRM_IOCTL_BASE         'd'

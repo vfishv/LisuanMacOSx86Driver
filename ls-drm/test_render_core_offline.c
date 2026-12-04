@@ -1303,6 +1303,59 @@ int main(void) {
         if (!okk) fails++;
     }
 
+    /* Check L (1.3.17): 16-slot ping-pong VRAM blit cache + ls_render_blit_vram_invalidate coherence */
+    {
+        volatile uint64_t *sim_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+        ls_render_diag d0l;
+        ls_render_get_diag(g_rdev, &d0l);
+        *sim_fence = d0l.last_fence;
+        memcpy(g_mmio_base + 0x10004, &d0l.ring0_tail_bytes, 4);
+
+        int okl = 1;
+        /* Submit 6 scanout surfaces x 2 ping-pong high-VRAM buffers (12 slots <= 16 LS_BLIT_SLOTS) */
+        for (uint32_t s = 0; s < 6u && okl; s++) {
+            uint32_t sid = 0x5000u + s;
+            for (uint32_t sub = 0; sub < 2u; sub++) {
+                uint64_t src_vram = (256ULL << 20) + ((uint64_t)(s * 2u + sub) * (4ULL << 20));
+                uint64_t f = 0, foff = 0;
+                int rc = ls_render_blit_vram_submit(g_rdev, sid, src_vram, 256u * 1024u, 0x0ULL, &f, &foff);
+                if (rc != 0 || f == 0) { okl = 0; break; }
+                ls_render_diag dt;
+                ls_render_get_diag(g_rdev, &dt);
+                *sim_fence = dt.last_fence;
+                memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+            }
+        }
+        /* Re-submit ping-pong pair for sid=0x5000: must hit cached PTEs (pt_l2_count unchanged!) */
+        ls_render_diag d_pre_hit, d_post_hit;
+        ls_render_get_diag(g_rdev, &d_pre_hit);
+        for (uint32_t sub = 0; sub < 2u && okl; sub++) {
+            uint64_t src_vram = (256ULL << 20) + ((uint64_t)sub * (4ULL << 20));
+            uint64_t f = 0, foff = 0;
+            if (ls_render_blit_vram_submit(g_rdev, 0x5000u, src_vram, 256u * 1024u, 0x0ULL, &f, &foff) != 0) okl = 0;
+            ls_render_diag dt;
+            ls_render_get_diag(g_rdev, &dt);
+            *sim_fence = dt.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dt.ring0_tail_bytes, 4);
+        }
+        ls_render_get_diag(g_rdev, &d_post_hit);
+        if (d_post_hit.pt_l2_count != d_pre_hit.pt_l2_count) okl = 0;
+
+        /* Invalidate sid=0x5000 and re-submit at a new VRAM address -> must remap & walk cleanly */
+        ls_render_blit_vram_invalidate(g_rdev, 0x5000u);
+        uint64_t new_src = (512ULL << 20);
+        uint64_t f_new = 0, foff_new = 0;
+        if (ls_render_blit_vram_submit(g_rdev, 0x5000u, new_src, 256u * 1024u, 0x0ULL, &f_new, &foff_new) != 0) okl = 0;
+        ls_render_diag dend;
+        ls_render_get_diag(g_rdev, &dend);
+        *sim_fence = dend.last_fence;
+        memcpy(g_mmio_base + 0x10004, &dend.ring0_tail_bytes, 4);
+
+        printf("  [CHECK L] 1.3.17 16-slot ping-pong VRAM blit cache + invalidate (12-surf hit l2=%u==%u remap_f=%llu): %s\n",
+               d_pre_hit.pt_l2_count, d_post_hit.pt_l2_count, (unsigned long long)f_new, okl ? "PASS" : "FAIL");
+        if (!okl) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u, PT_free=%u, mapped_4KB_pages=%u, ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

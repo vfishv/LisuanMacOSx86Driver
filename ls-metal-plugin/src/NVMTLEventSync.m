@@ -34,7 +34,7 @@ static void nvmtl_part_release_fused(NVMTLSubmissionPart *part, int quarantine) 
     for (uint32_t i = 0; i < part->fusedOutCount; i++) {
         nvmtl_fused_out *fo = &part->fusedOuts[i];
         if (fo->kind == 1) nvmtl_ls_readback_fuse_release(fo, quarantine);
-        else if (fo->kind == 2) nvmtl_ls_scanout_fuse_end(fo, 0, quarantine);
+        else if (fo->kind == 2) nvmtl_ls_scanout_fuse_end(fo, 0, quarantine, 0, NULL);
     }
     free(part->fusedOuts);
     part->fusedOuts = NULL;
@@ -61,7 +61,8 @@ static void nvmtl_part_fuse_surface_outs(NVMTLSubmissionPart *part) {
         memset(&fo, 0, sizeof fo);
         int ok = -1;
         if (r->_plane == 0) {
-            ok = nvmtl_ls_scanout_fuse_begin(&part->commands, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf), row, &fo);
+            ok = nvmtl_ls_scanout_fuse_begin(&part->commands, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
+                                             IOSurfaceGetSeed(r->_surf), row, &fo);
         }
         if (ok != 0) {
             ok = nvmtl_ls_readback_fuse_begin(&part->commands, &r->_i, row, &fo);
@@ -86,9 +87,11 @@ static int nvmtl_part_consume_fused(NVMTLSubmissionPart *part, NVMTLTexture *t, 
         if (part->fusedTextures[i] != r) continue;
         nvmtl_fused_out *fo = &part->fusedOuts[i];
         if (fo->kind == 2) {
-            int rc = nvmtl_ls_scanout_fuse_end(fo, 1, 0);
+            uint64_t zgen = 0;
+            uint32_t curSeed = r->_surf ? IOSurfaceGetSeed(r->_surf) : 0;
+            int rc = nvmtl_ls_scanout_fuse_end(fo, 1, 0, curSeed, &zgen);
             if (rc == 0) {
-                *outOk = [r nvmtlSurfaceOutFusedScanout];
+                *outOk = [r nvmtlSurfaceOutFusedScanout:zgen];
                 return 1;
             }
             return 0; /* publish failed: let fallback handle it */
@@ -142,6 +145,21 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
             if (writer && writer != cb && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) return YES;
         }
         return NO;
+    }
+}
+static NVMTLCommandBuffer *nvmtl_surface_foreign_writer(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+    if (!cb || !t || !t->_surf || t->_vramOn) return nil;
+    @synchronized ([NVMTLCommandBuffer class]) {
+        id key = nvmtl_surface_writer_key(t);
+        for (id queue in nvmtl_surface_writers.keyEnumerator) {
+            NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+            NVMTLPendingSurfaceWrite *write = writes[key];
+            NVMTLCommandBuffer *writer = write ? write->buffer : nil;
+            NVMTLTexture *backing = write ? write->texture : nil;
+            if (writer && writer != cb && backing && backing != t && write->seed == IOSurfaceGetSeed(t->_surf))
+                return writer;
+        }
+        return nil;
     }
 }
 static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {

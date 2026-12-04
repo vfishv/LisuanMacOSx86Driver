@@ -1291,6 +1291,7 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     [cb->_surfOverwrites addObject:r];
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+static NVMTLCommandBuffer *nvmtl_surface_foreign_writer(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
@@ -1299,6 +1300,11 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
+    if (r->_surf && r->_plane == 0 && !r->_vramOn &&
+        nvmtl_ls_scanout_has_slot((uint32_t)IOSurfaceGetID(r->_surf))) {
+        NVMTLCommandBuffer *other = nvmtl_surface_foreign_writer(cb, r);
+        if (other) [other waitUntilCompleted];
+    }
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -1614,7 +1620,12 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     @synchronized (nvmtl_surface_sync(r)) {
     if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
-    if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen)) return;
+    const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
+    const uint64_t curZcGen = (r->_plane == 0 && !r->_vramOn)
+                            ? nvmtl_ls_scanout_current_gen((uint32_t)IOSurfaceGetID(r->_surf), curSeed)
+                            : 0;
+    if (r->_surfSynced && curSeed == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen) &&
+        curZcGen == r->_zcGen) return;
     if (!r->_clientWritten && nvmtl_busy_foreign(r->_surf, r->_plane)) { r->_clientWritten = YES; nvmtl_busy_wait(r->_surf, r->_plane); }
     if (r->_surfSynced && !r->_vramOn && vgen == r->_surfGen && nvmtl_plane_seed_on()) {
         // the seed moved, but only through our own surface-outs of other planes: this plane's image is still current
@@ -1634,7 +1645,19 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
-          return; } }
+          return; }
+      /* Stage 5B Zero-Copy Scanout restore: when a new/recreated/aliased NVMTLTexture wraps a
+       * scanout IOSurface whose latest pixels live in published on-die VRAM (and CPU seed has NOT
+       * moved), restore directly via GDDR6 vkCmdCopyBufferToImage instead of uploading stale CPU RAM! */
+      if (r->_plane == 0 && !r->_vramOn) {
+          uint64_t restoredGen = 0;
+          size_t zrow = IOSurfaceGetBytesPerRowOfPlane(r->_surf, 0);
+          if (zrow && nvmtl_ls_scanout_try_restore(r->_q, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
+                                                   now, zrow, &restoredGen) == 0) {
+              r->_surfSeed = now; r->_surfSynced = YES; r->_surfGen = vgen; r->_zcGen = restoredGen;
+              return;
+          }
+      } }
     uint32_t seed = 0;
     if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { nvlog("G13 surface-in: IOSurfaceLock FAILED"); return; }
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
@@ -1650,7 +1673,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
-    r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen;
+    r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen; r->_zcGen = 0;
     g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-in #%u: %ux%u surface %p seed %u uploaded", n, r->_i.w, r->_i.h, (void *)r->_surf, seed);
     }
@@ -1704,12 +1727,18 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     }
     /* Stage 5B Zero-Copy Scanout (WindowServer only): detile directly inside 7G100 VRAM & publish to LsDRM,
      * skipping IOSurfaceLock, PCIe readback, and 15-33 MB CPU memcpy completely! */
-    if (r->_plane == 0 &&
-        nvmtl_ls_scanout_try_publish(r->_q, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
-                                     IOSurfaceGetBytesPerRowOfPlane(r->_surf, 0)) == 0) {
-        r->_surfSeed = IOSurfaceGetSeed(r->_surf);
-        r->_surfSynced = YES;
-        return YES;
+    if (r->_plane == 0) {
+        uint32_t pubSeed = IOSurfaceGetSeed(r->_surf);
+        uint64_t pubGen = 0;
+        if (nvmtl_ls_scanout_try_publish(r->_q, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
+                                         pubSeed, IOSurfaceGetBytesPerRowOfPlane(r->_surf, 0), &pubGen) == 0) {
+            r->_surfSeed = pubSeed;
+            r->_surfSynced = YES;
+            r->_zcGen = pubGen;
+            return YES;
+        }
+        /* Falling back to CPU IOSurface write: invalidate any prior published VRAM entry in LsDRM! */
+        nvmtl_ls_scanout_invalidate((uint32_t)IOSurfaceGetID(r->_surf));
     }
     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     uint32_t lockopt = nvmtl_noseed() ? kIOSurfaceLockReadOnly : 0;
@@ -1734,7 +1763,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
         os_unfair_lock_unlock(&g_ps_lock);
     }
     if (rc || unlocked != kIOReturnSuccess) { nvlog("G13 surface-out: readback FAILED (%ux%u)", r->_i.w, r->_i.h); return NO; }
-    r->_surfSeed = seed; r->_surfSynced = YES;
+    r->_surfSeed = seed; r->_surfSynced = YES; r->_zcGen = 0;
     r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("G13 surface-out #%u: %ux%u surface %p seed %u, %.2f ms", n, r->_i.w, r->_i.h,
@@ -1742,12 +1771,18 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     return YES;
     }
 }
-- (BOOL)nvmtlSurfaceOutFusedScanout {
+- (BOOL)nvmtlSurfaceOutFusedScanout:(uint64_t)zcGen {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return YES;
     @synchronized (nvmtl_surface_sync(r)) {
-        r->_surfSeed = IOSurfaceGetSeed(r->_surf);
-        r->_surfSynced = YES;
+        if (zcGen != 0) {
+            r->_surfSeed = IOSurfaceGetSeed(r->_surf);
+            r->_surfSynced = YES;
+            r->_zcGen = zcGen;
+        } else {
+            r->_surfSynced = NO;
+            r->_zcGen = 0;
+        }
         return YES;
     }
 }
@@ -1755,6 +1790,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf || !src || !tight || !rows) return NO;
     @synchronized (nvmtl_surface_sync(r)) {
+        if (r->_plane == 0) nvmtl_ls_scanout_invalidate((uint32_t)IOSurfaceGetID(r->_surf));
         uint32_t lockopt = nvmtl_noseed() ? kIOSurfaceLockReadOnly : 0;
         uint32_t lockSeed = 0;
         if (IOSurfaceLock(r->_surf, lockopt, &lockSeed) != kIOReturnSuccess) {
@@ -1779,7 +1815,7 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
             os_unfair_lock_unlock(&g_ps_lock);
         }
         if (rc || unlocked != kIOReturnSuccess) return NO;
-        r->_surfSeed = seed; r->_surfSynced = YES;
+        r->_surfSeed = seed; r->_surfSynced = YES; r->_zcGen = 0;
         r->_surfGen = r->_vramOn ? r->_surfGen : nvmtl_vram_gen(r->_surf, r->_plane);
         if (r->_vramOn && !lockopt) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
         return YES;

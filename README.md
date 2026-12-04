@@ -36,10 +36,10 @@
 | ✅ | 显示 | DP 热插拔 & DPMS 息屏唤醒 | 显示器热插拔与息屏/亮屏稳定恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲 VSync 原子硬 Flip | 100% 硬件呈现，Blit 前确认上一帧翻页已锁存，消除拖动撕裂锯齿 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
-| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.10`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待，以及 10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换） |
+| ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.11`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待、`IOSurface::getLockSeed()` ABI v2 零拷贝一致性传递，以及 10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换） |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
-| ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出 | 支持热开关 `debug.lsdrm_zerocopy=0/1`（`LsDRM 1.3.14` 起默认 `0` 以避免窗口拖动原位置残影，可按需 `sysctl` 热启 `=1`） |
-| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0` / `debug.lsdrm_zerocopy=0`（均支持 `sysctl` 热切换） |
+| ✅ | 性能 | 片上 VRAM → BAR0 零拷贝扫描输出（`LsDRM 1.3.18` + `LsAccel 1.1.11` + `NVMTLDriver 13C1764F`） | 开机默认开启 `debug.lsdrm_zerocopy=1`（支持 `-lszerocopyoff` 与 `sysctl` 秒级关闭）；16 槽双缓冲乒乓 + 片上 GDDR6 局部脏区恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 一致性校验，消除窗口拖动原位置残影与碎片，实机 `6,935/6,954` 帧 99.7% 零拷贝、`[WS-5]` `190.6 FPS` |
+| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.18` + `LsAccel 1.1.11`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0` / `debug.lsdrm_zerocopy=1`（均支持 `sysctl` 热切换） |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + 融合 `SurfaceOut` + `HOST_CACHED` 读回池 | 融合 App 读回与 WindowServer 扫描 detile 进主 CommandBuffer 尾部（Ring0 提交精确减半 `-50%`），配合 `HOST_CACHED`（`type[3]`）池与跳过无用 `nvmtl_vram_gen` IPC，2560×1440 IOSurface 实测 `189.9 → 272.9 FPS (+43.7%)`；设备名精简为 `Lisuan 7G100 Series` |
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
@@ -71,10 +71,10 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.10)         |                                 |
+|   LsAccel.kext (1.1.11)         |                                 |
 |   IOAccelerator 代理/遥测/逐进程|                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.16)                      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.18)                      |
 | (1.2.6)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync硬Flip/LUT|  跨进程共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+

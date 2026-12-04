@@ -9653,7 +9653,7 @@ int nvmtl_vk_image_read(nvk_queue *q, nvk_image *img, void *dst, size_t row_byte
     return rc ? -1 : 0;
 }
 
-/* ---- Stage 5B Zero-Copy Scanout: on-die VRAM detile + LsDRM publish (WindowServer only) ---- */
+/* ---- Stage 5B Zero-Copy Scanout: ping-pong VRAM detile + VRAM restore + seed-checked LsDRM publish ---- */
 typedef struct {
     uint32_t surface_id;
     uint32_t flags;
@@ -9663,17 +9663,26 @@ typedef struct {
     uint32_t is_scanout;
 } ls_zc_publish_req;
 #define LS_ZC_IOCTL_SURF_PUBLISH (0xC0000000u | (((uint32_t)sizeof(ls_zc_publish_req) & 0x1fffu) << 16) | ((uint32_t)'d' << 8) | 0x3du)
+#define LS_ZC_OP_QUERY           0u
+#define LS_ZC_OP_PUBLISH         1u
+#define LS_ZC_OP_UNPUBLISH       2u
+#define LS_ZC_FLAG_SEED          (1u << 8)
 
-#define LS_ZC_SLOTS 8
+#define LS_ZC_SLOTS 16
 typedef struct {
     uint32_t       surf_id;
     size_t         size;
-    VkBuffer       buf;
-    VkDeviceMemory mem;
-    uint64_t       gpu_va;
+    uint32_t       row_bytes;
+    uint32_t       w, h;
+    VkBuffer       buf[2];
+    VkDeviceMemory mem[2];
+    uint64_t       gpu_va[2];
+    int            in_flight[2];
+    int            active_idx; /* 0 or 1: latest completed & published ping-pong buffer */
+    int            valid;      /* 1 if buf[active_idx] holds coherent published pixels */
+    uint32_t       seed;       /* IOSurfaceGetSeed() at publish time */
+    uint64_t       gen;        /* monotonic generation bumped on every completed publish */
     uint64_t       lru;
-    int            published;
-    int            in_flight;
 } ls_zc_slot;
 
 static pthread_mutex_t g_zc_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -9681,6 +9690,7 @@ static io_connect_t    g_zc_conn = IO_OBJECT_NULL;
 static int             g_zc_conn_tried = 0;
 static ls_zc_slot      g_zc_slots[LS_ZC_SLOTS];
 static uint64_t        g_zc_tick = 0;
+static uint64_t        g_zc_gen_seq = 0;
 
 static io_connect_t nvmtl_zc_connect(void)
 {
@@ -9704,13 +9714,244 @@ static io_connect_t nvmtl_zc_connect(void)
 static int nvmtl_zc_ioctl(io_connect_t conn, ls_zc_publish_req *req)
 {
     uint64_t scalar = (uint64_t)LS_ZC_IOCTL_SURF_PUBLISH;
+    uint64_t errOut = 0;
+    uint32_t errCnt = 1;
     size_t outSz = sizeof(*req);
     kern_return_t kr = IOConnectCallMethod(conn, 0, &scalar, 1, req, sizeof(*req),
-                                           NULL, NULL, req, &outSz);
-    return (kr == KERN_SUCCESS) ? 0 : -1;
+                                           &errOut, &errCnt, req, &outSz);
+    return (kr == KERN_SUCCESS && errOut == 0) ? 0 : -1;
 }
 
-int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id, size_t row_bytes)
+static void nvmtl_zc_unpublish_locked(io_connect_t conn, uint32_t surf_id)
+{
+    if (conn == IO_OBJECT_NULL || !surf_id) return;
+    ls_zc_publish_req ureq = { surf_id, LS_ZC_OP_UNPUBLISH, 0, 0, 0, 0 };
+    (void)nvmtl_zc_ioctl(conn, &ureq);
+}
+
+static void nvmtl_zc_free_slot_locked(io_connect_t conn, ls_zc_slot *s)
+{
+    if (!s) return;
+    if (s->surf_id && s->valid) {
+        nvmtl_zc_unpublish_locked(conn, s->surf_id);
+    }
+    for (int k = 0; k < 2; k++) {
+        if (s->buf[k]) { pvkDestroyBuffer(g_dev, s->buf[k], NULL); s->buf[k] = VK_NULL_HANDLE; }
+        if (s->mem[k]) { pvkFreeMemory(g_dev, s->mem[k], NULL);    s->mem[k] = VK_NULL_HANDLE; }
+    }
+    memset(s, 0, sizeof *s);
+}
+
+static int nvmtl_zc_alloc_sub_locked(ls_zc_slot *s, int sub, size_t need)
+{
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, (void **)&buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    pvkGetBufferMemoryRequirements(g_dev, buf, &mr);
+    int mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) {
+        pvkDestroyBuffer(g_dev, buf, NULL);
+        return -1;
+    }
+    VkMemoryAllocateFlagsInfo afi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
+        VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi, mr.size, (uint32_t)mt };
+    if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS ||
+        pvkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) {
+        if (mem) pvkFreeMemory(g_dev, mem, NULL);
+        pvkDestroyBuffer(g_dev, buf, NULL);
+        return -1;
+    }
+    VkBufferDeviceAddressInfo bdai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf };
+    uint64_t gva = pvkGetBufferDeviceAddress ? pvkGetBufferDeviceAddress(g_dev, &bdai) : 0;
+    if (!gva) {
+        pvkFreeMemory(g_dev, mem, NULL);
+        pvkDestroyBuffer(g_dev, buf, NULL);
+        return -1;
+    }
+    s->buf[sub]    = buf;
+    s->mem[sub]    = mem;
+    s->gpu_va[sub] = gva;
+    return 0;
+}
+
+static int nvmtl_zc_prepare_slot_locked(io_connect_t conn, uint32_t surf_id, size_t need,
+                                        uint32_t row_bytes, uint32_t w, uint32_t h, int *sub_out)
+{
+    int idx = -1;
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        if (g_zc_slots[i].surf_id == surf_id && (g_zc_slots[i].buf[0] || g_zc_slots[i].buf[1])) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= 0) {
+        ls_zc_slot *s = &g_zc_slots[idx];
+        if (s->size < need || s->row_bytes != row_bytes || s->w != w || s->h != h) {
+            if (s->in_flight[0] > 0 || s->in_flight[1] > 0) return -1;
+            nvmtl_zc_free_slot_locked(conn, s);
+        }
+    } else {
+        int victim = -1;
+        for (int i = 0; i < LS_ZC_SLOTS; i++) {
+            if (g_zc_slots[i].in_flight[0] > 0 || g_zc_slots[i].in_flight[1] > 0) continue;
+            if (!g_zc_slots[i].buf[0] && !g_zc_slots[i].buf[1]) { victim = i; break; }
+            if (victim < 0 || g_zc_slots[i].lru < g_zc_slots[victim].lru) victim = i;
+        }
+        if (victim < 0) return -1;
+        nvmtl_zc_free_slot_locked(conn, &g_zc_slots[victim]);
+        idx = victim;
+    }
+
+    ls_zc_slot *s = &g_zc_slots[idx];
+    int pref = s->valid ? (s->active_idx ^ 1) : 0;
+    int sub = -1;
+    if (s->in_flight[pref] == 0) sub = pref;
+    else if (s->in_flight[pref ^ 1] == 0) sub = pref ^ 1;
+    else return -1;
+
+    if (!s->buf[sub]) {
+        if (nvmtl_zc_alloc_sub_locked(s, sub, need) != 0) return -1;
+    }
+    s->surf_id   = surf_id;
+    s->size      = need;
+    s->row_bytes = row_bytes;
+    s->w         = w;
+    s->h         = h;
+    s->lru       = ++g_zc_tick;
+    *sub_out     = sub;
+    return idx;
+}
+
+uint64_t nvmtl_ls_scanout_current_gen(uint32_t surf_id, uint32_t surf_seed)
+{
+    if (!surf_id || !g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return 0;
+    uint64_t out = 0;
+    pthread_mutex_lock(&g_zc_lock);
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        ls_zc_slot *s = &g_zc_slots[i];
+        if (s->surf_id == surf_id && s->valid) {
+            if (s->seed == surf_seed) {
+                out = s->gen;
+            } else {
+                s->valid = 0;
+                nvmtl_zc_unpublish_locked(g_zc_conn, surf_id);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    return out;
+}
+
+int nvmtl_ls_scanout_has_slot(uint32_t surf_id)
+{
+    if (!surf_id || !g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_zc_lock);
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        if (g_zc_slots[i].surf_id == surf_id &&
+            (g_zc_slots[i].valid || g_zc_slots[i].in_flight[0] > 0 || g_zc_slots[i].in_flight[1] > 0)) {
+            found = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    return found;
+}
+
+void nvmtl_ls_scanout_invalidate(uint32_t surf_id)
+{
+    if (!surf_id || !g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return;
+    pthread_mutex_lock(&g_zc_lock);
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        if (g_zc_slots[i].surf_id == surf_id && g_zc_slots[i].valid) {
+            g_zc_slots[i].valid = 0;
+            nvmtl_zc_unpublish_locked(g_zc_conn, surf_id);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+}
+
+int nvmtl_ls_scanout_try_restore(nvk_queue *q, nvk_image *img, uint32_t surf_id,
+                                 uint32_t surf_seed, size_t row_bytes, uint64_t *gen_out)
+{
+    if (!q || !img || !img->img || !surf_id || !row_bytes) return -1;
+    if (!g_zc_conn_tried || g_zc_conn == IO_OBJECT_NULL) return -1;
+    const size_t bpp = img->bpp ? img->bpp : 4;
+    if (img->bw > 1 || img->bh > 1 || (row_bytes % bpp) != 0 || row_bytes < (size_t)img->w * bpp) return -1;
+    const size_t need = row_bytes * (size_t)img->h;
+    if (need == 0 || need > (64u << 20)) return -1;
+
+    int idx = -1, sub = 0;
+    VkBuffer srcBuf = VK_NULL_HANDLE;
+    uint64_t gen = 0;
+    pthread_mutex_lock(&g_zc_lock);
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        ls_zc_slot *s = &g_zc_slots[i];
+        if (s->surf_id == surf_id && s->valid) {
+            if (s->seed == surf_seed && s->row_bytes == (uint32_t)row_bytes &&
+                s->w == img->w && s->h == img->h && s->size >= need &&
+                s->buf[s->active_idx] != VK_NULL_HANDLE) {
+                idx = i;
+                sub = s->active_idx;
+                srcBuf = s->buf[sub];
+                gen = s->gen;
+                s->in_flight[sub]++;
+                s->lru = ++g_zc_tick;
+            } else {
+                s->valid = 0;
+                nvmtl_zc_unpublish_locked(g_zc_conn, surf_id);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    if (idx < 0 || !srcBuf) return -1;
+
+    nvmtl_vk_image_upload_barrier(img);
+    nvk_cmdbuf c;
+    int rc = -1;
+    if (nvmtl_vk_cmd_begin(q, &c) == 0) {
+        VkMemoryBarrier srcReady = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
+        VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+        VkImageMemoryBarrier toDst = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+        pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 1, &srcReady, 0, NULL, 1, &toDst);
+        VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0,
+            { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+        pvkCmdCopyBufferToImage(c.cb, srcBuf, (VkImage)img->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+        VkImageMemoryBarrier toUse = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+        pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0, 0, NULL, 0, NULL, 1, &toUse);
+        img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        rc = nvmtl_vk_submit_wait_at(&c, "scanout vram restore");
+    }
+
+    pthread_mutex_lock(&g_zc_lock);
+    if (g_zc_slots[idx].buf[sub] == srcBuf && g_zc_slots[idx].in_flight[sub] > 0) {
+        g_zc_slots[idx].in_flight[sub]--;
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    if (rc == 0 && gen_out) *gen_out = gen;
+    return rc;
+}
+
+int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id,
+                                 uint32_t surf_seed, size_t row_bytes, uint64_t *gen_out)
 {
     if (!q || !img || !img->img || !surf_id || !row_bytes) return -1;
     const size_t bpp = img->bpp ? img->bpp : 4;
@@ -9722,118 +9963,74 @@ int nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id,
     io_connect_t conn = nvmtl_zc_connect();
     if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -1; }
 
-    ls_zc_publish_req qreq = { surf_id, 0, 0, need, (uint32_t)row_bytes, 0 };
+    ls_zc_publish_req qreq = { surf_id, LS_ZC_OP_QUERY, 0, need, (uint32_t)row_bytes, 0 };
     if (nvmtl_zc_ioctl(conn, &qreq) != 0 || !qreq.is_scanout) {
         pthread_mutex_unlock(&g_zc_lock);
         return -1;
     }
 
-    /* Find or allocate a contiguous DEVICE_LOCAL VRAM linear buffer for this scanout surf_id */
-    int idx = -1;
-    for (int i = 0; i < LS_ZC_SLOTS; i++) {
-        if (g_zc_slots[i].buf && g_zc_slots[i].surf_id == surf_id && g_zc_slots[i].size >= need) {
-            idx = i;
-            break;
-        }
-    }
+    int sub = 0;
+    int idx = nvmtl_zc_prepare_slot_locked(conn, surf_id, need, (uint32_t)row_bytes, img->w, img->h, &sub);
     if (idx < 0) {
-        int victim = -1;
-        for (int i = 0; i < LS_ZC_SLOTS; i++) {
-            if (g_zc_slots[i].in_flight > 0) continue;
-            if (!g_zc_slots[i].buf) { victim = i; break; }
-            if (victim < 0 || g_zc_slots[i].lru < g_zc_slots[victim].lru) victim = i;
-        }
-        if (victim < 0) { pthread_mutex_unlock(&g_zc_lock); return -1; }
-        ls_zc_slot *s = &g_zc_slots[victim];
-        if (s->buf) { pvkDestroyBuffer(g_dev, s->buf, NULL); s->buf = VK_NULL_HANDLE; }
-        if (s->mem) { pvkFreeMemory(g_dev, s->mem, NULL);    s->mem = VK_NULL_HANDLE; }
-        memset(s, 0, sizeof *s);
-
-        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
-        VkBuffer buf = VK_NULL_HANDLE;
-        VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, (void **)&buf) != VK_SUCCESS) {
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        VkMemoryRequirements mr;
-        pvkGetBufferMemoryRequirements(g_dev, buf, &mr);
-        int mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mt < 0) {
-            pvkDestroyBuffer(g_dev, buf, NULL);
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        VkMemoryAllocateFlagsInfo afi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
-            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
-        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi, mr.size, (uint32_t)mt };
-        if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS ||
-            pvkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) {
-            if (mem) pvkFreeMemory(g_dev, mem, NULL);
-            pvkDestroyBuffer(g_dev, buf, NULL);
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        VkBufferDeviceAddressInfo bdai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf };
-        uint64_t gva = pvkGetBufferDeviceAddress ? pvkGetBufferDeviceAddress(g_dev, &bdai) : 0;
-        if (!gva) {
-            pvkFreeMemory(g_dev, mem, NULL);
-            pvkDestroyBuffer(g_dev, buf, NULL);
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        s->surf_id   = surf_id;
-        s->size      = need;
-        s->buf       = buf;
-        s->mem       = mem;
-        s->gpu_va    = gva;
-        s->published = 0;
-        idx = victim;
+        pthread_mutex_unlock(&g_zc_lock);
+        return -1;
     }
-
     ls_zc_slot *slot = &g_zc_slots[idx];
-    slot->lru = ++g_zc_tick;
-    VkBuffer dstBuf = slot->buf;
-    uint64_t dstGva = slot->gpu_va;
-    int alreadyPub  = slot->published;
+    slot->in_flight[sub]++;
+    VkBuffer dstBuf = slot->buf[sub];
+    uint64_t dstGva = slot->gpu_va[sub];
     pthread_mutex_unlock(&g_zc_lock);
 
-    /* On-die GDDR6 detile: VkImage -> linear DEVICE_LOCAL VkBuffer (0 PCIe traffic, 0 CPU memcpy) */
+    /* On-die GDDR6 detile: VkImage -> linear DEVICE_LOCAL ping-pong VkBuffer (0 PCIe traffic, 0 CPU memcpy) */
     nvmtl_vk_image_upload_barrier(img);
     nvk_cmdbuf c;
-    if (nvmtl_vk_cmd_begin(q, &c)) return -1;
-    VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
-    VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
-        VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-        (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
-    pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          0, 0, NULL, 0, NULL, 1, &toSrc);
-    img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0,
-        { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
-    pvkCmdCopyImageToBuffer(c.cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstBuf, 1, &bic);
-    VkMemoryBarrier flushGl2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
-        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT };
-    pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                          0, 1, &flushGl2, 0, NULL, 0, NULL);
-    if (nvmtl_vk_submit_wait_at(&c, "scanout vram detile")) return -1;
-
-    if (!alreadyPub) {
-        pthread_mutex_lock(&g_zc_lock);
-        ls_zc_publish_req preq = { surf_id, 1, dstGva, need, (uint32_t)row_bytes, 0 };
-        int prc = nvmtl_zc_ioctl(conn, &preq);
-        if (prc == 0 && g_zc_slots[idx].buf == dstBuf) g_zc_slots[idx].published = 1;
-        pthread_mutex_unlock(&g_zc_lock);
-        if (prc != 0) return -1;
+    int wrc = -1;
+    if (nvmtl_vk_cmd_begin(q, &c) == 0) {
+        VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
+        VkImageMemoryBarrier toSrc = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            (VkImageLayout)img->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
+        pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &toSrc);
+        img->layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkBufferImageCopy bic = { 0, (uint32_t)(row_bytes / bpp), 0,
+            { nvmtl_copy_aspect(img), 0, 0, 1 }, { 0, 0, 0 }, { img->w, img->h, 1 } };
+        pvkCmdCopyImageToBuffer(c.cb, img->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstBuf, 1, &bic);
+        VkMemoryBarrier flushGl2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_HOST_READ_BIT };
+        pvkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 1, &flushGl2, 0, NULL, 0, NULL);
+        wrc = nvmtl_vk_submit_wait_at(&c, "scanout vram detile");
     }
+
+    int prc = -1;
+    uint64_t outGen = 0;
+    pthread_mutex_lock(&g_zc_lock);
+    if (wrc == 0) {
+        ls_zc_publish_req preq = { surf_id, LS_ZC_OP_PUBLISH | LS_ZC_FLAG_SEED,
+                                   dstGva, need, (uint32_t)row_bytes, surf_seed };
+        prc = nvmtl_zc_ioctl(conn, &preq);
+        if (prc == 0 && g_zc_slots[idx].buf[sub] == dstBuf) {
+            g_zc_slots[idx].active_idx = sub;
+            g_zc_slots[idx].valid      = 1;
+            g_zc_slots[idx].seed       = surf_seed;
+            g_zc_slots[idx].gen        = ++g_zc_gen_seq;
+            outGen = g_zc_slots[idx].gen;
+        }
+    }
+    if (g_zc_slots[idx].buf[sub] == dstBuf && g_zc_slots[idx].in_flight[sub] > 0) {
+        g_zc_slots[idx].in_flight[sub]--;
+    }
+    pthread_mutex_unlock(&g_zc_lock);
+    if (wrc != 0 || prc != 0) return -1;
+    if (gen_out) *gen_out = outGen;
     return 0;
 }
 
-int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id, size_t row_bytes, nvmtl_fused_out *out)
+int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id,
+                                uint32_t surf_seed, size_t row_bytes, nvmtl_fused_out *out)
 {
     if (!c || !c->cb || c->in_rp || c->dead || !img || !img->img || !surf_id || !row_bytes || !out) return -1;
     if (img->up_token != 0) return -1;
@@ -9846,87 +10043,23 @@ int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id,
     io_connect_t conn = nvmtl_zc_connect();
     if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -1; }
 
-    ls_zc_publish_req qreq = { surf_id, 0, 0, need, (uint32_t)row_bytes, 0 };
+    ls_zc_publish_req qreq = { surf_id, LS_ZC_OP_QUERY, 0, need, (uint32_t)row_bytes, 0 };
     if (nvmtl_zc_ioctl(conn, &qreq) != 0 || !qreq.is_scanout) {
         pthread_mutex_unlock(&g_zc_lock);
         return -1;
     }
 
-    int idx = -1;
-    for (int i = 0; i < LS_ZC_SLOTS; i++) {
-        if (g_zc_slots[i].buf && g_zc_slots[i].surf_id == surf_id && g_zc_slots[i].size >= need) {
-            idx = i;
-            break;
-        }
-    }
-    if (idx >= 0 && g_zc_slots[idx].in_flight > 0) {
+    int sub = 0;
+    int idx = nvmtl_zc_prepare_slot_locked(conn, surf_id, need, (uint32_t)row_bytes, img->w, img->h, &sub);
+    if (idx < 0) {
         pthread_mutex_unlock(&g_zc_lock);
         return -1;
     }
-    if (idx < 0) {
-        int victim = -1;
-        for (int i = 0; i < LS_ZC_SLOTS; i++) {
-            if (g_zc_slots[i].in_flight > 0) continue;
-            if (!g_zc_slots[i].buf) { victim = i; break; }
-            if (victim < 0 || g_zc_slots[i].lru < g_zc_slots[victim].lru) victim = i;
-        }
-        if (victim < 0) { pthread_mutex_unlock(&g_zc_lock); return -1; }
-        ls_zc_slot *s = &g_zc_slots[victim];
-        if (s->buf) { pvkDestroyBuffer(g_dev, s->buf, NULL); s->buf = VK_NULL_HANDLE; }
-        if (s->mem) { pvkFreeMemory(g_dev, s->mem, NULL);    s->mem = VK_NULL_HANDLE; }
-        memset(s, 0, sizeof *s);
-
-        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
-        VkBuffer buf = VK_NULL_HANDLE;
-        VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (nvmtl_opaque_CreateBuffer(g_dev, &bci, NULL, (void **)&buf) != VK_SUCCESS) {
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        VkMemoryRequirements mr;
-        pvkGetBufferMemoryRequirements(g_dev, buf, &mr);
-        int mt = memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (mt < 0) {
-            pvkDestroyBuffer(g_dev, buf, NULL);
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        VkMemoryAllocateFlagsInfo afi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, NULL,
-            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT, 0 };
-        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &afi, mr.size, (uint32_t)mt };
-        if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS ||
-            pvkBindBufferMemory(g_dev, buf, mem, 0) != VK_SUCCESS) {
-            if (mem) pvkFreeMemory(g_dev, mem, NULL);
-            pvkDestroyBuffer(g_dev, buf, NULL);
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        VkBufferDeviceAddressInfo bdai = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf };
-        uint64_t gva = pvkGetBufferDeviceAddress ? pvkGetBufferDeviceAddress(g_dev, &bdai) : 0;
-        if (!gva) {
-            pvkFreeMemory(g_dev, mem, NULL);
-            pvkDestroyBuffer(g_dev, buf, NULL);
-            pthread_mutex_unlock(&g_zc_lock);
-            return -1;
-        }
-        s->surf_id   = surf_id;
-        s->size      = need;
-        s->buf       = buf;
-        s->mem       = mem;
-        s->gpu_va    = gva;
-        s->published = 0;
-        s->in_flight = 0;
-        idx = victim;
-    }
 
     ls_zc_slot *slot = &g_zc_slots[idx];
-    slot->lru = ++g_zc_tick;
-    slot->in_flight++;
-    VkBuffer dstBuf = slot->buf;
-    uint64_t dstGva = slot->gpu_va;
-    int alreadyPub  = slot->published;
+    slot->in_flight[sub]++;
+    VkBuffer dstBuf = slot->buf[sub];
+    uint64_t dstGva = slot->gpu_va[sub];
     pthread_mutex_unlock(&g_zc_lock);
 
     const VkImageLayout orig = (VkImageLayout)img->layout;
@@ -9957,42 +10090,65 @@ int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id,
     }
 
     memset(out, 0, sizeof *out);
-    out->kind           = 2;
-    out->slot_idx       = idx;
-    out->buf            = dstBuf;
-    out->surf_id        = surf_id;
-    out->zc_gva         = dstGva;
-    out->zc_need        = need;
-    out->zc_row_bytes   = (uint32_t)row_bytes;
-    out->zc_already_pub = alreadyPub;
+    out->kind         = 2;
+    out->slot_idx     = idx;
+    out->zc_sub       = sub;
+    out->buf          = dstBuf;
+    out->surf_id      = surf_id;
+    out->zc_seed      = surf_seed;
+    out->zc_gva       = dstGva;
+    out->zc_need      = need;
+    out->zc_row_bytes = (uint32_t)row_bytes;
     return 0;
 }
 
-int nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine)
+int nvmtl_ls_scanout_fuse_end(nvmtl_fused_out *fo, int ok, int quarantine, uint32_t cur_seed, uint64_t *gen_out)
 {
     if (!fo || fo->kind != 2) return -1;
     const int idx = fo->slot_idx;
+    const int sub = fo->zc_sub & 1;
     VkBuffer dstBuf = (VkBuffer)fo->buf;
     const uint32_t surf_id = fo->surf_id;
+    const uint32_t start_seed = fo->zc_seed;
     const uint64_t dstGva = fo->zc_gva;
     const size_t need = fo->zc_need;
     const uint32_t row_bytes = fo->zc_row_bytes;
-    const int alreadyPub = fo->zc_already_pub;
     fo->kind = 0;
 
     int rc = 0;
+    uint64_t outGen = 0;
     pthread_mutex_lock(&g_zc_lock);
-    if (ok && !alreadyPub && g_zc_conn != IO_OBJECT_NULL) {
-        ls_zc_publish_req preq = { surf_id, 1, dstGva, need, row_bytes, 0 };
-        rc = nvmtl_zc_ioctl(g_zc_conn, &preq);
-        if (rc == 0 && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].buf == dstBuf) {
-            g_zc_slots[idx].published = 1;
+    if (!quarantine && idx >= 0 && idx < LS_ZC_SLOTS &&
+        g_zc_slots[idx].buf[sub] == dstBuf && g_zc_slots[idx].in_flight[sub] > 0) {
+        g_zc_slots[idx].in_flight[sub]--;
+    }
+    if (ok && g_zc_conn != IO_OBJECT_NULL) {
+        if (cur_seed != start_seed) {
+            /* A CPU IOSurfaceLock write landed while our GPU render was executing:
+             * unpublish any stale VRAM entry and keep the newer CPU pixels intact. */
+            if (idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].surf_id == surf_id) {
+                g_zc_slots[idx].valid = 0;
+            }
+            nvmtl_zc_unpublish_locked(g_zc_conn, surf_id);
+            rc = 0;
+            outGen = 0;
+        } else {
+            ls_zc_publish_req preq = { surf_id, LS_ZC_OP_PUBLISH | LS_ZC_FLAG_SEED,
+                                       dstGva, need, row_bytes, cur_seed };
+            rc = nvmtl_zc_ioctl(g_zc_conn, &preq);
+            if (rc == 0 && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].buf[sub] == dstBuf) {
+                g_zc_slots[idx].active_idx = sub;
+                g_zc_slots[idx].valid      = 1;
+                g_zc_slots[idx].seed       = cur_seed;
+                g_zc_slots[idx].gen        = ++g_zc_gen_seq;
+                outGen = g_zc_slots[idx].gen;
+            } else if (rc != 0 && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].surf_id == surf_id) {
+                g_zc_slots[idx].valid = 0;
+            }
         }
     }
-    if (!quarantine && idx >= 0 && idx < LS_ZC_SLOTS && g_zc_slots[idx].buf == dstBuf && g_zc_slots[idx].in_flight > 0) {
-        g_zc_slots[idx].in_flight--;
-    }
     pthread_mutex_unlock(&g_zc_lock);
+    if (gen_out) *gen_out = outGen;
     return rc;
 }
 // The readback counterpart of nvmtl_vk_image_write_host: the GPU copies the image straight into the surface's own

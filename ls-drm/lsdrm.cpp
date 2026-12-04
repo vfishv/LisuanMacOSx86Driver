@@ -67,7 +67,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261204";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.16)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.18)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -170,6 +170,8 @@ struct ScanoutVramSurf {
     uint64_t ownerId;
     uint64_t vramOff;
     uint64_t bytes;
+    uint32_t surfSeed;
+    bool     hasSeed;
 };
 
 struct LsDRMSlot {
@@ -216,8 +218,10 @@ static IOLock   *gLock = nullptr;
 static IOLock   *gMailboxLock = nullptr;
 static int       gMajor = -1;
 static SInt32    gOpenCount = 0;
-static int       gZeroCopyEnabled  = 0; /* default 0 to avoid window-drag stale fragments; live opt-in: sysctl debug.lsdrm_zerocopy=1 */
-static uint32_t  gZeroCopyBlits    = 0; /* RO sysctl debug.lsdrm_zc_blits */
+static int       gZeroCopyEnabled     = 1; /* default 1 in 1.3.18 (ping-pong+restore+seed coherence verified); -lszerocopyoff / sysctl 0/1 */
+static uint32_t  gZeroCopyBlits       = 0; /* RO sysctl debug.lsdrm_zc_blits */
+static uint32_t  gZeroCopySeedDrops   = 0; /* RO sysctl debug.lsdrm_zc_seed_drops (stale VRAM caught by IOSurface seed) */
+static uint32_t  gZeroCopyUnpublishes = 0; /* RO sysctl debug.lsdrm_zc_unpublishes */
 static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0 in 1.3.11: isolate 1.3.10 login hang; live RW 0/1) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
 static uint32_t  gPageoffBlits     = 0; /* RO sysctl debug.lsdrm_pageoffs */
@@ -733,7 +737,9 @@ static void lsdrm_cleanup_task(int s, task_t t) {
             uint64_t oid = (uint64_t)(uintptr_t)t;
             for (int i = 0; i < kMaxScanoutSurfs; i++) {
                 if (sl.vramSurfs[i].used && sl.vramSurfs[i].ownerId == oid) {
+                    uint32_t sid = sl.vramSurfs[i].surfaceId;
                     sl.vramSurfs[i].used = false;
+                    if (sl.rdev) ls_render_blit_vram_invalidate(sl.rdev, sid);
                 }
             }
             if (sl.rdev) ls_render_release_owner(sl.rdev, oid);
@@ -1270,6 +1276,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             for (int i = 0; i < kMaxScanoutSurfs; i++) {
                 if (sl.vramSurfs[i].used && sl.vramSurfs[i].surfaceId == req->surface_id) {
                     sl.vramSurfs[i].used = false;
+                    ls_render_blit_vram_invalidate(sl.rdev, req->surface_id);
                 }
             }
         }
@@ -1281,17 +1288,37 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
         return 0;
     }
 
-    /* LS_DRM_IOCTL_SURF_PUBLISH: WindowServer zero-copy VRAM scanout surface query/publish */
+    /* LS_DRM_IOCTL_SURF_PUBLISH: WindowServer zero-copy VRAM scanout surface query/publish/unpublish */
     if (nr == 0x3d) {
         auto *req = (ls_drm_surf_publish *)data;
         uint64_t oid = (uint64_t)(uintptr_t)current_task();
-        bool isScan = (gZeroCopyEnabled != 0) && lsdrm_is_scanout_surf_locked(sl, req->surface_id);
-        req->is_scanout = isScan ? 1u : 0u;
-        if ((req->flags & 1u) == 0u) {
+        uint32_t op = req->flags & LS_SURF_PUB_OP_MASK;
+        if (op == LS_SURF_PUB_UNPUBLISH) {
+            bool dropped = false;
+            for (int i = 0; i < kMaxScanoutSurfs; i++) {
+                if (sl.vramSurfs[i].used &&
+                    sl.vramSurfs[i].surfaceId == req->surface_id &&
+                    sl.vramSurfs[i].ownerId == oid) {
+                    sl.vramSurfs[i].used = false;
+                    dropped = true;
+                }
+            }
+            if (req->surface_id) ls_render_blit_vram_invalidate(sl.rdev, req->surface_id);
+            if (dropped) gZeroCopyUnpublishes++;
+            req->is_scanout = 0u;
             IOLockUnlock(gLock);
             return 0;
         }
-        if (!isScan || !req->gpu_va || !req->bytes || (req->gpu_va & 4095ULL) != 0) {
+        bool isScan = (gZeroCopyEnabled != 0) && lsdrm_is_scanout_surf_locked(sl, req->surface_id);
+        uint32_t pubSeed = req->is_scanout;
+        bool     hasSeed = (req->flags & LS_SURF_PUB_FLAG_SEED) != 0u;
+        req->is_scanout = isScan ? 1u : 0u;
+        if (op == LS_SURF_PUB_QUERY) {
+            IOLockUnlock(gLock);
+            return 0;
+        }
+        if (op != LS_SURF_PUB_PUBLISH || !isScan || !req->gpu_va ||
+            req->bytes < 4096ULL || (req->gpu_va & 4095ULL) != 0) {
             IOLockUnlock(gLock);
             return EINVAL;
         }
@@ -1314,7 +1341,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             if (dstIdx < 0 && !sl.vramSurfs[i].used) dstIdx = i;
         }
         if (dstIdx < 0) dstIdx = (int)(req->surface_id % (uint32_t)kMaxScanoutSurfs);
-        sl.vramSurfs[dstIdx] = { true, req->surface_id, oid, pa0, req->bytes };
+        sl.vramSurfs[dstIdx] = { true, req->surface_id, oid, pa0, req->bytes, pubSeed, hasSeed };
         IOLockUnlock(gLock);
         return 0;
     }
@@ -1841,7 +1868,8 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
     }
     if (functionName && functionName->isEqualTo(LS_DRM_BLIT_FN_NAME) && param1) {
         auto *req = (LsDRMBlitReq *)param1;
-        if (req->abi_version != LS_DRM_BLIT_ABI_VERSION || !req->md || !req->bytes)
+        if ((req->abi_version != LS_DRM_BLIT_ABI_VERSION && req->abi_version != LS_DRM_BLIT_ABI_VERSION2) ||
+            !req->md || !req->bytes)
             return kIOReturnBadArgument;
         auto *md = (IOMemoryDescriptor *)req->md;
         if ((uint64_t)req->bytes > (uint64_t)md->getLength())
@@ -1884,6 +1912,16 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                             if (sl.vramSurfs[i].used &&
                                 sl.vramSurfs[i].surfaceId == req->surface_id &&
                                 sl.vramSurfs[i].bytes >= (uint64_t)req->bytes) {
+                                if (sl.vramSurfs[i].hasSeed &&
+                                    req->abi_version >= LS_DRM_BLIT_ABI_VERSION2 &&
+                                    sl.vramSurfs[i].surfSeed != req->surf_seed) {
+                                    /* CPU IOSurfaceLock wrote newer pixels after last GPU zerocopy publish:
+                                     * drop stale VRAM entry immediately and fall through to sysmem DMA blit! */
+                                    sl.vramSurfs[i].used = false;
+                                    ls_render_blit_vram_invalidate(sl.rdev, req->surface_id);
+                                    gZeroCopySeedDrops++;
+                                    break;
+                                }
                                 rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
                                                                 sl.vramSurfs[i].vramOff,
                                                                 (uint64_t)req->bytes,
@@ -2120,6 +2158,10 @@ bool LsDRMDevice::start(IOService *provider) {
         gSurfShareBootOff = 1;
         gSurfShareEnabled = 0;
         LSDRM_LOG("cross-process surface sharing locked OFF by -lssurfshareoff boot-arg");
+    }
+    if (PE_parse_boot_argn("-lszerocopyoff", nullptr, 0)) {
+        gZeroCopyEnabled = 0;
+        LSDRM_LOG("zero-copy scanout disabled by -lszerocopyoff boot-arg");
     }
     int roFlag = 0, noMhbFlag = 0;
     PE_parse_boot_argn("lsdrm_ro", &roFlag, sizeof roFlag);
@@ -2702,8 +2744,10 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_ms,      CTLFLAG_RD | CTLFLAG_LOCKED, &
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_syncobj_wait, CTLFLAG_RW | CTLFLAG_LOCKED, &gSyncobjWaitEnabled, 0, "Enable real DRM syncobj GPU fence wait (1=real wait, 0=immediate-return fallback)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_syncobj_waits,    CTLFLAG_RD | CTLFLAG_LOCKED, &gSyncobjWaits,    0, "LsDRM total DRM syncobj wait ioctls");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_syncobj_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gSyncobjTimeouts, 0, "LsDRM DRM syncobj waits that timed out (timeout > 0)");
-SYSCTL_INT (_debug, OID_AUTO, lsdrm_zerocopy,     CTLFLAG_RW | CTLFLAG_LOCKED, &gZeroCopyEnabled, 0, "Enable VRAM->BAR0 zero-copy scanout blit (0/1)");
-SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_blits,    CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyBlits,   0, "LsDRM zero-copy VRAM->BAR0 blits");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_zerocopy,       CTLFLAG_RW | CTLFLAG_LOCKED, &gZeroCopyEnabled,     0, "Enable VRAM->BAR0 zero-copy scanout blit (0/1)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_blits,       CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyBlits,       0, "LsDRM zero-copy VRAM->BAR0 blits");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_seed_drops,  CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopySeedDrops,   0, "LsDRM stale zero-copy VRAM entries dropped on IOSurface seed change");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_unpublishes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyUnpublishes, 0, "LsDRM explicit zero-copy scanout unpublishes");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_auto_reset,  CTLFLAG_RW | CTLFLAG_LOCKED, &gAutoResetOnHang, 0, "Auto soft-reset GPU on fence/blit hang timeout (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_reset_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gResetCount,      0, "LsDRM total GPU soft-resets");
@@ -2770,6 +2814,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_syncobj_timeouts);
         sysctl_register_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_blits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_zc_seed_drops);
+        sysctl_register_oid(&sysctl__debug_lsdrm_zc_unpublishes);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_reset_count);
@@ -2785,8 +2831,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.16 WS-priority + hw_limit=%u + Ring0 head-guard + 64KiB kcmd + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
-              gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.18 zerocopy=%d default-on + seed+unpublish coherence + WS-priority + hw_limit=%u + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+              gZeroCopyEnabled, gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -2827,6 +2873,8 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_syncobj_timeouts);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_blits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_seed_drops);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_unpublishes);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_reset_count);
@@ -2849,4 +2897,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.16", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.18", lsdrm_kmod_start, lsdrm_kmod_stop) }

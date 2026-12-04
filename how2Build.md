@@ -56,10 +56,10 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 # 1) 显示驱动 LsGopFB.kext (1.2.6)
 (cd ls-gopfb && ./build.sh)
 
-# 2) 加速与合成代理 LsAccel.kext (1.1.10)
+# 2) 加速与合成代理 LsAccel.kext (1.1.11)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.16)
+# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.18)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -79,7 +79,7 @@ clang -O2 -Wall -Wextra -Wl,-pagezero_size,0x1000 -Wl,-no_pie \
     verify_hw_primitives.c ls_hw_primitives.c -o verify_hw_primitives
 ./verify_hw_primitives
 
-# 2) 渲染核心离线端到端回归（加载真实 libvulkan_gf.so，期望 CHECK A..K 0 failures）
+# 2) 渲染核心离线端到端回归（加载真实 libvulkan_gf.so，期望 CHECK A..L 0 failures）
 rm -f test_render_core_offline
 clang -O2 -I../ls-vk-bridge \
     test_render_core_offline.c ls_render_core.c ls_hw_primitives.c \
@@ -143,9 +143,9 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.15 + libvulkan_lisuan.dylib（或在此基础上仅更新 LsDRM 1.3.16）
-sudo bash ls-drm/install-lsdrm-1.3.15-syncobj-ringguard.sh
-sudo bash ls-drm/install-lsdrm-1.3.16-ws-prio.sh
+# 安装 LsDRM 1.3.17/1.3.18 + LsAccel 1.1.11 + NVMTLDriver（含 zerocopy=1 一致性修复与开机默认开启）
+sudo bash ls-drm/install-lsdrm-1.3.17-lsaccel-1.1.11-zerocopy.sh
+sudo bash ls-drm/install-lsdrm-1.3.18-zerocopy-default-on.sh
 
 # 或安装 LsGopFB 1.2.6 + LsAccel 1.1.10（4K@120Hz + 10-bit 扫描输出）
 sudo bash ls-gopfb/install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh

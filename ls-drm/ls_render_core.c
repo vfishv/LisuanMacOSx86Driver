@@ -57,9 +57,9 @@
 #define LS_MAX_DMA_PER_CS       64
 
 #define LS_BLIT_OWNER_ID     0x4C53424C4954ULL /* "LSBLIT" dedicated kernel Blit VM */
-#define LS_BLIT_SLOTS        8
+#define LS_BLIT_SLOTS        16
 #define LS_BLIT_SLOT_STRIDE  (64ULL << 20)     /* 64 MiB VA stride per cached IOSurface */
-#define LS_BLIT_SRC_BASE_VA  0x1000000000ULL   /* [64 GiB .. 64.5 GiB) cached IOSurface sysmem pages */
+#define LS_BLIT_SRC_BASE_VA  0x1000000000ULL   /* [64 GiB .. 65 GiB) cached IOSurface / ping-pong VRAM scanout pages */
 #define LS_BLIT_DST_BASE_VA  0x2000000000ULL   /* [128 GiB .. 128.125 GiB) BAR0 GOP scanout reserve */
 #define LS_MAX_SHARED_SURFS  4096
 #define LS_SURF_HASH_BUCKETS 4096u
@@ -3002,6 +3002,17 @@ int ls_render_blit_vram_submit(ls_render_dev *d, uint32_t surf_id, uint64_t src_
     if (target_fence_out)   *target_fence_out   = d->last_fence;
     if (fence_vram_off_out) *fence_vram_off_out = d->fence_vram_off;
     return 0;
+}
+
+void ls_render_blit_vram_invalidate(ls_render_dev *d, uint32_t surf_id) {
+    if (!d || !surf_id) return;
+    uint32_t vkey = surf_id | 0x80000000u;
+    for (int k = 0; k < LS_BLIT_SLOTS; k++) {
+        if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {
+            if (d->blit_slots[k].last_fence > 0u) wait_ring0_fence(d, d->blit_slots[k].last_fence);
+            d->blit_slots[k].used = 0;
+        }
+    }
 }
 
 /* ---- Cross-Process IOSurface Shared High-VRAM Backing & Hardware DMA Pageoff ---- */
