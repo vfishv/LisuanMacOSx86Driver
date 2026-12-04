@@ -253,9 +253,16 @@ plutil -lint "$MON_APP/Contents/Info.plist"
 if [ -f "$ROOT/ls-gpu-monitor/gen_icon.m" ]; then
     (
         cd "$ROOT/ls-gpu-monitor"
-        xcrun clang -O2 -fobjc-arc gen_icon.m -framework AppKit -o "$WORK_TMP/gen_icon"
-        "$WORK_TMP/gen_icon" "$WORK_TMP/AppIcon.iconset"
-        iconutil -c icns "$WORK_TMP/AppIcon.iconset" -o "$MON_APP/Contents/Resources/AppIcon.icns"
+        xcrun clang -O2 -fobjc-arc gen_icon.m -framework Cocoa -framework CoreText -o "$WORK_TMP/gen_icon"
+        "$WORK_TMP/gen_icon" 1024 "$WORK_TMP/icon_1024.png"
+        ICONSET="$WORK_TMP/LisuanMonitor.iconset"
+        rm -rf "$ICONSET" && mkdir -p "$ICONSET"
+        for s in 16 32 128 256 512; do
+            sips -z "$s" "$s" "$WORK_TMP/icon_1024.png" --out "$ICONSET/icon_${s}x${s}.png" >/dev/null
+            d=$((s * 2))
+            sips -z "$d" "$d" "$WORK_TMP/icon_1024.png" --out "$ICONSET/icon_${s}x${s}@2x.png" >/dev/null
+        done
+        iconutil -c icns "$ICONSET" -o "$MON_APP/Contents/Resources/LisuanMonitor.icns"
     )
 fi
 
