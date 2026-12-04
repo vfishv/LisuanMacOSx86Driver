@@ -169,7 +169,8 @@ static id nvmtl_mfx_dlss_make(id descriptor, id device) {
     return s;
 }
 
-// The denoised scaler is macOS 26 API; the hooks that hand this class out are installed only when the class exists at run time.
+// The denoised scaler and frame interpolator are macOS 26 API; on older SDKs (e.g. Xcode 16.4 / macOS 15.5 SDK) provide no-op stubs.
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
 // ---- Ray Reconstruction behind MTLFXTemporalDenoisedScaler ------------------------------------------------------------
@@ -504,3 +505,9 @@ static id nvmtl_mfx_dlss_fg_make(id descriptor, id device) {
     return [[NVMTLDLSSFrameInterpolator alloc] initWithDescriptor:d];
 }
 #pragma clang diagnostic pop
+#else
+static BOOL nvmtl_mfx_dlss_rr_ready(void) { return NO; }
+static id nvmtl_mfx_dlss_rr_make(id descriptor, id device) { (void)descriptor; (void)device; return nil; }
+static BOOL nvmtl_mfx_dlss_fg_ready(void) { return NO; }
+static id nvmtl_mfx_dlss_fg_make(id descriptor, id device) { (void)descriptor; (void)device; return nil; }
+#endif

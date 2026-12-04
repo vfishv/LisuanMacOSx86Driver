@@ -14,6 +14,7 @@
 // Commits go to one private serial Metal 3 queue, so every Metal 4 queue is ordered by commit order.
 // NVMTL_METAL4=0 turns the whole layer off (supportsFamily:Metal4 answers NO and no Metal 4 object is made).
 
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 #import <Metal/MTL4CommandQueue.h>
 
 static BOOL nvmtl_m4_enabled(void)
@@ -889,3 +890,10 @@ static void nvmtl_m4_convert_attachments(MTL4RenderPipelineColorAttachmentDescri
 
 @end
 #pragma clang attribute pop
+#else
+static BOOL nvmtl_m4_enabled(void) { return NO; }
+static id<MTLCommandBuffer> nvmtl_m4_underlying(id cb) { (void)cb; return nil; }
+void nvmtl_m4_note_buffer(id buf, uint64_t addr, uint64_t length) { (void)buf; (void)addr; (void)length; }
+int nvmtl_m4_note_current(_Atomic uint64_t note[3], uint64_t addr, uint64_t length) { (void)note; (void)addr; (void)length; return 1; }
+void nvmtl_m4_note_buffer_cached(id buf, uint64_t addr, uint64_t length, _Atomic uint64_t note[3]) { (void)buf; (void)addr; (void)length; (void)note; }
+#endif
