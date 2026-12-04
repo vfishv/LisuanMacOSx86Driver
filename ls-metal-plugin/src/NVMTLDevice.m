@@ -1104,6 +1104,15 @@ static id nvmtl_refuse_before_init(id obj)
     static int vk = 0; if (!vk) { vk = 1; nvmtl_vk_init(); }
     const char *vkname = nvmtl_vk_device_name();
     NSString *full = [NSString stringWithUTF8String:(vkname ? vkname : "NVIDIA GPU")];
+    if (nvmtl_vk_vendor() == 0x4c54) {
+        if ([full hasPrefix:@"LISUAN "]) {
+            full = [@"Lisuan " stringByAppendingString:[full substringFromIndex:7]];
+        }
+        if ([full hasSuffix:@" Graphics"]) {
+            full = [full substringToIndex:full.length - 9];
+        }
+        return full;
+    }
     NSRange cut = [full rangeOfString:@" (NVK "];
     NSString *marketing = (cut.location != NSNotFound) ? [full substringToIndex:cut.location] : full;
     return [NSString stringWithFormat:@"%@ (NVMTL over %@)", marketing, full];
