@@ -50,7 +50,7 @@
 | ✅ | Media | VideoToolbox Hardware Video Decoder Plugin (`liblsvt_h264.dylib`) | Auto-registered via `NVMTLDriver.bundle`; supports **H.264** (1080p `149.3 FPS`), **HEVC 8/10-bit** (720p `228.9/176.9 FPS`, 4K Main10 `40.5 FPS`), and **AV1 8/10-bit** (720p `290.7/185.9 FPS`, 4K 10-bit `48.7 FPS`, dynamic resolution-change deadlock fixed); NV12/P010 output matches FFmpeg software decode with **0 error (`max_diff=0`)** |
 | ✅ | Media | VideoToolbox Hardware Video Encoder Engine (VC9000E, H.264 / HEVC) | Bundled into `liblsvt_h264.dylib` (auto-registered, opt-out via `LS_NO_VPU_ENC=1`); `VTCompressionSession` hits hardware natively (`UsingHardwareAcceleratedVideoEncoder=TRUE`); verified **H.264** (1080p `127.1 FPS` / 720p BGRA screen-record pipeline `135.0 FPS`) and **HEVC** (1080p `92.9 FPS` / 720p BGRA `146.9 FPS`) encode-decode round-trip with zero errors (note: official `gf_drv_video.so` does not expose AV1 encode) |
 | ⬜ | Compatibility | Zero-Exclusion Allowlist (Clear Remaining 3 Entries in `nvmtl-allow.txt`) | Fix `-SecurityAgent` (`SCNMTLMorphDeformer`) and optimize `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
-| ⬜ | Display | Dual 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ & Resolution-Switch Stability | Investigate flickering / occasional black screen when switching resolutions on Dell monitors, and validate high-bandwidth / wide-gamut modes |
+| ⬜ | Display | 4K@120Hz HiDPI / 10-bit HDR + 2K@60Hz Mixed-Refresh Dual-Display & Resolution-Switch Stability | Investigate flickering / occasional black screen when switching resolutions on Dell U2725QE (4K@120Hz) + secondary 2K@60Hz mixed-refresh setup, and validate HBR3/DSC & 10-bit wide-gamut modes |
 | ⬜ | Rendering | WebGL Compatibility Investigation (`fps3ademo-saltline` White Screen) | Diagnose Chrome/WebGL (ANGLE Metal backend) rendering mostly white on `https://realskyrin.github.io/fps3ademo-saltline/` |
 | ⬜ | Advanced | Overclock Toggle (Boost Mode: 1836 → 1998 MHz) | Pending extraction of the Windows driver MCU mailbox Boost command ID for `LsDRM` and `LisuanMonitor.app` |
 | ⬜ | UX | Silent Kernel Logs by Default (`-lsverbose` Opt-In) | Zero extraneous kernel log output during normal daily use |
@@ -106,6 +106,38 @@
 - **Developer Tip**: **We strongly recommend having 2 monitors + 2 GPUs (keep 1 natively supported AMD GPU as a fallback display card).** If a new `.kext` build hits a single-GPU black screen at login, you can boot with the fallback card to inspect logs and recover, then remove it once stable to test pure single-GPU boot.
 - You must download the official Linux/Ubuntu driver from Lisuan Tech to extract `libvulkan_gf.so`, `libSC.so`, and `gf_drv_video.so`: [https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2).
 - Early exploratory history is archived on the `legacy-archive` branch; `main` contains only the active production driver stack and documentation.
+
+### CLI FFmpeg Hardware Decode & Encode (VideoToolbox)
+
+GUI apps (Safari / Chrome / QuickTime / IINA / OBS) automatically load `liblsvt_h264.dylib` via `NVMTLDriver.bundle`. Because CLI `ffmpeg` does not load the Metal plugin on its own, add the following function to `~/.zshrc` so the regular `ffmpeg` command uses 7G100 hardware acceleration automatically (survives `brew upgrade ffmpeg`; set `LS_NO_VPU=1` to bypass):
+
+```zsh
+ffmpeg() {
+  local _lsvt="/Library/GPUBundles/nvmtl/liblsvt_h264.dylib"
+  if [[ -f "$_lsvt" && -z "${LS_NO_VPU:-}" ]]; then
+    DYLD_INSERT_LIBRARIES="${_lsvt}${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}" command ffmpeg "$@"
+  else
+    command ffmpeg "$@"
+  fi
+}
+```
+
+Reload with `source ~/.zshrc`, then run standard `ffmpeg` commands:
+
+```bash
+# Hardware decode (H.264 / HEVC 8&10-bit / AV1 8&10-bit)
+ffmpeg -hwaccel videotoolbox -i input.mp4 -f null -
+
+# Hardware encode (H.264 / HEVC)
+ffmpeg -i input.mp4 -c:v h264_videotoolbox -b:v 8M out_h264.mp4
+ffmpeg -i input.mp4 -c:v hevc_videotoolbox -b:v 8M out_hevc.mp4
+
+# Full hardware transcode (VC9000D HW decode -> VC9000E HW encode)
+ffmpeg -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4
+
+# Verify live hardware VPU job counters
+sysctl debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs
+```
 
 ---
 

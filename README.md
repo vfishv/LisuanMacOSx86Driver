@@ -50,7 +50,7 @@
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
-| ⬜ | 显示 | 双屏 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ 与切分辨率稳定验收 | 排查 Dell 显示器切换分辨率时闪烁 / 偶发黑屏问题，并验证极限高带宽与广色域场景 |
+| ⬜ | 显示 | 4K@120Hz HiDPI / 10-bit HDR + 2K@60Hz 混刷双屏与切分辨率稳定验收 | 排查 Dell U2725QE（4K@120Hz）+ 副屏（2K@60Hz）混刷双屏、切分辨率闪烁/偶发黑屏，以及高带宽 HBR3/DSC 与 10-bit 广色域验收 |
 | ⬜ | 渲染 | WebGL 兼容性排查（`fps3ademo-saltline` 白屏问题） | 排查 Chrome/WebGL（ANGLE Metal 后端）渲染 `https://realskyrin.github.io/fps3ademo-saltline/` 画面大面积呈白色的问题 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
@@ -104,8 +104,40 @@
 
 - 构建、OpenCore `boot-args` 配置与安装步骤请查阅 **[how2Build.md](how2Build.md)**。
 - **开发调试 Tips**：**强烈建议准备 2 台显示器 + 2 张显卡（保留 1 张免驱 AMD 显卡作为备用亮机卡）**，调试新版本 `.kext` 若遇单卡登录黑屏可插上备用卡直接进桌面查日志修复，稳定后再拔副卡测纯单卡。
-- 必需从官方下载 Linux/Ubuntu 驱动提取 `libvulkan_gf.so` 与 `libSC.so`：[https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2)。
+- 必需从官方下载 Linux/Ubuntu 驱动提取 `libvulkan_gf.so`、`libSC.so` 与 `gf_drv_video.so`：[https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2)。
 - 历史早期探索代码归档于 `legacy-archive` 分支；`main` 分支仅保留当前生产路线代码与文档。
+
+### FFmpeg 命令行硬件编解码（VideoToolbox）
+
+GUI 应用（Safari / Chrome / QuickTime / IINA / OBS）会自动经由 `NVMTLDriver.bundle` 注册 `liblsvt_h264.dylib`；纯命令行 `ffmpeg` 不会主动加载 Metal 插件，在 `~/.zshrc` 中加入以下函数即可让系统 `ffmpeg` 命令直接走 7G100 硬件编解码（升级 Homebrew `ffmpeg` 不受影响，设 `LS_NO_VPU=1` 可临时关闭）：
+
+```zsh
+ffmpeg() {
+  local _lsvt="/Library/GPUBundles/nvmtl/liblsvt_h264.dylib"
+  if [[ -f "$_lsvt" && -z "${LS_NO_VPU:-}" ]]; then
+    DYLD_INSERT_LIBRARIES="${_lsvt}${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}" command ffmpeg "$@"
+  else
+    command ffmpeg "$@"
+  fi
+}
+```
+
+执行 `source ~/.zshrc` 后即可直接使用：
+
+```bash
+# 硬件解码（H.264 / HEVC 8&10-bit / AV1 8&10-bit）
+ffmpeg -hwaccel videotoolbox -i input.mp4 -f null -
+
+# 硬件编码（H.264 / HEVC）
+ffmpeg -i input.mp4 -c:v h264_videotoolbox -b:v 8M out_h264.mp4
+ffmpeg -i input.mp4 -c:v hevc_videotoolbox -b:v 8M out_hevc.mp4
+
+# 全链路硬件转码（VC9000D 硬解 → VC9000E 硬编）
+ffmpeg -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox -b:v 8M out.mp4
+
+# 核对硬件任务计数是否递增
+sysctl debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs
+```
 
 ---
 

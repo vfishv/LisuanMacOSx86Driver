@@ -192,3 +192,29 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 | 开启详细内核/Metal 日志 | boot-arg 加 `-lsverbose`；用户态加 `NVMTL_VERBOSE=1` |
 | 彻底禁用 `LsDRM` 应急进桌面 | OpenCore boot-arg 加 `-lsdrmoff`（或 `lsdrm_ro=1` 仅只读探针） |
 | 回退旧 AuxKC | 恢复 `/Library/KernelCollections/AuxiliaryKernelExtensions.kc.bak-*` |
+
+---
+
+## 9. FFmpeg 命令行硬件编解码（VideoToolbox）
+
+GUI 应用会自动经由 `NVMTLDriver.bundle` 注册 `liblsvt_h264.dylib`；若希望终端直接运行 `ffmpeg` 命中 7G100 硬件编解码（VC9000D 硬解 H.264/HEVC/AV1 + VC9000E 硬编 H.264/HEVC），在 `~/.zshrc` 末尾加入：
+
+```zsh
+ffmpeg() {
+  local _lsvt="/Library/GPUBundles/nvmtl/liblsvt_h264.dylib"
+  if [[ -f "$_lsvt" && -z "${LS_NO_VPU:-}" ]]; then
+    DYLD_INSERT_LIBRARIES="${_lsvt}${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}" command ffmpeg "$@"
+  else
+    command ffmpeg "$@"
+  fi
+}
+```
+
+执行 `source ~/.zshrc` 后常用命令：
+
+```bash
+ffmpeg -hwaccel videotoolbox -i input.mp4 -f null -
+ffmpeg -i input.mp4 -c:v h264_videotoolbox -b:v 8M out_h264.mp4
+ffmpeg -hwaccel videotoolbox -i input.mp4 -c:v hevc_videotoolbox -b:v 8M out_hevc.mp4
+sysctl debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs
+```
