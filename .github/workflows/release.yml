@@ -1,0 +1,143 @@
+name: Build & Release macOS 15 x86_64 Driver
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git branch, tag, or commit SHA to build (default: current ref)'
+        required: false
+        default: ''
+      release_tag:
+        description: 'Release version / tag name (e.g. v1.3.6; default: auto from LsDRM version + SHA)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish a GitHub Release (requires release_tag)'
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build macOS 15 x86_64 Driver Stack
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          else
+            DRM_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" ls-drm/Info.plist)
+            SHORT_SHA=$(git rev-parse --short HEAD)
+            VER="${INPUT_RELEASE_TAG:-v${DRM_VER}-${SHORT_SHA}}"
+            PUBLISH="${INPUT_PUBLISH_RELEASE:-false}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VER} (publish_release=${PUBLISH})"
+        env:
+          INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+          INPUT_PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
+
+      - name: Install Homebrew build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install vulkan-headers zstd || (brew update && brew install vulkan-headers zstd)
+
+      - name: Setup Rust x86_64-apple-darwin target
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          rustup target add x86_64-apple-darwin
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and translator build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-cargo-xlate-v3.1
+
+      - name: Build, verify, and package x86_64 release artifacts
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          DIST_DIR: ${{ github.workspace }}/dist
+        run: |
+          set -euo pipefail
+          chmod +x tools/ci-build-release.sh tools/release-install.sh tools/release-uninstall.sh
+          bash tools/ci-build-release.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lisuan7G100-macOS15-x86_64-${{ steps.meta.outputs.version }}
+          path: |
+            dist/Lisuan7G100-macOS15-x86_64-*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/BUILD_MANIFEST.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.meta.outputs.version }}
+          PRERELEASE: ${{ github.event.inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="dist/Lisuan7G100-macOS15-x86_64-${REL_TAG}.tar.gz"
+          SUMS="dist/SHA256SUMS.txt"
+          MANIFEST="dist/BUILD_MANIFEST.txt"
+          NOTES="dist/RELEASE_NOTES.md"
+
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            echo "Updating existing GitHub Release ${REL_TAG} ..."
+            gh release edit "$REL_TAG" \
+              --title "Lisuan LX 7G100 macOS 15 Driver ${REL_TAG}" \
+              --notes-file "$NOTES"
+            gh release upload "$REL_TAG" "$ARCHIVE" "$SUMS" "$MANIFEST" --clobber
+          else
+            echo "Creating GitHub Release ${REL_TAG} ..."
+            EXTRA_ARGS=()
+            if [[ "${PRERELEASE:-false}" == "true" ]]; then
+              EXTRA_ARGS+=(--prerelease)
+            fi
+            gh release create "$REL_TAG" \
+              "$ARCHIVE" "$SUMS" "$MANIFEST" \
+              --title "Lisuan LX 7G100 macOS 15 Driver ${REL_TAG}" \
+              --notes-file "$NOTES" \
+              "${EXTRA_ARGS[@]}"
+          fi

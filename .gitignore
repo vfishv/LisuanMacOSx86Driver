@@ -49,3 +49,5 @@ ls-vk-bridge/test_vk_loader
 ls-vk-bridge/test_stage1a_enum
 ls-vk-bridge/test_metal_to_g100
 ls-vk-bridge/*.ppm
+ls-gpu-monitor/build/
+dist/
