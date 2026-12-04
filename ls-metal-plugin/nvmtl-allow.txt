@@ -1,0 +1,5 @@
+# LsDRM 1.3.6 + LsAccel 1.1.4 single-GPU allow-list
+-SecurityAgent
+-VTDecoderXPCService
+-WallpaperVideoExtension
+*
