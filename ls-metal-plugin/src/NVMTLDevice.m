@@ -2624,6 +2624,206 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
           (unsigned long)NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0),
           (int)d.threadGroupSizeIsMultipleOfThreadExecutionWidth);
 }
+static NSData *nvmtl_make_cps_key(NVMTLFunction *f, NSUInteger askT, MTLSize reqTG, NSString *label) {
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    const uint64_t magic = 0x4e564350534f4b31ull; /* "NVCPSOK1" */
+    const uint64_t spvLen = (uint64_t)f->_spirv.length;
+    CC_SHA256_Update(&ctx, &magic, sizeof magic);
+    CC_SHA256_Update(&ctx, &spvLen, sizeof spvLen);
+    const uint8_t *spvPtr = (const uint8_t *)f->_spirv.bytes;
+    NSUInteger rem = f->_spirv.length;
+    while (rem > 0) {
+        CC_LONG chunk = (CC_LONG)(rem > 0x40000000u ? 0x40000000u : rem);
+        CC_SHA256_Update(&ctx, spvPtr, chunk);
+        spvPtr += chunk;
+        rem -= (NSUInteger)chunk;
+    }
+    const char *fnUtf8 = f->_fname.length ? f->_fname.UTF8String : "";
+    const uint64_t fnLen = fnUtf8 ? (uint64_t)strlen(fnUtf8) : 0;
+    CC_SHA256_Update(&ctx, &fnLen, sizeof fnLen);
+    if (fnLen) CC_SHA256_Update(&ctx, fnUtf8, (CC_LONG)fnLen);
+
+    const char *airUtf8 = f->_air.length ? f->_air.UTF8String : "";
+    const uint64_t airLen = airUtf8 ? (uint64_t)strlen(airUtf8) : 0;
+    CC_SHA256_Update(&ctx, &airLen, sizeof airLen);
+    const uint8_t *airPtr = (const uint8_t *)airUtf8;
+    NSUInteger airRem = (NSUInteger)airLen;
+    while (airRem > 0) {
+        CC_LONG chunk = (CC_LONG)(airRem > 0x40000000u ? 0x40000000u : airRem);
+        CC_SHA256_Update(&ctx, airPtr, chunk);
+        airPtr += chunk;
+        airRem -= (NSUInteger)chunk;
+    }
+
+    const char *lbUtf8 = label.length ? label.UTF8String : "";
+    const uint64_t lbLen = lbUtf8 ? (uint64_t)strlen(lbUtf8) : 0;
+    CC_SHA256_Update(&ctx, &lbLen, sizeof lbLen);
+    if (lbLen) CC_SHA256_Update(&ctx, lbUtf8, (CC_LONG)lbLen);
+
+    const uint64_t meta[4] = { (uint64_t)askT, (uint64_t)reqTG.width, (uint64_t)reqTG.height, (uint64_t)reqTG.depth };
+    CC_SHA256_Update(&ctx, meta, sizeof meta);
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    return [NSData dataWithBytes:digest length:CC_SHA256_DIGEST_LENGTH];
+}
+
+static os_unfair_lock g_cps_cache_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSData *, NVMTLComputePipelineState *> *g_cps_map;
+static NSMutableArray<NSData *> *g_cps_lru;
+static _Atomic unsigned long long g_cps_hits, g_cps_misses;
+
+static NSUInteger nvmtl_pso_cache_cap(void) {
+    static NSInteger cap = -1;
+    if (cap < 0) {
+        const char *off = getenv("NVMTL_NO_PSO_CACHE");
+        if (off && off[0] == '1') {
+            cap = 0;
+        } else {
+            const char *c = getenv("NVMTL_PSO_CACHE_CAP");
+            long v = (c && *c) ? strtol(c, NULL, 10) : 512;
+            if (v < 0) v = 0;
+            else if (v > 0 && v < 16) v = 16;
+            else if (v > 4096) v = 4096;
+            cap = (NSInteger)v;
+        }
+        nvlog("compute PSO cache: %s (cap=%ld)", cap > 0 ? "ON" : "OFF", (long)cap);
+    }
+    return (NSUInteger)cap;
+}
+
+- (id<MTLComputePipelineState>)nvmtlBuildComputePipelineWithFunction:(id<MTLFunction>)fn
+                                                                 icb:(BOOL)icb
+                                                                askT:(NSUInteger)askT
+                                                               reqTG:(MTLSize)reqTG
+                                                               label:(NSString *)label
+                                                               error:(NSError **)err {
+    if (err) *err = nil;
+    if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
+    if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
+        return nvmtl_fail(err, [NSString stringWithFormat:
+            @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);
+    NVMTLFunction *f = (NVMTLFunction *)fn;
+    // EVERY compute pipeline, named, bypassing nvlog's per-site dedupe while respecting NVMTL_VERBOSE / NVMTL_RELEASE
+    // (previously opened nvmtl_log_path() unconditionally on every call, hurting thumbnail/shader-heavy processes).
+    nvlog_every("computePipelineFromFunction: \"%s\" needsLink=%s",
+                f ? f->_fname.UTF8String : "(nil)", (f && f->_needsLink) ? "YES" : "no");
+    const BOOL hadNeedsLink = (f && f->_needsLink);
+    if (hadNeedsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }
+    // Machine code compiled ahead of time (NVMTLSass.m), from the linker or looked up for this function, runs
+    // instead of a Vulkan pipeline, which is then never built for it.
+    id sass = f ? (f->_sassKernel ?: nvmtl_sass_kernel_for_function(f)) : nil;
+    if (sass && f.functionType == MTLFunctionTypeKernel) {
+        NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
+        ps->_function = f; ps->_attrT = nvmtl_air_max_tg(f); ps->_sassKernel = sass; ps->_sassOnly = YES;
+        ps->_icb = icb; ps->_askT = askT; ps->_reqTG = reqTG; ps->_label = [label copy];
+        nvlog("newComputePipelineStateWithFunction: %s -> %p from compiled machine code",
+              f->_fname.UTF8String, (__bridge void *)ps);
+        return ps;
+    }
+    if (!f || !f->_spirv) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
+    // A replacement module for one translated kernel, from a whole file (a developer override). The application profile's
+    // kernel edit is applied later, where every compute pipeline is created (nvmtl_vk_compute_pipeline_create_g).
+    const char *compatPath = getenv("NVMTL_BDA_PROBE_FILE");
+    static char compatShaderKey;
+    if (compatPath && !objc_getAssociatedObject(f, &compatShaderKey)) {
+        uint32_t hash = 2166136261u;
+        for (NSUInteger i = 0; i < f->_spirv.length; i++) { hash ^= ((const uint8_t *)f->_spirv.bytes)[i]; hash *= 16777619u; }
+        const char *targetText = getenv("NVMTL_BDA_PROBE_HASH");
+        uint32_t target = targetText ? (uint32_t)strtoul(targetText, NULL, 16) : 0xd57e32ceu;
+        if (hash == target) {
+            NSData *replacement = [NSData dataWithContentsOfFile:@(compatPath)];
+            if (replacement.length < 20 || (replacement.length & 3u) || ((const uint32_t *)replacement.bytes)[0] != 0x07230203u)
+                return nvmtl_fail(err, @"Configured shader compatibility module is unavailable");
+            f->_spirv = replacement;
+            objc_setAssociatedObject(f, &compatShaderKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            nvlog("replacement module for %08x: %lu bytes from NVMTL_BDA_PROBE_FILE", hash, (unsigned long)replacement.length);
+        }
+    }
+
+    if (f.functionType != MTLFunctionTypeKernel) {
+        nvlog("newComputePipelineState: \"%s\" is a %s, not a kernel — REFUSED",
+              f->_fname.UTF8String, f->_stage.length ? f->_stage.UTF8String : "non-kernel");
+        if (err) *err = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
+                                        userInfo:@{ NSLocalizedDescriptionKey: @"function is not a kernel" }];
+        return nil;
+    }
+
+    const NSUInteger cacheCap = nvmtl_pso_cache_cap();
+    const BOOL canCache = (cacheCap > 0 && !icb && !hadNeedsLink &&
+                           !compatPath && !getenv("NVMTL_APPLE_PIPELINE") &&
+                           objc_getAssociatedObject(f, &kNVMTLTableFns) == nil);
+    NSData *ckey = canCache ? nvmtl_make_cps_key(f, askT, reqTG, label) : nil;
+    if (ckey) {
+        NVMTLComputePipelineState *hit = nil;
+        os_unfair_lock_lock(&g_cps_cache_lock);
+        hit = g_cps_map ? g_cps_map[ckey] : nil;
+        if (hit) {
+            NSUInteger idx = [g_cps_lru indexOfObject:ckey];
+            if (idx != NSNotFound && idx + 1 < g_cps_lru.count) {
+                NSData *storedKey = g_cps_lru[idx];
+                [g_cps_lru removeObjectAtIndex:idx];
+                [g_cps_lru addObject:storedKey];
+            }
+        }
+        os_unfair_lock_unlock(&g_cps_cache_lock);
+        if (hit) {
+            const unsigned long long h = atomic_fetch_add(&g_cps_hits, 1) + 1;
+            if (h <= 4 || !(h & (h - 1)))
+                nvlog("compute PSO cache HIT #%llu (misses=%llu): \"%s\" -> %p",
+                      h, (unsigned long long)atomic_load(&g_cps_misses), f->_fname.UTF8String, (__bridge void *)hit);
+            return hit;
+        }
+    }
+
+    NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
+    ps->_function = f;
+    ps->_icb = icb;
+    ps->_askT = askT;
+    ps->_reqTG = reqTG;
+    ps->_label = [label copy];
+    nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
+    ps->_attrT = nvmtl_air_max_tg(f);
+    ps->_gridOnly = nvmtl_air_grid_only(f) ? 1 : -1;
+    if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
+        return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
+    if (g_app_edit_last) {
+        objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,
+              g_app_profile->shader_from, g_app_profile->shader_to);
+    }
+    nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
+          f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
+    nvmtl_vendor_attach_sass(self, ps, f);
+    { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
+
+    if (ckey && !ps->_sassKernel) {
+        atomic_fetch_add(&g_cps_misses, 1);
+        NVMTLComputePipelineState *winner = ps;
+        os_unfair_lock_lock(&g_cps_cache_lock);
+        if (!g_cps_map) {
+            g_cps_map = [[NSMutableDictionary alloc] initWithCapacity:cacheCap];
+            g_cps_lru = [[NSMutableArray alloc] initWithCapacity:cacheCap];
+        }
+        NVMTLComputePipelineState *existing = g_cps_map[ckey];
+        if (existing) {
+            winner = existing;
+        } else {
+            if (g_cps_lru.count >= cacheCap) {
+                NSData *oldest = g_cps_lru[0];
+                [g_cps_lru removeObjectAtIndex:0];
+                [g_cps_map removeObjectForKey:oldest];
+            }
+            g_cps_map[ckey] = ps;
+            [g_cps_lru addObject:ckey];
+        }
+        os_unfair_lock_unlock(&g_cps_cache_lock);
+        return winner;
+    }
+    return ps;
+}
+
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
     nvmtl_log_compute_descriptor(d);
@@ -2639,14 +2839,15 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
         if (!sf) { if (err) *err = se; if (r) *r = nil; return nil; }
         kfn = sf;
     }
-    NSString *tgWhy = nvmtl_tg_mismatch(kfn, NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0), "compute pipeline");
+    const NSUInteger askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
+    NSString *tgWhy = nvmtl_tg_mismatch(kfn, askT, "compute pipeline");
     if (tgWhy) { if (r) *r = nil; return nvmtl_fail(err, tgWhy); }
-    id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:kfn error:err];
-    if ([(id)ps isKindOfClass:[NVMTLComputePipelineState class]]) { ((NVMTLComputePipelineState *)ps)->_icb = NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO);
-        if (NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO)) nvmtl_icb_register_pipeline(ps, YES);
-        ((NVMTLComputePipelineState *)ps)->_askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
-        ((NVMTLComputePipelineState *)ps)->_reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
-        ((NVMTLComputePipelineState *)ps)->_label = [d.label copy]; }
+    const BOOL icb = NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO);
+    const MTLSize reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
+    id<MTLComputePipelineState> ps = [self nvmtlBuildComputePipelineWithFunction:kfn icb:icb askT:askT reqTG:reqTG label:d.label error:err];
+    if (icb && [(id)ps isKindOfClass:[NVMTLComputePipelineState class]]) {
+        nvmtl_icb_register_pipeline(ps, YES);
+    }
     if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(kfn) : nil;
     return ps;
 }
@@ -2796,79 +2997,8 @@ static void nvmtl_log_compute_descriptor(MTLComputePipelineDescriptor *d) {
     return s; }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
-    if (err) *err = nil;
-    if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
-    if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
-        return nvmtl_fail(err, [NSString stringWithFormat:
-            @"newComputePipelineState: REFUSED - this function is not ours: %s", object_getClassName(fn)]);
-    NVMTLFunction *f = (NVMTLFunction *)fn;
-    // EVERY compute pipeline, named, bypassing nvlog's per-site dedupe (which hid the RT
-    //    pipelines behind cs_main_ and made a run read as "never linked"). This is the only way to tell a
-    //    pipeline created from a DESCRIPTOR (which carries linkedFunctions) from one created with a bare
-    //    function - the latter reaches the relink below with nil linked functions, so its handles can
-    //    never resolve. rgs_reference_wavefront_trace asks for 8 handles and gets nil on exactly that path.
-    {
-        FILE *lg = fopen(nvmtl_log_path(), "a");
-        if (lg) {
-            fprintf(lg, "pid %d NVMTL: computePipelineFromFunction: \"%s\" needsLink=%s\n", getpid(),
-                    f ? f->_fname.UTF8String : "(nil)", (f && f->_needsLink) ? "YES" : "no");
-            fclose(lg);
-        }
-    }
-    if (f && f->_needsLink) { NSError *le = nil; id<MTLFunction> lk = nvmtl_link_stage(fn, nil, nil, &le); if (!lk) { if (err) *err = le; return nil; } f = (NVMTLFunction *)lk; fn = lk; }
-    // Machine code compiled ahead of time (NVMTLSass.m), from the linker or looked up for this function, runs
-    // instead of a Vulkan pipeline, which is then never built for it.
-    id sass = f ? (f->_sassKernel ?: nvmtl_sass_kernel_for_function(f)) : nil;
-    if (sass && f.functionType == MTLFunctionTypeKernel) {
-        NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
-        ps->_function = f; ps->_attrT = nvmtl_air_max_tg(f); ps->_sassKernel = sass; ps->_sassOnly = YES;
-        nvlog("newComputePipelineStateWithFunction: %s -> %p from compiled machine code",
-              f->_fname.UTF8String, (__bridge void *)ps);
-        return ps;
-    }
-    if (!f || !f->_spirv) return nvmtl_fail(err, @"newComputePipelineState: function has no SPIR-V");
-    // A replacement module for one translated kernel, from a whole file (a developer override). The application profile's
-    // kernel edit is applied later, where every compute pipeline is created (nvmtl_vk_compute_pipeline_create_g).
-    const char *compatPath = getenv("NVMTL_BDA_PROBE_FILE");
-    static char compatShaderKey;
-    if (compatPath && !objc_getAssociatedObject(f, &compatShaderKey)) {
-        uint32_t hash = 2166136261u;
-        for (NSUInteger i = 0; i < f->_spirv.length; i++) { hash ^= ((const uint8_t *)f->_spirv.bytes)[i]; hash *= 16777619u; }
-        const char *targetText = getenv("NVMTL_BDA_PROBE_HASH");
-        uint32_t target = targetText ? (uint32_t)strtoul(targetText, NULL, 16) : 0xd57e32ceu;
-        if (hash == target) {
-            NSData *replacement = [NSData dataWithContentsOfFile:@(compatPath)];
-            if (replacement.length < 20 || (replacement.length & 3u) || ((const uint32_t *)replacement.bytes)[0] != 0x07230203u)
-                return nvmtl_fail(err, @"Configured shader compatibility module is unavailable");
-            f->_spirv = replacement;
-            objc_setAssociatedObject(f, &compatShaderKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            nvlog("replacement module for %08x: %lu bytes from NVMTL_BDA_PROBE_FILE", hash, (unsigned long)replacement.length);
-        }
-    }
-
-    if (f.functionType != MTLFunctionTypeKernel) {
-        nvlog("newComputePipelineState: \"%s\" is a %s, not a kernel — REFUSED",
-              f->_fname.UTF8String, f->_stage.length ? f->_stage.UTF8String : "non-kernel");
-        if (err) *err = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure
-                                        userInfo:@{ NSLocalizedDescriptionKey: @"function is not a kernel" }];
-        return nil;
-    }
-    NVMTLComputePipelineState *ps = [NVMTLComputePipelineState new];
-    ps->_function = f;
-    nvmtl_pipeline_key_log(f, "kernel", &ps->_p);
-    ps->_attrT = nvmtl_air_max_tg(f);
-    if (nvmtl_vk_compute_pipeline_create(f->_spirv.bytes, f->_spirv.length, &ps->_p)) {
-        return nvmtl_fail(err, @"newComputePipelineState: vkCreateComputePipelines FAILED"); }
-    if (g_app_edit_last) {
-        objc_setAssociatedObject(ps, &g_app_edit_ps_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        nvlog("profile: %s: edited kernel %s (module %08x -> %08x)", g_app_profile->exe, f->_fname.UTF8String,
-              g_app_profile->shader_from, g_app_profile->shader_to);
-    }
-    nvlog("newComputePipelineStateWithFunction: %s -> %p (%lu B of SPIR-V)",
-          f->_fname.UTF8String, (__bridge void *)ps, (unsigned long)f->_spirv.length);
-    nvmtl_vendor_attach_sass(self, ps, f);
-    { id apple = nvmtl_vendor_apple_pipeline(self, f); if (apple) return apple; }
-    return ps; }
+    return [self nvmtlBuildComputePipelineWithFunction:fn icb:NO askT:0 reqTG:MTLSizeMake(0, 0, 0) label:nil error:err];
+}
 
 - (BOOL)supportsRaytracing { const BOOL y = nvmtl_vk_rt_available() != 0; static int said; if (!said++) nvlog("QUERY supportsRaytracing -> %s", y ? "YES" : "NO"); return y; }
 - (BOOL)supportsRaytracingFromRender { const BOOL y = nvmtl_vk_rt_available() != 0; static int said; if (!said++) nvlog("QUERY supportsRaytracingFromRender -> %s", y ? "YES" : "NO"); return y; }

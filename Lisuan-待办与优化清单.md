@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-04 23:11  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.18`** `44262953` + **`LsAccel 1.1.11`** `E9EFF2AE` + **`NVMTLDriver 13C1764F`** + **`libvulkan_lisuan.dylib 434F9B1A`** + **`LsGopFB 1.2.6`** `369EA144` + **`libnvmtl_translate FF0EEC74`** + **`liblsvt_h264 A6000B43`**：开机默认 `debug.lsdrm_zerocopy=1` 双缓冲乒乓 + 片上 GDDR6 恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 校验全通，实机 `6,935 / 6,954` 帧 99.7% 零拷贝、`unpublishes=11`、`[WS-5]` `190.6 FPS`、`syncobj_timeouts=0`、`reset_count=0`，窗口拖动原位置残影消除）  
+> **最后更新**：2026-12-04 23:58  
+> **当前分支 / 提交**：`main`（已上机验通 **`LsDRM 1.3.18`** `44262953` + **`LsAccel 1.1.11`** `E9EFF2AE` + **`NVMTLDriver 96DE9798`** + **`libvulkan_lisuan.dylib 434F9B1A`** + **`LsGopFB 1.2.6`** `369EA144` + **`libnvmtl_translate FF0EEC74`** + **`liblsvt_h264 A6000B43`**：开机默认 `debug.lsdrm_zerocopy=1` 4K@120Hz 99.95% 零拷贝运行中，并新增 **P1-A Compute PSO SHA-256 内存 LRU 缓存 + 热路径日志门控**，实机 A/B 提速 `6.9×`、消除 `DisplaysExt` 483% CPU 风暴）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -16,7 +16,7 @@
 | `libvulkan_lisuan.dylib` | **`434F9B1A`** | **`434F9B1A`** | ✅ 已加载，接入真实 `drmSyncobjWait`/`TimelineWait`/`Reset`/`Signal`/`Query`/`TimelineSignal`（相对 `CLOCK_MONOTONIC` 超时 + Darwin `ETIMEDOUT/ETIME` → Linux `ETIME=62` 转换 + 旧内核 `ENOTSUP` 优雅降级），保留 `ls_nvk_stage_import` / `ls_nvk_surface_dirty` 与 `b_drmPrimeFDToHandle` |
 | `libnvmtl_translate.dylib` | **`FF0EEC74`** | **`FF0EEC74`** | ✅ NullMoth `v3.1` + `patches/translator-single-element-sampler-array.patch`（修复 `array<sampler, 1>` byval 采样器数组翻译失败导致的 WebGL 白屏，64/64 单测 + `spirv-val` + Chrome 实机验通） |
 | `liblsvt_h264.dylib` | **`A6000B43`** | **`A6000B43`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1，已根治 Chrome 多标签页 AV1 暂停切页死锁 & 动态分辨率输出）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`13C1764F`** | **`13C1764F`** | ✅ 已装机冷启验通！`LS_ZC_SLOTS` 8 → 16 双缓冲乒乓 `buf[2]` + 片上 GDDR6 恢复 `nvmtl_ls_scanout_try_restore()` + 单调世代 `_zcGen` + 回退/淘汰 `UNPUBLISH` + `nvmtl_zc_ioctl` `errOut` 校验（并含 `0x4c54` 默认 `NVMTL_SURF_IMPORT_CACHE=1`） |
+| `NVMTLDriver.bundle` | **`96DE9798`** | **`96DE9798`** | ✅ 已装机验通！在 `13C1764F`（16 槽双缓冲乒乓 `buf[2]` + 片上 GDDR6 恢复 + `_zcGen` + `UNPUBLISH`）基础上，新增 **SHA-256 内容寻址 Compute PSO 内存 LRU 缓存**（默认 512 槽，支持 `NVMTL_NO_PSO_CACHE=1` / `NVMTL_PSO_CACHE_CAP`）并将 `computePipelineFromFunction` 无条件 `fopen` 改为 `nvlog_every` 门控，实机 20 次重复创建+dispatch 提速 **`6.9×`**（`155.77 → 22.52 ms`） |
 | `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
 
 ---
@@ -58,7 +58,10 @@
 - [ ] **收口 `debug.lsdrm_zerocopy=1` 偶发轻微闪烁 & Safari 视频播放横线撕裂（原位置残影已于 `LsDRM 1.3.17/1.3.18` + `LsAccel 1.1.11` + `NVMTLDriver 13C1764F` 消除并默认开启！）**
   - **2026-12-04 残影根治与开机默认开启已验通（`1.3.18` + `1.1.11` + `13C1764F`）**：通过 `LS_ZC_SLOTS` 16 槽双缓冲乒乓 `buf[2]`、片上 GDDR6 恢复 `nvmtl_ls_scanout_try_restore()` + `_zcGen`、回退/淘汰 `UNPUBLISH`、`LS_BLIT_SLOTS=16` 与 `IOSurface::getLockSeed()` ABI v2 校验，冷启默认 `zerocopy=1` 一次进桌面（`6,935/6,954` 帧 99.7% 零拷贝、`unpublishes=11` 有效拦截切换期旧槽、`[WS-5]` `147.0 → 190.6 FPS (+29.7%)`、`reset_count=0`，窗口拖动原位置残影/错位碎片消除，保留 `-lszerocopyoff` 与 `sysctl` 急停）。安装脚本：[install-lsdrm-1.3.17-lsaccel-1.1.11-zerocopy.sh](ls-drm/install-lsdrm-1.3.17-lsaccel-1.1.11-zerocopy.sh)、[install-lsdrm-1.3.18-zerocopy-default-on.sh](ls-drm/install-lsdrm-1.3.18-zerocopy-default-on.sh)。
   - **剩余细项**：① `zerocopy=1` 下偶发轻微闪烁待后续排查（核查 `NVMTLDriver` 首帧发布时序与 `LsGopFB` VSync 翻页对齐）；② Safari 视频播放横线撕裂待与 Saltline 画面断裂一并定位。
-- [ ] **进一步压低 `WindowServer` 合成 CPU（已从 `79–91%` 降至 `~66%`，`CDE2734C` 纯用户态融合提交已就绪，后续可进一步做跨进程 VRAM 零拷贝）**
+- [ ] **进一步压低 `WindowServer` 合成 CPU 与 4K@120Hz 桌面总体开销（P1-A `96DE9798` 已验通，待推进 P1-B / P2 / P3）**
+  - **有效优化 0（2026-12-04，P1-A `96DE9798`，纯用户态免重启已验通）**：针对 4K@120Hz 下 `DisplaysExt`（`ImageIO`/`CMPhoto`）缩略图管线重复编译/销毁导致 483.6% CPU 的问题，在 `NVMTLDevice.m` 增加 SHA-256 内容寻址 Compute PSO 内存 LRU 缓存（复用 PSO 及 `p->var[]` 变体表）并将热路径 `fopen` 改为 `nvlog_every` 门控；7G100 实机 20 次循环 A/B 从 `155.77 ms` 降至 **`22.52 ms`（`6.9×`）**，`DisplaysExt` 高 CPU 与 `/private/tmp/nvmtl.log` 磁盘写彻底清零。
+  - **待推进 P1-B（纯用户态 `NVMTLDriver.bundle`）**：① 为 `nvmtl_asyncup`（`nvmtl_vk.c:10294-10352`）增加 16 槽可复用上传 staging 池并改用 SSE4.1 `nvmtl_copy_from_surface`，消除 `Chrome`/`Antigravity` 稳态 `±24 BO/s` 内核分配抖动；② `NVMTL_UPSTAGE_KEEP` 提至 `64 MiB`，补齐 `ALL_COMMANDS` 读后写屏障并对 `WindowServer` 开启异步有序 `surface-in` 上传（消除每窗口同步 `submit_wait`）；③ 缓存 `nvmtl_ls_is_scanout` 并为 `NVMTLTexture` 补 `-didModifyData` 空快路径。
+  - **待推进 P3（内核态 120Hz 减负与双环并行）**：`LsDRM` 预缓存双槽 `pa0[0..1]` 免每帧页表遍历、`LsAccel` 静态缓存 4 个 `OSSymbol *`、调研独立硬件拷贝环 `RB_INDEX_GCE` 分流扫描输出 DMA。
   - **有效优化 1（2026-12-02，`917285EE`）**：在 `nvmtl_keep_verdict` 保留 100% witness 机制的前提下，将 `sched_yield()` 忙等替换为 `usleep(50)`，冷启验通无卡死，`WindowServer` CPU 降至 `~66%`。
   - **有效优化 2（2026-12-04，`CDE2734C`，纯用户态免重启）**：
     1. 将 `SurfaceOut` 读回（App）与片上 VRAM 零拷贝 detile（WindowServer）直接融合至主 `CommandBuffer` 尾部（在单次 `nvmtl_wit_record` + `vkQueueSubmit` 内完成，Ring0 提交与 `nvmtl_keep_verdict` 精确减半 `126 → 63`，并消除持有 `@synchronized` 跨 GPU 等待的锁阻塞）；
