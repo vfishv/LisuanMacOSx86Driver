@@ -62,6 +62,23 @@ struct ls_drm_munmap_bo {
     uint64_t size;      /* [in]  mapping size */
 };
 
+/* Private macOS-only ioctls: Cross-process App <-> WindowServer shared IOSurface VRAM */
+struct ls_drm_surf_open {
+    uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
+    uint32_t plane;         /* [in]  IOSurface plane (0) */
+    uint64_t size;          /* [in]  required byte size */
+    uint32_t handle;        /* [out] GEM handle in caller's VM backed by shared VRAM */
+    uint32_t flags;         /* [out] bit0=newly_allocated */
+    uint64_t actual_size;   /* [out] aligned byte size of shared VRAM backing */
+};
+
+struct ls_drm_surf_dirty {
+    uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
+    uint32_t plane;         /* [in]  plane (bit30=TRYLOCK, bit31=GPU_MARK) */
+    uint32_t flags;         /* [in]  reserved */
+    uint32_t status;        /* [out] 0=ok, 0x80000007=BUSY, else refused */
+};
+
 /* Private macOS-only ioctl: WindowServer zero-copy VRAM scanout surface publish/query */
 struct ls_drm_surf_publish {
     uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
@@ -81,6 +98,8 @@ struct ls_drm_surf_publish {
 #define LS_DRM_IOCTL_GET_CAP      _IOWR(LS_DRM_IOCTL_BASE, 0x0c, struct ls_drm_get_cap)
 #define LS_DRM_IOCTL_GET_PCIINFO  _IOR (LS_DRM_IOCTL_BASE, 0x15, struct ls_drm_pciinfo)
 
+#define LS_DRM_IOCTL_SURF_OPEN    _IOWR(LS_DRM_IOCTL_BASE, 0x3b, struct ls_drm_surf_open)
+#define LS_DRM_IOCTL_SURF_DIRTY   _IOWR(LS_DRM_IOCTL_BASE, 0x3c, struct ls_drm_surf_dirty)
 #define LS_DRM_IOCTL_SURF_PUBLISH _IOWR(LS_DRM_IOCTL_BASE, 0x3d, struct ls_drm_surf_publish)
 #define LS_DRM_IOCTL_MMAP_BO      _IOWR(LS_DRM_IOCTL_BASE, 0x3e, struct ls_drm_mmap_bo)
 #define LS_DRM_IOCTL_MUNMAP_BO    _IOW (LS_DRM_IOCTL_BASE, 0x3f, struct ls_drm_munmap_bo)
@@ -162,10 +181,14 @@ struct ls_adapter_info {
 static_assert(sizeof(ls_drm_version) == 64, "ls_drm_version layout");
 static_assert(sizeof(ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
 static_assert(sizeof(ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
+static_assert(sizeof(ls_drm_surf_open) == 32, "ls_drm_surf_open layout");
+static_assert(sizeof(ls_drm_surf_dirty) == 16, "ls_drm_surf_dirty layout");
 static_assert(sizeof(ls_adapter_info) == 224, "ls_adapter_info layout");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(struct ls_drm_version) == 64, "ls_drm_version layout");
 _Static_assert(sizeof(struct ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
 _Static_assert(sizeof(struct ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
+_Static_assert(sizeof(struct ls_drm_surf_open) == 32, "ls_drm_surf_open layout");
+_Static_assert(sizeof(struct ls_drm_surf_dirty) == 16, "ls_drm_surf_dirty layout");
 _Static_assert(sizeof(struct ls_adapter_info) == 224, "ls_adapter_info layout");
 #endif

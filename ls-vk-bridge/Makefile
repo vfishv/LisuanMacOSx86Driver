@@ -12,6 +12,8 @@ libvulkan_lisuan.dylib: ls_vk_icd.c elfhost.c lnxlibc.c drm_backend.c elfhost.h 
 	    -Wl,-exported_symbol,_vk_icdGetInstanceProcAddr \
 	    -Wl,-exported_symbol,_vk_icdGetPhysicalDeviceProcAddr \
 	    -Wl,-exported_symbol,_vkGetInstanceProcAddr \
+	    -Wl,-exported_symbol,_ls_nvk_stage_import \
+	    -Wl,-exported_symbol,_ls_nvk_surface_dirty \
 	    -o $@ ls_vk_icd.c elfhost.c lnxlibc.c drm_backend.c $(LDFLAGS)
 	codesign -f -s - $@ 2>/dev/null || true
 

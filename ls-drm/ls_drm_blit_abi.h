@@ -12,6 +12,16 @@
 #define LS_DRM_ACCEL_CLIENT_TYPE     0x4C530001u /* 'LS' userclient type on LsVkAccel (IOAccelerator) */
 #define LS_DRM_TELEMETRY_ABI_VERSION 1u
 #define LS_DRM_GET_TELEMETRY_FN      "LsDRMGetTelemetry"
+#define LS_DRM_PAGEOFF_ABI_VERSION   1u
+#define LS_DRM_PAGEOFF_FN_NAME       "LsDRMPageoffSurface"
+#define LS_ACCEL_SURF_DIRTY_ABI_VER  1u
+#define LS_ACCEL_SURF_DIRTY_FN_NAME  "LsAccelSurfDirty"
+
+#define LS_SS_STATUS_OK              0u
+#define LS_SS_STATUS_OFF             0x80000002u
+#define LS_SS_STATUS_NO_SURFACE      0x80000003u
+#define LS_SS_STATUS_NO_CACHE        0x80000004u
+#define LS_SS_STATUS_BUSY            0x80000007u
 
 #define LS_DRM_TEL_VALID_POOL        (1u << 0)
 #define LS_DRM_TEL_VALID_TEMP        (1u << 1)
@@ -25,6 +35,23 @@ typedef struct LsDRMBlitReq {
     void    *md;            /* IOMemoryDescriptor* (prepared/completed by LsDRM) */
     uint64_t dst_vram_off;  /* Target offset inside BAR0 [0..kGopReserveBytes) */
 } LsDRMBlitReq;
+
+typedef struct LsDRMPageoffReq {
+    uint32_t abi_version;   /* LS_DRM_PAGEOFF_ABI_VERSION */
+    uint32_t surface_id;
+    uint32_t plane;
+    uint32_t bytes;         /* requested byte length (clamped to shared VRAM size) */
+    void    *md;            /* IOMemoryDescriptor* (prepared/completed by LsDRM unless timed_out) */
+    uint32_t timed_out;     /* [out] 1 if DMA timed out (pages left wired for safety) */
+    uint32_t reserved;
+} LsDRMPageoffReq;
+
+typedef struct LsAccelSurfDirtyReq {
+    uint32_t abi_version;   /* LS_ACCEL_SURF_DIRTY_ABI_VER */
+    uint32_t surface_id;
+    uint32_t plane;         /* low bits = plane; bit30 = TRYLOCK */
+    uint32_t status;        /* [out] LS_SS_STATUS_* */
+} LsAccelSurfDirtyReq;
 
 typedef struct LsDRMTelemetry {
     uint32_t abi_version;       /* input: LS_DRM_TELEMETRY_ABI_VERSION */

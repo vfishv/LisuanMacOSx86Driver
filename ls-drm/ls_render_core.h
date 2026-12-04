@@ -109,6 +109,7 @@ typedef struct ls_render_env {
     uint32_t  init_mhb_pci;     /* 1 = run gf_hw_mhb_init + gf_pci_mem_config_init (lisuan_device.c:635-643) */
     struct ls_adapter_info card_info;
     int      (*copyin_fn)(uint64_t uaddr, void *kdst, size_t len);
+    int      (*copyout_fn)(const void *ksrc, uint64_t uaddr, size_t len);
     void     (*udelay_fn)(uint32_t us);
     uint64_t (*now_ns_fn)(void);
     /* Optional host system-RAM BO backend (dom=3/4, lisuan_vm_cpu.c:201-211) */
@@ -157,12 +158,21 @@ int ls_render_blit_vram_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t sr
                                uint64_t bytes, uint64_t dst_vram_off,
                                uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
 
+/* Cross-process IOSurface shared high-VRAM pool + VRAM->SysMem hardware DMA pageoff */
+int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
+                        uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
+int ls_render_lookup_shared_surf(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,
+                                 uint64_t *vram_off_out, uint64_t *size_out);
+int ls_render_pageoff_submit(ls_render_dev *dev, uint32_t surf_id, uint32_t plane, uint64_t bytes,
+                             ls_page_pa_cb page_pa_fn, void *page_ctx,
+                             uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
+
 /* Diagnostic / offline verification inspection */
 typedef struct ls_render_diag {
     uint32_t bo_count, mapped_pages, pt_l1_count, pt_l2_count;
     uint32_t ctx_count, sync_count;
     uint32_t active_vms, pt_free_pages;
-    uint32_t vram_nspans, invis_nspans, pt_arena_used_pages;
+    uint32_t vram_nspans, invis_nspans, pt_arena_used_pages, shared_surf_count;
     uint64_t vram_used_bytes, invis_vram_used_bytes, submits, last_fence;
     uint32_t ring0_tail_bytes;
     uint64_t ring0_bypass_va;

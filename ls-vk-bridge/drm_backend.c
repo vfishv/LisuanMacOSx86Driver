@@ -768,10 +768,26 @@ static int b_drmIoctl(int fd, unsigned long lreq, void *arg) {
     return r;
 }
 
+static __thread struct {
+    int      valid;
+    uint32_t surf_id;
+    uint32_t plane;
+    uint64_t size;
+} g_staged_imp = { 0, 0, 0, 0 };
+
+static __thread struct {
+    int      fd;
+    uint64_t size;
+    int      failed;
+} g_imp_fd_size = { -1, 0, 0 };
+
 static int b_drmCommandWriteRead(int fd, unsigned long cmd_idx, void *data, unsigned long size) {
     if (fd == MOCK_DRM_FD) return mock_handle_gf_ioctl((unsigned)cmd_idx, data);
     unsigned long dreq = IOC_INOUT | ((size & IOCPARM_MASK) << 16) | ((unsigned long)LS_DRM_IOCTL_BASE << 8) | (LS_DRM_COMMAND_BASE + cmd_idx);
     int r = darwin_ioctl_retry(fd, dreq, data);
+    if (cmd_idx == LS_GF_GEM_QUERY_INFOS && r != 0 && g_imp_fd_size.fd >= 0) {
+        g_imp_fd_size.failed = 1;
+    }
     if (cmd_idx == 0x00 && data) {
         const ls_gem_create_info *ci = (const ls_gem_create_info *)data;
         DLOG("real GEM_CREATE sz=%llu (%.2f MiB) align=%llu dom=0x%x flags=0x%x -> %d (h=%u errno=%d)\n",
@@ -828,6 +844,119 @@ static int b_drmSyncobjDestroy(int fd, uint32_t handle) {
 }
 static int b_drmSyncobjZero(void) { return 0; }
 
+/* ---- Cross-process IOSurface shared VRAM import & dirty hooks (for NVMTLDriver) ---- */
+typedef struct {
+    uint32_t version, surfaceID, plane, pad;
+    uint64_t size_B;
+} ls_vram_stage_rec;
+
+static int find_active_drm_fd(void) {
+    int fd = -1;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < MAX_IOKIT_FDS; i++) {
+        if (g_iokit_fds[i].used) {
+            int ci = g_iokit_fds[i].conn_idx;
+            if (ci >= 0 && ci < MAX_IOKIT_CONNS && g_iokit_conns[ci].used) {
+                fd = IOKIT_DRM_FD_BASE + i;
+                break;
+            }
+        }
+    }
+    if (fd < 0) {
+        for (int i = 0; i < MAX_REAL_FDS; i++) {
+            if (g_real_fds[i].used) {
+                fd = g_real_fds[i].fd;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return fd;
+}
+
+__attribute__((visibility("default")))
+void ls_nvk_stage_import(const void *rec_ptr) {
+    if (!rec_ptr) {
+        g_staged_imp.valid   = 0;
+        g_staged_imp.surf_id = 0;
+        g_staged_imp.plane   = 0;
+        g_staged_imp.size    = 0;
+        g_imp_fd_size.fd     = -1;
+        g_imp_fd_size.size   = 0;
+        g_imp_fd_size.failed = 0;
+        return;
+    }
+    const ls_vram_stage_rec *r = (const ls_vram_stage_rec *)rec_ptr;
+    g_staged_imp.valid   = (r->version >= 1u && r->surfaceID != 0u && r->size_B > 0u) ? 1 : 0;
+    g_staged_imp.surf_id = r->surfaceID;
+    g_staged_imp.plane   = r->plane;
+    g_staged_imp.size    = r->size_B;
+    g_imp_fd_size.fd     = -1;
+    g_imp_fd_size.size   = 0;
+    g_imp_fd_size.failed = 0;
+}
+
+__attribute__((visibility("default")))
+uint32_t ls_nvk_surface_dirty(void *dev, uint32_t surfaceID, uint32_t plane_and_flags) {
+    (void)dev;
+    if (!surfaceID || drm_backend_is_mock()) return 0x80000002u;
+    int fd = find_active_drm_fd();
+    if (fd < 0) return 0x80000002u;
+    struct ls_drm_surf_dirty req;
+    memset(&req, 0, sizeof req);
+    req.surface_id = surfaceID;
+    req.plane      = plane_and_flags;
+    req.status     = 0x80000002u;
+    if (darwin_ioctl_retry(fd, LS_DRM_IOCTL_SURF_DIRTY, &req) != 0) {
+        return 0x80000002u;
+    }
+    return req.status;
+}
+
+static int b_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
+    if (!handle) { errno = EINVAL; return -1; }
+    if (fd == MOCK_DRM_FD || !g_staged_imp.valid) {
+        g_imp_fd_size.fd     = prime_fd;
+        g_imp_fd_size.size   = 0;
+        g_imp_fd_size.failed = 1;
+        errno = ENOTSUP;
+        return -1;
+    }
+    struct ls_drm_surf_open req;
+    memset(&req, 0, sizeof req);
+    req.surface_id = g_staged_imp.surf_id;
+    req.plane      = g_staged_imp.plane;
+    req.size       = g_staged_imp.size;
+    g_staged_imp.valid = 0;
+    int r = darwin_ioctl_retry(fd, LS_DRM_IOCTL_SURF_OPEN, &req);
+    if (r != 0 || req.handle == 0u || req.actual_size == 0u) {
+        DLOG("PrimeFDToHandle surf=%u plane=%u sz=%llu -> FAILED (r=%d errno=%d)\n",
+             req.surface_id, req.plane, (unsigned long long)req.size, r, r ? errno : 0);
+        g_imp_fd_size.fd     = prime_fd;
+        g_imp_fd_size.size   = 0;
+        g_imp_fd_size.failed = 1;
+        if (r == 0) errno = EIO;
+        return -1;
+    }
+    *handle = req.handle;
+    g_imp_fd_size.fd     = prime_fd;
+    g_imp_fd_size.size   = req.actual_size;
+    g_imp_fd_size.failed = 0;
+    DLOG("PrimeFDToHandle surf=%u plane=%u sz=%llu -> handle=%u actual=%llu created=%u\n",
+         req.surface_id, req.plane, (unsigned long long)req.size,
+         req.handle, (unsigned long long)req.actual_size, req.flags & 1u);
+    return 0;
+}
+
+static int64_t b_lseek64(int fd, int64_t offset, int whence) {
+    if (fd >= 0 && fd == g_imp_fd_size.fd) {
+        if (whence == SEEK_END) return (int64_t)g_imp_fd_size.size;
+        if (whence == SEEK_SET) return offset;
+        return 0;
+    }
+    return (int64_t)lseek(fd, (off_t)offset, whence);
+}
+
 /* ---- POSIX fd interceptors (open/close/ioctl/mmap/munmap/stat/fstat/fcntl) ---- */
 static int b_open(const char *p, int fl, ...) {
     va_list ap; va_start(ap, fl); int mode = (fl & 0x40) ? va_arg(ap, int) : 0; va_end(ap);
@@ -864,6 +993,17 @@ static int b_open(const char *p, int fl, ...) {
 }
 
 static int b_close(int fd) {
+    if (fd >= 0 && fd == g_imp_fd_size.fd) {
+        int was_failed = g_imp_fd_size.failed;
+        g_imp_fd_size.fd     = -1;
+        g_imp_fd_size.size   = 0;
+        g_imp_fd_size.failed = 0;
+        if (was_failed) {
+            /* os_import_fd_cb closes prime_fd even on failure, while Vulkan spec says caller retains
+             * ownership on failed vkAllocateMemory (nvmtl_vk_surface_vram closes imp.fd). Avoid double-close! */
+            return 0;
+        }
+    }
     if (fd == MOCK_DRM_FD) return 0;
     if (is_iokit_fd(fd)) return iokit_close_fd(fd);
     if (lookup_real_fd(fd, NULL)) untrack_real_fd(fd);
@@ -1010,6 +1150,7 @@ static intptr_t wsi_stub(void) { return 0; }
 
 static const struct { const char *name; void *addr; } g_syms[] = {
     {"open", (void *)b_open}, {"open64", (void *)b_open}, {"close", (void *)b_close},
+    {"lseek", (void *)b_lseek64}, {"lseek64", (void *)b_lseek64},
     {"ioctl", (void *)b_ioctl}, {"mmap", (void *)b_mmap}, {"mmap64", (void *)b_mmap}, {"munmap", (void *)b_munmap},
     {"stat", (void *)b_stat_common}, {"stat64", (void *)b_stat_common},
     {"__xstat", (void *)b_xstat}, {"__xstat64", (void *)b_xstat},
@@ -1030,7 +1171,7 @@ static const struct { const char *name; void *addr; } g_syms[] = {
     {"drmSyncobjTimelineWait", (void *)b_drmSyncobjZero}, {"drmSyncobjTimelineSignal", (void *)b_drmSyncobjZero},
     {"drmSyncobjFDToHandle", (void *)b_drmSyncobjZero}, {"drmSyncobjHandleToFD", (void *)b_drmSyncobjZero},
     {"drmSyncobjImportSyncFile", (void *)b_drmSyncobjZero}, {"drmSyncobjExportSyncFile", (void *)b_drmSyncobjZero},
-    {"drmPrimeFDToHandle", (void *)b_drmSyncobjZero}, {"drmPrimeHandleToFD", (void *)b_drmSyncobjZero},
+    {"drmPrimeFDToHandle", (void *)b_drmPrimeFDToHandle}, {"drmPrimeHandleToFD", (void *)b_drmSyncobjZero},
     {"drmAuthMagic", (void *)b_drmSyncobjZero},
 };
 

@@ -177,7 +177,22 @@ static SInt64   gCntWordsWritten = 0;
 static SInt64   gCntWordsSkipped = 0;
 static SInt64   gCntFlips        = 0;
 static SInt64   gCntHwBlits      = 0;
+static SInt64   gCntSurfDirty    = 0;
+static SInt64   gCntSurfDirtyRef = 0;
+static SInt64   gCntPageoffOk    = 0;
+static SInt64   gCntPageoffFail  = 0;
 static int      gLsAccelGpuUtil  = 0;
+static IOService *volatile gLsSurfRoot = nullptr;
+
+/* macOS 15.7.9 KDK verified IOSurface / IOAcceleratorFamily2 symbols (matches nvrm-accel.cpp:1991-2033) */
+extern "C" {
+void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
+void *_ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej(void *accel, void *surface, unsigned int plane);
+void  _ZN16IOAccelVidMemory4wireEv(void *vidmem);
+void  _ZN20IOSurfaceDeviceCache10setCurrentEv(void *cache);
+void  _ZN22IOGraphicsAccelerator29lock_busyEv(void *accel);
+void  _ZN22IOGraphicsAccelerator211unlock_busyEv(void *accel);
+}
 
 static inline void lsSetDictU32(OSDictionary *d, const char *key, uint32_t val) {
     if (OSNumber *n = OSNumber::withNumber((unsigned long long)val, 32)) {
@@ -210,12 +225,20 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_flips, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFL
             &gCntFlips, "Stage 4B-1 hardware Page Flips completed");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_hwblits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntHwBlits, "Stage 5 7G100 hardware DMA Blit frames presented");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_dirty, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntSurfDirty, "Cross-process IOSurface shared VRAM dirty marks accepted");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_dirty_refused, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntSurfDirtyRef, "Cross-process IOSurface shared VRAM dirty marks refused");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_pageoff_ok, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntPageoffOk, "Cross-process IOSurface VRAM->SysMem hardware pageoffs succeeded");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_pageoff_fail, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntPageoffFail, "Cross-process IOSurface VRAM->SysMem hardware pageoffs failed");
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelGpuUtil, 0, "Real-time 7G100 GPU utilization percent (0-100)");
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.5", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.6", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -304,7 +327,7 @@ public:
         if (fApDesc) { fApDesc->release(); fApDesc = nullptr; }
         IOAccelResource2::free();
     }
-    void pageoff(IOAccelEvent *, bool, bool *out, unsigned long long) APPLE_KEXT_OVERRIDE { if (out) *out = false; }
+    void pageoff(IOAccelEvent *, bool, bool *out, unsigned long long) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(LsVkResource, IOAccelResource2)
 
@@ -321,27 +344,31 @@ public:
     uint64_t fPhys    = 0;
     uint64_t fBytes   = 0;
     bool     fScanout = false;
+    bool     fWired   = false;
 
     bool allocPhysical() APPLE_KEXT_OVERRIDE {
         if (fScanout && fPhys && fBytes) {
             *(volatile uint64_t *)((uint8_t *)this + kNvVidMemPhysOff) = fPhys;
+            fWired = true;
             return true;
         }
         /* Non-scanout IOSurface resources (IOAccelVidMemory::wire 0x5621a):
-         * NVMTLDriver renders via LsDRM into IOSurface system memory and
-         * LsVkDisplayPipe::performTransaction() reads IOSurface::getMemoryDescriptor().
-         * Returning true lets IOAccelResource2::prepare() succeed so DisplayPipe
-         * reaches performTransaction() instead of aborting with 0xe00002be.
-         * fPhys remains 0 so addToAperture()/getApertureMemoryDescriptor() stay no-op. */
+         * NVMTLDriver renders via LsDRM into IOSurface system memory or shared VRAM,
+         * and LsVkResource::pageoff() / LsVkDisplayPipe::performTransaction() read via LsDRM.
+         * Returning true lets IOAccelResource2::prepare() and wire() succeed. */
         const uint64_t want = *(const volatile uint64_t *)((const uint8_t *)this + 0x40);
         static SInt32 sNonScanLogs = 0;
         if (OSIncrementAtomic(&sNonScanLogs) < 6) {
             LSACCEL_LOG("LsVkVidMemory::allocPhysical(non-scanout %p): want=%llu B -> %d",
                         this, (unsigned long long)want, want > 0 ? 1 : 0);
         }
-        return want > 0;
+        if (want > 0) {
+            fWired = true;
+            return true;
+        }
+        return false;
     }
-    void deallocPhysical() APPLE_KEXT_OVERRIDE {}
+    void deallocPhysical() APPLE_KEXT_OVERRIDE { fWired = false; }
     uint64_t getPhysicalSegment(unsigned long long off, unsigned long long *a1) APPLE_KEXT_OVERRIDE {
         if (!fScanout || !fPhys || off >= fBytes) {
             if (a1) *a1 = 0;
@@ -959,6 +986,27 @@ public:
         return r;
     }
 
+    IOReturn pageoffSurface(uint32_t surfID, uint32_t plane, IOMemoryDescriptor *md,
+                            uint32_t bytes, uint32_t *timedOut) {
+        IOService *drm = locateDRM();
+        if (!drm || !md || !surfID) return kIOReturnNotReady;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(LS_DRM_PAGEOFF_FN_NAME);
+        if (!sym) return kIOReturnNoMemory;
+        LsDRMPageoffReq req {};
+        req.abi_version = LS_DRM_PAGEOFF_ABI_VERSION;
+        req.surface_id  = surfID;
+        req.plane       = plane;
+        req.bytes       = bytes;
+        req.md          = md;
+        IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
+        sym->release();
+        if (timedOut) *timedOut = req.timed_out;
+        return r;
+    }
+
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                  void *param1, void *param2, void *param3, void *param4) APPLE_KEXT_OVERRIDE;
+
     IOReturn queryScanout(IOService *fb, LsGopScanoutInfo *out) {
         if (!fb) fb = fFBs[0];
         return queryFbScanout(fb, out);
@@ -1146,6 +1194,10 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_words_skipped);
             sysctl_register_oid(&sysctl__debug_lsaccel_flips);
             sysctl_register_oid(&sysctl__debug_lsaccel_hwblits);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surf_dirty);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surf_dirty_refused);
+            sysctl_register_oid(&sysctl__debug_lsaccel_pageoff_ok);
+            sysctl_register_oid(&sysctl__debug_lsaccel_pageoff_fail);
             sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
             fSysctlInstalled = true;
         }
@@ -1167,7 +1219,7 @@ public:
         const bool utilOn = !PE_parse_boot_argn("-lsutiloff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.5 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d)",
+        LSACCEL_LOG("started v1.1.6 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, surfshare=1)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0);
         return true;
     }
@@ -1189,6 +1241,10 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_words_skipped);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_flips);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_hwblits);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_dirty);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_dirty_refused);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_pageoff_ok);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_pageoff_fail);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
             fSysctlInstalled = false;
         }
@@ -1309,6 +1365,173 @@ public:
 };
 
 OSDefineMetaClassAndStructors(LsVkAccel, IOGraphicsAccelerator2)
+
+/* IOAcceleratorFamily2 family lock helpers (macOS 15.7.9, matches nvrm-accel.cpp:2008-2033) */
+static bool lsFamLock(LsVkAccel *a, bool tryOnly) {
+    unsigned char *b = (unsigned char *)a;
+    IOLock *lk = *(IOLock *volatile *)(b + 0x88);
+    if (!lk) return false;
+    if (tryOnly) {
+        if (!IOLockTryLock(lk)) return false;
+    } else {
+        OSIncrementAtomic((volatile SInt32 *)(b + 0x90));
+        IOLockLock(lk);
+        OSDecrementAtomic((volatile SInt32 *)(b + 0x90));
+    }
+    _ZN22IOGraphicsAccelerator29lock_busyEv(a);
+    a->acceleratorDidLock("", 0);
+    return true;
+}
+
+static void lsFamUnlock(LsVkAccel *a) {
+    a->acceleratorWillUnlock("", 0);
+    _ZN22IOGraphicsAccelerator211unlock_busyEv(a);
+    IOLockUnlock(*(IOLock *volatile *)((unsigned char *)a + 0x88));
+}
+
+static IOService *lsGetSurfRoot() {
+    IOService *root = gLsSurfRoot;
+    if (root) return root;
+    OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
+    if (!m) return nullptr;
+    OSIterator *it = IOService::getMatchingServices(m);
+    m->release();
+    if (!it) return nullptr;
+    IOService *found = OSDynamicCast(IOService, it->getNextObject());
+    if (found) {
+        found->retain();
+        if (!OSCompareAndSwapPtr(nullptr, found, (void *volatile *)&gLsSurfRoot)) {
+            found->release();
+        }
+    }
+    it->release();
+    return gLsSurfRoot;
+}
+
+IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
+                                         void *param1, void *param2, void *param3, void *param4) {
+    if (functionName && functionName->isEqualTo(LS_ACCEL_SURF_DIRTY_FN_NAME) && param1) {
+        auto *req = (LsAccelSurfDirtyReq *)param1;
+        if (req->abi_version != LS_ACCEL_SURF_DIRTY_ABI_VER) {
+            req->status = LS_SS_STATUS_OFF;
+            return kIOReturnBadArgument;
+        }
+        /* WindowServer GPU_MARK bit31: keep nvmtl_ws_kernel_waits() OFF (LsGopFB swap does not use async pending wait) */
+        if (req->plane & 0x80000000u) {
+            req->status = LS_SS_STATUS_OFF;
+            return kIOReturnSuccess;
+        }
+        const bool tryOnly = (req->plane & 0x40000000u) != 0u;
+        const uint32_t plane = req->plane & 0x3fffffffu;
+        task_t task = (task_t)param2;
+        if (!task || !req->surface_id || plane != 0u) {
+            req->status = LS_SS_STATUS_NO_CACHE;
+            OSAddAtomic64(1, &gCntSurfDirtyRef);
+            return kIOReturnSuccess;
+        }
+        IOService *root = lsGetSurfRoot();
+        if (!root) {
+            req->status = LS_SS_STATUS_OFF;
+            OSAddAtomic64(1, &gCntSurfDirtyRef);
+            return kIOReturnSuccess;
+        }
+        void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, req->surface_id, task);
+        if (!surf) {
+            req->status = LS_SS_STATUS_NO_SURFACE;
+            OSAddAtomic64(1, &gCntSurfDirtyRef);
+            return kIOReturnSuccess;
+        }
+        if (!lsFamLock(this, tryOnly)) {
+            ((OSObject *)surf)->release();
+            req->status = tryOnly ? LS_SS_STATUS_BUSY : LS_SS_STATUS_OFF;
+            OSAddAtomic64(1, &gCntSurfDirtyRef);
+            return kIOReturnSuccess;
+        }
+        void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)this, surf, plane);
+        OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
+        LsVkResource *res = OSDynamicCast(LsVkResource, ctx);
+        LsVkVidMemory *vm = res ? lsvk_res_vidmem(res) : nullptr;
+        if (vm && !vm->fWired && !vm->fScanout) {
+            _ZN16IOAccelVidMemory4wireEv(vm);
+        }
+        uint32_t st = LS_SS_STATUS_NO_CACHE;
+        if (cache && res && vm && vm->fWired && !vm->fScanout) {
+            volatile unsigned char *r = (volatile unsigned char *)res;
+            unsigned char type = r[kNvResType];
+            unsigned int fl = *(volatile unsigned int *)(r + kNvResFlags);
+            volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
+            if (type == 0xc0u && !(fl & 0x8000u) && valid && plane <= 15u) {
+                _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);
+                valid[6] |= (unsigned short)(1u << plane);
+                valid[0] &= (unsigned short)~(1u << plane);
+                st = LS_SS_STATUS_OK;
+            }
+        }
+        if (cache) ((OSObject *)cache)->release();
+        lsFamUnlock(this);
+        ((OSObject *)surf)->release();
+        req->status = st;
+        if (st == LS_SS_STATUS_OK) {
+            SInt64 n = OSAddAtomic64(1, &gCntSurfDirty);
+            if (n < 6 || (n & 4095) == 0) {
+                LSACCEL_LOG("surfshare dirty: surf=0x%x plane=%u -> OK (dirty=%lld refused=%lld)",
+                            req->surface_id, plane, (long long)(n + 1), (long long)gCntSurfDirtyRef);
+            }
+        } else {
+            SInt64 nr = OSAddAtomic64(1, &gCntSurfDirtyRef);
+            if (nr < 8 || (nr & 4095) == 0) {
+                LSACCEL_LOG("surfshare dirty: surf=0x%x plane=%u -> 0x%x (dirty=%lld refused=%lld)",
+                            req->surface_id, plane, st, (long long)gCntSurfDirty, (long long)(nr + 1));
+            }
+        }
+        return kIOReturnSuccess;
+    }
+    return IOGraphicsAccelerator2::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+void LsVkResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long long a3) {
+    volatile unsigned char *r = (volatile unsigned char *)this;
+    void *cache = *(void *volatile *)(r + kNvResCache);
+    LsVkVidMemory *vm = lsvk_res_vidmem(this);
+    IOSurface *surf = (r[kNvResType] == 0xc0u && cache)
+                    ? *(IOSurface *volatile *)((unsigned char *)cache + 0x10)
+                    : nullptr;
+    if (!surf || !gLsAccel || (vm && vm->fScanout)) {
+        IOAccelResource2::pageoff(ev, a1, out, a3);
+        return;
+    }
+    const uint32_t sid = surf->getSurfaceID();
+    IOMemoryDescriptor *md = surf->getMemoryDescriptor();
+    if (!sid || !md) {
+        IOAccelResource2::pageoff(ev, a1, out, a3);
+        return;
+    }
+    uint32_t timedOut = 0;
+    IOReturn ret = gLsAccel->pageoffSurface(sid, 0u, md, (uint32_t)md->getLength(), &timedOut);
+    if (ret == kIOReturnNotFound) {
+        /* Not a shared-VRAM surface: standard family pageoff fallback */
+        IOAccelResource2::pageoff(ev, a1, out, a3);
+        return;
+    }
+    if (ret == kIOReturnSuccess) {
+        volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
+        if (valid) valid[0] |= 1u;
+        SInt64 n = OSAddAtomic64(1, &gCntPageoffOk);
+        if (n < 8 || (n & 1023) == 0) {
+            LSACCEL_LOG("surfshare pageoff: surf=0x%x %llu B -> OK (ok=%lld fail=%lld)",
+                        sid, (unsigned long long)md->getLength(), (long long)(n + 1), (long long)gCntPageoffFail);
+        }
+        if (out) *out = true;
+    } else {
+        SInt64 nf = OSAddAtomic64(1, &gCntPageoffFail);
+        if (nf < 8 || (nf & 1023) == 0) {
+            LSACCEL_LOG("surfshare pageoff: surf=0x%x %llu B -> ERR 0x%x timedOut=%u (ok=%lld fail=%lld)",
+                        sid, (unsigned long long)md->getLength(), (unsigned)ret, timedOut,
+                        (long long)gCntPageoffOk, (long long)(nf + 1));
+        }
+        if (out) *out = false;
+    }
+}
 
 bool LsVkDisplayMachine::displayModeDidChange() {
     static SInt32 sDmLogs = 0;

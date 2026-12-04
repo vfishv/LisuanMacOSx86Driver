@@ -1146,7 +1146,9 @@ static int nvmtl_vk_initialize(void)
             if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
               if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
             pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
+            if (!pnvk_stage_import) pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "ls_nvk_stage_import");
             pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
+            if (!pnvk_surface_dirty) pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "ls_nvk_surface_dirty");
             pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
             pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
             pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
@@ -2841,6 +2843,11 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
 static int nvmtl_gpu_headless(void)
 {
     static int h = -1;
+    if (h < 0 && nvmtl_vk_vendor() == 0x4c54) {
+        int v = 0; size_t n = sizeof v;
+        h = (sysctlbyname("debug.lsaccel_headless", &v, &n, NULL, 0) == 0 && v) ? 1 : 0;
+        if (h) nvlog("LsAccel headless GPU: IOSurfaces are copied out to system memory");
+    }
     /* AMD/Intel (NMXAccel): WindowServer draws into NMXGPU's framebuffer, so this device is always an app-only GPU */
     if (h < 0 && nvmtl_vk_vendor() != 0x10de) { h = 1; nvlog("AMD/Intel GPU: IOSurfaces are copied out to system memory"); }
     if (h < 0) { int v = 0; size_t n = sizeof v; h = sysctlbyname("debug.nvaccel_headless", &v, &n, NULL, 0) == 0 && v;
@@ -2849,15 +2856,32 @@ static int nvmtl_gpu_headless(void)
 }
 int nvmtl_vk_surface_share_on(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    static int base_on = -1;
+    if (base_on < 0) {
         const char *e = getenv("NVMTL_NO_SURFACE_SHARE");
-        on = pnvk_stage_import && g_extfd && g_linmod && !(e && e[0] == '1') && !nvmtl_gpu_headless();
+        const int lin_ok = g_linmod || (nvmtl_vk_vendor() == 0x4c54);
+        base_on = pnvk_stage_import && g_extfd && lin_ok && !(e && e[0] == '1') && !nvmtl_gpu_headless();
         nvlog("item 7: IOSurface textures %s (NVK import %s, VK_KHR_external_memory_fd %s, DRM linear %s, NVMTL_NO_SURFACE_SHARE=%s)",
-              on ? "live in the surface's family VRAM (one per surface, every process)" : "private per process (copies)",
-              pnvk_stage_import ? "present" : "ABSENT", g_extfd ? "present" : "ABSENT", g_linmod ? "present" : "ABSENT", e ?: "unset");
+              base_on ? "live in the surface's family VRAM (one per surface, every process)" : "private per process (copies)",
+              pnvk_stage_import ? "present" : "ABSENT", g_extfd ? "present" : "ABSENT",
+              g_linmod ? "present" : (nvmtl_vk_vendor() == 0x4c54 ? "LINEAR+256B-layout-check" : "ABSENT"), e ?: "unset");
     }
-    return on;
+    if (!base_on) return 0;
+    if (nvmtl_vk_vendor() == 0x4c54) {
+        static _Atomic uint64_t next_check_ns = 0;
+        static _Atomic int kern_on = 0;
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        if (now >= atomic_load_explicit(&next_check_ns, memory_order_relaxed)) {
+            int v = 0; size_t n = sizeof v;
+            const int ok = (sysctlbyname("debug.lsdrm_surfshare", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
+            const int prev = atomic_exchange_explicit(&kern_on, ok, memory_order_relaxed);
+            atomic_store_explicit(&next_check_ns, now + 1000000000ULL, memory_order_relaxed);
+            if (prev != ok) nvlog("item 7 (0x4c54): debug.lsdrm_surfshare -> %d", ok);
+            return ok;
+        }
+        return atomic_load_explicit(&kern_on, memory_order_relaxed);
+    }
+    return 1;
 }
 static int nvmtl_vk_surface_mark_newest(uint32_t surfaceID, uint32_t plane, uint32_t flags)
 {
@@ -2870,6 +2894,7 @@ static int nvmtl_vk_surface_mark_newest(uint32_t surfaceID, uint32_t plane, uint
               pnvk_surface_dirty ? "present" : "ABSENT", e ?: "unset");
     }
     if (!on || !g_dev) return -1;
+    if (nvmtl_vk_vendor() == 0x4c54 && !nvmtl_vk_surface_share_on()) return -1;
     uint32_t st = pnvk_surface_dirty(g_dev, surfaceID, plane | flags);
     if (st == 0x80000007u) return 1;    /* NVRM_SS_BUSY: a try that found the accelerator lock taken */
     if (st) { static unsigned n; if (n++ < 8 || n % 2000 == 0) nvlog("surface %u dirty refused (%#x) - copy-out (%u so far)", surfaceID, st, n); }
@@ -2930,7 +2955,7 @@ int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_b
         nvlog("item 7: surface %u: a buffer over the imported VRAM was refused - private", surfaceID);
         return -1;
     }
-    out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1;
+    out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1; out->mtype1 = mt + 1;
     g_buf_made++;
     return 0;
 }

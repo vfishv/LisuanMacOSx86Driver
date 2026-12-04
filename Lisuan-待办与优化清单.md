@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-04 11:27  
-> **当前分支 / 提交**：`main`（`LsDRM 1.3.7` + `LsGopFB 1.2.2` + `LsAccel 1.1.5` + 活动监视器 GPU 标签页/实时遥测全通 + VC9000D/E 硬编硬解全通）  
+> **最后更新**：2026-12-04 12:16  
+> **当前分支 / 提交**：`main`（已加载 `LsDRM 1.3.7` + `LsGopFB 1.2.2` + `LsAccel 1.1.5`；磁盘最新构建 `LsDRM 1.3.8` + `LsAccel 1.1.6` + `libvulkan_lisuan ED166216` + `NVMTLDriver AA2B7441` 跨进程 VRAM 零拷贝四件套，待冷启验收）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
 
 ---
@@ -10,12 +10,12 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.7`** (`6EA6A6B1`) | **`1.3.7`** (`6EA6A6B1`) | ✅ 新增 `LsDRMGetTelemetry` 内核遥测接口（25 Hz Ring0/VRAM/VPU + 2s 节流 MCU 温度/风扇缓存），保留 2000ms Blit 超时与软复位后 VPU VCMD 自动恢复 |
+| `LsDRM.kext` | **`1.3.7`** (`6EA6A6B1`) | **`1.3.8`** (`0F2F669F`) | 🔄 `1.3.8` 新增 512 槽跨进程共享高 VRAM 表、`SURF_OPEN (0x3b)` / `SURF_DIRTY (0x3c)` / `LS_GF_GEM_QUERY_INFOS (0x0e)`、Ring0 反向 DMA `LsDRMPageoffSurface`、热开关 `debug.lsdrm_surfshare`（默认 0）与 `-lssurfshareoff`（待冷启验收） |
 | `LsGopFB.kext` | **`1.2.2`** (`C3F4910B`) | **`1.2.2`** (`C3F4910B`) | ✅ 单卡双屏 `LsAmdGopFB` + 每头 256×30-bit 硬件 CRTC Gamma LUT 已冷启加载 |
-| `LsAccel.kext` | **`1.1.5`** (`64AA4C25`) | **`1.1.5`** (`64AA4C25`) | ✅ 沙箱代理 + 100% 硬件 DMA Blit/Flip + 独立 `IOWorkLoop` 实时写入 `PerformanceStatistics`（支持活动监视器 GPU 标签页 & `⌘4` GPU 历史记录，含 `-lsutiloff` 开关） |
-| `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`9FCD87EA`** | ✅ 全进程优先 `IOAccelLsDRMClient`，退出/注销 100% 零泄漏已实证 |
+| `LsAccel.kext` | **`1.1.5`** (`64AA4C25`) | **`1.1.6`** (`E43EC828`) | 🔄 `1.1.6` 新增 `LsAccelSurfDirty`（`IOSurfaceDeviceCache::setCurrent` + `valid[6]/valid[0]`）与 `LsVkResource::pageoff`（调用 `LsDRMPageoffSurface`），带 4 个只读统计 sysctl（待冷启验收） |
+| `libvulkan_lisuan.dylib` | **`9FCD87EA`** | **`ED166216`** | 🔄 导出 `ls_nvk_stage_import` / `ls_nvk_surface_dirty`，实现 `b_drmPrimeFDToHandle` + `b_lseek64` + 失败路径防重复 `close(imp.fd)`（待随四件套部署） |
 | `liblsvt_h264.dylib` | **`6CF38819`** | **`6CF38819`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`A05C03B4`** | **`CDE2734C`** | ✅ `-O2` + 32 槽 `VkFence` 池 + `usleep(50)` + `Lisuan 7G100 Series`；`CDE2734C` 新增融合 `SurfaceOut`（App 读回 + WS 扫描 detile 合并进主 CB，提交数 `-50%`）、`HOST_CACHED` 读回池与跳过无用 `nvmtl_vram_gen` IPC（A/B 实测 `189.9 → 272.9 FPS (+43.7%)`，免重启） |
+| `NVMTLDriver.bundle` | **`A05C03B4`** | **`AA2B7441`** | 🔄 基于 `CDE2734C`（融合 `SurfaceOut` + `HOST_CACHED` 池 `+43.7%`）启用 `0x4c54` Item 7 跨进程 VRAM 零拷贝（严格 256B 行对齐守卫 + `LINEAR` layout 实测核验 + 1s 动态轮询 `debug.lsdrm_surfshare` 免注销热生效 + `out->mtype1` 修复） |
 | `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
 
 ---
@@ -54,6 +54,9 @@
     2. 读回 staging 改用 7G100 `HOST_CACHED`（`type[3]`，实测 `16.15 GB/s` vs `type[1]` `12.14 GB/s`，`+33%`）16 槽并发池；
     3. 非共享显存模式（`!nvmtl_vk_surface_share_on()`）直接跳过 `nvmtl_vram_gen()` 的 `IOSurfaceCopyValue()` 内核 IPC。
     4. 实机 A/B 实测：60 帧 2560×1440 IOSurface 渲染读回 `189.9 → 272.9 FPS (+43.7%)`，4 项布局/并发/CPU 写压测全 bit-exact PASS（支持 `NVMTL_NO_FUSE_SURFOUT=1` / `NVMTL_NO_CACHED_READ=1` 一键回退对比）。
+  - **架构升级 3（2026-12-04，`LsDRM 1.3.8` + `LsAccel 1.1.6` + `libvulkan_lisuan ED166216` + `NVMTLDriver AA2B7441`，已构建待冷启验收）**：
+    - 全栈实现 **App → WindowServer 跨进程 IOSurface 高 VRAM 零拷贝 + 按需硬件 DMA `pageoff`**；
+    - `test_surfshare_2proc` 基线实测（旧拷贝路径）：2560×1440 双进程 Producer→Consumer 仅 `36.4 FPS (27.49 ms/frame)`；待安装 `ls-drm/install-lsdrm-1.3.8-surfshare.sh` 并冷启后开启 `sudo sysctl -w debug.lsdrm_surfshare=1` 进行双进程零拷贝与 `screencapture` pageoff 实机验收。
   - **负结果记录（2026-12-02）**：尝试跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `--ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚）。证明 witness barrier 不可绕过。
 - [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
