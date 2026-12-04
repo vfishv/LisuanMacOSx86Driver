@@ -39,7 +39,7 @@
 | ✅ | Rendering | Full App-Sandbox Direct Access (`LsAccel 1.1.8`) | `IOAccelerator` sandbox proxy; zero crashes across WindowServer / Safari / Chrome / WeChat / IDEs; live `PerformanceStatistics` GPU telemetry, cross-process shared VRAM lifetime pinning, reverse DMA `pageoff`, and pre-flip VSync wait |
 | ✅ | VRAM | Full 12 GiB GDDR6 & Zero-Leak Resource Management | 128 concurrent VMs, dynamic 65,536 BO table per process, free-only interval allocator, 262K O(1) umap table, 100% zero leak on process exit / logout |
 | ✅ | Performance | On-Chip VRAM → BAR0 Zero-Copy Scanout | `debug.lsdrm_zerocopy=1`; eliminates PCIe round-trips on the scanout path; live toggleable; verified 11,000+ frames with zero corruption |
-| ✅ | Performance | App → WindowServer Cross-Process IOSurface VRAM Zero-Copy & Low-Latency Fences (`LsDRM 1.3.10` + `LsAccel 1.1.8`) | On-hardware A/B benchmark at 2560×1440 dual-process: **`34.8 → 651.0 FPS (+1771% / 18.7×)`**, `[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**; kernel `IOSurface` lifetime pinning across `4096` slots with exact zero leak (`pins - unpins == shared_surfs`); `debug.lsdrm_surfshare=1` enabled by default since `1.3.10` (`-lssurfshareoff` and live toggle kept); 3-stage adaptive sub-ms fence wait (`debug.lsdrm_fastwait=1`, removing 2.6–3.4 ms `IOSleep(1)` tail jitter); O(1) hashes for `umaps`/`syncs`/`shared_surfs`; default `NVMTL` import cache (`1.427 → 0.007 ms`, 204×) |
+| ✅ | Performance | App → WindowServer Cross-Process IOSurface VRAM Zero-Copy & Low-Latency Fences (`LsDRM 1.3.11` + `LsAccel 1.1.8`) | On-hardware A/B benchmark at 2560×1440 dual-process: **`34.8 → 651.0 FPS (+1771% / 18.7×)`**, `[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**; kernel `IOSurface` lifetime pinning across `4096` slots with exact zero leak (`pins - unpins == shared_surfs`); `1.3.11` cold-boot verified with 3-stage adaptive sub-ms fence wait (`debug.lsdrm_fastwait=1`, 99.8% 200 µs hits, removing 2.6–3.4 ms `IOSleep(1)` tail jitter), O(1) hashes for `umaps`/`syncs`/`shared_surfs`, and stack Ring0 buffer, while keeping boot default `debug.lsdrm_surfshare=0` (avoiding login-time `ControlCenter` hang; live `sysctl` toggle available post-login) |
 | ✅ | Performance | `NVMTLDriver` `-O2` + Fused `SurfaceOut` + `HOST_CACHED` Readback Pool | Fuses app readback and WindowServer scanout detile into the tail of the main CommandBuffer (`-50%` Ring0 submissions), paired with a `HOST_CACHED` (`type[3]`) pool and skipping redundant `nvmtl_vram_gen` IPC; 2560×1440 IOSurface measured `189.9 → 272.9 FPS (+43.7%)`; device name streamlined to `Lisuan 7G100 Series` |
 | ✅ | Stability | GPU Hang Hardware Soft-Reset & VPU Recovery (`LsDRM 1.3.7`) | Full port of `gf_reset_hw` (92-step MMIO bit-verified); automatically rebuilds VC9000D/E VCMD after soft-reset; Blit timeout relaxed to 2000 ms; `1.3.7` adds `LsDRMGetTelemetry` |
 | ✅ | Monitoring | Activity Monitor GPU Telemetry & `LisuanMonitor.app` | Native macOS Activity Monitor GPU tab / `⌘4` history graphs show live GPU core/memory/video utilization, temperature, fan, and VRAM; `LisuanMonitor.app` (`1.0.1`, gold 7G icon) provides 6 on-die thermal sensors, power, voltage, 7 clock domains, and 25 Hz utilization |
@@ -52,7 +52,6 @@
 | ⬜ | Compatibility | Zero-Exclusion Allowlist (Clear Remaining 3 Entries in `nvmtl-allow.txt`) | Fix `-SecurityAgent` (`SCNMTLMorphDeformer`) and optimize `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | Display | Dual 4K@60Hz HiDPI / 10-bit HDR / 120Hz+ & Resolution-Switch Stability | Investigate flickering / occasional black screen when switching resolutions on Dell monitors, and validate high-bandwidth / wide-gamut modes |
 | ⬜ | Rendering | WebGL Compatibility Investigation (`fps3ademo-saltline` White Screen) | Diagnose Chrome/WebGL (ANGLE Metal backend) rendering mostly white on `https://realskyrin.github.io/fps3ademo-saltline/` |
-| ⬜ | Engineering | GitHub Actions Automated CI Build & Release Packaging | Automated `.github/workflows` cross-compilation and release packaging for all 3 kexts + userspace dylib/bundle + `LisuanMonitor.app` (excluding proprietary `.so` libraries) |
 | ⬜ | Advanced | Overclock Toggle (Boost Mode: 1836 → 1998 MHz) | Pending extraction of the Windows driver MCU mailbox Boost command ID for `LsDRM` and `LisuanMonitor.app` |
 | ⬜ | UX | Silent Kernel Logs by Default (`-lsverbose` Opt-In) | Zero extraneous kernel log output during normal daily use |
 
@@ -73,7 +72,7 @@
 |   LsAccel.kext (1.1.8)          |                                 |
 |   IOAccelerator proxy/telemetry |                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.10)                      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.11)                      |
 | (1.2.3)        |  MMU/PT · Ring0 · DMA Blit · Zero-Copy · VPU     |
 | VSync Flip/LUT |  Shared VRAM · MCU Sensors · GPU Reset · Stats   |
 +----------------+--------------------------------------------------+
