@@ -58,8 +58,34 @@
 #include "AppleGraphicsDeviceControl_re.h"
 #include "nvrm-agdc-k5.h"
 #include "../ls-drm/ls_drm_blit_abi.h"
+#include "ls_lograte.h"
 
-#define LSACCEL_LOG(fmt, ...) IOLog("LsVkAccel: " fmt "\n", ##__VA_ARGS__)
+static SInt64 gCntLogDropped = 0;
+
+static bool lsAccelVerbose(void) {
+    static int v = -1;
+    if (v < 0) v = PE_parse_boot_argn("-lsaccelverbose", nullptr, 0) ? 1 : 0;
+    return v == 1;
+}
+
+static bool lsAccelLogGate(uint32_t *dropped) {
+    static struct LsLogRate gLogRate = {0, 0, 0};
+    if (lsAccelVerbose()) { *dropped = 0; return true; }
+    uint64_t abstime = 0, ns = 0;
+    clock_get_uptime(&abstime);
+    absolutetime_to_nanoseconds(abstime, &ns);
+    if (lsLogRateAllow(&gLogRate, ns / 1000000ULL, 200u, dropped)) return true;
+    OSAddAtomic64(1, &gCntLogDropped);
+    return false;
+}
+
+#define LSACCEL_LOG(fmt, ...) do { \
+    uint32_t _ls_dr = 0; \
+    if (lsAccelLogGate(&_ls_dr)) { \
+        if (_ls_dr) IOLog("LsVkAccel: %u log lines dropped by rate cap (-lsaccelverbose lifts it)\n", _ls_dr); \
+        IOLog("LsVkAccel: " fmt "\n", ##__VA_ARGS__); \
+    } \
+} while (0)
 
 static constexpr uint16_t kLisuanVendor = 0x4c54u;
 static constexpr uint16_t kLisuan7G100  = 0x5006u;
@@ -280,10 +306,12 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTL
            &gLsAccelGpuUtil, 0, "Real-time 7G100 GPU utilization percent (0-100)");
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_proc_submitters, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelProcSubmitters, 0, "Active per-PID IOAccelSubmitter2 nodes for Activity Monitor");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_log_dropped, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntLogDropped, "Kernel log lines dropped by LsAccel 200/s rate cap (-lsaccelverbose lifts it)");
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.12", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.13", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -1493,6 +1521,7 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_unpins);
             sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
             sysctl_register_oid(&sysctl__debug_lsaccel_proc_submitters);
+            sysctl_register_oid(&sysctl__debug_lsaccel_log_dropped);
             fSysctlInstalled = true;
         }
 
@@ -1514,8 +1543,8 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.12 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1, symcache=1)",
-                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0);
+        LSACCEL_LOG("started v1.1.13 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1, symcache=1, lograte=%s)",
+                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, lsAccelVerbose() ? "off" : "200/s");
         return true;
     }
 
@@ -1544,6 +1573,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_unpins);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_proc_submitters);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_log_dropped);
             fSysctlInstalled = false;
         }
         if (gLsAccel == this) gLsAccel = nullptr;
