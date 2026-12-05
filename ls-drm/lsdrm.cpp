@@ -226,6 +226,12 @@ struct LsDRMSlot {
     int              scanoutSurfCursor;
     ScanoutVramSurf  vramSurfs[kMaxScanoutSurfs];
     IOService       *accelSvc;
+    /* 1.3.23 Pre-init VBIOS MMIO snapshot (captured before ls_render_hw_init writes a single bit) */
+    bool             preSnapValid;
+    uint32_t         preSys1a8;
+    uint32_t         preMhb34[6];
+    uint32_t         preMhb140[6];
+    uint32_t         preDmc1c[6];
 };
 
 static LsDRMSlot gSlots[kMaxDevices];
@@ -239,8 +245,11 @@ static uint32_t  gZeroCopySeedDrops   = 0; /* RO sysctl debug.lsdrm_zc_seed_drop
 static uint32_t  gZeroCopyUnpublishes = 0; /* RO sysctl debug.lsdrm_zc_unpublishes */
 static int       gGceBlitEnabled      = 1; /* RW sysctl debug.lsdrm_gce_blit (1=Ring1 RB_INDEX_GCE bypass blit, 0=Ring0 fallback) */
 static int       gGceBootOff          = 0; /* set by boot-arg -lsgceoff */
-static int       gCfEnabled           = 0; /* RW sysctl debug.lsdrm_cf_enable (1.3.20 boot-safe default 0; live RW 0/1) */
+static int       gCfEnabled           = 1; /* RW sysctl debug.lsdrm_cf_enable (1.3.25 default ON; -lscfoff & live RW 0/1) */
 static int       gCfBootOff           = 0; /* set by boot-arg -lscfoff */
+static int64_t   gCfProbeAddr         = -1; /* RW sysctl debug.lsdrm_cf_probe_addr (-1=auto cf_vram_off, >=0 exact VRAM off) */
+static int       gCfProbeGl2          = 0;  /* RW sysctl debug.lsdrm_cf_probe_gl2 (0=direct GCE DRAM, 1=pre-GL2-flush 0xb7851004) */
+static int64_t   gMmioDumpAddr        = 0x18000; /* RW sysctl debug.lsdrm_mmio_addr (4B-aligned BAR2 RO dump offset) */
 static uint32_t  gPubCacheHits        = 0; /* RO sysctl debug.lsdrm_pub_cache_hits (SURF_PUBLISH ping-pong PT cache hits) */
 static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0 in 1.3.11: isolate 1.3.10 login hang; live RW 0/1) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
@@ -407,11 +416,21 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     uint8_t *mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
     uint8_t *vram = (uint8_t *)sl.bar0Map->getVirtualAddress();
 
-    /* Log pre-init BIOS/GOP register snapshot (read-only) before writing a single bit */
-    LSDRM_LOG("pre-init MMIO: bypass=[0x%08x..0x%08x] fb_vf=0x%08x rb0=[0x%08x h=0x%08x t=0x%08x sz=0x%08x] rb1=[0x%08x h=0x%08x t=0x%08x sz=0x%08x]",
-              k_mmio_r32(mmio + 0x18020), k_mmio_r32(mmio + 0x18024), k_mmio_r32(mmio + 0x18140),
+    /* Log & store pre-init BIOS/GOP register snapshot (read-only) before writing a single bit */
+    sl.preSys1a8 = k_mmio_r32(mmio + 0x101a8u);
+    for (uint32_t i = 0u; i < 6u; i++) {
+        sl.preMhb34[i]  = k_mmio_r32(mmio + 0x18034u + i * 0x200u);
+        sl.preMhb140[i] = k_mmio_r32(mmio + 0x18140u + i * 0x200u);
+        sl.preDmc1c[i]  = k_mmio_r32(mmio + 0x31801cu + i * 0x20000u);
+    }
+    sl.preSnapValid = true;
+    LSDRM_LOG("pre-init MMIO: bypass=[0x%08x..0x%08x] fb_vf=0x%08x 101a8=0x%08x rb0=[0x%08x h=0x%08x t=0x%08x sz=0x%08x] rb1=[0x%08x h=0x%08x t=0x%08x sz=0x%08x]",
+              k_mmio_r32(mmio + 0x18020), k_mmio_r32(mmio + 0x18024), sl.preMhb140[0], sl.preSys1a8,
               k_mmio_r32(mmio + 0x10000), k_mmio_r32(mmio + 0x10004), k_mmio_r32(mmio + 0x10008), k_mmio_r32(mmio + 0x1000c),
               k_mmio_r32(mmio + 0x10010), k_mmio_r32(mmio + 0x10014), k_mmio_r32(mmio + 0x10018), k_mmio_r32(mmio + 0x1001c));
+    LSDRM_LOG("pre-init CF MMIO: 18034[0..5]=%08x %08x %08x %08x %08x %08x | 31801c[0..5]=%08x %08x %08x %08x %08x %08x",
+              sl.preMhb34[0], sl.preMhb34[1], sl.preMhb34[2], sl.preMhb34[3], sl.preMhb34[4], sl.preMhb34[5],
+              sl.preDmc1c[0], sl.preDmc1c[1], sl.preDmc1c[2], sl.preDmc1c[3], sl.preDmc1c[4], sl.preDmc1c[5]);
 
     ls_render_env env {};
     env.mmio_base        = mmio;
@@ -2431,18 +2450,21 @@ bool LsDRMDevice::start(IOService *provider) {
     uint64_t cfBytes = (mhbNum >= 5u) ? (64ULL << 20) : (mhbNum == 4u) ? (32ULL << 20)
                      : (mhbNum == 3u) ? (16ULL << 20) : (8ULL << 20);
     uint32_t clSizeCode = (mhbNum >= 5u) ? 4u : (mhbNum == 4u) ? 3u : (mhbNum == 3u) ? 2u : 1u;
-    /* Reserve 6-MHB / 3-MHB channel-interleave dead zone (lisuan_device.c:450-459,607) */
+    /* 1.3.25 Linux gf.ko exact bottom CF/CL base + 7G100 22/21 full-pool 80 MiB reserve:
+     * top 373 MiB gap_size (lisuan_device.c:450-459,607) + bottom CF [0x10000000..0x15000000) (336 MiB). */
     uint64_t gapSize = 0ULL;
     if (mhbNum == 6u) {
         gapSize = (((totalVram * 4ULL / (22ULL * 6ULL)) >> 20) + 1ULL) << 20;
     } else if (mhbNum == 3u) {
         gapSize = (((totalVram / (43ULL * 3ULL)) >> 20) + 1ULL) << 20;
     }
-    uint64_t usableTop = (totalVram > gapSize) ? (totalVram - gapSize) : totalVram;
-    uint64_t cfPad     = ((cfBytes >> 5) > (1ULL << 20)) ? (cfBytes >> 5) : (1ULL << 20);
-    uint64_t cfReserve = cfBytes + cfPad;
-    uint64_t cfOff     = (usableTop > cfReserve) ? ((usableTop - cfReserve) & ~((8ULL << 20) - 1ULL)) : 0ULL;
-    uint64_t invisVram = (cfOff > visualVram) ? (cfOff - visualVram) : 0ULL;
+    uint64_t usableTop  = (totalVram > gapSize) ? (totalVram - gapSize) : totalVram;
+    uint64_t cfOff      = alignUp64(visualVram, 8ULL << 20);
+    uint64_t clPhysEnd  = (mhbNum == 6u)
+                        ? (((cfOff + cfBytes) * 22ULL + 20ULL) / 21ULL)
+                        : (cfOff + cfBytes + (cfBytes >> 2));
+    uint64_t invisStart = alignUp64(clPhysEnd, 8ULL << 20);
+    uint64_t invisVram  = (usableTop > invisStart) ? (usableTop - invisStart) : 0ULL;
 
     ls_adapter_info ai = {};
     ai.vendor_id = pinfo.vendor_id;
@@ -2948,6 +2970,246 @@ static int lsdrm_sysctl_cf_enable SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+/* 1.3.22 Read-only CF/DCC diagnostic probe:
+ * Dumps all 6 DMC Reg_Bs_Mask_Reg_Base (0x31801c..0x3b801c), verified MHB/MMU/CL/RB registers,
+ * last 4 CF BO alloc + L0/L1/L2 PTE records, and 512 B raw VRAM snapshot via Ring1 GCE bypass blit. */
+static int lsdrm_sysctl_cf_probe SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    const size_t kBufSz = 8192u;
+    if (!req->oldptr) {
+        return SYSCTL_OUT(req, nullptr, kBufSz);
+    }
+    char *out = (char *)k_zalloc(kBufSz);
+    if (!out) return ENOMEM;
+
+    ls_render_diag dg;
+    bzero(&dg, sizeof(dg));
+    ls_cf_trace_entry trace[LS_CF_TRACE_CAP];
+    bzero(trace, sizeof(trace));
+    uint32_t traceSeq = 0u;
+    uint32_t mhb[5] = {}, sysr[6] = {}, dmc[6] = {}, rb0[4] = {}, rb1[4] = {};
+    uint32_t mhbCh[6][7];
+    bzero(mhbCh, sizeof(mhbCh));
+    uint32_t phb[3] = {};
+    bool     preValid = false;
+    uint32_t pre1a8 = 0u, pre34[6] = {}, pre140[6] = {}, preDmc[6] = {};
+    uint32_t dump[128];
+    for (uint32_t i = 0u; i < 128u; i++) dump[i] = 0xDEADDEADu;
+
+    int slotIdx = -1;
+    int probeRc = -ENODEV;
+    int waitRc  = -1;
+    int useGl2  = (gCfProbeGl2 != 0) ? 1 : 0;
+    uint64_t probeAddr   = 0ULL;
+    uint64_t pFence      = 0ULL;
+    uint64_t pFenceOff   = 0ULL;
+    uint64_t pScratchOff = 0ULL;
+    uint64_t hwFenceAfter = 0ULL;
+    const uint8_t *bar0Ptr = nullptr;
+
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (!sl.used || sl.gone || !sl.rdev) continue;
+            slotIdx = i;
+            ls_render_get_diag(sl.rdev, &dg);
+            ls_render_get_cf_trace(sl.rdev, trace, &traceSeq);
+            preValid = sl.preSnapValid;
+            pre1a8   = sl.preSys1a8;
+            memcpy(pre34,  sl.preMhb34,  sizeof(pre34));
+            memcpy(pre140, sl.preMhb140, sizeof(pre140));
+            memcpy(preDmc, sl.preDmc1c,  sizeof(preDmc));
+            if (sl.bar2Map) {
+                const uint8_t *mmio = (const uint8_t *)sl.bar2Map->getVirtualAddress();
+                mhb[0]  = k_mmio_r32(mmio + 0x18020u);
+                mhb[1]  = k_mmio_r32(mmio + 0x18024u);
+                mhb[2]  = k_mmio_r32(mmio + 0x18034u);
+                mhb[3]  = k_mmio_r32(mmio + 0x1803cu);
+                mhb[4]  = k_mmio_r32(mmio + 0x18140u);
+                /* 1.3.23: All 6 MHBs (misc.dis:0x15b0..0x17e3 gf_handle_mhb_irq: +0xb4 Cl_illegal/PF, +0x74 Cl_Acc_Addr, +0x154 vfid) */
+                for (uint32_t m = 0u; m < 6u; m++) {
+                    uint32_t b = 0x18000u + m * 0x200u;
+                    mhbCh[m][0] = k_mmio_r32(mmio + b + 0x34u);
+                    mhbCh[m][1] = k_mmio_r32(mmio + b + 0xb4u);
+                    mhbCh[m][2] = k_mmio_r32(mmio + b + 0x74u);
+                    mhbCh[m][3] = k_mmio_r32(mmio + b + 0x154u);
+                    mhbCh[m][4] = k_mmio_r32(mmio + b + 0x60u);
+                    mhbCh[m][5] = k_mmio_r32(mmio + b + 0x64u);
+                    mhbCh[m][6] = k_mmio_r32(mmio + b + 0x140u);
+                }
+                phb[0] = k_mmio_r32(mmio + 0x18cb4u);
+                phb[1] = k_mmio_r32(mmio + 0x18c60u);
+                phb[2] = k_mmio_r32(mmio + 0x18c64u);
+                sysr[0] = k_mmio_r32(mmio + 0x10190u);
+                sysr[1] = k_mmio_r32(mmio + 0x101a8u);
+                sysr[2] = k_mmio_r32(mmio + 0x101acu);
+                sysr[3] = k_mmio_r32(mmio + 0x10724u);
+                sysr[4] = k_mmio_r32(mmio + 0x22cc2cu);
+                sysr[5] = k_mmio_r32(mmio + 0x22ed00u);
+                for (uint32_t c = 0u; c < 6u; c++) {
+                    dmc[c] = k_mmio_r32(mmio + 0x31801cu + c * 0x20000u);
+                }
+                for (uint32_t r = 0u; r < 4u; r++) {
+                    rb0[r] = k_mmio_r32(mmio + 0x10000u + r * 4u);
+                    rb1[r] = k_mmio_r32(mmio + 0x10010u + r * 4u);
+                }
+            }
+            probeAddr = (gCfProbeAddr < 0) ? dg.cf_vram_off : ((uint64_t)gCfProbeAddr & ~0xffULL);
+            if (!sl.readOnly && sl.bar0Map) {
+                bar0Ptr = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+                probeRc = ls_render_cf_probe_read(sl.rdev, probeAddr, 512u, useGl2,
+                                                  &pFence, &pFenceOff, &pScratchOff);
+            }
+            break;
+        }
+        IOLockUnlock(gLock);
+    }
+
+    if (probeRc == 0 && bar0Ptr && pFence > 0ULL) {
+        volatile uint64_t *fv = (volatile uint64_t *)(bar0Ptr + pFenceOff);
+        waitRc = lsdrm_wait_fence(fv, pFence, 500u, nullptr, nullptr);
+        hwFenceAfter = *fv;
+        if (gLock && slotIdx >= 0) {
+            IOLockLock(gLock);
+            LsDRMSlot &sl = gSlots[slotIdx];
+            if (sl.used && !sl.gone && sl.bar0Map) {
+                const volatile uint32_t *src =
+                    (const volatile uint32_t *)((const uint8_t *)sl.bar0Map->getVirtualAddress() + pScratchOff);
+                __sync_synchronize();
+                for (uint32_t i = 0u; i < 128u; i++) dump[i] = src[i];
+            }
+            IOLockUnlock(gLock);
+        }
+    }
+
+    size_t pos = 0u;
+#define APPEND_FMT(...) do { \
+        if (pos + 1u < kBufSz) { \
+            size_t rem = kBufSz - pos; \
+            int n = snprintf(out + pos, rem, __VA_ARGS__); \
+            if (n > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1u); \
+        } \
+    } while (0)
+
+    APPEND_FMT("\nLsDRM 1.3.25 CF RO-Probe: addr=0x%llx (cf_off=0x%llx gap=%lluMiB cl_base=0x%x cl_sz=%u cf_en=%u) gl2=%d rc=%d wait=%d f=%llu/%llu\n",
+               (unsigned long long)probeAddr, (unsigned long long)dg.cf_vram_off,
+               (unsigned long long)(dg.cf_gap_size >> 20), dg.cf_cl_base, dg.cf_cl_size, dg.cf_enabled,
+               useGl2, probeRc, waitRc, (unsigned long long)hwFenceAfter, (unsigned long long)pFence);
+    if (preValid) {
+        APPEND_FMT("PRE_INIT: 101a8=%08x | 18034[0..5]=%08x %08x %08x %08x %08x %08x\n",
+                   pre1a8, pre34[0], pre34[1], pre34[2], pre34[3], pre34[4], pre34[5]);
+        APPEND_FMT("PRE_INIT: 31801c[0..5]=%08x %08x %08x %08x %08x %08x | 18140[0..5]=%08x %08x %08x %08x %08x %08x\n",
+                   preDmc[0], preDmc[1], preDmc[2], preDmc[3], preDmc[4], preDmc[5],
+                   pre140[0], pre140[1], pre140[2], pre140[3], pre140[4], pre140[5]);
+    }
+    APPEND_FMT("MHB: 18020=%08x 18024=%08x 18034=%08x 1803c=%08x 18140=%08x | PHB: 18cb4=%08x 18c60=%08x 18c64=%08x\n",
+               mhb[0], mhb[1], mhb[2], mhb[3], mhb[4], phb[0], phb[1], phb[2]);
+    for (uint32_t m = 0u; m < 6u; m++) {
+        APPEND_FMT("MHB[%u](%05x): 34=%08x b4=%08x(cl_ill=%u,pf=%u) 74=%08x(eng=%u,addr=0x%x) 154=%08x 60=%08x 64=%08x 140=%08x\n",
+                   m, 0x18000u + m * 0x200u,
+                   mhbCh[m][0], mhbCh[m][1], (mhbCh[m][1] >> 1) & 1u, mhbCh[m][1] & 1u,
+                   mhbCh[m][2], (mhbCh[m][2] >> 29) & 7u, mhbCh[m][2] & 0x1fffffffu,
+                   mhbCh[m][3], mhbCh[m][4], mhbCh[m][5], mhbCh[m][6]);
+    }
+    APPEND_FMT("SYS: 10190=%08x 101a8=%08x 101ac=%08x 10724=%08x 22cc2c=%08x 22ed00=%08x\n",
+               sysr[0], sysr[1], sysr[2], sysr[3], sysr[4], sysr[5]);
+    APPEND_FMT("DMC[0..5] 31801c..3b801c: %08x %08x %08x %08x %08x %08x\n",
+               dmc[0], dmc[1], dmc[2], dmc[3], dmc[4], dmc[5]);
+    APPEND_FMT("RB0: %08x/%08x/%08x/%08x  RB1: %08x/%08x/%08x/%08x\n",
+               rb0[0], rb0[1], rb0[2], rb0[3], rb1[0], rb1[1], rb1[2], rb1[3]);
+    APPEND_FMT("CF_IOCTL: get_cell=%u alloc_cell=%u kmdfmt=%u last_cell=0x%x last_fmt=%u\n",
+               dg.cf_get_cell_cnt, dg.cf_alloc_cell_cnt, dg.cf_kmdfmt_cnt,
+               dg.cf_last_cell_idx, dg.cf_last_alloc_fmt);
+    APPEND_FMT("CF_TRACE (seq=%u allocs=%u active=%u clears=%u fails=%u defer=%u):\n",
+               traceSeq, dg.cf_allocs, dg.cf_active, dg.cf_clears, dg.cf_fails, dg.cf_defer_count);
+    for (int i = 0; i < LS_CF_TRACE_CAP; i++) {
+        if (!trace[i].valid) continue;
+        APPEND_FMT("  [%d] pid=%d bo=%u fmt=%u pa=0x%llx sz=0x%llx cell=%u+%u dpa=0x%llx..0x%llx(len=%llu) va=0x%llx pte=%08x/%08x/%08x\n",
+                   i, trace[i].pid, trace[i].bo_handle, trace[i].compress_fmt,
+                   (unsigned long long)trace[i].bo_vram_off, (unsigned long long)trace[i].bo_size,
+                   trace[i].cell_start, trace[i].cell_count,
+                   (unsigned long long)trace[i].s_dpa, (unsigned long long)trace[i].e_dpa,
+                   (unsigned long long)trace[i].fill_len, (unsigned long long)trace[i].gpu_va,
+                   trace[i].pte_l0, trace[i].pte_l1, trace[i].pte_l2);
+    }
+    APPEND_FMT("VRAM[0x%llx + 0..511]:\n", (unsigned long long)probeAddr);
+    for (uint32_t row = 0u; row < 32u; row++) {
+        uint32_t base = row * 4u;
+        APPEND_FMT("  %03x: %08x %08x %08x %08x\n",
+                   row * 16u, dump[base + 0u], dump[base + 1u], dump[base + 2u], dump[base + 3u]);
+    }
+#undef APPEND_FMT
+
+    out[pos] = '\0';
+    int err = SYSCTL_OUT(req, out, pos + 1u);
+    k_zfree(out);
+    return err;
+}
+
+static int lsdrm_sysctl_mmio_dump SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    const size_t kBufSz = 2048u;
+    if (!req->oldptr) {
+        return SYSCTL_OUT(req, nullptr, kBufSz);
+    }
+    char *out = (char *)k_zalloc(kBufSz);
+    if (!out) return ENOMEM;
+
+    uint32_t vals[64];
+    for (uint32_t i = 0u; i < 64u; i++) vals[i] = 0xDEADDEADu;
+    uint64_t bar2Len = 0ULL;
+    uint64_t off     = (gMmioDumpAddr >= 0) ? ((uint64_t)gMmioDumpAddr & ~3ULL) : 0ULL;
+    int      rc      = -ENODEV;
+
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (!sl.used || sl.gone || !sl.bar2Map) continue;
+            bar2Len = (uint64_t)sl.bar2Map->getLength();
+            if (gMmioDumpAddr < 0 || off + 256ULL > bar2Len) {
+                rc = -EINVAL;
+            } else {
+                const uint8_t *mmio = (const uint8_t *)sl.bar2Map->getVirtualAddress();
+                for (uint32_t w = 0u; w < 64u; w++) {
+                    vals[w] = k_mmio_r32(mmio + off + (uint64_t)w * 4ULL);
+                }
+                rc = 0;
+            }
+            break;
+        }
+        IOLockUnlock(gLock);
+    }
+
+    size_t pos = 0u;
+#define APPEND_M(...) do { \
+        if (pos + 1u < kBufSz) { \
+            size_t rem = kBufSz - pos; \
+            int n = snprintf(out + pos, rem, __VA_ARGS__); \
+            if (n > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1u); \
+        } \
+    } while (0)
+
+    APPEND_M("\nLsDRM 1.3.25 MMIO RO-Dump: off=0x%llx..0x%llx (bar2_len=0x%llx) rc=%d\n",
+             (unsigned long long)off, (unsigned long long)(off + 255ULL),
+             (unsigned long long)bar2Len, rc);
+    if (rc == 0) {
+        for (uint32_t row = 0u; row < 16u; row++) {
+            uint32_t base = row * 4u;
+            APPEND_M("  +%02x (0x%06llx): %08x %08x %08x %08x\n",
+                     row * 16u, (unsigned long long)(off + row * 16u),
+                     vals[base + 0u], vals[base + 1u], vals[base + 2u], vals[base + 3u]);
+        }
+    }
+#undef APPEND_M
+
+    out[pos] = '\0';
+    int err = SYSCTL_OUT(req, out, pos + 1u);
+    k_zfree(out);
+    return err;
+}
+
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_submits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 9,  lsdrm_sysctl_stat, "IU", "LsDRM total Ring0 submits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 10, lsdrm_sysctl_stat, "IU", "LsDRM active cross-process shared VRAM IOSurfaces");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ring_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 11, lsdrm_sysctl_stat, "IU", "LsDRM Ring0 head space backpressure waits");
@@ -2974,12 +3236,17 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_seed_drops,  CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_unpublishes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyUnpublishes, 0, "LsDRM explicit zero-copy scanout unpublishes");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gce_blit,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_gce_blit, "I",  "Offload zero-copy VRAM->BAR0 blits to GCE Ring1 (1=Ring1, 0=Ring0 fallback)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gce_blits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 17, lsdrm_sysctl_stat,     "IU", "LsDRM total GCE Ring1 (RB_INDEX_GCE) blit submits");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_enable,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_cf_enable,"I",  "Enable 7G100 hardware DCC/CF compression pool (0/1, boot default 0)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_enable,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_cf_enable,"I",  "Enable 7G100 hardware DCC/CF compression pool (0/1, default 1, -lscfoff overrides)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_allocs,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 18, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative CF compression nodes allocated");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_active,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 19, lsdrm_sysctl_stat,     "IU", "LsDRM live CF compression nodes held");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_cells_used,  CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 20, lsdrm_sysctl_stat,     "IU", "LsDRM live 256B CF compression cells used (out of 262144)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_clears,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 21, lsdrm_sysctl_stat,     "IU", "LsDRM completed Ring1 CF auto_clear jobs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_fails,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 22, lsdrm_sysctl_stat,     "IU", "LsDRM CF compression alloc/clear failures (graceful fallback)");
+SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_cf_probe_addr,  CTLFLAG_RW | CTLFLAG_LOCKED, &gCfProbeAddr, "CF RO-probe VRAM byte offset (-1=auto cf_vram_off, >=0 exact 256B-aligned offset)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_cf_probe_gl2,   CTLFLAG_RW | CTLFLAG_LOCKED, &gCfProbeGl2, 0, "CF RO-probe pre-GL2 flush toggle (0=direct GCE DRAM, 1=0xb7851004 GL2 flush + GCE)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_probe,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cf_probe, "A", "LsDRM 1.3.25 read-only 6-MHB+Cl_illegal+DMC+PTE+512B VRAM probe");
+SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_mmio_addr,      CTLFLAG_RW | CTLFLAG_LOCKED, &gMmioDumpAddr, "Generic BAR2 MMIO RO-dump 4B-aligned byte offset");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mmio_dump,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mmio_dump, "A", "LsDRM 1.3.25 read-only 256B BAR2 MMIO dumper");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheHits,        0, "LsDRM SURF_PUBLISH ping-pong PT cache hits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_auto_reset,  CTLFLAG_RW | CTLFLAG_LOCKED, &gAutoResetOnHang, 0, "Auto soft-reset GPU on fence/blit hang timeout (0/1)");
@@ -3057,6 +3324,11 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cf_cells_used);
         sysctl_register_oid(&sysctl__debug_lsdrm_cf_clears);
         sysctl_register_oid(&sysctl__debug_lsdrm_cf_fails);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_probe_addr);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_probe_gl2);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_probe);
+        sysctl_register_oid(&sysctl__debug_lsdrm_mmio_addr);
+        sysctl_register_oid(&sysctl__debug_lsdrm_mmio_dump);
         sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_hits);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_reset);
@@ -3073,7 +3345,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.21 CF/DCC gap-fix cf_enable=%d + GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + hw_limit=%u + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.25 CF-default-ON-80MiB-0x10000000 + 6-MHB+MMIO RO-probe cf_enable=%d + GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + hw_limit=%u + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
               gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -3125,6 +3397,11 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_cells_used);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_clears);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_fails);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_probe_addr);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_probe_gl2);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_probe);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_addr);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_dump);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_hits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_reset);
@@ -3148,4 +3425,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.21", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.25", lsdrm_kmod_start, lsdrm_kmod_stop) }

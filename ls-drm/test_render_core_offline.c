@@ -168,6 +168,15 @@ static int h_drmIoctl(int fd, unsigned long req, void *arg) {
             }
         }
         rc = ls_render_gf_ioctl(g_rdev, cmd, arg);
+        if (rc == 0 && cmd == LS_GF_GEM_CREATE) {
+            uint64_t cf_f = 0, cf_foff = 0;
+            if (ls_render_take_pending_cf_fence(g_rdev, &cf_f, &cf_foff) && cf_foff > 0ULL) {
+                ls_render_diag dcf;
+                ls_render_get_diag(g_rdev, &dcf);
+                *(volatile uint64_t *)(g_vram_base + cf_foff) = cf_f;
+                memcpy(g_mmio_base + 0x10014, &dcf.ring1_tail_bytes, 4);
+            }
+        }
     }
     pthread_mutex_unlock(&g_lock);
     if (rc < 0) { errno = -rc; return -1; }
@@ -1374,8 +1383,11 @@ int main(void) {
         memcpy(&rb1_head,  g_mmio_base + 0x10014, 4);
         memcpy(&rb1_tail,  g_mmio_base + 0x10018, 4);
         memcpy(&rb1_size,  g_mmio_base + 0x1001c, 4);
-        if ((rb1_start & 0x20000000u) == 0u || rb1_size != 65536u || rb1_head != 0u || rb1_tail != 0u) okm = 0;
-        if (dm0.ring1_bypass_va == 0ULL || dm0.gce_submits != 0ULL) okm = 0;
+        uint64_t gce0 = dm0.gce_submits;
+        uint64_t gcef0 = dm0.gce_last_fence;
+        uint32_t r1_tail0 = dm0.ring1_tail_bytes;
+        if ((rb1_start & 0x20000000u) == 0u || rb1_size != 65536u || rb1_head != r1_tail0 || rb1_tail != r1_tail0) okm = 0;
+        if (dm0.ring1_bypass_va == 0ULL) okm = 0;
 
         /* 2. Submit full 2K (14,745,600 B = 900*16384 B) zero-copy VRAM->BAR0 blit on Ring1 (gce_blit=1) */
         ls_render_set_gce_blit(g_rdev, 1);
@@ -1384,14 +1396,15 @@ int main(void) {
         ls_render_diag dm1;
         ls_render_get_diag(g_rdev, &dm1);
         memcpy(&rb1_tail, g_mmio_base + 0x10018, 4);
-        /* Must route to Ring1 (Ring0 submits & PT L2 untouched, distinct fence offset, tail == 384 B, GF_CMD_TYPE_GCE) */
-        if (rc1 != 0 || gf1 != 1ULL || gfoff1 == r0_foff) okm = 0;
-        if (dm1.gce_submits != 1ULL || dm1.gce_last_fence != 1ULL || dm1.submits != dm0.submits || dm1.pt_l2_count != dm0.pt_l2_count) okm = 0;
-        if (dm1.ring1_tail_bytes != 384u || rb1_tail != 384u) okm = 0;
+        /* Must route to Ring1 (Ring0 submits & PT L2 untouched, distinct fence offset, tail += 384 B, GF_CMD_TYPE_GCE) */
+        uint32_t exp_tail1 = (r1_tail0 + 384u) % 65536u;
+        if (rc1 != 0 || gf1 != gcef0 + 1ULL || gfoff1 == r0_foff) okm = 0;
+        if (dm1.gce_submits != gce0 + 1ULL || dm1.gce_last_fence != gcef0 + 1ULL || dm1.submits != dm0.submits || dm1.pt_l2_count != dm0.pt_l2_count) okm = 0;
+        if (dm1.ring1_tail_bytes != exp_tail1 || rb1_tail != exp_tail1) okm = 0;
         /* Verify first dword of Ring1 packet has procid=0 and GF_CMD_TYPE_GCE (byte[2] bits[3:2] == 0x08) */
         uint64_t r1_vram_off = dm1.ring1_bypass_va - (dm1.ring0_bypass_va - (dm1.ring0_bypass_va & ((1ULL << 32) - 1ULL)));
         if (r1_vram_off < SIM_VRAM_SIZE) {
-            const uint8_t *rpkt = g_vram_base + r1_vram_off;
+            const uint8_t *rpkt = g_vram_base + r1_vram_off + r1_tail0;
             if ((rpkt[0] & 0x78u) != 0u || (rpkt[2] & 0x0cu) != 0x08u) okm = 0;
         }
         /* Ring1 busy check: busy while *gce_fence < gf1, idle once retired */
@@ -1416,7 +1429,7 @@ int main(void) {
         }
         ls_render_diag dm2;
         ls_render_get_diag(g_rdev, &dm2);
-        if (dm2.gce_submits != 19ULL || dm2.submits != dm0.submits) okm = 0;
+        if (dm2.gce_submits != gce0 + 19ULL || dm2.submits != dm0.submits) okm = 0;
 
         /* 4. Runtime fallback: gce_blit=0 AND unaligned dst_vram_off=0x104 must seamlessly fall back to Ring0 */
         ls_render_set_gce_blit(g_rdev, 0);
@@ -1426,7 +1439,7 @@ int main(void) {
         ls_render_get_diag(g_rdev, &dm3);
         *r0_fence = dm3.last_fence;
         memcpy(g_mmio_base + 0x10004, &dm3.ring0_tail_bytes, 4);
-        if (dm3.submits != dm2.submits + 1ULL || dm3.gce_submits != 19ULL) okm = 0;
+        if (dm3.submits != dm2.submits + 1ULL || dm3.gce_submits != gce0 + 19ULL) okm = 0;
 
         ls_render_set_gce_blit(g_rdev, 1);
         uint64_t ff1 = 0, ffo1 = 0;
@@ -1435,7 +1448,7 @@ int main(void) {
         ls_render_get_diag(g_rdev, &dm4);
         *r0_fence = dm4.last_fence;
         memcpy(g_mmio_base + 0x10004, &dm4.ring0_tail_bytes, 4);
-        if (dm4.submits != dm3.submits + 1ULL || dm4.gce_submits != 19ULL) okm = 0;
+        if (dm4.submits != dm3.submits + 1ULL || dm4.gce_submits != gce0 + 19ULL) okm = 0;
 
         /* 5. Verify ls_render_owner_va_gen increments on UNMAP_VA, GEM_CLOSE, and GPU reset */
         uint64_t owM = 0xAA131900ULL;
@@ -1472,7 +1485,7 @@ int main(void) {
         ls_render_get_diag(g_rdev, &dmp);
         *r1_fence = f_post;
         memcpy(g_mmio_base + 0x10014, &dmp.ring1_tail_bytes, 4);
-        if (dmp.gce_submits != 20ULL) okm = 0;
+        if (dmp.gce_submits != gce0 + 20ULL) okm = 0;
         ls_render_release_owner(g_rdev, owM);
 
         printf("  [CHECK M] 1.3.19 GCE Ring1 bypass blit + fallback + reset + va_gen (gce=%llu r0_delta=%llu vgen=%llu->%llu->%llu->%llu): %s\n",
@@ -1482,7 +1495,7 @@ int main(void) {
         if (!okm) fails++;
     }
 
-    /* Check N (1.3.21): Hardware DCC/CF gap_size layout + DPA auto_clear + deferred Ring0 free + 64K align + zero-leak */
+    /* Check N (1.3.25): Hardware DCC/CF default-ON + 80 MiB 22/21 reserve [0x10000000..0x15000000) + DPA auto_clear + deferred Ring0 free + zero-leak */
     {
         int okn = 1;
         typedef struct { uint32_t buffer, cellindex, should_map, pad; uint64_t umd_cpu_va; } ls_get_cell_t;
@@ -1492,15 +1505,15 @@ int main(void) {
 
         ls_render_diag dn0;
         ls_render_get_diag(g_rdev, &dn0);
-        /* 1. Verify boot default cf_enabled=0, 6-MHB gap_size=373 MiB (0x17500000),
-         *    CF layout at 0x2E4800000 (cl_base=0x17240, cl_size=4, MMIO 0x18034=0x04017240),
-         *    262,144 slots, and ls_gf_map_cf_buffer bit31 enabled across all 6 MHBs (0x31801c..0x3b801c) at boot! */
+        /* 1. Verify boot default cf_enabled=1 (1.3.25), 6-MHB gap_size=373 MiB (0x17500000),
+         *    Linux gf.ko bottom dom_invisual_vram CF layout at 0x10000000 (cl_base=0x00800, cl_size=4,
+         *    MMIO 0x18034=0x04000800), 262,144 slots, and ls_gf_map_cf_buffer bit31 enabled across all 6 MHBs! */
         uint32_t reg_18034 = 0u;
         memcpy(&reg_18034, g_mmio_base + 0x18034u, 4);
-        if (dn0.cf_enabled != 0u || dn0.cf_gap_size != 0x17500000ULL || dn0.cf_slot_num != 262144ULL ||
-            dn0.cf_vram_off != 0x2E4800000ULL || dn0.cf_cl_base != 0x17240u || dn0.cf_cl_size != 4u ||
-            reg_18034 != 0x04017240u) okn = 0;
-        if (dn0.cf_active != 0u || dn0.cf_cells_used != 0ULL || dn0.cf_defer_count != 0u || dn0.cf_nspans != 1u) okn = 0;
+        if (dn0.cf_enabled != 1u || dn0.cf_gap_size != 0x17500000ULL || dn0.cf_slot_num != 262144ULL ||
+            dn0.cf_vram_off != 0x10000000ULL || dn0.cf_cl_base != 0x00800u || dn0.cf_cl_size != 4u ||
+            reg_18034 != 0x04000800u) okn = 0;
+        if (dn0.cf_defer_count != 0u || dn0.cf_fails != 0u) okn = 0;
         for (uint32_t off = 0x31801cu; off != 0x3d801cu; off += 0x20000u) {
             uint32_t v = 0;
             memcpy(&v, g_mmio_base + off, 4);
@@ -1510,7 +1523,8 @@ int main(void) {
         const uint64_t owN = 0xCF132100ULL;
         ls_render_set_owner(g_rdev, owN);
 
-        /* 2. With cf_enabled=0, compressed VRAM BO must gracefully get 0xFFFFFFFF across all 4 ioctls */
+        /* 2. With cf_enabled toggled OFF (simulating -lscfoff / sysctl=0), compressed VRAM BO must gracefully get 0xFFFFFFFF */
+        ls_render_set_cf_enable(g_rdev, 0);
         ls_gem_create_uapi gc_off = { .sizeInByte = 256u * 1024u, .align = 65536, .compressFormat = 0xFFu, .is_tiled = 1, .preferredDomain = 2 };
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gc_off) != 0) okn = 0;
         uint64_t cf_f = 0, cf_foff = 0;
@@ -1523,9 +1537,11 @@ int main(void) {
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_KMDFMT, &gkf) != 0 || gkf.kmd_fmt != 0u) okn = 0;
         ls_render_gem_close(g_rdev, gc_off.buffer);
 
-        /* 3. Enable cf_enable=1: create 3 compressed VRAM BOs (128 KiB=1 cell, 256 KiB=2 cells, 1 MiB=8 cells)
+        /* 3. Re-enable cf_enable=1: create 3 compressed VRAM BOs (128 KiB=1 cell, 256 KiB=2 cells, 1 MiB=8 cells)
          *    and verify Ring1 auto_clear IDB fills full 6-MHB DPA span (e_dpa - s_dpa: 264, 528, 2112 B)! */
         ls_render_set_cf_enable(g_rdev, 1);
+        uint32_t base_cell = (uint32_t)dn0.cf_cells_used; /* real libvulkan_gf.so may hold live compressed BOs from [2]..[5b] */
+        uint32_t base_dpa  = (base_cell * 256u >> 7) * 22u * 6u;
         ls_gem_create_uapi gb1 = { .sizeInByte = 128u * 1024u,  .align = 65536, .compressFormat = 0xFFu, .is_tiled = 1, .preferredDomain = 2 };
         ls_gem_create_uapi gb2 = { .sizeInByte = 256u * 1024u,  .align = 65536, .compressFormat = 0xFFu, .is_tiled = 1, .preferredDomain = 2 };
         ls_gem_create_uapi gb3 = { .sizeInByte = 1024u * 1024u, .align = 65536, .compressFormat = 0x20u, .is_tiled = 1, .preferredDomain = 2 };
@@ -1535,7 +1551,7 @@ int main(void) {
         uint64_t gce_cmd_base = r1_foff + 4096ULL; /* gce_cmd_vram_off follows gce_fence_vram_off sequentially */
         /* CHECK M executed 1 Ring1 blit after reset -> slot 0 was used, so gb1=slot 1, gb2=slot 2, gb3=slot 3 */
         uint32_t *idb1 = (uint32_t *)(g_vram_base + gce_cmd_base + 1u * 512u);
-        if (idb1[0] != 0xb8001004u || ((idb1[24] >> 3) & 0x1ffffu) != 264u || idb1[25] != 0u) okn = 0;
+        if (idb1[0] != 0xb8001004u || ((idb1[24] >> 3) & 0x1ffffu) != 264u || idb1[25] != base_dpa) okn = 0;
         ls_render_diag dtmp;
         ls_render_get_diag(g_rdev, &dtmp);
         if (r1_fence) *r1_fence = f1;
@@ -1543,28 +1559,30 @@ int main(void) {
 
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gb2) != 0 || !ls_render_take_pending_cf_fence(g_rdev, &f2, &cf_foff) || f2 <= f1) okn = 0;
         uint32_t *idb2 = (uint32_t *)(g_vram_base + gce_cmd_base + 2u * 512u);
-        if (idb2[0] != 0xb8001004u || ((idb2[24] >> 3) & 0x1ffffu) != 528u || idb2[25] != 264u) okn = 0;
+        if (idb2[0] != 0xb8001004u || ((idb2[24] >> 3) & 0x1ffffu) != 528u || idb2[25] != base_dpa + 264u) okn = 0;
         ls_render_get_diag(g_rdev, &dtmp);
         if (r1_fence) *r1_fence = f2;
         memcpy(g_mmio_base + 0x10014, &dtmp.ring1_tail_bytes, 4);
 
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gb3) != 0 || !ls_render_take_pending_cf_fence(g_rdev, &f3, &cf_foff) || f3 <= f2) okn = 0;
         uint32_t *idb3 = (uint32_t *)(g_vram_base + gce_cmd_base + 3u * 512u);
-        if (idb3[0] != 0xb8001004u || ((idb3[24] >> 3) & 0x1ffffu) != 2112u || idb3[25] != 792u) okn = 0;
+        if (idb3[0] != 0xb8001004u || ((idb3[24] >> 3) & 0x1ffffu) != 2112u || idb3[25] != base_dpa + 792u) okn = 0;
         ls_render_get_diag(g_rdev, &dtmp);
         if (r1_fence) *r1_fence = f3;
         memcpy(g_mmio_base + 0x10014, &dtmp.ring1_tail_bytes, 4);
 
         ls_render_diag dn1;
         ls_render_get_diag(g_rdev, &dn1);
-        if (dn1.cf_allocs != 3u || dn1.cf_active != 3u || dn1.cf_clears != 3u || dn1.cf_fails != 0u || dn1.cf_cells_used != 11ULL) okn = 0;
+        if (dn1.cf_allocs != dn0.cf_allocs + 3u || dn1.cf_active != dn0.cf_active + 3u ||
+            dn1.cf_clears != dn0.cf_clears + 3u || dn1.cf_fails != 0u ||
+            dn1.cf_cells_used != dn0.cf_cells_used + 11ULL) okn = 0;
 
-        /* 4. Verify ALLOC_CELL_INDEX (0xFF -> 0x22), GET_CELLINDEX (cell=1, pad=512, should_map=-EACCES),
-         *    GET_KMDFMT (0x22), and GEM_QUERY_INFOS (+0x40=0x22, +0x44=1, +0x6c=1) */
+        /* 4. Verify ALLOC_CELL_INDEX (0xFF -> 0x22), GET_CELLINDEX (cell=base+1, pad=512, should_map=-EACCES),
+         *    GET_KMDFMT (0x22), and GEM_QUERY_INFOS (+0x40=0x22, +0x44=base+1, +0x6c=1) */
         ls_alloc_cell_t ac2 = { .buffer = gb2.buffer, .size = 256u * 1024u, .compress_fmt = 0x22u };
-        if (ls_render_gf_ioctl(g_rdev, LS_GF_ALLOC_CELL_INDEX, &ac2) != 0 || ac2.cell_index != 1u) okn = 0;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_ALLOC_CELL_INDEX, &ac2) != 0 || ac2.cell_index != base_cell + 1u) okn = 0;
         ls_get_cell_t gc2_q = { .buffer = gb2.buffer, .should_map = 0 };
-        if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc2_q) != 0 || gc2_q.cellindex != 1u || gc2_q.pad != 512u) okn = 0;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc2_q) != 0 || gc2_q.cellindex != base_cell + 1u || gc2_q.pad != 512u) okn = 0;
         ls_get_cell_t gc2_map = { .buffer = gb2.buffer, .should_map = 1 };
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc2_map) != -EACCES) okn = 0;
         ls_get_kmdfmt_t kf2 = { .buffer = gb2.buffer };
@@ -1574,7 +1592,7 @@ int main(void) {
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_QUERY_INFOS, &qi2) != 0) okn = 0;
         uint32_t q_cf = 0, q_ci = 0;
         memcpy(&q_cf, qbuf + 0x40, 4); memcpy(&q_ci, qbuf + 0x44, 4);
-        if (q_cf != 0x22u || q_ci != 1u || qbuf[0x6c] != 1u) okn = 0;
+        if (q_cf != 0x22u || q_ci != base_cell + 1u || qbuf[0x6c] != 1u) okn = 0;
 
         /* 5. Sysmem BO (dom=3) with compressFormat=0xFF must NOT allocate CF cells;
          *    small compressed VRAM BO (4 KiB, align=4096) must round up to 64 KiB (lisuan_gem.c:225-234) */
@@ -1596,19 +1614,20 @@ int main(void) {
         if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_QUERY_INFOS, &qis) != 0) okn = 0;
         memcpy(&small_sz, qsmall + 0x00, 8);
         if (small_sz != 65536ULL) okn = 0;
-        ls_render_gem_close(g_rdev, gsmall.buffer); /* Ring0 idle -> frees cell 11 immediately */
+        ls_render_gem_close(g_rdev, gsmall.buffer); /* Ring0 idle -> frees cell base+11 immediately */
 
-        /* 6. Deferred Ring0-fence-gated CF free FIFO: while Ring0 is in-flight, closing gb2 [1..3) MUST defer
-         *    recycling so immediate gb4 gets fresh cells [11..13) (zero Ring0/Ring1 race!), then once Ring0
-         *    fence retires, gb5 reuses coalesced hole [1..3) cleanly! */
+        /* 6. Deferred Ring0-fence-gated CF free FIFO: while Ring0 is in-flight, closing gb2 [base+1..base+3) MUST defer
+         *    recycling so immediate gb4 gets fresh cells [base+11..base+13) (zero Ring0/Ring1 race!), then once Ring0
+         *    fence retires, gb5 reuses coalesced hole [base+1..base+3) cleanly! */
         volatile uint64_t *r0_fence = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
         uint64_t saved_r0 = *r0_fence;
         if (dn1.last_fence > 0ULL) *r0_fence = dn1.last_fence - 1ULL; /* simulate in-flight Ring0 */
 
-        ls_render_gem_close(g_rdev, gb2.buffer); /* defers cells [1..3) until Ring0 reaches last_fence */
+        ls_render_gem_close(g_rdev, gb2.buffer); /* defers cells [base+1..base+3) until Ring0 reaches last_fence */
         ls_render_diag dn_def;
         ls_render_get_diag(g_rdev, &dn_def);
-        if (dn_def.cf_active != 2u || dn_def.cf_defer_count != 1u || dn_def.cf_cells_used != 11ULL || dn_def.cf_nspans != 1u) okn = 0;
+        if (dn_def.cf_active != dn0.cf_active + 2u || dn_def.cf_defer_count != 1u ||
+            dn_def.cf_cells_used != dn0.cf_cells_used + 11ULL || dn_def.cf_nspans != dn0.cf_nspans) okn = 0;
 
         ls_gem_create_uapi gb4 = { .sizeInByte = 256u * 1024u, .align = 65536, .compressFormat = 0x25u, .preferredDomain = 2 };
         uint64_t f4 = 0;
@@ -1617,9 +1636,9 @@ int main(void) {
         if (r1_fence) *r1_fence = f4;
         memcpy(g_mmio_base + 0x10014, &dtmp.ring1_tail_bytes, 4);
         ls_get_cell_t gc4 = { .buffer = gb4.buffer };
-        if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc4) != 0 || gc4.cellindex != 11u) okn = 0;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc4) != 0 || gc4.cellindex != base_cell + 11u) okn = 0;
 
-        /* Advance Ring0 fence -> deferred [1..3) drains automatically on next alloc and gb5 reuses [1..3)! */
+        /* Advance Ring0 fence -> deferred [base+1..base+3) drains automatically on next alloc and gb5 reuses [base+1..base+3)! */
         *r0_fence = saved_r0;
         ls_gem_create_uapi gb5 = { .sizeInByte = 256u * 1024u, .align = 65536, .compressFormat = 0x26u, .preferredDomain = 2 };
         uint64_t f5 = 0;
@@ -1628,18 +1647,17 @@ int main(void) {
         if (r1_fence) *r1_fence = f5;
         memcpy(g_mmio_base + 0x10014, &dtmp.ring1_tail_bytes, 4);
         ls_get_cell_t gc5 = { .buffer = gb5.buffer };
-        if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc5) != 0 || gc5.cellindex != 1u || dtmp.cf_defer_count != 0u) okn = 0;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gc5) != 0 || gc5.cellindex != base_cell + 1u || dtmp.cf_defer_count != 0u) okn = 0;
 
         /* Process exit must reclaim ALL remaining CF nodes & coalesce back to 1 span with 0 deferred! */
         ls_render_release_owner(g_rdev, owN);
         ls_render_diag dn_end;
         ls_render_get_diag(g_rdev, &dn_end);
-        if (dn_end.cf_active != 0u || dn_end.cf_cells_used != 0ULL || dn_end.cf_defer_count != 0u ||
-            dn_end.cf_nspans != 1u || dn_end.cf_fails != 0u) okn = 0;
-        ls_render_set_cf_enable(g_rdev, 0);
+        if (dn_end.cf_active != dn0.cf_active || dn_end.cf_cells_used != dn0.cf_cells_used || dn_end.cf_defer_count != 0u ||
+            dn_end.cf_nspans != dn0.cf_nspans || dn_end.cf_fails != 0u) okn = 0;
 
-        printf("  [CHECK N] 1.3.21 CF gap=%lluMiB off=0x%llx mmio18034=0x%08x DPA_fill=(264,528,2112) defer=(%u->0) reuse=(%u,%u) spans=(%u->%u): %s\n",
-               (unsigned long long)(dn0.cf_gap_size >> 20), (unsigned long long)dn0.cf_vram_off, reg_18034,
+        printf("  [CHECK N] 1.3.25 CF def_on=%u gap=%lluMiB off=0x%llx mmio18034=0x%08x DPA_fill=(264,528,2112) defer=(%u->0) reuse=(%u,%u) spans=(%u->%u): %s\n",
+               dn0.cf_enabled, (unsigned long long)(dn0.cf_gap_size >> 20), (unsigned long long)dn0.cf_vram_off, reg_18034,
                dn_def.cf_defer_count, gc4.cellindex, gc5.cellindex, dn_def.cf_nspans, dn_end.cf_nspans,
                okn ? "PASS" : "FAIL");
         if (!okn) fails++;
@@ -1727,6 +1745,101 @@ int main(void) {
         printf("  [CHECK O] 1.3.21 LS_GF_CS high-DMA (dma200+sig128 rc=%d ev=%d->%d, 6x dma1000 wrap=%s, ctx_rb=0/3/5): %s\n",
                rc200, ev_pending, ev_ready, ok1000 ? "OK" : "FAIL", oko ? "PASS" : "FAIL");
         if (!oko) fails++;
+    }
+
+    /* [CHECK P] 1.3.22 Read-only CF/DCC probe: bounds guards, Ring1 GCE copy (gl2=0/1), sentinel & cf_trace PTEs */
+    {
+        int okp = 1;
+        ls_render_diag dp0;
+        ls_render_get_diag(g_rdev, &dp0);
+        uint64_t pf = 0, pfo = 0, pso = 0;
+
+        /* 1. Bounds & alignment checks */
+        if (ls_render_cf_probe_read(g_rdev, 0x101ULL, 512u, 0, &pf, &pfo, &pso) != -EINVAL) okp = 0;
+        if (ls_render_cf_probe_read(g_rdev, dp0.cf_vram_off, 128u, 0, &pf, &pfo, &pso) != -EINVAL) okp = 0;
+        if (ls_render_cf_probe_read(g_rdev, dp0.cf_vram_off, 8192u, 0, &pf, &pfo, &pso) != -EINVAL) okp = 0;
+        if (ls_render_cf_probe_read(g_rdev, (12ULL << 30), 512u, 0, &pf, &pfo, &pso) != -EINVAL) okp = 0;
+
+        /* 2. Valid Ring1 GCE probe read (gl2=0 & gl2=1) at cf_vram_off=0x10000000 */
+        int rc_g0 = ls_render_cf_probe_read(g_rdev, dp0.cf_vram_off, 512u, 0, &pf, &pfo, &pso);
+        uint32_t sent0 = (rc_g0 == 0 && pso < SIM_VRAM_SIZE) ? *(const uint32_t *)(g_vram_base + pso) : 0u;
+        if (rc_g0 != 0 || pf == 0ULL || pso == 0ULL || sent0 != 0xA5A5A5A5u) okp = 0;
+        /* Advance simulated Ring1 fence & head */
+        ls_render_diag dp1;
+        ls_render_get_diag(g_rdev, &dp1);
+        *(volatile uint64_t *)(g_vram_base + pfo) = pf;
+        memcpy(g_mmio_base + 0x10014, &dp1.ring1_tail_bytes, 4);
+
+        uint64_t pf1 = 0, pfo1 = 0, pso1 = 0;
+        int rc_g1 = ls_render_cf_probe_read(g_rdev, dp0.cf_vram_off, 512u, 1, &pf1, &pfo1, &pso1);
+        if (rc_g1 != 0 || pf1 != pf + 1ULL || pso1 != pso) okp = 0;
+        ls_render_diag dp2;
+        ls_render_get_diag(g_rdev, &dp2);
+        *(volatile uint64_t *)(g_vram_base + pfo1) = pf1;
+        memcpy(g_mmio_base + 0x10014, &dp2.ring1_tail_bytes, 4);
+        if (dp2.gce_submits != dp0.gce_submits + 2ULL) okp = 0;
+
+        /* 3. Passive cf_trace capture on compressed BO alloc + LS_GF_GEM_MAP_VA */
+        const uint64_t owP = 0xEE500001ULL;
+        ls_render_set_owner_proc(g_rdev, owP, 5001, "cf_probe_test");
+        ls_render_set_cf_enable(g_rdev, 1);
+        ls_gem_create_uapi gcp;
+        memset(&gcp, 0, sizeof gcp);
+        gcp.sizeInByte      = 256ULL * 1024ULL;
+        gcp.align           = 65536ULL;
+        gcp.preferredDomain = 2u; /* dom_invisual_vram */
+        gcp.compressFormat  = 1u;
+        int rc_c = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcp);
+        uint64_t cf_f = 0, cf_fo = 0;
+        if (ls_render_take_pending_cf_fence(g_rdev, &cf_f, &cf_fo)) {
+            ls_render_diag dpc;
+            ls_render_get_diag(g_rdev, &dpc);
+            *(volatile uint64_t *)(g_vram_base + cf_fo) = cf_f;
+            memcpy(g_mmio_base + 0x10014, &dpc.ring1_tail_bytes, 4);
+        }
+        ls_gem_map_gpuva_uapi gmp;
+        memset(&gmp, 0, sizeof gmp);
+        gmp.buffer = gcp.buffer;
+        int rc_m = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmp);
+        struct { uint32_t buffer, cellindex, should_map, pad; uint64_t umd_cpu_va; } gci;
+        memset(&gci, 0, sizeof gci);
+        gci.buffer = gcp.buffer;
+        int rc_gc = ls_render_gf_ioctl(g_rdev, LS_GF_GET_CELLINDEX, &gci);
+        struct { uint32_t buffer, size, compress_fmt, cell_index; } aci;
+        memset(&aci, 0, sizeof aci);
+        aci.buffer = gcp.buffer; aci.compress_fmt = 1u;
+        int rc_ac = ls_render_gf_ioctl(g_rdev, LS_GF_ALLOC_CELL_INDEX, &aci);
+        struct { uint32_t buffer, kmd_fmt; } gkf;
+        memset(&gkf, 0, sizeof gkf);
+        gkf.buffer = gcp.buffer;
+        int rc_kf = ls_render_gf_ioctl(g_rdev, LS_GF_GET_KMDFMT, &gkf);
+        ls_render_diag dp3;
+        ls_render_get_diag(g_rdev, &dp3);
+        ls_cf_trace_entry tr[LS_CF_TRACE_CAP];
+        uint32_t tr_seq = 0;
+        ls_render_get_cf_trace(g_rdev, tr, &tr_seq);
+        const ls_cf_trace_entry *last = (tr_seq > 0u) ? &tr[(tr_seq - 1u) & (LS_CF_TRACE_CAP - 1u)] : NULL;
+        if (rc_c != 0 || rc_m != 0 || rc_gc != 0 || rc_ac != 0 || rc_kf != 0 ||
+            LS_CF_TRACE_CAP != 8 ||
+            dp3.cf_get_cell_cnt == 0u || dp3.cf_alloc_cell_cnt == 0u || dp3.cf_kmdfmt_cnt == 0u ||
+            dp3.cf_last_cell_idx != gci.cellindex || dp3.cf_last_alloc_fmt != 1u ||
+            !last || !last->valid ||
+            last->pid != 5001 || last->bo_size != 256ULL * 1024ULL ||
+            last->bo_vram_off < 0x15000000ULL || (last->bo_vram_off + last->bo_size) > 0x2E8B00000ULL ||
+            last->cell_count != 2u || last->fill_len != 528ULL ||
+            last->gpu_va != gmp.gpu_va ||
+            !(last->pte_l0 & 1u) || !(last->pte_l1 & 1u) || !(last->pte_l2 & 1u)) {
+            okp = 0;
+        }
+        ls_render_release_owner(g_rdev, owP);
+        printf("  [CHECK P] 1.3.25 CF/MHB RO-probe (gl2=0/1 rc=%d/%d sent=0x%08x pa=0x%llx trace_seq=%u cap=%u ioctl=%u/%u/%u fill=%llu pte=%08x/%08x/%08x): %s\n",
+               rc_g0, rc_g1, sent0, last ? (unsigned long long)last->bo_vram_off : 0ULL,
+               tr_seq, (unsigned)LS_CF_TRACE_CAP,
+               dp3.cf_get_cell_cnt, dp3.cf_alloc_cell_cnt, dp3.cf_kmdfmt_cnt,
+               last ? (unsigned long long)last->fill_len : 0ULL,
+               last ? last->pte_l0 : 0u, last ? last->pte_l1 : 0u, last ? last->pte_l2 : 0u,
+               okp ? "PASS" : "FAIL");
+        if (!okp) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

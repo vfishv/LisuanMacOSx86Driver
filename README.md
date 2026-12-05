@@ -11,7 +11,7 @@
 # 目前的问题
 
 - 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
-- 高负载 3D / WebGL 游戏（如 Saltline）在 `LsDRM 1.3.21` + `NVMTLDriver F6EBF9E8` 下已消除死机、WindowServer 40s watchdog 与桌面卡死，稳态帧率提升至 `39.5 fps`（开箱默认）/ `44.7 fps`（中位 `59.2 fps`，启用 `RO=2`）；但画面水平断裂（上下不一致）与进一步内核级提速（固件 Boost / 硬件 DCC 压缩池，当前框架已合入 `1.3.21` 且默认 `debug.lsdrm_cf_enable=0` 安全关闭）仍在待办中
+- 高负载 3D / WebGL 游戏（如 Saltline）在 `LsDRM 1.3.25` + `NVMTLDriver F6EBF9E8` 下已消除死机、WindowServer 40s watchdog 与桌面卡死，硬件 DCC/CF 显存压缩池已默认启用（`debug.lsdrm_cf_enable=1`），稳态帧率提升至 `39.5 fps`（开箱默认）/ `44.7 fps`（中位 `59.2 fps`，启用 `RO=2`）；画面水平断裂（上下不一致）与固件 Boost 开关仍在待办中
 
 ---
 
@@ -38,8 +38,9 @@
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速 | `NVMTLDriver.bundle` + `libvulkan_lisuan.dylib`，Geekbench 7 Metal `12010` / OpenCL 全通 |
 | ✅ | 渲染 | 全应用沙箱直连（`LsAccel 1.1.12`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待、`IOSurface::getLockSeed()` ABI v2 零拷贝一致性传递、10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换），以及 `start()` 静态预缓存 9 个高频平台函数 `OSSymbol *` |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
-| ✅ | 性能 | 独立硬件拷贝环 Ring1（`RB_INDEX_GCE`）+ 片上 VRAM → BAR0 零拷贝扫描输出（`LsDRM 1.3.21` + `LsAccel 1.1.12` + `NVMTLDriver F6EBF9E8`） | 启用 7G100 独立硬件拷贝环 **Ring1（`RB_INDEX_GCE`, BAR2 `0x10010..0x1001c`）** 走 `procid=0` + Bypass 窗口与 3D/Compute Ring0 硬件并行承接 4K@120Hz 零拷贝扫描输出 Blit（支持 `debug.lsdrm_gce_blit=0/1` 热切与 `-lsgceoff` 急停）；叠加 `SURF_PUBLISH` 双槽乒乓 PT 缓存、16 槽双缓冲乒乓 + 片上 GDDR6 局部脏区恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 校验，实机 `gce_blits/zc_blits = 13,073/13,073（100%）`、`WindowServer` Ring0 GPU 占用 **`297.9 → 120.2 ms/s（-59.6%）`**、Ring0 `submits/s` **`-28.9%`**、双屏无花屏无撕裂无闪烁（开机默认 `zerocopy=1` / `gce_blit=1`） |
-| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.21` + `LsAccel 1.1.12`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0`（4K 桌面实测 `LINEAR` 退化反降速）/ `debug.lsdrm_zerocopy=1` / `debug.lsdrm_gce_blit=1`（均支持 `sysctl` 热切换） |
+| ✅ | 性能 | 独立硬件拷贝环 Ring1（`RB_INDEX_GCE`）+ 片上 VRAM → BAR0 零拷贝扫描输出（`LsDRM 1.3.25` + `LsAccel 1.1.12` + `NVMTLDriver F6EBF9E8`） | 启用 7G100 独立硬件拷贝环 **Ring1（`RB_INDEX_GCE`, BAR2 `0x10010..0x1001c`）** 走 `procid=0` + Bypass 窗口与 3D/Compute Ring0 硬件并行承接 4K@120Hz 零拷贝扫描输出 Blit（支持 `debug.lsdrm_gce_blit=0/1` 热切与 `-lsgceoff` 急停）；叠加 `SURF_PUBLISH` 双槽乒乓 PT 缓存、16 槽双缓冲乒乓 + 片上 GDDR6 局部脏区恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 校验，实机 `gce_blits/zc_blits = 13,073/13,073（100%）`、`WindowServer` Ring0 GPU 占用 **`297.9 → 120.2 ms/s（-59.6%）`**、Ring0 `submits/s` **`-28.9%`**、双屏无花屏无撕裂无闪烁（开机默认 `zerocopy=1` / `gce_blit=1`） |
+| ✅ | 性能 | App → WindowServer 跨进程 IOSurface VRAM 零拷贝与低延迟围栏（`LsDRM 1.3.25` + `LsAccel 1.1.12`） | 实机 A/B 测得 2560×1440 双进程 **`34.8 → 651.0 FPS (+1771% / 18.7×)`**、`[WS-5]` **`290.5 → 1036.1 FPS (+257% / 3.6×)`**；内核 `IOSurface` 生命周期钉住 `4096` 槽精确零泄漏（`pins - unpins == shared_surfs`）；三段自适应亚毫秒围栏等待（`debug.lsdrm_fastwait=1`，99.8% 命中 200 µs 段）、O(1) 哈希与 Ring0 栈缓冲均已实机验通；默认 `debug.lsdrm_surfshare=0`（4K 桌面实测 `LINEAR` 退化反降速）/ `debug.lsdrm_zerocopy=1` / `debug.lsdrm_gce_blit=1`（均支持 `sysctl` 热切换） |
+| ✅ | 性能 | 7G100 硬件 DCC / CF 显存压缩池默认启用（`LsDRM 1.3.25`） | 对齐 Linux `lisuan_gem.c:1710`（`direction=0` `DRM_MM_INSERT_LOW`）将 CF 表置于 `dom_invisual_vram` 底部 `0x10000000`（`cl_base=0x00800`、`MMIO 0x18034=0x04000800`、`DMC 0x31801c..0x3b801c=0x89240492`），按真机实测 6-MHB `22/21` 线性映射律预留完整 `80 MiB`（`[0x10000000..0x15000000)`，覆盖全部 262,144 cells `[268.19..335.24 MiB)`）与顶部 `373 MiB gap_size`；开机默认 `debug.lsdrm_cf_enable=1`（保留 `-lscfoff` 与实时 `sysctl` 关断），冷启首帧全绿：`test_cf_profile` 20/20、`test_cf_decode3` 7/7、`--ws-preflight` 9/9 全 `0/0` 零错像素，实时 4K 桌面 `27,291` 次分配 `fails=0`、`reset_count=0` |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + 解锁异步提交 + 默认 BAR0 GDDR6 + Compute PSO 缓存 + 异步上传池 + 融合 `SurfaceOut`（`F6EBF9E8`） | 解锁 `nvmtlSubmitAheadUnlocked` 异步提交（消除 `CrGpuMain` `69.3% → 0.0%` 类锁阻塞，`sched_throttles -61.3%`，`NVMTL_AHEAD_LOCKED=1` 回退）；7G100 开箱默认启用 `<= 256 KiB` / `48 MiB` BAR0 硬件一致直通 GDDR6 VRAM（`Type 2`，索引绘制 VRAM 命中 `8.1% → 99.7%`）+ 可选 `NVMTL_SHARED_VRAM_RO=2` 大缓冲 12 GiB VRAM 加速（Saltline `32.0 → 39.5 fps` 默认 / **`44.7 fps` + `59.2 fps` 中位** `RO=2`）；叠加 SHA-256 Compute PSO LRU 缓存（**`6.9×`**）、16 槽 `HOST_CACHED` 异步上传池 + `200 ms` `LS_ZC_OP_QUERY` 缓存 + `didModifyData` 直通（2K 异步上传 **`2.71×`**、`didModifyData` **`920×`**）与融合 `SurfaceOut`（`189.9 → 272.9 FPS +43.7%`） |
 | ✅ | 稳定性 | GPU Hang 硬件软复位 & VPU 恢复（`LsDRM 1.3.7`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD，Blit 超时放宽至 2000 ms，`1.3.7` 新增 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
@@ -52,8 +53,8 @@
 | ⬜ | 兼容 | 白名单零排除（清理 `nvmtl-allow.txt` 剩余 3 项） | 修复 `-SecurityAgent`（`SCNMTLMorphDeformer`）与优化 `-VTDecoderXPCService` / `-WallpaperVideoExtension` |
 | ⬜ | 显示 | HDR10 元数据输出（`disp_hdr.c`） | 10-bit `X2R10G10B10` 硬件扫描与 `LsAccel` `l10r`/`BGRA`/`RGhA` 转换已打通，待接入 macOS HDR10 开关与静态元数据下发 |
 | ✅ | 渲染 | WebGL 单元素采样器数组兼容（`fps3ademo-saltline` 白屏修复，`libnvmtl_translate FF0EEC74`） | 补丁 [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) 修复 `metal2vulkan` 对 Three.js/ANGLE `array<sampler, 1>`（`byval([1 x ptr addrspace(2)])`）翻译拒收导致的 GPU 进程崩溃与 WebGL 白屏，已接入 CI 自动编译并实机验通 |
-| ✅ | 稳定性 | `LsDRM` Ring0 流控 / `kcmd` 防覆写 / 真 `drm_syncobj` / 高 DMA 上限与 WindowServer 40s Watchdog 根治（`LsDRM 1.3.21` + `libvulkan_lisuan 6ED78880`） | 补齐 Ring0 `mmio_head` 空间校验、64 KiB `kcmd`（2048 槽）退休保护、非强抢无锁 `procid` 驱逐、真实 `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`、WindowServer/Blit 高优直通与 `hw_limit=2` 防独占；`1.3.21` 进一步将 `LS_MAX_DMA_PER_CS` 提至 `1000`、`LS_MAX_CS_SYNCOBJS` 提至 `256`（`>16` 堆路径降栈）、保护 VPU `dma_count==0` 分发不误劫持 GFX 围栏、新增 `LS_GF_CS` 错误日志与 `WAIT_SUBMIT >5s` 二进制 syncobj 排空兜底，实机 `reset_count=0`、`syncobj_timeouts=0`、`--ws-preflight 9/9 PASS` |
-| ⬜ | 显示/性能 | 重度 WebGL/3D 画面水平断裂（Tearing）与内核级提速（Boost + 硬件 DCC 压缩池） | 纯用户态解锁提交与 BAR0 直通 GDDR6 已落地（Saltline `32.0 → 39.5/44.7 fps`）；`LsDRM 1.3.21` 已合入 6-MHB `373 MiB gap_size` 预留与 CF/DCC 压缩池框架（默认 `debug.lsdrm_cf_enable=0` 安全暂存，待后续内核只读探针排查 CL 逐出重载读回静态 `pa_rm%4==3` 表问题），与固件 Boost 开关及水平断裂一并跟踪 |
+| ✅ | 稳定性 | `LsDRM` Ring0 流控 / `kcmd` 防覆写 / 真 `drm_syncobj` / 高 DMA 上限与 WindowServer 40s Watchdog 根治（`LsDRM 1.3.25` + `libvulkan_lisuan 6ED78880`） | 补齐 Ring0 `mmio_head` 空间校验、64 KiB `kcmd`（2048 槽）退休保护、非强抢无锁 `procid` 驱逐、真实 `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`、WindowServer/Blit 高优直通与 `hw_limit=2` 防独占；`1.3.21+` 进一步将 `LS_MAX_DMA_PER_CS` 提至 `1000`、`LS_MAX_CS_SYNCOBJS` 提至 `256`（`>16` 堆路径降栈）、保护 VPU `dma_count==0` 分发不误劫持 GFX 围栏、新增 `LS_GF_CS` 错误日志与 `WAIT_SUBMIT >5s` 二进制 syncobj 排空兜底，实机 `reset_count=0`、`syncobj_timeouts=0`、`--ws-preflight 9/9 PASS` |
+| ⬜ | 显示/性能 | 重度 WebGL/3D 画面水平断裂（Tearing）与固件 Boost 超频开关 | 纯用户态解锁提交、BAR0 直通 GDDR6（Saltline `32.0 → 39.5/44.7 fps`）与 `LsDRM 1.3.25` 硬件 DCC/CF 显存压缩池均已默认开启；剩余待办为固件 Boost 开关与重度 3D 画面水平断裂 |
 | ⬜ | 进阶 | 超频模式开关（Boost Mode：1836 → 1998 MHz） | 待提取 Windows 驱动 MCU 邮箱 Boost 命令号后接入 `LsDRM` 与 `LisuanMonitor.app` |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
 
@@ -74,7 +75,7 @@
 |   LsAccel.kext (1.1.12)         |                                 |
 |   IOAccelerator 代理/遥测/逐进程|                                 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.21)                      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.25)                      |
 | (1.2.6)        |  MMU/PT · Ring0(GFX) + Ring1(GCE) · Zero-Copy    |
 | VSync硬Flip/LUT|  VPU · 共享显存 · MCU 传感器 · GPU 软复位 · 遥测 |
 +----------------+--------------------------------------------------+

@@ -265,7 +265,7 @@ struct ls_render_dev {
     uint32_t      nspans;
     uint64_t      vram_used;
 
-    /* Invisible VRAM free-list [visual_vram_size .. cf_vram_off) for dom_invisual_vram (dom=2) */
+    /* Invisible VRAM free-list [cf_vram_off + cf_reserve .. vram_total - gap_size) for dom_invisual_vram (dom=2) */
     vram_span     invis_spans[LS_MAX_VRAM_SPANS];
     uint32_t      invis_nspans;
     uint64_t      invis_vram_size;
@@ -290,8 +290,17 @@ struct ls_render_dev {
     uint32_t      cf_active;
     uint32_t      cf_clears;
     uint32_t      cf_fails;
+    uint32_t      cf_get_cell_cnt;
+    uint32_t      cf_alloc_cell_cnt;
+    uint32_t      cf_kmdfmt_cnt;
+    uint32_t      cf_last_cell_idx;
+    uint32_t      cf_last_alloc_fmt;
     uint64_t      pending_cf_fence;
     uint64_t      pending_cf_fence_off;
+    uint64_t      probe_vram_off;
+    uint64_t      probe_bypass_va;
+    ls_cf_trace_entry cf_trace[LS_CF_TRACE_CAP];
+    uint32_t      cf_trace_seq;
 
     /* Context & Sync handles (BO handles are per-VM inside d->vms[i].bos) */
     uint32_t      bo_gen;
@@ -1978,9 +1987,10 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     /* Layout:
      *   [0 .. low)              EFI GOP scanout reserve (32 MiB, NEVER touched)
      *   [low .. low+4 MiB)      Dedicated PT/kernel arena
-     *   [low+4 MiB .. visual)   BAR0 CPU-visible VRAM BO pool (dom=1)
-     *   [visual .. vram-CF)     Invisible GPU-only VRAM BO pool (dom=2, ~11.68 GiB)
-     *   [vram-CF .. vram)       Hardware CF/CL compression table (64 MiB for mhb=6, 8 MiB aligned)
+     *   [low+4 MiB .. visual)       BAR0 CPU-visible VRAM BO pool (dom=1)
+     *   [visual .. visual+80 MiB)   Hardware CF/CL compression table (64 MiB logical -> [268.19..335.24 MiB) 22/21 span, 8 MiB aligned)
+     *   [visual+80 MiB .. vram-gap) Invisible GPU-only VRAM BO pool (dom=2, ~11.31 GiB)
+     *   [vram-gap .. vram)          6-MHB / 3-MHB non-power-of-two channel-interleave dead zone (373 MiB)
      */
     uint64_t low = align_up(env->vram_reserve_low, 65536ULL);
     if (low + LS_PT_ARENA_BYTES >= env->visual_vram_size) low = 0;
@@ -1995,34 +2005,37 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
                    : (mhb == 3u) ? (16ULL << 20) : (8ULL << 20);
     uint32_t cf_cell_sz = (mhb >= 3u) ? 256u : 128u; /* lisuan_vm.c:728,733,738,744 */
     uint32_t cl_sz_code = (mhb >= 5u) ? 4u : (mhb == 4u) ? 3u : (mhb == 3u) ? 2u : 1u;
-    /* Reserve 6-MHB / 3-MHB non-power-of-two channel-interleave dead zone at top of VRAM
-     * EXACT match to Linux lisuan_device.c:450-459,602-638 & lisuan_vm.c:752-755:
-     *   mhb=6, 12 GiB -> gap_sz = 373 MiB (0x17500000), usable_top = 0x2E8B00000,
-     *   cf_reserve = 66 MiB (64 MiB * 132/128), 8 MiB aligned down -> cf_off = 0x2E4800000
-     *   (cl_base = 0x17240, MMIO 0x18034 = 0x04017240; DPA [0x2E4800000..0x2E8A00000) maps
-     *   cleanly inside 12 GiB DRAM [0x2FA5C0000..0x2FEC00000) < 0x300000000!). */
+    /* 1.3.25 Linux gf.ko exact bottom CF/CL base + exact 7G100 22/21 upper-bound reserve
+     * (lisuan_gem.c:1710 DRM_MM_INSERT_LOW, lisuan_device.c:450-459,499,593,607,632-678):
+     *   - Reserve top 6-MHB / 3-MHB dead zone: gap_sz = 373 MiB (0x17500000), usable_top = 0x2E8B00000.
+     *   - Allocate CF/CL table at BOTTOM of dom_invisual_vram: cf_off = 0x10000000 (cl_base = 0x00800, 0x18034 = 0x04000800).
+     *   - 7G100 silicon measurement: PA_linear(cf_off, cell) = (cf_off + cell*256) * 22/21,
+     *     so all 262,144 cells occupy [0x10c30c30 .. 0x14f3cf3c) ([268.19 .. 335.24 MiB)).
+     *     Rounding up to 8 MiB gives invis_start = 0x15000000 (336 MiB, 80 MiB reserve) -> 100% enclosed! */
     uint64_t gap_sz = 0ULL;
     if (mhb == 6u) {
         gap_sz = (((vram_total * 4ULL / (22ULL * 6ULL)) >> 20) + 1ULL) << 20;
     } else if (mhb == 3u) {
         gap_sz = (((vram_total / (43ULL * 3ULL)) >> 20) + 1ULL) << 20;
     }
-    uint64_t usable_top = (vram_total > gap_sz) ? (vram_total - gap_sz) : vram_total;
-    uint64_t cf_pad     = ((cf_sz >> 5) > (1ULL << 20)) ? (cf_sz >> 5) : (1ULL << 20);
-    uint64_t cf_reserve = cf_sz + cf_pad;
-    uint64_t cf_off     = (usable_top > cf_reserve) ? ((usable_top - cf_reserve) & ~((8ULL << 20) - 1ULL)) : 0ULL;
+    uint64_t usable_top  = (vram_total > gap_sz) ? (vram_total - gap_sz) : vram_total;
+    uint64_t cf_off      = align_up(env->visual_vram_size, 8ULL << 20);
+    uint64_t cl_phys_end = (mhb == 6u)
+                         ? (((cf_off + cf_sz) * 22ULL + 20ULL) / 21ULL)
+                         : (cf_off + cf_sz + (cf_sz >> 2));
+    uint64_t invis_start = align_up(cl_phys_end, 8ULL << 20);
     d->cf_gap_size = gap_sz;
-    if (cf_off > env->visual_vram_size) {
+    if (usable_top > invis_start) {
         d->cf_vram_off     = cf_off;
         d->cf_vram_size    = cf_sz;
-        d->cf_cl_base      = (uint32_t)(cf_off >> 17); /* 128 KiB units (lisuan_device.c:673) */
+        d->cf_cl_base      = (uint32_t)(cf_off >> 17); /* 128 KiB units (lisuan_device.c:673 -> 0x00800) */
         d->cf_cl_size      = cl_sz_code;
         d->cf_cell_size    = cf_cell_sz;
         d->cf_slot_num     = (uint32_t)(cf_sz / (uint64_t)cf_cell_sz);
         d->cf_spans[0]     = (vram_span){ 0ULL, (uint64_t)d->cf_slot_num, 1 };
         d->cf_nspans       = 1u;
-        d->invis_vram_size = cf_off - env->visual_vram_size;
-        d->invis_spans[0]  = (vram_span){ env->visual_vram_size, d->invis_vram_size, 1 };
+        d->invis_vram_size = usable_top - invis_start;
+        d->invis_spans[0]  = (vram_span){ invis_start, d->invis_vram_size, 1 };
         d->invis_nspans    = 1;
     } else {
         d->cf_vram_off     = 0;
@@ -2042,7 +2055,7 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->sched_prio_enabled = 1;
     d->sched_hw_limit     = 2u;
     d->gce_blit_enabled   = 1;
-    d->cf_enabled         = 0; /* 1.3.21: boot safe OFF by default; live RW via debug.lsdrm_cf_enable=1 */
+    d->cf_enabled         = 1; /* 1.3.25: hardware DCC/CF ON by default (-lscfoff & live RW sysctl override) */
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
         d->hw_pid_vm[pid]    = -1;
         d->hw_pid_fence[pid] = 0;
@@ -2143,6 +2156,7 @@ int ls_render_hw_init(ls_render_dev *d) {
     if (pt_arena_alloc(d, LS_RING_SIZE, 65536ULL,     &d->ring1_vram_off) != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->gce_fence_vram_off) != 0) return -ENOMEM;
     if (pt_arena_alloc(d, LS_GCE_CMD_SIZE, LS_PAGE_SIZE, &d->gce_cmd_vram_off) != 0) return -ENOMEM;
+    if (pt_arena_alloc(d, LS_PAGE_SIZE, LS_PAGE_SIZE, &d->probe_vram_off)      != 0) return -ENOMEM;
 
     memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
     memset(d->env.vram_cpu_base + d->fence_vram_off, 0, LS_PAGE_SIZE);
@@ -2152,6 +2166,7 @@ int ls_render_hw_init(ls_render_dev *d) {
     memset(d->env.vram_cpu_base + d->ring1_vram_off, 0, LS_RING_SIZE);
     memset(d->env.vram_cpu_base + d->gce_fence_vram_off, 0, LS_PAGE_SIZE);
     memset(d->env.vram_cpu_base + d->gce_cmd_vram_off, 0, LS_GCE_CMD_SIZE);
+    memset(d->env.vram_cpu_base + d->probe_vram_off, 0, LS_PAGE_SIZE);
 
     d->ring0_bypass_va     = d->bypass_start + d->ring0_vram_off;
     d->fence_bypass_va     = d->bypass_start + d->fence_vram_off;
@@ -2161,6 +2176,7 @@ int ls_render_hw_init(ls_render_dev *d) {
     d->ring1_bypass_va     = d->bypass_start + d->ring1_vram_off;
     d->gce_fence_bypass_va = d->bypass_start + d->gce_fence_vram_off;
     d->gce_cmd_bypass_va   = d->bypass_start + d->gce_cmd_vram_off;
+    d->probe_bypass_va     = d->bypass_start + d->probe_vram_off;
 
     /* 2. Build 100-byte RB command template (cmds.dis:0x3d0) + 88-byte GCE blit template (cmds.dis:0x6f0) */
     ls_gf_init_cmd_template(&d->cmd_tmpl, d->env.slc_mask ? d->env.slc_mask : 0x00FFFFFFu);
@@ -2169,9 +2185,9 @@ int ls_render_hw_init(ls_render_dev *d) {
     if (!d->gce_blt_tmpl) return -ENOMEM;
     ls_gf_hw_init_gce_blt_cmds(&d->gce_blt_tmpl);
 
-    /* 3. MHB + PCIe memory controller init (lisuan_device.c:450-459,607,635-643,673-674)
-     *    CRITICAL: cl_base MUST point to dedicated CF pool below MHB gap_size (0x2E4800000 >> 17 = 0x17240),
-     *    NEVER 0 (which collides directly with [0..32 MiB) live EFI GOP scanout at 0xb0000000!). */
+    /* 3. MHB + PCIe memory controller init (lisuan_gem.c:1710, lisuan_device.c:450-459,607,635-643,673-674)
+     *    CRITICAL: cl_base MUST match Linux gf.ko bottom dom_invisual_vram CF pool (0x10000000 >> 17 = 0x00800),
+     *    NEVER 0 (collides with [0..32 MiB) live EFI GOP) and NEVER high-VRAM 0x17240 (wraps into 0x01f08e400). */
     if (d->env.init_mhb_pci) {
         ls_gf_hw_mhb_init(d->env.mmio_base,
                           (uint32_t)(d->env.total_vram_size >> 20),
@@ -2258,6 +2274,28 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
                         d->cf_active++;
                         d->pending_cf_fence     = cf_fence;
                         d->pending_cf_fence_off = cf_foff;
+                        {
+                            uint32_t mhb = d->env.mhb_num ? d->env.mhb_num : 6u;
+                            uint64_t l_start = (uint64_t)cell_start * (uint64_t)d->cf_cell_size;
+                            uint64_t l_bytes = (uint64_t)cells * (uint64_t)d->cf_cell_size;
+                            uint64_t s_dpa   = gf_calc_cl_dpa(l_start, mhb);
+                            uint64_t e_dpa   = gf_calc_cl_dpa(l_start + l_bytes, mhb);
+                            ls_cf_trace_entry *tr = &d->cf_trace[d->cf_trace_seq & (LS_CF_TRACE_CAP - 1u)];
+                            memset(tr, 0, sizeof(*tr));
+                            tr->bo_vram_off  = b->vram_off;
+                            tr->bo_size      = b->size;
+                            tr->s_dpa        = s_dpa;
+                            tr->e_dpa        = e_dpa;
+                            tr->fill_len     = (e_dpa > s_dpa) ? (e_dpa - s_dpa) : l_bytes;
+                            tr->cf_fence     = cf_fence;
+                            tr->pid          = d->cur_bsd_pid;
+                            tr->bo_handle    = b->handle;
+                            tr->compress_fmt = b->compress_fmt;
+                            tr->cell_start   = cell_start;
+                            tr->cell_count   = cells;
+                            tr->valid        = 1u;
+                            d->cf_trace_seq++;
+                        }
                     } else {
                         cf_pool_free(d, cell_start, cells);
                         d->cf_fails++;
@@ -2307,6 +2345,25 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         b->mapped_size  = sz;
         b->va_from_pool = from_pool;
         b->vm_idx       = vm_idx;
+        if (b->cf_has_node && d->env.vram_cpu_base) {
+            uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+            uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+            uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+            uint32_t e0 = vram_u32_ptr(d, vm->pt_l0_vram_off)[l0];
+            uint32_t e1 = (e0 & 1u) ? vram_u32_ptr(d, (uint64_t)(e0 >> 6) << LS_PAGE_SHIFT)[l1] : 0u;
+            uint32_t e2 = (e1 & 1u) ? vram_u32_ptr(d, (uint64_t)(e1 >> 6) << LS_PAGE_SHIFT)[l2] : 0u;
+            for (int ti = 0; ti < LS_CF_TRACE_CAP; ti++) {
+                ls_cf_trace_entry *tr = &d->cf_trace[ti];
+                if (tr->valid && tr->bo_handle == b->handle &&
+                    tr->bo_vram_off == b->vram_off && tr->pid == d->cur_bsd_pid) {
+                    tr->gpu_va = va;
+                    tr->pte_l0 = e0;
+                    tr->pte_l1 = e1;
+                    tr->pte_l2 = e2;
+                    break;
+                }
+            }
+        }
         mi->gpu_va      = va;
         return 0;
     }
@@ -2566,6 +2623,8 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
             ci->cellindex = 0xFFFFFFFFu;
             ci->pad       = 0u;
         }
+        d->cf_get_cell_cnt++;
+        d->cf_last_cell_idx = ci->cellindex;
         ci->umd_cpu_va = 0ULL;
         /* CF pool resides in invisible VRAM (lisuan_device.c:499); CPU mmap returns -EACCES (lisuan_gem.c:837,862) */
         if (ci->should_map != 0u) return -EACCES;
@@ -2588,6 +2647,9 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
             b->compress_fmt = 0u;
             ai->cell_index  = 0xFFFFFFFFu;
         }
+        d->cf_alloc_cell_cnt++;
+        d->cf_last_cell_idx  = ai->cell_index;
+        d->cf_last_alloc_fmt = ai->compress_fmt;
         return 0;
     }
 
@@ -2597,6 +2659,7 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         ls_get_kmdfmt_uapi *fi = (ls_get_kmdfmt_uapi *)data;
         ls_bo *b = find_bo(d, fi->buffer);
         fi->kmd_fmt = (b && b->cf_has_node) ? b->compress_fmt : 0u;
+        d->cf_kmdfmt_cnt++;
         return 0;
     }
 
@@ -2941,6 +3004,85 @@ int ls_render_take_pending_cf_fence(ls_render_dev *d, uint64_t *fence_out, uint6
     return 1;
 }
 
+/* 1.3.22 Pure read-only CF/DCC hardware probe:
+ * Copies [src_vram_off .. src_vram_off + bytes) into private 4 KiB BAR0 scratch page
+ * (d->probe_vram_off) via Ring1 GCE 1:1 bypass raw-blit (procid=0; cmds.dis:0x1289..0x14da),
+ * optionally preceded by 0xb7851004 GL2 flush (cmds.dis:0x09f9..0x0bf2).
+ * Touches ZERO page tables, ZERO WindowServer/Ring0 state, ZERO business VRAM. */
+int ls_render_cf_probe_read(ls_render_dev *d, uint64_t src_vram_off, uint32_t bytes,
+                            int pre_gl2_flush,
+                            uint64_t *target_fence_out, uint64_t *fence_vram_off_out,
+                            uint64_t *scratch_vram_off_out) {
+    if (!d || !d->hw_inited || !d->gce_inited || !d->gce_blt_tmpl || !d->cmd_tmpl ||
+        !d->env.vram_cpu_base || d->probe_vram_off == 0ULL) return -ENOTSUP;
+    if (bytes < 256u || bytes > LS_PAGE_SIZE || (bytes & 0xffu) != 0u) return -EINVAL;
+    if ((src_vram_off & 0xffULL) != 0ULL) return -EINVAL;
+    if (src_vram_off >= d->env.total_vram_size ||
+        (uint64_t)bytes > (d->env.total_vram_size - src_vram_off)) return -EINVAL;
+
+    uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(1u, false, LS_GF_CMD_TYPE_GCE);
+    uint32_t rb_bytes  = rb_dwords * 4u;
+    if (rb_bytes > 512u) return -EINVAL;
+
+    uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
+    if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
+        wait_ring1_fence(d, d->gce_cmd_slot_fence[slot]);
+        if (ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) return -EAGAIN;
+    }
+    int sp_rc = ring1_check_space(d, rb_bytes);
+    if (sp_rc != 0) {
+        if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
+        sp_rc = ring1_check_space(d, rb_bytes);
+        if (sp_rc != 0) return sp_rc;
+    }
+
+    /* Sentinel-fill scratch page before DMA so CPU readback distinguishes DMA-written zeros vs no-DMA */
+    uint32_t *sc = vram_u32_ptr(d, d->probe_vram_off);
+    for (uint32_t i = 0u; i < (bytes >> 2); i++) sc[i] = 0xA5A5A5A5u;
+    __sync_synchronize();
+
+    uint64_t src_va  = d->bypass_start + src_vram_off;
+    uint32_t cmd_off = slot * LS_GCE_CMD_SLOT_SIZE;
+    uint32_t *cp     = (uint32_t *)(d->env.vram_cpu_base + d->gce_cmd_vram_off + cmd_off);
+    uint32_t *cp0    = cp;
+    if (pre_gl2_flush != 0) {
+        ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, true);
+    }
+    ls_gf_hw_get_raw_blit_cmds(&cp, 1u, src_va, d->probe_bypass_va, bytes, d->gce_blt_tmpl, false);
+    ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, false);
+    uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+    if (cmd_bytes == 0u || cmd_bytes > LS_GCE_CMD_SLOT_SIZE) return -EINVAL;
+
+    uint8_t buf[512];
+    memset(buf, 0, rb_bytes);
+    uint8_t *p = buf;
+    ls_gf_hw_get_job_run_begin_cmds(&p, 0 /* KMD procid=0 */, d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    ls_gf_hw_get_job_run_dma_cmds(&p, -1, 0u, cmd_bytes, d->gce_cmd_bypass_va + cmd_off, false, d->cmd_tmpl);
+    d->gce_last_fence++;
+    ls_gf_hw_get_job_run_fence_cmds(&p, false, d->gce_fence_bypass_va, d->gce_last_fence,
+                                    d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    ls_gf_hw_get_job_run_end_cmds(&p, 0, buf, rb_dwords, d->cmd_tmpl);
+
+    ring1_push_bytes(d, buf, rb_bytes);
+    d->gce_cmd_slot_fence[slot] = d->gce_last_fence;
+    d->gce_cmd_slot = (slot + 1u) & (LS_GCE_CMD_SLOTS - 1u);
+    d->gce_submits++;
+    if (target_fence_out)     *target_fence_out     = d->gce_last_fence;
+    if (fence_vram_off_out)   *fence_vram_off_out   = d->gce_fence_vram_off;
+    if (scratch_vram_off_out) *scratch_vram_off_out = d->probe_vram_off;
+    return 0;
+}
+
+void ls_render_get_cf_trace(const ls_render_dev *d, ls_cf_trace_entry out[LS_CF_TRACE_CAP],
+                            uint32_t *seq_out) {
+    if (!out) return;
+    memset(out, 0, sizeof(ls_cf_trace_entry) * LS_CF_TRACE_CAP);
+    if (seq_out) *seq_out = 0u;
+    if (!d) return;
+    memcpy(out, d->cf_trace, sizeof(ls_cf_trace_entry) * LS_CF_TRACE_CAP);
+    if (seq_out) *seq_out = d->cf_trace_seq;
+}
+
 int ls_render_syncobj_create(ls_render_dev *d, uint32_t flags, uint32_t *handle_out) {
     if (!d || !handle_out) return -EINVAL;
     uint32_t h = d->next_syncobj_handle++;
@@ -3216,6 +3358,12 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->cf_cl_size       = d->cf_cl_size;
     out->cf_defer_count   = d->cf_defer_count;
     out->cf_pad           = 0u;
+    out->cf_get_cell_cnt   = d->cf_get_cell_cnt;
+    out->cf_alloc_cell_cnt = d->cf_alloc_cell_cnt;
+    out->cf_kmdfmt_cnt     = d->cf_kmdfmt_cnt;
+    out->cf_last_cell_idx  = d->cf_last_cell_idx;
+    out->cf_last_alloc_fmt = d->cf_last_alloc_fmt;
+    out->cf_pad2           = 0u;
     out->cf_cells_used    = d->cf_cells_used;
     out->cf_slot_num      = (uint64_t)d->cf_slot_num;
     out->cf_vram_off      = d->cf_vram_off;

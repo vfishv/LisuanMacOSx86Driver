@@ -201,6 +201,35 @@ uint64_t ls_render_owner_va_gen(const ls_render_dev *dev, uint64_t owner_id);
 void     ls_render_set_cf_enable(ls_render_dev *dev, int enabled);
 int      ls_render_take_pending_cf_fence(ls_render_dev *dev, uint64_t *fence_out, uint64_t *fence_vram_off_out);
 
+/* 1.3.22/1.3.23 Read-only CF/DCC hardware probe (Ring1 GCE 1:1 bypass read -> 4 KiB BAR0 scratch page)
+ * + passive 8-slot trace ring of recent compressed BO allocations & L0/L1/L2 PTEs */
+#define LS_CF_TRACE_CAP 8
+typedef struct ls_cf_trace_entry {
+    uint64_t bo_vram_off;
+    uint64_t bo_size;
+    uint64_t gpu_va;
+    uint64_t s_dpa;
+    uint64_t e_dpa;
+    uint64_t fill_len;
+    uint64_t cf_fence;
+    int32_t  pid;
+    uint32_t bo_handle;
+    uint32_t compress_fmt;
+    uint32_t cell_start;
+    uint32_t cell_count;
+    uint32_t pte_l0;
+    uint32_t pte_l1;
+    uint32_t pte_l2;
+    uint32_t valid;
+} ls_cf_trace_entry;
+
+int  ls_render_cf_probe_read(ls_render_dev *dev, uint64_t src_vram_off, uint32_t bytes,
+                             int pre_gl2_flush,
+                             uint64_t *target_fence_out, uint64_t *fence_vram_off_out,
+                             uint64_t *scratch_vram_off_out);
+void ls_render_get_cf_trace(const ls_render_dev *dev, ls_cf_trace_entry out[LS_CF_TRACE_CAP],
+                            uint32_t *seq_out);
+
 /* Real DRM syncobj lifecycle & wait evaluation (LsDRM 1.3.15, Linux drm_syncobj.c + lisuan_sync.c:514-616) */
 #define LS_SYNCOBJ_EVAL_READY       0
 #define LS_SYNCOBJ_EVAL_WAIT_FENCE  1
@@ -258,6 +287,7 @@ typedef struct ls_render_diag {
     uint64_t ring1_bypass_va;
     uint32_t cf_enabled, cf_allocs, cf_active, cf_clears, cf_fails, cf_nspans;
     uint32_t cf_cl_base, cf_cl_size, cf_defer_count, cf_pad;
+    uint32_t cf_get_cell_cnt, cf_alloc_cell_cnt, cf_kmdfmt_cnt, cf_last_cell_idx, cf_last_alloc_fmt, cf_pad2;
     uint64_t cf_cells_used, cf_slot_num, cf_vram_off, cf_gap_size;
 } ls_render_diag;
 
