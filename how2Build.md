@@ -59,7 +59,7 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 # 2) 加速与合成代理 LsAccel.kext (1.1.12)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.25)
+# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.26)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -79,7 +79,7 @@ clang -O2 -Wall -Wextra -Wl,-pagezero_size,0x1000 -Wl,-no_pie \
     verify_hw_primitives.c ls_hw_primitives.c -o verify_hw_primitives
 ./verify_hw_primitives
 
-# 2) 渲染核心离线端到端回归（加载真实 libvulkan_gf.so，期望 CHECK A..P 0 failures）
+# 2) 渲染核心离线端到端回归（加载真实 libvulkan_gf.so，期望 CHECK A..Q 0 failures）
 rm -f test_render_core_offline
 clang -O2 -I../ls-vk-bridge \
     test_render_core_offline.c ls_render_core.c ls_hw_primitives.c \
@@ -143,8 +143,8 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.25（硬件 DCC/CF 压缩池默认开启 + 80 MiB 22/21 安全预留 + 6-MHB 373 MiB gap_size + 只读探针）
-sudo bash ls-drm/install-lsdrm-1.3.25-cf-default-on.sh
+# 安装 LsDRM 1.3.26（64 KiB GPU 显存大页默认启用 + hw_limit=4 + 硬件 DCC/CF 80 MiB 压缩池默认开启 + 只读探针）
+sudo bash ls-drm/install-lsdrm-1.3.26-hugepage-hwlimit4.sh
 
 # 如需一并更新 LsAccel 1.1.12（与 LsDRM 1.3.19+ 配套）或 LsGopFB 1.2.6（4K@120Hz + 10-bit 扫描输出）：
 # sudo bash ls-drm/install-lsdrm-1.3.19-lsaccel-1.1.12-gce-ring1.sh

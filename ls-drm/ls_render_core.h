@@ -199,6 +199,7 @@ uint64_t ls_render_owner_va_gen(const ls_render_dev *dev, uint64_t owner_id);
 /* 1.3.20 Hardware DCC/CF compression pool toggle & pending Ring1 auto_clear fence handoff
  * (lisuan_vm.c:662-763, lisuan_gem.c:247-266,807-924, gf_trans.c:16-72) */
 void     ls_render_set_cf_enable(ls_render_dev *dev, int enabled);
+void     ls_render_set_huge_page(ls_render_dev *dev, int enabled);
 int      ls_render_take_pending_cf_fence(ls_render_dev *dev, uint64_t *fence_out, uint64_t *fence_vram_off_out);
 
 /* 1.3.22/1.3.23 Read-only CF/DCC hardware probe (Ring1 GCE 1:1 bypass read -> 4 KiB BAR0 scratch page)
@@ -289,6 +290,7 @@ typedef struct ls_render_diag {
     uint32_t cf_cl_base, cf_cl_size, cf_defer_count, cf_pad;
     uint32_t cf_get_cell_cnt, cf_alloc_cell_cnt, cf_kmdfmt_cnt, cf_last_cell_idx, cf_last_alloc_fmt, cf_pad2;
     uint64_t cf_cells_used, cf_slot_num, cf_vram_off, cf_gap_size;
+    uint32_t huge_page_enabled, pt_l2_64k_count, huge_bos, huge_active;
 } ls_render_diag;
 
 void ls_render_get_diag(const ls_render_dev *dev, ls_render_diag *out);

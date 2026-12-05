@@ -1842,11 +1842,193 @@ int main(void) {
         if (!okp) fails++;
     }
 
+    /* [CHECK Q] 1.3.26 64 KiB GPU VRAM huge pages (MEM_TYPE_64KB) + default hw_limit=4:
+     *   1. Real libvulkan_gf.so boot already mapped >=1 BO via 64 KiB huge pages (d1.huge_bos > 0);
+     *   2. 5 MiB (80 x 64 KiB, 2 L1 PDEs) VRAM BO encodes L1 bit5=0x20, 6-bit L2 idx, (pfn64<<2),
+     *      and ls_render_walk_pt_owner resolves arbitrary 4 KiB sub-offsets (SURF_PUBLISH parity);
+     *   3. 4 KiB BAR0 BO & 128 KiB SysMem BO stay 4 KiB in segregated 4K VA arena (zero BAR0 bloat / zero clash);
+     *   4. Live hot-toggle huge_page 1->0->1 cleanly unmaps & reclaims existing 64K BOs with zero leak;
+     *   5. Fresh render_dev default sched_hw_limit == 4 (allows 2 in-flight jobs/owner vs WS). */
+    {
+        int okq = 1;
+        if (!d1.huge_page_enabled || d1.huge_bos == 0u || d1.pt_l2_64k_count == 0u) okq = 0;
+
+        const uint64_t owQ = 0xEE600001ULL;
+        ls_render_set_owner_proc(g_rdev, owQ, 6001, "hugepage_test");
+        ls_render_set_huge_page(g_rdev, 1);
+
+        ls_render_diag dq0;
+        ls_render_get_diag(g_rdev, &dq0);
+
+        /* 2. 5 MiB VRAM BO -> 80 x 64 KiB pages spanning 2 L1 PDEs (64 + 16 PTEs) */
+        const uint64_t big_sz = 5ULL * 1024ULL * 1024ULL;
+        ls_gem_create_uapi gcBig;
+        memset(&gcBig, 0, sizeof gcBig);
+        gcBig.sizeInByte      = big_sz;
+        gcBig.align           = 4096ULL; /* verify KMD promotes >=64K VRAM align to 64 KiB */
+        gcBig.preferredDomain = 2u;      /* dom_invisual_vram */
+        int rcBigC = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcBig);
+        ls_gem_map_gpuva_uapi gmBig;
+        memset(&gmBig, 0, sizeof gmBig);
+        gmBig.buffer = gcBig.buffer;
+        int rcBigM = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmBig);
+
+        ls_render_diag dq1;
+        ls_render_get_diag(g_rdev, &dq1);
+
+        uint64_t pa0 = 0, paMid = 0, paEnd = 0;
+        uint32_t pte0 = 0, pteMid = 0, pteEnd = 0;
+        const uint64_t midOff = (big_sz / 2ULL) + 4096ULL; /* intentionally non-64K-aligned! */
+        const uint64_t endOff = big_sz - 4096ULL;          /* intentionally non-64K-aligned! */
+        int w0 = ls_render_walk_pt_owner(g_rdev, owQ, gmBig.gpu_va, &pa0, &pte0);
+        int wM = ls_render_walk_pt_owner(g_rdev, owQ, gmBig.gpu_va + midOff, &paMid, &pteMid);
+        int wE = ls_render_walk_pt_owner(g_rdev, owQ, gmBig.gpu_va + endOff, &paEnd, &pteEnd);
+
+        /* Inspect raw L1 PDEs directly in simulated VRAM to prove bit5=0x20 and L2[64]==0 */
+        uint32_t raw_l1_0 = 0, raw_l1_1 = 0, raw_l2_64 = 0xFFFFFFFFu;
+        {
+            int proc_tmp = 0;
+            uint32_t l0_shr9 = 0;
+            if (ls_render_get_owner_vm_mmu(g_rdev, owQ, &proc_tmp, &l0_shr9) == 0) {
+                uint64_t l0_off = (uint64_t)l0_shr9 << 9;
+                uint16_t l0_i = (uint16_t)((gmBig.gpu_va >> 32) & 0xffu);
+                uint16_t l1_i = (uint16_t)((gmBig.gpu_va >> 22) & 0x3ffu);
+                uint32_t e0 = *(const uint32_t *)(g_vram_base + l0_off + (uint64_t)l0_i * 4ULL);
+                if (e0 & 1u) {
+                    uint64_t l1_off = (uint64_t)(e0 >> 6) << 12;
+                    raw_l1_0 = *(const uint32_t *)(g_vram_base + l1_off + (uint64_t)l1_i * 4ULL);
+                    raw_l1_1 = *(const uint32_t *)(g_vram_base + l1_off + (uint64_t)(l1_i + 1u) * 4ULL);
+                    if (raw_l1_0 & 1u) {
+                        uint64_t l2_off = (uint64_t)(raw_l1_0 >> 6) << 12;
+                        raw_l2_64 = *(const uint32_t *)(g_vram_base + l2_off + 64ULL * 4ULL);
+                    }
+                }
+            }
+        }
+        uint32_t exp_pte0 = 1u | ((((uint32_t)(pa0 >> 16) << 2) & 0x7FFFFFCu) << 4);
+        if (rcBigC != 0 || rcBigM != 0 ||
+            gmBig.gpu_va < 0x2000000000ULL || gmBig.gpu_va >= 0x3000000000ULL ||
+            (pa0 & 65535ULL) != 0ULL ||
+            w0 != 0 || wM != 0 || wE != 0 ||
+            paMid != pa0 + midOff || paEnd != pa0 + endOff ||
+            pte0 != exp_pte0 ||
+            (raw_l1_0 & 0x31u) != 0x21u || (raw_l1_1 & 0x31u) != 0x21u ||
+            raw_l2_64 != 0u ||
+            dq1.pt_l2_64k_count != dq0.pt_l2_64k_count + 2u ||
+            dq1.huge_bos != dq0.huge_bos + 1u ||
+            dq1.huge_active != dq0.huge_active + 1u) {
+            okq = 0;
+        }
+
+        /* 3. Small 4 KiB BAR0 VRAM BO + 128 KiB SysMem BO in SAME VM must stay 4 KiB in [0x10..0x20 GiB) */
+        ls_gem_create_uapi gcSmall, gcSys;
+        memset(&gcSmall, 0, sizeof gcSmall);
+        gcSmall.sizeInByte      = 4096ULL;
+        gcSmall.align           = 4096ULL;
+        gcSmall.preferredDomain = 1u; /* BAR0 visual VRAM */
+        int rcSmallC = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcSmall);
+        ls_gem_map_gpuva_uapi gmSmall = { .buffer = gcSmall.buffer };
+        int rcSmallM = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmSmall);
+
+        memset(&gcSys, 0, sizeof gcSys);
+        gcSys.sizeInByte      = 128ULL * 1024ULL;
+        gcSys.align           = 4096ULL;
+        gcSys.preferredDomain = 3u; /* dom_system_pages */
+        int rcSysC = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcSys);
+        ls_gem_map_gpuva_uapi gmSys = { .buffer = gcSys.buffer };
+        int rcSysM = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmSys);
+
+        uint64_t paSmall = 0, paSys = 0; uint32_t pteSmall = 0, pteSys = 0;
+        int wS = ls_render_walk_pt_owner(g_rdev, owQ, gmSmall.gpu_va, &paSmall, &pteSmall);
+        int wY = ls_render_walk_pt_owner(g_rdev, owQ, gmSys.gpu_va + 4096ULL, &paSys, &pteSys);
+        ls_render_diag dq2;
+        ls_render_get_diag(g_rdev, &dq2);
+        if (rcSmallC != 0 || rcSmallM != 0 || rcSysC != 0 || rcSysM != 0 ||
+            gmSmall.gpu_va < 0x1000000000ULL || gmSmall.gpu_va >= 0x2000000000ULL ||
+            gmSys.gpu_va   < 0x1000000000ULL || gmSys.gpu_va   >= 0x2000000000ULL ||
+            wS != 0 || wY != 0 || (pteSmall & 4u) != 0u || (pteSys & 4u) == 0u ||
+            dq2.vram_used_bytes != dq1.vram_used_bytes + 4096ULL || /* ZERO BAR0 64K bloat! */
+            dq2.huge_active != dq1.huge_active) {
+            okq = 0;
+        }
+
+        /* 4. Live hot-toggle huge_page 1 -> 0: new 256 KiB VRAM BO uses 4K arena while existing 64K BO still works & unmaps cleanly */
+        ls_render_set_huge_page(g_rdev, 0);
+        ls_gem_create_uapi gcOff;
+        memset(&gcOff, 0, sizeof gcOff);
+        gcOff.sizeInByte      = 256ULL * 1024ULL;
+        gcOff.align           = 4096ULL;
+        gcOff.preferredDomain = 2u;
+        int rcOffC = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &gcOff);
+        ls_gem_map_gpuva_uapi gmOff = { .buffer = gcOff.buffer };
+        int rcOffM = ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &gmOff);
+        uint64_t paOff = 0, paBigStill = 0;
+        int wO = ls_render_walk_pt_owner(g_rdev, owQ, gmOff.gpu_va + 8192ULL, &paOff, NULL);
+        int wBStill = ls_render_walk_pt_owner(g_rdev, owQ, gmBig.gpu_va + midOff, &paBigStill, NULL);
+
+        /* Unmap & close 64K BO while huge_page==0 -> must reclaim both 64K L2 PT pages and drop huge_active */
+        ls_render_gem_close(g_rdev, gcBig.buffer);
+        ls_render_diag dq3;
+        ls_render_get_diag(g_rdev, &dq3);
+        int wBAfter = ls_render_walk_pt_owner(g_rdev, owQ, gmBig.gpu_va, &paBigStill, NULL);
+
+        if (rcOffC != 0 || rcOffM != 0 ||
+            gmOff.gpu_va < 0x1000000000ULL || gmOff.gpu_va >= 0x2000000000ULL ||
+            wO != 0 || wBStill != 0 || paBigStill != pa0 + midOff ||
+            wBAfter == 0 ||
+            dq3.pt_l2_64k_count != dq0.pt_l2_64k_count ||
+            dq3.huge_active != dq0.huge_active) {
+            okq = 0;
+        }
+
+        ls_render_set_huge_page(g_rdev, 1);
+        ls_render_release_owner(g_rdev, owQ);
+        ls_render_diag dq4;
+        ls_render_get_diag(g_rdev, &dq4);
+        if (dq4.pt_l2_64k_count != dq0.pt_l2_64k_count || dq4.huge_active != dq0.huge_active) okq = 0;
+
+        /* 5. Verify default hw_limit=4 semantics on fresh ls_render_create() (allows 2 in-flight/owner vs WS, throttles 3rd) */
+        int def_hw4_ok = 1;
+        {
+            ls_render_env env4 = env;
+            ls_render_dev *r4 = ls_render_create(&env4);
+            if (!r4 || ls_render_hw_init(r4) != 0) {
+                def_hw4_ok = 0;
+            } else {
+                const uint64_t ws4 = 0x77001ULL, app4 = 0x77002ULL;
+                ls_render_set_owner_proc(r4, ws4, 701, "WindowServer");
+                ls_ctx_alloc_uapi cws = { .ring_buffer = 0 };
+                ls_render_gf_ioctl(r4, LS_GF_CTX_ALLOC, &cws);
+                ls_dma_info_uapi d0 = { .dma_gpu_va = 0x1000000000ULL, .dma_size_in_byte = 64, .idb1_index = (uint32_t)-1 };
+                ls_submit_cmd_uapi cs = { .context = cws.context, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&d0 };
+                if (ls_render_gf_ioctl(r4, LS_GF_CS, &cs) != 0) def_hw4_ok = 0;
+
+                ls_render_set_owner_proc(r4, app4, 702, "Chrome");
+                ls_ctx_alloc_uapi capp = { .ring_buffer = 0 };
+                ls_render_gf_ioctl(r4, LS_GF_CTX_ALLOC, &capp);
+                cs.context = capp.context;
+                /* With default hw_limit=4, per_owner_cap = 4/2 = 2: 1st & 2nd pass, 3rd returns -EAGAIN! */
+                int r_s1 = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
+                int r_s2 = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
+                int r_s3 = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
+                if (r_s1 != 0 || r_s2 != 0 || r_s3 != -EAGAIN) def_hw4_ok = 0;
+                ls_render_destroy(r4);
+            }
+        }
+        if (!def_hw4_ok) okq = 0;
+
+        printf("  [CHECK Q] 1.3.26 64K huge-page + hw_limit=4 (vk_huge=%u va=0x%llx l1=%08x/%08x pte0=%08x mid_ok=%d small4k_bar0=+4KB hot_toggle=OK def_hw4=%s): %s\n",
+               d1.huge_bos, (unsigned long long)gmBig.gpu_va, raw_l1_0, raw_l1_1, pte0,
+               (paMid == pa0 + midOff && paEnd == pa0 + endOff) ? 1 : 0,
+               def_hw4_ok ? "OK" : "FAIL", okq ? "PASS" : "FAIL");
+        if (!okq) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
-    printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u, PT_free=%u, mapped_4KB_pages=%u, ctxs=%u, syncs=%u\n",
+    printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),
-           d1.active_vms, d1.pt_l1_count, d1.pt_l2_count, d1.pt_free_pages,
-           d1.mapped_pages, d1.ctx_count, d1.sync_count);
+           d1.active_vms, d1.pt_l1_count, d1.pt_l2_count, d1.pt_l2_64k_count, d1.pt_free_pages,
+           d1.mapped_pages, d1.huge_bos, d1.huge_active, d1.ctx_count, d1.sync_count);
     printf("  GF_* ioctls invoked:");
     for (int i = 0; i < 64; i++) if (g_ioctl_counts[i]) printf(" 0x%02x=%u", i, g_ioctl_counts[i]);
     printf("\n");

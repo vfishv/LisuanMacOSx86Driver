@@ -247,6 +247,8 @@ static int       gGceBlitEnabled      = 1; /* RW sysctl debug.lsdrm_gce_blit (1=
 static int       gGceBootOff          = 0; /* set by boot-arg -lsgceoff */
 static int       gCfEnabled           = 1; /* RW sysctl debug.lsdrm_cf_enable (1.3.25 default ON; -lscfoff & live RW 0/1) */
 static int       gCfBootOff           = 0; /* set by boot-arg -lscfoff */
+static int       gHugePageEnabled     = 1; /* RW sysctl debug.lsdrm_huge_page (1.3.26 default ON; -lsnohugepage & live RW 0/1) */
+static int       gHugePageBootOff     = 0; /* set by boot-arg -lsnohugepage */
 static int64_t   gCfProbeAddr         = -1; /* RW sysctl debug.lsdrm_cf_probe_addr (-1=auto cf_vram_off, >=0 exact VRAM off) */
 static int       gCfProbeGl2          = 0;  /* RW sysctl debug.lsdrm_cf_probe_gl2 (0=direct GCE DRAM, 1=pre-GL2-flush 0xb7851004) */
 static int64_t   gMmioDumpAddr        = 0x18000; /* RW sysctl debug.lsdrm_mmio_addr (4B-aligned BAR2 RO dump offset) */
@@ -263,7 +265,7 @@ static int       gSyncobjWaitEnabled = 1; /* RW sysctl debug.lsdrm_syncobj_wait 
 static uint32_t  gSyncobjWaits       = 0; /* RO sysctl debug.lsdrm_syncobj_waits */
 static uint32_t  gSyncobjTimeouts    = 0; /* RO sysctl debug.lsdrm_syncobj_timeouts */
 static int       gSchedPrioEnabled   = 1; /* RW sysctl debug.lsdrm_sched_prio (1=WS priority + hw_limit, 0=1.3.15 passthrough) */
-static uint32_t  gSchedHwLimit       = 2; /* RW sysctl debug.lsdrm_hw_limit (default 2 per lisuan_ring.c:110; 0=unlimited) */
+static uint32_t  gSchedHwLimit       = 4; /* RW sysctl debug.lsdrm_hw_limit (1.3.26 default 4 -> per_owner_cap=2 per lisuan_ring.c:110; 0=unlimited) */
 static volatile SInt32 gHighPrioWaiters = 0; /* atomic live count of WindowServer / blit submits waiting to enter Ring0 */
 static volatile SInt32 gWsPid           = 0; /* cached WindowServer BSD PID for pre-lock high-priority yield */
 static int       gAutoResetOnHang    = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
@@ -461,6 +463,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_set_sched_config(sl.rdev, gSchedPrioEnabled, gSchedHwLimit);
     ls_render_set_gce_blit(sl.rdev, (gGceBootOff == 0) ? gGceBlitEnabled : 0);
     ls_render_set_cf_enable(sl.rdev, (gCfBootOff == 0) ? gCfEnabled : 0);
+    ls_render_set_huge_page(sl.rdev, (gHugePageBootOff == 0) ? gHugePageEnabled : 0);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
         LSDRM_LOG("ls_render_hw_init failed (%d)", rc);
@@ -2349,6 +2352,11 @@ bool LsDRMDevice::start(IOService *provider) {
         gCfEnabled = 0;
         LSDRM_LOG("Hardware DCC/CF compression pool locked OFF by -lscfoff boot-arg");
     }
+    if (PE_parse_boot_argn("-lsnohugepage", nullptr, 0)) {
+        gHugePageBootOff = 1;
+        gHugePageEnabled = 0;
+        LSDRM_LOG("64 KiB GPU VRAM huge pages locked OFF by -lsnohugepage boot-arg");
+    }
     int roFlag = 0, noMhbFlag = 0;
     PE_parse_boot_argn("lsdrm_ro", &roFlag, sizeof roFlag);
     PE_parse_boot_argn("lsdrm_nomhb", &noMhbFlag, sizeof noMhbFlag);
@@ -2731,6 +2739,9 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
                 case 20: val = (uint32_t)dg.cf_cells_used; break;
                 case 21: val = dg.cf_clears; break;
                 case 22: val = dg.cf_fails; break;
+                case 23: val = dg.pt_l2_64k_count; break;
+                case 24: val = dg.huge_bos; break;
+                case 25: val = dg.huge_active; break;
                 default: break;
                 }
             }
@@ -2970,6 +2981,26 @@ static int lsdrm_sysctl_cf_enable SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_huge_page SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gHugePageBootOff != 0) ? 0 : gHugePageEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gHugePageBootOff != 0 && val != 0) return EPERM;
+    gHugePageEnabled = (val != 0) ? 1 : 0;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_huge_page(gSlots[i].rdev, gHugePageEnabled);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("debug.lsdrm_huge_page set to %d", gHugePageEnabled);
+    return 0;
+}
+
 /* 1.3.22 Read-only CF/DCC diagnostic probe:
  * Dumps all 6 DMC Reg_Bs_Mask_Reg_Base (0x31801c..0x3b801c), verified MHB/MMU/CL/RB registers,
  * last 4 CF BO alloc + L0/L1/L2 PTE records, and 512 B raw VRAM snapshot via Ring1 GCE bypass blit. */
@@ -3092,7 +3123,7 @@ static int lsdrm_sysctl_cf_probe SYSCTL_HANDLER_ARGS {
         } \
     } while (0)
 
-    APPEND_FMT("\nLsDRM 1.3.25 CF RO-Probe: addr=0x%llx (cf_off=0x%llx gap=%lluMiB cl_base=0x%x cl_sz=%u cf_en=%u) gl2=%d rc=%d wait=%d f=%llu/%llu\n",
+    APPEND_FMT("\nLsDRM 1.3.26 CF RO-Probe: addr=0x%llx (cf_off=0x%llx gap=%lluMiB cl_base=0x%x cl_sz=%u cf_en=%u) gl2=%d rc=%d wait=%d f=%llu/%llu\n",
                (unsigned long long)probeAddr, (unsigned long long)dg.cf_vram_off,
                (unsigned long long)(dg.cf_gap_size >> 20), dg.cf_cl_base, dg.cf_cl_size, dg.cf_enabled,
                useGl2, probeRc, waitRc, (unsigned long long)hwFenceAfter, (unsigned long long)pFence);
@@ -3191,7 +3222,7 @@ static int lsdrm_sysctl_mmio_dump SYSCTL_HANDLER_ARGS {
         } \
     } while (0)
 
-    APPEND_M("\nLsDRM 1.3.25 MMIO RO-Dump: off=0x%llx..0x%llx (bar2_len=0x%llx) rc=%d\n",
+    APPEND_M("\nLsDRM 1.3.26 MMIO RO-Dump: off=0x%llx..0x%llx (bar2_len=0x%llx) rc=%d\n",
              (unsigned long long)off, (unsigned long long)(off + 255ULL),
              (unsigned long long)bar2Len, rc);
     if (rc == 0) {
@@ -3244,9 +3275,13 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_clears,      CTLTYPE_INT | CTLFLAG_RD | C
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_fails,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 22, lsdrm_sysctl_stat,     "IU", "LsDRM CF compression alloc/clear failures (graceful fallback)");
 SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_cf_probe_addr,  CTLFLAG_RW | CTLFLAG_LOCKED, &gCfProbeAddr, "CF RO-probe VRAM byte offset (-1=auto cf_vram_off, >=0 exact 256B-aligned offset)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_cf_probe_gl2,   CTLFLAG_RW | CTLFLAG_LOCKED, &gCfProbeGl2, 0, "CF RO-probe pre-GL2 flush toggle (0=direct GCE DRAM, 1=0xb7851004 GL2 flush + GCE)");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_probe,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cf_probe, "A", "LsDRM 1.3.25 read-only 6-MHB+Cl_illegal+DMC+PTE+512B VRAM probe");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_probe,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cf_probe, "A", "LsDRM 1.3.26 read-only 6-MHB+Cl_illegal+DMC+PTE+512B VRAM probe");
 SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_mmio_addr,      CTLFLAG_RW | CTLFLAG_LOCKED, &gMmioDumpAddr, "Generic BAR2 MMIO RO-dump 4B-aligned byte offset");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mmio_dump,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mmio_dump, "A", "LsDRM 1.3.25 read-only 256B BAR2 MMIO dumper");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mmio_dump,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mmio_dump, "A", "LsDRM 1.3.26 read-only 256B BAR2 MMIO dumper");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_page,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_huge_page,"I",  "Enable 7G100 64 KiB VRAM huge pages (0/1, default 1, -lsnohugepage overrides)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pt_l2_64k,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 23, lsdrm_sysctl_stat,     "IU", "LsDRM active 64 KiB huge-page L2 PT pages");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_bos,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 24, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative VRAM BOs mapped with 64 KiB huge pages");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_active,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 25, lsdrm_sysctl_stat,     "IU", "LsDRM currently mapped 64 KiB huge-page VRAM BOs");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheHits,        0, "LsDRM SURF_PUBLISH ping-pong PT cache hits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_auto_reset,  CTLFLAG_RW | CTLFLAG_LOCKED, &gAutoResetOnHang, 0, "Auto soft-reset GPU on fence/blit hang timeout (0/1)");
@@ -3329,6 +3364,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cf_probe);
         sysctl_register_oid(&sysctl__debug_lsdrm_mmio_addr);
         sysctl_register_oid(&sysctl__debug_lsdrm_mmio_dump);
+        sysctl_register_oid(&sysctl__debug_lsdrm_huge_page);
+        sysctl_register_oid(&sysctl__debug_lsdrm_pt_l2_64k);
+        sysctl_register_oid(&sysctl__debug_lsdrm_huge_bos);
+        sysctl_register_oid(&sysctl__debug_lsdrm_huge_active);
         sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_hits);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_reset);
@@ -3345,8 +3384,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.25 CF-default-ON-80MiB-0x10000000 + 6-MHB+MMIO RO-probe cf_enable=%d + GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + hw_limit=%u + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
-              gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.26 64K-hugepage=%d + hw_limit=%u + CF-default-ON-80MiB-0x10000000 cf_enable=%d + GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+              gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -3402,6 +3441,10 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_probe);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_addr);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_dump);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_page);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_pt_l2_64k);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_bos);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_active);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_hits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_reset);
@@ -3425,4 +3468,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.25", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.26", lsdrm_kmod_start, lsdrm_kmod_stop) }
