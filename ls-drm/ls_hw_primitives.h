@@ -134,6 +134,9 @@ void     ls_gf_hw_get_raw_blit_cmds(uint32_t **ppCmd, uint32_t rb_index,
                                     uint32_t size, void *gce_blt, bool enable_gl2);
 void     ls_gf_hw_get_ifence_wait_cmds(uint32_t **dma_ptr, uint32_t rb_index,
                                        uint64_t dummy_va, bool enable_gl2);
+void     ls_gf_hw_get_do_auto_clear_cmds(uint32_t **ppCmd, uint64_t dummy_va,
+                                         uint64_t start_addr_in_dpa, uint64_t end_addr_in_dpa,
+                                         int fill_size);
 void     ls_gf_reset_ifence_seq(void);
 void     ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(uint32_t **p_cmd_va, uint32_t cmd_size,
                                                        int proc_id, uint32_t vm_node_offset,

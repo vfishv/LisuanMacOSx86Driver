@@ -181,7 +181,9 @@ int ls_render_sync_vram_off(const ls_render_dev *dev, uint32_t sync_handle, uint
 
 /* Ring0 hardware fence offset & backpressure wait hint (for lock-free -EAGAIN retries in lsdrm.cpp) */
 uint64_t ls_render_get_fence_vram_off(const ls_render_dev *dev);
+uint64_t ls_render_get_last_fence(const ls_render_dev *dev);
 uint64_t ls_render_get_pending_wait_fence(const ls_render_dev *dev);
+int      ls_render_ctx_rb_index(const ls_render_dev *dev, uint32_t ctx_handle);
 
 /* 1.3.16 WindowServer high-priority gate & Ring0 hw_submission_limit scheduler
  * (lisuan_ring.c:110 hw_submission_limit=2, lisuan_sched_main.c:608-648) */
@@ -193,6 +195,11 @@ int  ls_render_is_ws_owner(const ls_render_dev *dev, uint64_t owner_id);
 /* 1.3.19 Independent GCE Copy Ring1 (RB_INDEX_GCE) toggle & per-VM VA unmap generation */
 void     ls_render_set_gce_blit(ls_render_dev *dev, int enabled);
 uint64_t ls_render_owner_va_gen(const ls_render_dev *dev, uint64_t owner_id);
+
+/* 1.3.20 Hardware DCC/CF compression pool toggle & pending Ring1 auto_clear fence handoff
+ * (lisuan_vm.c:662-763, lisuan_gem.c:247-266,807-924, gf_trans.c:16-72) */
+void     ls_render_set_cf_enable(ls_render_dev *dev, int enabled);
+int      ls_render_take_pending_cf_fence(ls_render_dev *dev, uint64_t *fence_out, uint64_t *fence_vram_off_out);
 
 /* Real DRM syncobj lifecycle & wait evaluation (LsDRM 1.3.15, Linux drm_syncobj.c + lisuan_sync.c:514-616) */
 #define LS_SYNCOBJ_EVAL_READY       0
@@ -249,6 +256,9 @@ typedef struct ls_render_diag {
     uint64_t gce_submits, gce_last_fence;
     uint32_t ring1_tail_bytes;
     uint64_t ring1_bypass_va;
+    uint32_t cf_enabled, cf_allocs, cf_active, cf_clears, cf_fails, cf_nspans;
+    uint32_t cf_cl_base, cf_cl_size, cf_defer_count, cf_pad;
+    uint64_t cf_cells_used, cf_slot_num, cf_vram_off, cf_gap_size;
 } ls_render_diag;
 
 void ls_render_get_diag(const ls_render_dev *dev, ls_render_diag *out);

@@ -597,6 +597,28 @@ int main(void) {
         ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(&cp, sizeof cb, 7, 0x00123456u, 0x0000000234567890ULL, 0x1122334455667788ULL);
         check_bytes("gf_hw_get_vcmd_fill_indicator_and_end_cmds", rb, sizeof rb, cb, sizeof cb);
 
+        /* 8. gf_hw_get_do_auto_clear_cmds (cmds.o:0x0df0..0x0f32) */
+        void (*r_ac)(uint32_t **, uint64_t, uint64_t, uint64_t, int) =
+            obj_sym(cmds, "gf_hw_get_do_auto_clear_cmds");
+        static const struct {
+            const char *label; uint64_t dum; uint64_t s; uint64_t e; int sz;
+        } ac_cases[] = {
+            { "gf_hw_get_do_auto_clear_cmds (256 B)",     0x000008012000ULL, 0x00000000ULL, 0x00000108ULL, 256 },
+            { "gf_hw_get_do_auto_clear_cmds (0x1ffff B)", 0x000008012000ULL, 0x00123400ULL, 0x00145600ULL, 0x1ffff },
+            { "gf_hw_get_do_auto_clear_cmds (2 chunks)",  0x000008012000ULL, 0x01000000ULL, 0x01021000ULL, 0x20000 },
+            { "gf_hw_get_do_auto_clear_cmds (multi+hi)",  0x000008012000ULL, 0x0000ffff0000ULL, 0x000100035678ULL, 0x45678 },
+            { "gf_hw_get_do_auto_clear_cmds (fill=0)",    0x000008012000ULL, 0x00000000ULL, 0x00000000ULL, 0 },
+        };
+        for (size_t i = 0; i < sizeof(ac_cases) / sizeof(ac_cases[0]); i++) {
+            uint32_t arb[128], acb[128];
+            memset(arb, 0x5a, sizeof arb); memset(acb, 0x5a, sizeof acb);
+            uint32_t *arp = arb, *acp = acb;
+            r_ac(&arp, ac_cases[i].dum, ac_cases[i].s, ac_cases[i].e, ac_cases[i].sz);
+            ls_gf_hw_get_do_auto_clear_cmds(&acp, ac_cases[i].dum, ac_cases[i].s, ac_cases[i].e, ac_cases[i].sz);
+            check_bytes(ac_cases[i].label, arb, (size_t)((uint8_t *)arp - (uint8_t *)arb),
+                        acb, (size_t)((uint8_t *)acp - (uint8_t *)acb));
+        }
+
         free(fake_mmio);
         g_mmio_base = saved_base;
     }

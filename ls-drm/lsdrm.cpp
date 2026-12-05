@@ -239,6 +239,8 @@ static uint32_t  gZeroCopySeedDrops   = 0; /* RO sysctl debug.lsdrm_zc_seed_drop
 static uint32_t  gZeroCopyUnpublishes = 0; /* RO sysctl debug.lsdrm_zc_unpublishes */
 static int       gGceBlitEnabled      = 1; /* RW sysctl debug.lsdrm_gce_blit (1=Ring1 RB_INDEX_GCE bypass blit, 0=Ring0 fallback) */
 static int       gGceBootOff          = 0; /* set by boot-arg -lsgceoff */
+static int       gCfEnabled           = 0; /* RW sysctl debug.lsdrm_cf_enable (1.3.20 boot-safe default 0; live RW 0/1) */
+static int       gCfBootOff           = 0; /* set by boot-arg -lscfoff */
 static uint32_t  gPubCacheHits        = 0; /* RO sysctl debug.lsdrm_pub_cache_hits (SURF_PUBLISH ping-pong PT cache hits) */
 static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0 in 1.3.11: isolate 1.3.10 login hang; live RW 0/1) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
@@ -439,6 +441,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_bind_high_waiters(sl.rdev, (const volatile int32_t *)&gHighPrioWaiters);
     ls_render_set_sched_config(sl.rdev, gSchedPrioEnabled, gSchedHwLimit);
     ls_render_set_gce_blit(sl.rdev, (gGceBootOff == 0) ? gGceBlitEnabled : 0);
+    ls_render_set_cf_enable(sl.rdev, (gCfBootOff == 0) ? gCfEnabled : 0);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
         LSDRM_LOG("ls_render_hw_init failed (%d)", rc);
@@ -452,10 +455,13 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     IODelay(200);
     ls_render_diag dg {};
     ls_render_get_diag(sl.rdev, &dg);
-    LSDRM_LOG("Stage 1B HW init OK (mhb_pci=%d): pt_l0=0x%llx ring0_va=0x%llx init_tail=%u -> hw_head=0x%08x hw_tail=0x%08x",
+    LSDRM_LOG("Stage 1B HW init OK (mhb_pci=%d): pt_l0=0x%llx ring0_va=0x%llx init_tail=%u -> hw_head=0x%08x hw_tail=0x%08x | cf: gap=%lluMiB off=0x%llx cl_base=0x%x cl_sz=%u mmio_18034=0x%08x mmio_31801c=0x%08x",
               sl.initMhbPci ? 1 : 0, (unsigned long long)dg.pt_l0_vram_off,
               (unsigned long long)dg.ring0_bypass_va, dg.ring0_tail_bytes,
-              k_mmio_r32(mmio + 0x10004), k_mmio_r32(mmio + 0x10008));
+              k_mmio_r32(mmio + 0x10004), k_mmio_r32(mmio + 0x10008),
+              (unsigned long long)(dg.cf_gap_size >> 20), (unsigned long long)dg.cf_vram_off,
+              dg.cf_cl_base, dg.cf_cl_size,
+              k_mmio_r32(mmio + 0x18034), k_mmio_r32(mmio + 0x31801c));
 
     /* Stage 1B VPU VCMD init (VC9000D + VC9000E): allocate 5 MiB dec + 4.25 MiB enc BAR0 pools */
     if (!sl.vpu) {
@@ -1144,6 +1150,44 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
         if (gSlots[s].gone) { err = ENXIO; break; }
         if (!loggedWaitSubmit && (now - startNs) >= 5000000000ULL) {
             loggedWaitSubmit = true;
+            if (!isTimeline) {
+                /* Binary syncobj (e.g. vkWaitForFences) stuck >5s without any submitted fence
+                 * (e.g. UMD ignored a failed LS_GF_CS): drain Ring0 last_fence up to 2s, mark stuck
+                 * binary handle(s) signaled, log, and return 0 so WindowServer never hits 40s watchdog! */
+                uint64_t drainTarget = 0ULL;
+                uint64_t drainOff    = 0ULL;
+                const uint8_t *drainBar0 = nullptr;
+                uint32_t drainStartReset = gResetCount;
+                IOLockLock(gLock);
+                LsDRMSlot &sl1 = gSlots[s];
+                if (sl1.used && !sl1.gone && !sl1.readOnly && sl1.rdev) {
+                    drainTarget = ls_render_get_last_fence(sl1.rdev);
+                    drainOff    = ls_render_get_fence_vram_off(sl1.rdev);
+                    drainBar0   = sl1.bar0Map ? (const uint8_t *)sl1.bar0Map->getVirtualAddress() : nullptr;
+                }
+                IOLockUnlock(gLock);
+                int drainRc = 0;
+                uint64_t hwCur = 0ULL;
+                if (drainTarget > 0ULL && drainBar0) {
+                    volatile uint64_t *fv = (volatile uint64_t *)(drainBar0 + drainOff);
+                    drainRc = lsdrm_wait_fence(fv, drainTarget, 2000u, &gSlots[s].gone, &drainStartReset);
+                    hwCur   = *fv;
+                }
+                uint32_t sigCnt = (coreFlags & LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) ? count : 1u;
+                IOLockLock(gLock);
+                LsDRMSlot &sl2 = gSlots[s];
+                if (sl2.used && !sl2.gone && !sl2.readOnly && sl2.rdev) {
+                    lsdrm_set_current_owner_locked(sl2.rdev);
+                    (void)ls_render_syncobj_signal(sl2.rdev, handles, sigCnt);
+                }
+                IOLockUnlock(gLock);
+                LSDRM_LOG("syncobj WAIT_SUBMIT >5s binary fallback (pid=%d count=%u h0=%u flags=0x%x drain_target=%llu hw=%llu drain_rc=%d) -> signaled %u & return 0",
+                          proc_selfpid(), count, handles[0], coreFlags,
+                          (unsigned long long)drainTarget, (unsigned long long)hwCur, drainRc, sigCnt);
+                firstSignaled = 0u;
+                err = 0;
+                break;
+            }
             LSDRM_LOG("syncobj WAIT_SUBMIT >5s (pid=%d count=%u flags=0x%x)", proc_selfpid(), count, coreFlags);
         }
         uint64_t remUs = (deadlineNs == UINT64_MAX) ? 1000ULL : ((deadlineNs - now) / 1000ULL);
@@ -1494,23 +1538,28 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             return 0;
         }
         /* GF_CS (0x06) for VDEC/VENC contexts carries dec_para (+96, 24B) / enc_para (+120, 20B)
-         * when dma_count == 0 (lisuan_context.c:119-123) -> dispatch directly to VCMD! */
+         * when dma_count == 0 (lisuan_context.c:166-170, gf_hw_cmds.h:13-22: DEC0=3, DEC1=4, ENC=5, IM=6).
+         * Guard with context rb_index and sig_cnt==0 so GFX fence-only submits never get hijacked into VPU! */
         if (gfCmd == LS_GF_CS && IOCPARM_LEN(cmd) == 144u && sl.vpu) {
-            uint32_t dmaCount = ((const uint32_t *)data)[1];
-            if (dmaCount == 0u) {
+            const auto *csHdr = (const ls_submit_cmd_uapi *)data;
+            if (csHdr->dma_count == 0u && csHdr->signal_objects.syncobj_count == 0u) {
+                lsdrm_set_current_owner_locked(sl.rdev);
+                int ctxRb = ls_render_ctx_rb_index(sl.rdev, csHdr->context);
+                bool allowDec = (ctxRb == 3 || ctxRb == 4 || ctxRb < 0);
+                bool allowEnc = (ctxRb == 5 || ctxRb == 6 || ctxRb < 0);
                 uint8_t *decPara = (uint8_t *)data + 96;
                 uint8_t *encPara = (uint8_t *)data + 120;
                 uint16_t decSz = *(const uint16_t *)(decPara + 10);
                 uint16_t encSz = *(const uint16_t *)(encPara + 6);
                 uint64_t ownerId = (uint64_t)(uintptr_t)current_task();
-                if (decSz > 0u) {
+                if (allowDec && decSz > 0u) {
                     int rc = ls_vpu_ioctl(sl.vpu, LS_VCMD_DEC_LINK_RUN_CMDBUF, decPara, ownerId);
                     gVpuDecJobs = sl.vpu->dec_jobs;
                     if (rc == 0 && sl.rdev) ls_render_note_vpu_submit(sl.rdev, ownerId, 200000ULL);
                     IOLockUnlock(gLock);
                     return rc < 0 ? -rc : rc;
                 }
-                if (encSz > 0u) {
+                if (allowEnc && encSz > 0u) {
                     int rc = ls_vpu_ioctl(sl.vpu, LS_VCMD_ENC_LINK_RUN_CMDBUF, encPara, ownerId);
                     gVpuEncJobs = sl.vpu->enc_jobs;
                     if (rc == 0 && sl.rdev) ls_render_note_vpu_submit(sl.rdev, ownerId, 200000ULL);
@@ -1610,10 +1659,38 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             IOLockUnlock(gLock);
             volatile uint64_t *fv = bar0 ? (volatile uint64_t *)(bar0 + fenceOff) : nullptr;
             int berr = lsdrm_backpressure_wait_unlocked(s, fv, waitFence, bpBudgetEnd, startReset, &bpDidReset);
-            if (berr != 0) return berr;
+            if (berr != 0) {
+                if (gfCmd == LS_GF_CS) {
+                    static volatile SInt32 sCsBpErrCount = 0;
+                    static uint64_t sLastCsBpErrNs = 0ULL;
+                    uint32_t cnt = (uint32_t)(OSIncrementAtomic(&sCsBpErrCount) + 1);
+                    uint64_t nowNs = k_now_ns();
+                    if (cnt <= 16u || nowNs - sLastCsBpErrNs >= 1000000000ULL) {
+                        sLastCsBpErrNs = nowNs;
+                        const auto *csE = (const ls_submit_cmd_uapi *)ioData;
+                        LSDRM_LOG("LS_GF_CS backpressure err #%u: berr=%d pid=%d ctx=%u dma_count=%u sig_cnt=%u ioc_len=%u",
+                                  cnt, berr, proc_selfpid(), csE->context,
+                                  csE->dma_count, csE->signal_objects.syncobj_count, (unsigned)IOCPARM_LEN(cmd));
+                    }
+                }
+                return berr;
+            }
             IOLockLock(gLock);
             if (!sl.used || sl.gone || !sl.rdev) { IOLockUnlock(gLock); return ENXIO; }
             if (sl.suspended) { IOLockUnlock(gLock); return EAGAIN; }
+        }
+        if (rc != 0 && gfCmd == LS_GF_CS) {
+            static uint32_t sCsErrCount = 0u;
+            static uint64_t sLastCsErrNs = 0ULL;
+            uint64_t nowNs = k_now_ns();
+            sCsErrCount++;
+            if (sCsErrCount <= 32u || nowNs - sLastCsErrNs >= 1000000000ULL) {
+                sLastCsErrNs = nowNs;
+                const auto *csE = (const ls_submit_cmd_uapi *)ioData;
+                LSDRM_LOG("LS_GF_CS err #%u: rc=%d pid=%d ctx=%u dma_count=%u sig_cnt=%u ioc_len=%u",
+                          sCsErrCount, rc, proc_selfpid(), csE->context,
+                          csE->dma_count, csE->signal_objects.syncobj_count, (unsigned)IOCPARM_LEN(cmd));
+            }
         }
         if (rc == -ENOMEM && sl.oomLogCount < 20) {
             sl.oomLogCount++;
@@ -1638,7 +1715,23 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
                       (unsigned long long)dg.submits, dg.ring0_tail_bytes,
                       k_mmio_r32(mmio + 0x10004), k_mmio_r32(mmio + 0x10008));
         }
+        uint64_t cfFence = 0ULL, cfFenceOff = 0ULL;
+        const uint8_t *cfBar0 = nullptr;
+        if (rc == 0 && gfCmd == LS_GF_GEM_CREATE &&
+            ls_render_take_pending_cf_fence(sl.rdev, &cfFence, &cfFenceOff) && sl.bar0Map) {
+            cfBar0 = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+        }
         IOLockUnlock(gLock);
+        if (cfFence != 0ULL && cfBar0 != nullptr) {
+            volatile uint64_t *fv = (volatile uint64_t *)(cfBar0 + cfFenceOff);
+            if (lsdrm_wait_fence(fv, cfFence, 1000u, nullptr, nullptr) != 0) {
+                static uint32_t sCfTo = 0;
+                if (sCfTo++ < 8) {
+                    LSDRM_LOG("CF Ring1 auto_clear TIMEOUT target=%llu cur=%llu",
+                              (unsigned long long)cfFence, (unsigned long long)*fv);
+                }
+            }
+        }
         return rc < 0 ? -rc : 0;
     }
 
@@ -2232,6 +2325,11 @@ bool LsDRMDevice::start(IOService *provider) {
         gGceBlitEnabled = 0;
         LSDRM_LOG("GCE Ring1 copy engine locked OFF by -lsgceoff boot-arg");
     }
+    if (PE_parse_boot_argn("-lscfoff", nullptr, 0)) {
+        gCfBootOff = 1;
+        gCfEnabled = 0;
+        LSDRM_LOG("Hardware DCC/CF compression pool locked OFF by -lscfoff boot-arg");
+    }
     int roFlag = 0, noMhbFlag = 0;
     PE_parse_boot_argn("lsdrm_ro", &roFlag, sizeof roFlag);
     PE_parse_boot_argn("lsdrm_nomhb", &noMhbFlag, sizeof noMhbFlag);
@@ -2333,7 +2431,18 @@ bool LsDRMDevice::start(IOService *provider) {
     uint64_t cfBytes = (mhbNum >= 5u) ? (64ULL << 20) : (mhbNum == 4u) ? (32ULL << 20)
                      : (mhbNum == 3u) ? (16ULL << 20) : (8ULL << 20);
     uint32_t clSizeCode = (mhbNum >= 5u) ? 4u : (mhbNum == 4u) ? 3u : (mhbNum == 3u) ? 2u : 1u;
-    uint64_t invisVram = (totalVram > visualVram + cfBytes) ? (totalVram - visualVram - cfBytes) : 0;
+    /* Reserve 6-MHB / 3-MHB channel-interleave dead zone (lisuan_device.c:450-459,607) */
+    uint64_t gapSize = 0ULL;
+    if (mhbNum == 6u) {
+        gapSize = (((totalVram * 4ULL / (22ULL * 6ULL)) >> 20) + 1ULL) << 20;
+    } else if (mhbNum == 3u) {
+        gapSize = (((totalVram / (43ULL * 3ULL)) >> 20) + 1ULL) << 20;
+    }
+    uint64_t usableTop = (totalVram > gapSize) ? (totalVram - gapSize) : totalVram;
+    uint64_t cfPad     = ((cfBytes >> 5) > (1ULL << 20)) ? (cfBytes >> 5) : (1ULL << 20);
+    uint64_t cfReserve = cfBytes + cfPad;
+    uint64_t cfOff     = (usableTop > cfReserve) ? ((usableTop - cfReserve) & ~((8ULL << 20) - 1ULL)) : 0ULL;
+    uint64_t invisVram = (cfOff > visualVram) ? (cfOff - visualVram) : 0ULL;
 
     ls_adapter_info ai = {};
     ai.vendor_id = pinfo.vendor_id;
@@ -2595,6 +2704,11 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
                 case 15: val = dg.sched_throttles; break;
                 case 16: val = dg.sched_ws_yields; break;
                 case 17: val = (uint32_t)dg.gce_submits; break;
+                case 18: val = dg.cf_allocs; break;
+                case 19: val = dg.cf_active; break;
+                case 20: val = (uint32_t)dg.cf_cells_used; break;
+                case 21: val = dg.cf_clears; break;
+                case 22: val = dg.cf_fails; break;
                 default: break;
                 }
             }
@@ -2814,6 +2928,26 @@ static int lsdrm_sysctl_gce_blit SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_cf_enable SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gCfBootOff != 0) ? 0 : gCfEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gCfBootOff != 0 && val != 0) return EPERM;
+    gCfEnabled = (val != 0) ? 1 : 0;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_cf_enable(gSlots[i].rdev, gCfEnabled);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("debug.lsdrm_cf_enable set to %d", gCfEnabled);
+    return 0;
+}
+
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_submits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 9,  lsdrm_sysctl_stat, "IU", "LsDRM total Ring0 submits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 10, lsdrm_sysctl_stat, "IU", "LsDRM active cross-process shared VRAM IOSurfaces");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ring_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 11, lsdrm_sysctl_stat, "IU", "LsDRM Ring0 head space backpressure waits");
@@ -2840,6 +2974,12 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_seed_drops,  CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_unpublishes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyUnpublishes, 0, "LsDRM explicit zero-copy scanout unpublishes");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gce_blit,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_gce_blit, "I",  "Offload zero-copy VRAM->BAR0 blits to GCE Ring1 (1=Ring1, 0=Ring0 fallback)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gce_blits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 17, lsdrm_sysctl_stat,     "IU", "LsDRM total GCE Ring1 (RB_INDEX_GCE) blit submits");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_enable,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_cf_enable,"I",  "Enable 7G100 hardware DCC/CF compression pool (0/1, boot default 0)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_allocs,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 18, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative CF compression nodes allocated");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_active,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 19, lsdrm_sysctl_stat,     "IU", "LsDRM live CF compression nodes held");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_cells_used,  CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 20, lsdrm_sysctl_stat,     "IU", "LsDRM live 256B CF compression cells used (out of 262144)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_clears,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 21, lsdrm_sysctl_stat,     "IU", "LsDRM completed Ring1 CF auto_clear jobs");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_fails,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 22, lsdrm_sysctl_stat,     "IU", "LsDRM CF compression alloc/clear failures (graceful fallback)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheHits,        0, "LsDRM SURF_PUBLISH ping-pong PT cache hits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_auto_reset,  CTLFLAG_RW | CTLFLAG_LOCKED, &gAutoResetOnHang, 0, "Auto soft-reset GPU on fence/blit hang timeout (0/1)");
@@ -2911,6 +3051,12 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_unpublishes);
         sysctl_register_oid(&sysctl__debug_lsdrm_gce_blit);
         sysctl_register_oid(&sysctl__debug_lsdrm_gce_blits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_enable);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_allocs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_active);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_cells_used);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_clears);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cf_fails);
         sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_hits);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_reset);
@@ -2927,8 +3073,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.19 GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + hw_limit=%u + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
-              gGceBlitEnabled, gZeroCopyEnabled, gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.21 CF/DCC gap-fix cf_enable=%d + GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + hw_limit=%u + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+              gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedHwLimit, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -2973,6 +3119,12 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_unpublishes);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gce_blit);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gce_blits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_enable);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_allocs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_active);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_cells_used);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_clears);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_fails);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_hits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_reset);
@@ -2996,4 +3148,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.19", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.21", lsdrm_kmod_start, lsdrm_kmod_stop) }

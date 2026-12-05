@@ -1004,6 +1004,46 @@ void ls_gf_hw_get_ifence_wait_cmds(uint32_t **dma_ptr, uint32_t rb_index,
     }
 }
 
+/* gf_hw_get_do_auto_clear_cmds (cmds.dis:0x0df0..0x0f32):
+ * Clears [start_addr_in_dpa .. end_addr_in_dpa) in the hardware CF/CL table (fill_size bytes).
+ * Emits 24 dwords (96 B) preamble + 4 dwords (16 B) per <= 0x1ffff-byte fill chunk. */
+void ls_gf_hw_get_do_auto_clear_cmds(uint32_t **ppCmd, uint64_t dummy_va,
+                                     uint64_t start_addr_in_dpa, uint64_t end_addr_in_dpa,
+                                     int fill_size) {
+    if (!ppCmd || !*ppCmd) return;
+    uint32_t *out = *ppCmd;
+    uint32_t s6   = (uint32_t)(start_addr_in_dpa >> 6);
+    uint32_t e6   = (uint32_t)(end_addr_in_dpa >> 6);
+    uint32_t dlo  = (uint32_t)dummy_va;
+    uint32_t dhi  = 0x00000200u | (((uint32_t)(dummy_va >> 32) & 0xffu) << 24);
+
+    uint32_t hdr[24] = {
+        0xb8001004u, s6,  0u,          e6,
+        0u,          0xb8000004u, s6,  0u,
+        e6,          0u,  0x1001be02u, dlo,
+        dhi,         0x2a001101u, 0x00005000u, 0x3a005000u,
+        0x3a015000u, 0x1001be02u, dlo, dhi,
+        0x2a001101u, 0x00005001u, 0x3a005001u, 0x3a015001u,
+    };
+    memcpy(out, hdr, sizeof hdr);
+    out += 24;
+
+    uint64_t addr = start_addr_in_dpa;
+    int rem = fill_size;
+    while (rem > 0) {
+        int chunk = (rem > 0x1fffe) ? 0x1ffff : rem;
+        rem -= chunk;
+        uint32_t w0 = 0xb0300003u | (((uint32_t)chunk & 0x1ffffu) << 3);
+        uint32_t w1 = (uint32_t)addr;
+        uint32_t w2 = 0x00a00000u | (((uint32_t)(addr >> 32) & 0xffu) << 24);
+        uint32_t w3 = 0u;
+        out[0] = w0; out[1] = w1; out[2] = w2; out[3] = w3;
+        out += 4;
+        addr += (uint64_t)(int64_t)chunk;
+    }
+    *ppCmd = out;
+}
+
 /* Exact port of gf_hw_cmds.o:0x1920..0x1a34 (gf_hw_get_vcmd_fill_indicator_and_end_cmds) */
 void ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(uint32_t **p_cmd_va, uint32_t cmd_size,
                                                    int proc_id, uint32_t vm_node_offset,
