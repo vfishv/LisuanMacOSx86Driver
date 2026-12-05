@@ -219,6 +219,19 @@ if [ -n "$LISUAN_TAR" ]; then
     done
 fi
 
+# Stash clean _windowserver-only shader caches before recursive root:wheel chown (#503)
+CACHE_TMP=$(mktemp -d "/tmp/ls-shader-cache.XXXXXX")
+for c in aircache spvcache; do
+    if [ -d "$DST_NV/$c" ]; then
+        if [ -z "$(find "$DST_NV/$c" \( ! -user _windowserver -o -perm -o+w -o -perm -g+w \) -print -quit 2>/dev/null)" ]; then
+            mv "$DST_NV/$c" "$CACHE_TMP/$c"
+        else
+            rm -rf "$DST_NV/$c"
+            echo "  note: rebuilt $DST_NV/$c cleanly for _windowserver (was not _windowserver-only)"
+        fi
+    fi
+done
+
 chown -R root:wheel "$DST_GPU/NVMTLDriver.bundle" "$DST_NV" "$DST_GPU/nvmtl-allow.txt"
 chmod -R go-w "$DST_GPU/NVMTLDriver.bundle" "$DST_NV"
 chmod 755 "$DST_GPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
@@ -228,6 +241,18 @@ chmod 644 "$DST_GPU/nvmtl-allow.txt" "$DST_NV/lisuan_icd.json"
 codesign -f -s - "$DST_GPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
                  "$DST_GPU/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis" \
                  "$DST_NV/"*.dylib >/dev/null 2>&1 || true
+
+# Shared shader caches (#503): MUST run AFTER recursive chown/chmod above so WindowServer keeps write access
+for c in aircache spvcache; do
+    if [ -d "$CACHE_TMP/$c" ]; then
+        mv "$CACHE_TMP/$c" "$DST_NV/$c"
+    else
+        mkdir -p "$DST_NV/$c"
+    fi
+    chown -R _windowserver:wheel "$DST_NV/$c"
+    chmod 0755 "$DST_NV/$c"
+done
+rm -rf "$CACHE_TMP"
 
 # ------------------------------------------------------------------------------
 # 3. LisuanMonitor.app

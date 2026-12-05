@@ -80,18 +80,20 @@ static void nvmtl_buffer_sync_in(NVMTLBuffer *b);
 static void nvmtl_buffer_sync_out(NVMTLBuffer *b);
 static void nvbt(const char *tag, int *count, int max) {
     if (*count >= max) return; (*count)++;
-    extern const char *nvmtl_log_path(void);
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (!f) return;
-    NSArray *syms = [NSThread callStackSymbols];
+    NSArray *syms = [NSThread callStackSymbols];   // taken before the log lock so a slow symbolication never holds it
+    FILE *f = nvmtl_log_begin(); if (!f) return;
     fprintf(f, "pid %d NVMTL: BT %s #%d (%lu frames)\n", getpid(), tag, *count, (unsigned long)syms.count);
     for (NSUInteger i = 1; i < syms.count && i < 14; i++) fprintf(f, "pid %d NVMTL:    %s\n", getpid(), [syms[i] UTF8String]);
-    fclose(f);
+    nvmtl_log_end(f);
 }
 static int g_bt_status, g_bt_enqueue, g_bt_handler, g_bt_release, g_bt_commit;
 
 #pragma mark - buffer
 static NSArray *nvmtl_vertex_attributes_for(NVMTLFunction *fn);
 #include <os/lock.h>
+#include <malloc/malloc.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
 static os_unfair_lock gManagedLock = OS_UNFAIR_LOCK_INIT;
 static NSHashTable *gManagedDirty;
 static _Atomic int gManagedAny;
@@ -307,6 +309,55 @@ static inline void nvmtl_resref(id o, int d) {
                  nvmtl_res2_note_use(t); }
     else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
 }
+// RESSET-GUARD-BEGIN (NullMoth 3.2): guard -[NVMTLResSet addObject:] against freed/junk pointers on MRU miss.
+static os_unfair_lock gClsLk = OS_UNFAIR_LOCK_INIT;
+static uintptr_t *gClsList; static unsigned gClsN;
+static int nvmtl_cls_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
+static BOOL nvmtl_cls_find(uintptr_t cp) {
+    os_unfair_lock_lock(&gClsLk);
+    BOOL f = gClsList && bsearch(&cp, gClsList, gClsN, sizeof(uintptr_t), nvmtl_cls_cmp) != NULL;
+    os_unfair_lock_unlock(&gClsLk); return f;
+}
+static void nvmtl_cls_rebuild(void) {
+    int n = objc_getClassList(NULL, 0); if (n <= 0) return;
+    int cap = n + 256;
+    uintptr_t *raw = malloc(sizeof(uintptr_t) * cap), *all = malloc(sizeof(uintptr_t) * cap * 2);
+    if (!raw || !all) { free(raw); free(all); return; }
+    n = objc_getClassList((__unsafe_unretained Class *)(void *)raw, cap); if (n > cap) n = cap;
+    unsigned m = 0;
+    for (int i = 0; i < n; i++) { all[m++] = raw[i]; all[m++] = (uintptr_t)(__bridge void *)object_getClass((__bridge id)(void *)raw[i]); }
+    qsort(all, m, sizeof(uintptr_t), nvmtl_cls_cmp);
+    os_unfair_lock_lock(&gClsLk); uintptr_t *old = gClsList; gClsList = all; gClsN = m; os_unfair_lock_unlock(&gClsLk);
+    free(old); free(raw);
+}
+static BOOL nvmtl_cls_known(uintptr_t cp) { if (nvmtl_cls_find(cp)) return YES; nvmtl_cls_rebuild(); return nvmtl_cls_find(cp); }
+static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
+    const uintptr_t p = (uintptr_t)op;
+    const char *why = NULL; uintptr_t cp = 0;
+    if ((p & 1) || (p >> 63)) return YES;
+    if (p & 7) why = "misaligned";
+    else if (!malloc_zone_from_ptr((void *)p) && !malloc_size((const void *)p)) {
+        Dl_info di; if (!dladdr((const void *)p, &di)) why = "not a heap block";
+    }
+    if (!why) {
+        static _Atomic(uintptr_t) seen[256]; static _Atomic int named;
+        cp = (uintptr_t)(__bridge void *)object_getClass((__bridge id)op);
+        if (atomic_load_explicit(&seen[(cp >> 4) & 255], memory_order_relaxed) == cp && cp) return YES;
+        if ((cp & 7) || !cp || !nvmtl_cls_known(cp)) why = "class pointer is not a class";
+        else {
+            atomic_store_explicit(&seen[(cp >> 4) & 255], cp, memory_order_relaxed);
+            if (atomic_fetch_add(&named, 1) < 64) nvlog("resset: first %s added (%p)", class_getName((__bridge Class)(void *)cp), (void *)p);
+            return YES;
+        }
+    }
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 32) {
+        Dl_info ri = {0}; dladdr(ret, &ri);
+        nvlog("resset: freed arg %p (%s) from %s+%lu proc %s pid %d - not added", (void *)p, why, ri.dli_sname ?: "?",
+              ri.dli_saddr ? (unsigned long)((char *)ret - (char *)ri.dli_saddr) : 0UL, getprogname(), (int)getpid());
+    }
+    return NO;
+}
 // A Metal object is equal only to itself, so the set hashes and compares pointers: NSMutableSet sends -hash and
 // -isEqual: to every object it probes, two message sends per lookup on every bind of every draw (addObject: was the
 // top plugin leaf on a game's render-encoding threads). CFRetain/CFRelease keep the set's ownership unchanged.
@@ -330,14 +381,12 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // _mru: objects added lately, each in the set until it is removed (the set retains it, so its address cannot be reused
 // while it is listed). Encoders add the same few buffers, pipelines and samplers draw after draw (Apple's GL rebinds its
 // vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
-- (void)addObject:(id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
+- (void)addObject:(__unsafe_unretained id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
     for (unsigned k = 0; k < 8; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
-    // A malloc_size() test used to sit here, meant to catch a freed resource before -member: calls
-    // -hash on it. It cannot: a freed object's block normally stays a valid block in the default zone,
-    // so malloc_size returns its old size and the test passes - while a tagged pointer, or any object
-    // outside the default zone, reads 0 and a LIVE resource would be dropped untracked, manufacturing
-    // the very use-after-free the test existed to prevent. A zone lookup under the hottest lock in the
-    // driver, that both misses the bug and invents one, is worse than no test.
+    // Not one of the recent members: check the argument before it is hashed, outside the lock.
+    os_unfair_lock_unlock(&_lk);
+    if (!nvmtl_resset_arg_ok(p, __builtin_return_address(0))) return;
+    os_unfair_lock_lock(&_lk);
     id member = [_s member:o]; BOOL had = member != nil;
     if (!had) { [_s addObject:o]; member = o; }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.

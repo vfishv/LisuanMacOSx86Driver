@@ -506,7 +506,9 @@ static OSStatus e_encode_frame(VTVideoEncoderRef enc, VTEncoderFrameRef frame,
         if (cst == noErr && sb) {
             CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, true);
             CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0);
-            CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, is_key ? kCFBooleanFalse : kCFBooleanTrue);
+            /* Match Apple VT encoders (#388): omit kCMSampleAttachmentKey_NotSync on IDR keyframes
+             * (clients checking !CFDictionaryContainsKey(a, NotSync) otherwise miss keyframes). */
+            if (!is_key) CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
             CFDictionarySetValue(a, kCMSampleAttachmentKey_DependsOnOthers, is_key ? kCFBooleanFalse : kCFBooleanTrue);
         }
     }

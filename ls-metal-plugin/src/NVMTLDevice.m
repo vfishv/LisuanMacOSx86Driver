@@ -140,6 +140,28 @@ const char *nvmtl_log_path(void) {
     }
     return path;
 }
+// NVMTL_LOGF_BEGIN: the one writer of the plugin log (NullMoth 3.2). A multi-line writer holds the lock between
+// begin and end so its lines stay together; a failed open leaves the lock free and returns NULL.
+static pthread_mutex_t g_logf_lock = PTHREAD_MUTEX_INITIALIZER;
+FILE *nvmtl_log_begin(void) {
+    pthread_mutex_lock(&g_logf_lock);
+    FILE *f = fopen(nvmtl_log_path(), "a");
+    if (!f) pthread_mutex_unlock(&g_logf_lock);
+    return f;
+}
+void nvmtl_log_end(FILE *f) {
+    if (!f) return;
+    fclose(f);
+    pthread_mutex_unlock(&g_logf_lock);
+}
+void nvmtl_logf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void nvmtl_logf(const char *fmt, ...) {
+    FILE *f = nvmtl_log_begin();
+    if (!f) return;
+    va_list a; va_start(a, fmt); vfprintf(f, fmt, a); va_end(a);
+    nvmtl_log_end(f);
+}
+// NVMTL_LOGF_END
 static void nvlog_line(const char *t);
 void nvlog(const char *fmt, ...) {
     uint64_t rep; if (nvlog_dropped(fmt, &rep)) return;
@@ -171,7 +193,7 @@ static void nvlog_line(const char *t) {
     }
     syslog(LOG_NOTICE, "NVMTL: %s", t);
 #endif
-    FILE *f = fopen(nvmtl_log_path(), "a"); if (f) { fprintf(f, "pid %d NVMTL: %s\n", getpid(), t); fclose(f); }
+    nvmtl_logf("pid %d NVMTL: %s\n", getpid(), t);
 }
 
 #define NVMTL_OOM_STREAK      32
@@ -1558,7 +1580,7 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
 }
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
-#define NVMTL_BUSY_WAIT_NS  (10ull * 1000 * 1000)
+#define NVMTL_BUSY_WAIT_NS  (50ull * 1000 * 1000)
 #define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
 #define NVMTL_BUSY_POLL_US 100
 static CFStringRef nvmtl_busy_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane); }

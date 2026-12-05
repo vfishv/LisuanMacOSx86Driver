@@ -56,8 +56,14 @@ static void enc_cb(void *refcon, void *srcRefcon, OSStatus status,
     CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sb, false);
     if (att && CFArrayGetCount(att) > 0) {
         CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(att, 0);
-        if (CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync) == kCFBooleanTrue)
-            is_key = false;
+        if (CFDictionaryContainsKey(d, kCMSampleAttachmentKey_NotSync)) {
+            if (CFDictionaryGetValue(d, kCMSampleAttachmentKey_NotSync) == kCFBooleanTrue) {
+                is_key = false;
+            } else {
+                fprintf(stderr, "  [enc_cb] FAIL: keyframe unexpectedly carries kCMSampleAttachmentKey_NotSync=false\n");
+                is_key = false;
+            }
+        }
     }
     if (is_key) tc->keyframe_count++;
 

@@ -19,8 +19,8 @@
 # Optional environment overrides:
 #   RELEASE_VERSION       Release tag/version string (default: v<LsDRM_ver>-<short_sha>)
 #   DIST_DIR              Output directory for archive & manifest (default: <repo>/dist)
-#   NV_MACOS_DIR          Pre-existing checkout of nullmoth/nvidia-macos-driver (default: clones v3.1)
-#   NV_MACOS_TAG          Tag/ref to clone from nullmoth/nvidia-macos-driver (default: v3.1)
+#   NV_MACOS_DIR          Pre-existing checkout of nullmoth/nvidia-macos-driver (default: clones v3.2)
+#   NV_MACOS_TAG          Tag/ref to clone from nullmoth/nvidia-macos-driver (default: v3.2)
 #   LISUAN_DISP_DIR       Pre-existing display/ C source dir from lisuangpu-dkms
 #   LISUAN_DRIVER_TARBALL Pre-downloaded LisuanTechDriver-v262-*.tar.gz
 #   LISUAN_DRIVER_URL     Override download URL for official LisuanTechDriver archive
@@ -30,7 +30,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT/dist}"
-NV_MACOS_TAG="${NV_MACOS_TAG:-v3.1}"
+NV_MACOS_TAG="${NV_MACOS_TAG:-v3.2}"
 LISUAN_DRIVER_URL="${LISUAN_DRIVER_URL:-https://lisuantech.oss-cn-shanghai.aliyuncs.com/Public/Uploads/uploadfile/files/20261118/LisuanTechDriver-v262-5896.tar.gz}"
 LISUAN_DRIVER_SHA256="${LISUAN_DRIVER_SHA256:-d6c6102df94e0e1a455864ea262f7129a8ef32fcc1bcf1b768d4c690c0e27869}"
 

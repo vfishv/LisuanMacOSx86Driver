@@ -36,6 +36,21 @@ chown root:wheel "$DST"
 chmod 755 "$DST"
 codesign -f -s - "$DST" 2>/dev/null || true
 
+XLATE_SRC="$ROOT/ls-vk-bridge/xlate-target/release/libnvmtl_translate.dylib"
+XLATE_DST="/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib"
+if [ -f "$XLATE_SRC" ]; then
+    if [ -f "$XLATE_DST" ]; then
+        cp -p "$XLATE_DST" "${XLATE_DST}.bak-${STAMP}"
+    fi
+    rm -f "$XLATE_DST"
+    cp "$XLATE_SRC" "$XLATE_DST"
+    install_name_tool -id "$XLATE_DST" "$XLATE_DST" 2>/dev/null || true
+    chown root:wheel "$XLATE_DST"
+    chmod 755 "$XLATE_DST"
+    codesign -f -s - "$XLATE_DST" 2>/dev/null || true
+    XLATE_UUID=$(dwarfdump --uuid "$XLATE_DST" 2>/dev/null | awk '{print $2}')
+fi
+
 VK_SRC="$ROOT/ls-vk-bridge/libvulkan_lisuan.dylib"
 VK_DST="/Library/GPUBundles/nvmtl/libvulkan_lisuan.dylib"
 if [ -f "$VK_SRC" ]; then
@@ -70,11 +85,26 @@ if [ -f "$GF_VA_SRC" ] && [ ! -f "$GF_VA_DST" ]; then
     chmod 644 "$GF_VA_DST"
 fi
 
+# #503: 共享着色器缓存目录（aircache / spvcache），仅 _windowserver 可写（0755），防止其他账号投毒，
+# 并让 WindowServer 在重启/重登后持久化复用 AIR/SPIR-V 缓存而非冷启动从零翻译。
+for c in aircache spvcache; do
+    CACHE_DIR="/Library/GPUBundles/nvmtl/$c"
+    if [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" \( ! -user _windowserver -o -perm -o+w -o -perm -g+w \) -print -quit 2>/dev/null)" ]; then
+        rm -rf "$CACHE_DIR"
+        echo "  说明：重置非 _windowserver 独占的缓存目录 $CACHE_DIR"
+    fi
+    mkdir -p "$CACHE_DIR"
+    chown -R _windowserver:wheel "$CACHE_DIR"
+    chmod 0755 "$CACHE_DIR"
+done
+
 rm -f /tmp/nvmtl.log /private/tmp/nvmtl.log
 
-echo "=== 优化版 NVMTLDriver.bundle + libvulkan_lisuan.dylib + liblsvt_h264.dylib 已部署（免重启）==="
+echo "=== 优化版 Metal/Vulkan/VPU 用户态组件已部署（免重启）==="
 echo "  NVMTLDriver       ：${DST} (UUID=${UUID})"
+echo "  libnvmtl_translate：${XLATE_DST} (UUID=${XLATE_UUID:-N/A})"
 echo "  libvulkan_lisuan  ：${VK_DST} (UUID=${VK_UUID:-N/A}, IOKit-first 零泄漏)"
-echo "  liblsvt_h264      ：${VPU_DST} (UUID=${VPU_UUID:-N/A}, VC9000D H.264 VideoToolbox)"
+echo "  liblsvt_h264      ：${VPU_DST} (UUID=${VPU_UUID:-N/A}, VC9000D/E VideoToolbox)"
+echo "  shader cache      ：/Library/GPUBundles/nvmtl/{aircache,spvcache} (_windowserver:wheel 0755)"
 echo "  gf_drv_video.so   ：$([ -f "$GF_VA_DST" ] && echo "$GF_VA_DST (OK)" || echo "未找到，请手动拷贝")"
 echo "  说明              ：新启动的 App 立即生效；重启或 sudo killall WindowServer 后 WindowServer 生效。"
