@@ -224,6 +224,8 @@ static void nvmtl_alloc_failed(const char *what) {
 }
 @interface MTLIOAccelDevice : NSObject
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
+- (id<MTLSharedEvent>)newSharedEvent;
+- (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
@@ -2957,8 +2959,20 @@ static NSUInteger nvmtl_pso_cache_cap(void) {
     nvlog("newSharedTextureWithHandle: %p -> %p%s", (__bridge void *)h, (__bridge void *)t, !t ? " (nil)" : ours ? " shareable" : " NOT ours - left as it is");
     return t;
 }
+static BOOL nvmtl_native_shared_event_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NATIVE_SHARED_EVENT");
+        on = (e && e[0] == '0') ? 0 : 1;
+    }
+    return on != 0;
+}
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)h {
-    nvlog("newSharedEventWithHandle: %p -> nil (cross-process shared events are not built; apps3)", (__bridge void *)h);
+    if (h && nvmtl_native_shared_event_on()) {
+        id<MTLSharedEvent> e = [super newSharedEventWithHandle:h];
+        if (e) return e;
+    }
+    nvlog("newSharedEventWithHandle: %p -> nil", (__bridge void *)h);
     return nil;
 }
 
@@ -3125,7 +3139,16 @@ static NSUInteger nvmtl_pso_cache_cap(void) {
     nvlog("newResidencySetWithDescriptor: -> %p (residency is implicit here)", (__bridge void *)r); return r;
 }
 - (id<MTLEvent>)newEvent { NVMTLEvent *e = [NVMTLEvent new]; e->_dev = self; return e; }
-- (id<MTLSharedEvent>)newSharedEvent { NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; return e; }
+- (id<MTLSharedEvent>)newSharedEvent {
+    // Prefer Apple's native MTLIOAccelDevice _MTLSharedEvent so cross-GPU command buffers (e.g. Chrome/ANGLE on
+    // AMD/Intel waiting on a Lisuan shared event) can call Apple-private encodeKernelWaitEventCommandArgs:value:
+    // without crashing with NSInvalidArgumentException. Fall back to software NVMTLSharedEvent if unavailable.
+    if (nvmtl_native_shared_event_on()) {
+        id<MTLSharedEvent> e = [super newSharedEvent];
+        if (e) return e;
+    }
+    NVMTLSharedEvent *e = [NVMTLSharedEvent new]; e->_dev = self; return e;
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
 // Whether this process is a game, by what macOS's own Game Mode daemon reads from the app's Info.plist: the games category, or
 // LSSupportsGameMode. Used only by the opt-in Game Mode GPU priority (nvmtl_game_priority.h).

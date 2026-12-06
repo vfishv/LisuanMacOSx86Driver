@@ -20,6 +20,7 @@
     nvmtl_inflight *inflight;
     int aheadFailed;
     BOOL waitFolded;
+    BOOL waitListening;
     BOOL aheadEmpty;
     BOOL claimed;
     BOOL aheadSubmitting;
@@ -996,6 +997,16 @@ static void nvmtl_gsub_ahead_pass_unlocked(void) {
     }
     pthread_mutex_unlock(&nvmtl_ahead_pass_lock);
 }
+static MTLSharedEventListener *nvmtl_shared_event_listener(void) {
+    static MTLSharedEventListener *listener;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_t q = dispatch_queue_create("nvmtl.evwake",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+    });
+    return listener;
+}
 - (BOOL)nvmtlAdvancePart {
     if (_executionDone) return NO;
     if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
@@ -1022,7 +1033,24 @@ static void nvmtl_gsub_ahead_pass_unlocked(void) {
             return YES;
         }
         uint64_t have = ((uint64_t(*)(id,SEL))objc_msgSend)(part->waitEvent,@selector(signaledValue));
-        if (have < part->value) { @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; } return NO; }
+        if (have < part->value) {
+            // Native _MTLSharedEvent (from our MTLIOAccelDevice super or a foreign GPU such as AMD/Intel) is signaled
+            // outside nvmtl_event_signal(), so arm a one-shot MTLSharedEventListener to wake nvmtl_pump_buffers().
+            if (!part->waitListening &&
+                ![part->waitEvent isKindOfClass:[NVMTLEvent class]] &&
+                ![part->waitEvent isKindOfClass:[NVMTLSharedEvent class]] &&
+                [part->waitEvent respondsToSelector:@selector(notifyListener:atValue:block:)]) {
+                part->waitListening = YES;
+                [(id<MTLSharedEvent>)part->waitEvent notifyListener:nvmtl_shared_event_listener()
+                                                            atValue:part->value
+                                                              block:^(id<MTLSharedEvent> ev, uint64_t val) {
+                    (void)ev; (void)val;
+                    nvmtl_pump_buffers();
+                }];
+            }
+            @synchronized ([NVMTLCommandBuffer class]) { part->claimed = NO; }
+            return NO;
+        }
     }
     if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
         [self nvmtlMarkScheduled];
