@@ -1349,8 +1349,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
-    if (r->_surf && r->_plane == 0 && !r->_vramOn &&
-        nvmtl_ls_scanout_has_slot((uint32_t)IOSurfaceGetID(r->_surf))) {
+    if (r->_surf && !r->_vramOn) {
         NVMTLCommandBuffer *other = nvmtl_surface_foreign_writer(cb, r);
         if (other) [other waitUntilCompleted];
     }
@@ -1668,15 +1667,21 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
     @synchronized (nvmtl_surface_sync(r)) {
-    if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
-    const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
-    const uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
+    uint32_t curSeed = IOSurfaceGetSeed(r->_surf);
     const uint64_t curZcGen = (r->_plane == 0 && !r->_vramOn)
                             ? nvmtl_ls_scanout_current_gen((uint32_t)IOSurfaceGetID(r->_surf), curSeed)
                             : 0;
+    if (r->_clientWritten) {
+        nvmtl_busy_wait(r->_surf, r->_plane);
+        curSeed = IOSurfaceGetSeed(r->_surf);
+    } else if (curZcGen == 0 && nvmtl_busy_foreign(r->_surf, r->_plane)) {
+        r->_clientWritten = YES;
+        nvmtl_busy_wait(r->_surf, r->_plane);
+        curSeed = IOSurfaceGetSeed(r->_surf);
+    }
+    const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_surfSynced && curSeed == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen) &&
         curZcGen == r->_zcGen) return;
-    if (!r->_clientWritten && nvmtl_busy_foreign(r->_surf, r->_plane)) { r->_clientWritten = YES; nvmtl_busy_wait(r->_surf, r->_plane); }
     if (r->_surfSynced && !r->_vramOn && vgen == r->_surfGen && nvmtl_plane_seed_on()) {
         // the seed moved, but only through our own surface-outs of other planes: this plane's image is still current
         const uint32_t now = IOSurfaceGetSeed(r->_surf);

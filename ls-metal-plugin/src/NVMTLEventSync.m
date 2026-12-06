@@ -512,14 +512,18 @@ static int nvmtl_skip_empty_on(void) {
     // =1 for every surface write, =0 for none.
     static int after = -1;
     if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
-    static int isWS = -1;
-    if (isWS < 0) { const char *me = getprogname(); isWS = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
+    const BOOL isLisuan = (nvmtl_vk_vendor() == 0x4c54);
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) {
-        if (s == drawable || !after) continue;
+        if (!after) break;
         NVMTLTexture *r = s->_parent ? s->_parent : s;
+        if (!isLisuan && r == drawable) continue;
+        // On Lisuan 7G100 (0x4c54), there is no kernel IOSurface GPU-fence sync between processes or
+        // display-pipe transactions. Under surfshare=0 (r->_vramOn == NO), single-plane IOSurfaces
+        // (BGRA8/L10R/RGBA16F) must also defer "scheduled" until nvmtlSurfaceOut / SURF_PUBLISH lands,
+        // otherwise consumers read the previous frame sitting in that swapchain slot (A -> C -> B).
         if (after == 1 ||
-            (nvmtl_vk_vendor() == 0x4c54 && !isWS && r->_surf && r->_vramOn) ||
+            (isLisuan && r->_surf) ||
             (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1)))
             _scheduleAfterPublish = YES;
     }
@@ -632,7 +636,6 @@ static int nvmtl_skip_empty_on(void) {
         if ([obj isKindOfClass:[NVMTLSubmissionPart class]])
             nvmtl_part_wait_ahead_submitting((NVMTLSubmissionPart *)obj);
     }
-    if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
     for (NSUInteger i = _nextPart; i < _parts.count; i++) {
         NVMTLSubmissionPart *p = _parts[i];
         if (![p isKindOfClass:[NVMTLSubmissionPart class]] || !p->inflight) continue;
@@ -644,6 +647,12 @@ static int nvmtl_skip_empty_on(void) {
             [nvmtl_quarantined_parts addObject:p];
         }
     }
+    // Clear pending surface-write tracking and cross-process busy flags BEFORE firing deferred
+    // scheduled callbacks or dispatching drawable presents, so WindowServer immediately observes
+    // busy.done=1 and the published pixels without polling or sampling a stale swapchain slot.
+    nvmtl_surface_finish_writes(self);
+    nvmtl_busy_mark_done(self);
+    if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
     if (!error && _presentations.count) {
         // Present on a serial queue of its own, in order, not on the execution queue: -[CAMetalDrawable present] takes the
         // layer's lock, which -[CAMetalLayer nextDrawable] holds on the app's thread, and a hook inside nextDrawable (the
@@ -663,8 +672,6 @@ static int nvmtl_skip_empty_on(void) {
     double deviceStart = 0, deviceEnd = 0;
     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
-    nvmtl_surface_finish_writes(self);
-    nvmtl_busy_mark_done(self);
     [_completionCondition lock];
     _gpuStart = deviceStart; _gpuEnd = deviceEnd;
     _legacyKernelEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
