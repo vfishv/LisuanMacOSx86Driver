@@ -70,7 +70,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.29)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.30)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -274,10 +274,10 @@ static int       gFastWaitEnabled    = 1; /* RW sysctl debug.lsdrm_fastwait (1=a
 static uint32_t  gWaitSpinHits       = 0; /* RO sysctl debug.lsdrm_wait_spin */
 static uint32_t  gWaitUsHits         = 0; /* RO sysctl debug.lsdrm_wait_us */
 static uint32_t  gWaitMsHits         = 0; /* RO sysctl debug.lsdrm_wait_ms */
-/* 1.3.29 PCIe MSI Phb (Fence) IRQ foundation: count-only by default (debug.lsdrm_irq_wait=0),
- * live RW hot-toggle to 1 for MSI fence wakeup, -lsnoirq boot-arg kill switch, and built-in storm guard. */
+/* 1.3.29/1.3.30 PCIe MSI Phb (Fence) IRQ: default ON (debug.lsdrm_irq_wait=1) after live verification,
+ * live RW toggle to 0 for polling fallback, -lsnoirq boot-arg kill switch, and built-in storm guard. */
 static int       gIrqBootOff         = 0; /* set by boot-arg -lsnoirq */
-static int       gIrqWaitEnabled     = 0; /* RW sysctl debug.lsdrm_irq_wait (default 0=count-only, 1=MSI wakeup) */
+static int       gIrqWaitEnabled     = 1; /* RW sysctl debug.lsdrm_irq_wait (1.3.30 default 1=MSI wakeup, 0=count-only) */
 static int       gIrqActive          = 0; /* RO sysctl debug.lsdrm_irq_active (1=HW MSI + Phb mask 0x10 armed) */
 static uint32_t  gIrqCount           = 0; /* RO sysctl debug.lsdrm_irq_count (total non-spurious HW IRQs) */
 static uint32_t  gIrqPhbCount        = 0; /* RO sysctl debug.lsdrm_irq_phb (Phb 0x10 fence IRQs) */
@@ -286,7 +286,10 @@ static int       gIrqStormTripped    = 0; /* RO sysctl debug.lsdrm_irq_storm (0=
 static volatile SInt32 gFenceWaiters = 0; /* live count of threads sleeping/entering MSI fence wait */
 static uint32_t  gWaitIrqHits        = 0; /* RO sysctl debug.lsdrm_wait_irq (fence waits satisfied in IRQ loop) */
 static uint32_t  gWaitIrqWakes       = 0; /* RO sysctl debug.lsdrm_wait_irq_wakes (THREAD_AWAKENED by MSI) */
-static uint32_t  gWaitIrqTimeouts    = 0; /* RO sysctl debug.lsdrm_wait_irq_tmo (2 ms safety-cap wakeups) */
+static uint32_t  gWaitIrqTimeouts    = 0; /* RO sysctl debug.lsdrm_wait_irq_tmo (10 ms safety-cap wakeups) */
+/* 1.3.30 Hardware Clock Gating (A1: 0x10768=0x01561021, 0x1076c=0x00461021; misc.dis:0x0000, lisuan_drv.c:84) */
+static int       gCgEnabled          = 0; /* RW sysctl debug.lsdrm_cg (default 0 at boot; lscg=1 / -lscgoff) */
+static int       gCgBootOff          = 0; /* set by boot-arg -lscgoff */
 static int       gSyncobjWaitEnabled = 1; /* RW sysctl debug.lsdrm_syncobj_wait (1=real fence wait, 0=immediate-return fallback) */
 static uint32_t  gSyncobjWaits       = 0; /* RO sysctl debug.lsdrm_syncobj_waits */
 static uint32_t  gSyncobjTimeouts    = 0; /* RO sysctl debug.lsdrm_syncobj_timeouts */
@@ -529,6 +532,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_set_cf_enable(sl.rdev, (gCfBootOff == 0) ? gCfEnabled : 0);
     ls_render_set_huge_page(sl.rdev, (gHugePageBootOff == 0) ? gHugePageEnabled : 0);
     ls_render_set_ban_config(sl.rdev, (gBanBootOff == 0) ? gBanEnabled : 0, gBanThreshold);
+    ls_render_set_cg_enable(sl.rdev, (gCgBootOff == 0) ? gCgEnabled : 0);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
         LSDRM_LOG("ls_render_hw_init failed (%d)", rc);
@@ -717,7 +721,7 @@ static int lsdrm_wait_fence_irq_loop(volatile uint64_t *fv, uint64_t target,
             break;
         }
         uint64_t remUs = (effDeadlineNs - t) / 1000ULL;
-        uint32_t capUs = (remUs > 2000ULL) ? 2000u : (remUs > 0ULL ? (uint32_t)remUs : 1u);
+        uint32_t capUs = (remUs > 10000ULL) ? 10000u : (remUs > 0ULL ? (uint32_t)remUs : 1u);
         uint64_t dl = 0;
         clock_interval_to_deadline(capUs, kMicrosecondScale, &dl);
         int wr = IOLockSleepDeadline(gFenceWaitLock, (void *)&gFenceWaitChan, dl, THREAD_UNINT);
@@ -2712,6 +2716,17 @@ bool LsDRMDevice::start(IOService *provider) {
         gIrqWaitEnabled = 0;
         LSDRM_LOG("PCIe MSI fence IRQ locked OFF by -lsnoirq boot-arg");
     }
+    if (PE_parse_boot_argn("-lscgoff", nullptr, 0)) {
+        gCgBootOff = 1;
+        gCgEnabled = 0;
+        LSDRM_LOG("Hardware clock gating locked OFF by -lscgoff boot-arg");
+    } else {
+        int cgFlag = 0;
+        if (PE_parse_boot_argn("lscg", &cgFlag, sizeof cgFlag) && cgFlag != 0) {
+            gCgEnabled = 1;
+            LSDRM_LOG("Hardware clock gating auto-enabled by lscg=%d boot-arg", cgFlag);
+        }
+    }
     int roFlag = 0, noMhbFlag = 0;
     PE_parse_boot_argn("lsdrm_ro", &roFlag, sizeof roFlag);
     PE_parse_boot_argn("lsdrm_nomhb", &noMhbFlag, sizeof noMhbFlag);
@@ -3531,6 +3546,63 @@ static int lsdrm_sysctl_ban_threshold SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_cg SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gCgBootOff != 0) ? 0 : gCgEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gCgBootOff != 0 && val != 0) return EPERM;
+    int newVal = (val != 0) ? 1 : 0;
+    uint32_t r10768 = 0u, r1076c = 0u;
+    bool applied = false;
+    if (gLock) {
+        IOLockLock(gLock);
+        gCgEnabled = newVal;
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (!sl.used || sl.gone || sl.readOnly || sl.suspended) continue;
+            if (sl.rdev) {
+                ls_render_set_cg_enable(sl.rdev, newVal);
+                if (sl.hwInited) ls_render_drain_idle(sl.rdev, 50u);
+            }
+            if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                uint8_t *mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                ls_gf_init_pwm_setting(mmio, newVal != 0, false);
+                r10768 = k_mmio_r32(mmio + 0x10768u);
+                r1076c = k_mmio_r32(mmio + 0x1076cu);
+                applied = true;
+            }
+        }
+        IOLockUnlock(gLock);
+    } else {
+        gCgEnabled = newVal;
+    }
+    LSDRM_LOG("debug.lsdrm_cg set to %d (applied=%d 0x10768=0x%08x 0x1076c=0x%08x)",
+              gCgEnabled, applied ? 1 : 0, r10768, r1076c);
+    return 0;
+}
+
+static int lsdrm_sysctl_cg_regs SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[96];
+    strlcpy(buf, "unavailable", sizeof(buf));
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (sl.used && !sl.gone && !sl.suspended && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                const uint8_t *mmio = (const uint8_t *)sl.bar2Map->getVirtualAddress();
+                uint32_t r68 = k_mmio_r32(mmio + 0x10768u);
+                uint32_t r6c = k_mmio_r32(mmio + 0x1076cu);
+                snprintf(buf, sizeof(buf), "0x10768=0x%08x 0x1076c=0x%08x (cg=%d)", r68, r6c, gCgEnabled);
+                break;
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
 static int lsdrm_sysctl_irq_wait SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     int val = (gIrqBootOff != 0 || gIrqStormTripped != 0) ? 0 : gIrqWaitEnabled;
@@ -3875,7 +3947,7 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_threshold, CTLTYPE_INT | CTLFLAG_RW | CT
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_vms,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 26, lsdrm_sysctl_stat, "IU", "LsDRM cumulative non-WindowServer VMs banned after GPU hangs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_rejects,CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 27, lsdrm_sysctl_stat, "IU", "LsDRM cumulative CS/SYNC/VPU submits rejected from banned VMs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_last_guilty,   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_last_guilty, "A", "Last GPU hang guilty VM summary");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_wait,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_wait, "I", "Enable PCIe MSI Phb fence wakeup (0=count-only default, 1=MSI wakeup; -lsnoirq locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_wait,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_wait, "I", "Enable PCIe MSI Phb fence wakeup (1=MSI wakeup default, 0=count-only; -lsnoirq locks OFF)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_active,    CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqActive,        0, "LsDRM PCIe MSI + Phb (0x10) hardware IRQ armed (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_count,     CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqCount,         0, "LsDRM total non-spurious PCIe MSI hardware IRQs");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_phb,       CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqPhbCount,      0, "LsDRM Phb (0x10) fence completion MSI IRQs");
@@ -3883,7 +3955,9 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_spurious,  CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_storm,     CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqStormTripped,  0, "LsDRM MSI IRQ storm guard state (0=ok, 1=spurious, 2=rate)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqHits,      0, "LsDRM fence waits satisfied via MSI IRQ sleep loop");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_wakes,CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqWakes,     0, "LsDRM fence wait sleeps woken by MSI THREAD_AWAKENED");
-SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 2 ms safety cap");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 10 ms safety cap");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg,            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg, "I", "Enable 7G100 hardware clock gating 0x10768/0x1076c (0=off default, 1=Linux default; -lscgoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg_regs,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg_regs, "A", "LsDRM live BAR2 clock gating register readback (0x10768/0x1076c)");
 
 static bool gSysctlRegistered = false;
 
@@ -3988,10 +4062,12 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq);
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_wakes);
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cg);
+        sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.29 MSI-Phb-IRQ irq_wait=%d(-lsnoirq=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF-default-ON cf_enable=%d + GCE-Ring1 gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
-              gIrqWaitEnabled, gIrqBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.30 MSI-Phb-IRQ irq_wait=%d(-lsnoirq=%d,cap=10ms) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+              gIrqWaitEnabled, gIrqBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -4080,6 +4156,8 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_wakes);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cg);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_cg_regs);
         gSysctlRegistered = false;
     }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
@@ -4090,4 +4168,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.29", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.30", lsdrm_kmod_start, lsdrm_kmod_stop) }

@@ -2292,6 +2292,45 @@ int main(void) {
         if (!oks) fails++;
     }
 
+    /* Check T (1.3.30): Hardware clock gating (A1: 0x10768/0x1076c) on init & recovery */
+    {
+        int okt = 1;
+        ls_render_env envT = env;
+        envT.init_mhb_pci = 1u;
+        ls_render_dev *rT = ls_render_create(&envT);
+        uint32_t init0_68 = 0xdeadbeefu, init0_6c = 0xdeadbeefu;
+        uint32_t rec1_68  = 0u,          rec1_6c  = 0u;
+        uint32_t rec0_68  = 0xdeadbeefu, rec0_6c  = 0xdeadbeefu;
+        if (!rT) {
+            okt = 0;
+        } else {
+            /* Default cg_enabled=0 -> init writes 0/0 */
+            if (ls_render_hw_init(rT) != 0) okt = 0;
+            memcpy(&init0_68, g_mmio_base + 0x10768u, 4);
+            memcpy(&init0_6c, g_mmio_base + 0x1076cu, 4);
+            /* Enable cg_enabled=1 -> recover_gpu_ex writes 0x01561021 / 0x00461021 */
+            ls_render_set_cg_enable(rT, 1);
+            ls_render_recover_gpu_ex(rT, 0, 0, NULL);
+            memcpy(&rec1_68, g_mmio_base + 0x10768u, 4);
+            memcpy(&rec1_6c, g_mmio_base + 0x1076cu, 4);
+            /* Disable cg_enabled=0 -> recover_gpu_ex restores 0 / 0 */
+            ls_render_set_cg_enable(rT, 0);
+            ls_render_recover_gpu_ex(rT, 0, 0, NULL);
+            memcpy(&rec0_68, g_mmio_base + 0x10768u, 4);
+            memcpy(&rec0_6c, g_mmio_base + 0x1076cu, 4);
+            ls_render_destroy(rT);
+            if (init0_68 != 0u || init0_6c != 0u ||
+                rec1_68 != 0x01561021u || rec1_6c != 0x00461021u ||
+                rec0_68 != 0u || rec0_6c != 0u) {
+                okt = 0;
+            }
+        }
+        printf("  [CHECK T] 1.3.30 HW clock gating (init0=%x/%x rec1=%08x/%08x rec0=%x/%x): %s\n",
+               init0_68, init0_6c, rec1_68, rec1_6c, rec0_68, rec0_6c,
+               okt ? "PASS" : "FAIL");
+        if (!okt) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

@@ -444,6 +444,9 @@ struct ls_render_dev {
 
     /* 1.3.29 PCIe MSI Phb fence IRQ active flag (skip pre-doorbell clear_fence_irq when ISR owns 0x22c044) */
     int           irq_active;
+
+    /* 1.3.30 Hardware clock gating (A1: 0x10768=0x01561021, 0x1076c=0x00461021; default 0 at boot) */
+    int           cg_enabled;
 };
 
 static void copy_proc_name(char dst[32], const char *src) {
@@ -2334,7 +2337,7 @@ int ls_render_hw_init(ls_render_dev *d) {
                           (int)(d->env.mhb_num ? d->env.mhb_num : 6),
                           false);
         ls_gf_map_cf_buffer(d->env.mmio_base); /* lisuan_drv.c:482: enable MHB CF map bit31 at boot */
-        ls_gf_pci_mem_config_init(d->env.mmio_base, false, false);
+        ls_gf_pci_mem_config_init(d->env.mmio_base, d->cg_enabled != 0, false);
     }
 
     /* 4. Program bypass window & VF0 FB limit (lisuan_vm.c:843-855) — ZERO display touches! */
@@ -3186,6 +3189,11 @@ void ls_render_set_irq_active(ls_render_dev *d, int active) {
     d->irq_active = active ? 1 : 0;
 }
 
+void ls_render_set_cg_enable(ls_render_dev *d, int enabled) {
+    if (!d) return;
+    d->cg_enabled = enabled ? 1 : 0;
+}
+
 void ls_render_set_ban_config(ls_render_dev *d, int enabled, uint32_t threshold) {
     if (!d) return;
     d->ban_enabled = enabled ? 1 : 0;
@@ -3740,7 +3748,7 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
                       d->env.mhb_num ? (int)d->env.mhb_num : 6, false);
     ls_gf_map_cf_buffer(d->env.mmio_base);
     if (!do_hw_reset || d->env.init_mhb_pci) {
-        ls_gf_pci_mem_config_init(d->env.mmio_base, false, false);
+        ls_gf_pci_mem_config_init(d->env.mmio_base, d->cg_enabled != 0, false);
     }
 
     /* Program bypass window & VF0 FB limit — EXACT match to ls_render_hw_init:972-975 */

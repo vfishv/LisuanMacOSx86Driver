@@ -201,6 +201,7 @@ uint64_t ls_render_owner_va_gen(const ls_render_dev *dev, uint64_t owner_id);
 void     ls_render_set_cf_enable(ls_render_dev *dev, int enabled);
 void     ls_render_set_huge_page(ls_render_dev *dev, int enabled);
 void     ls_render_set_irq_active(ls_render_dev *dev, int active);
+void     ls_render_set_cg_enable(ls_render_dev *dev, int enabled);
 int      ls_render_take_pending_cf_fence(ls_render_dev *dev, uint64_t *fence_out, uint64_t *fence_vram_off_out);
 
 /* 1.3.22/1.3.23 Read-only CF/DCC hardware probe (Ring1 GCE 1:1 bypass read -> 4 KiB BAR0 scratch page)
