@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define LS_DDM_MAX_PORTS 4
-#define LS_DDM_MAX_MODES 96
+#define LS_DDM_MAX_MODES 128
 
 typedef struct LsDdmMode {
     uint32_t clock_khz;
@@ -39,8 +39,22 @@ typedef struct LsDdmMode {
     uint8_t  vsync_pos;   /* 1 if +vsync */
     uint8_t  bpc10;       /* 1 if mode supports RGB444 10-bpc (DISP_COLOR_DEPTH_10) */
     uint8_t  is_vrr;      /* 1.2.12: 1 for dedicated VRR twin mode (vbe > 0), 0 for fixed refresh mode */
+    uint8_t  is_hdr;      /* 1.2.14: 1 for HDR10 (PQ/ST2084 + BT.2020 10-bpc) twin mode, 0 for SDR */
     uint16_t ddm_idx;     /* index in conn->mode_list.modes, or 0xFFFF for synthesized GOP mode */
 } LsDdmMode;
+
+typedef struct LsDdmHdrStaticMeta {
+    uint8_t  eotf;        /* 0=SDR (DISP_EOTF_TRADITIONAL_GAMMA_SDR), 2=ST2084 (DISP_EOTF_SMPTE_ST2084) */
+    uint8_t  valid;       /* 1 if mastering primaries/luminance below are populated from OS */
+    uint16_t primary_x[3]; /* CIE 1931 primaries x in 0.00002 units (0..50000) */
+    uint16_t primary_y[3]; /* CIE 1931 primaries y in 0.00002 units (0..50000) */
+    uint16_t white_x;      /* CIE 1931 white point x in 0.00002 units */
+    uint16_t white_y;      /* CIE 1931 white point y in 0.00002 units */
+    uint16_t max_lum;      /* max display mastering luminance (1 cd/m^2) */
+    uint16_t min_lum;      /* min display mastering luminance (0.0001 cd/m^2) */
+    uint16_t max_cll;      /* MaxCLL (1 cd/m^2) */
+    uint16_t max_fall;     /* MaxFALL (1 cd/m^2) */
+} LsDdmHdrStaticMeta;
 
 typedef struct LsDdmPortInfo {
     uint8_t   connected;
@@ -58,6 +72,11 @@ typedef struct LsDdmPortInfo {
     uint8_t   vrr_supported;     /* 1 if vrr_dpcd_support && vrr_min_hz > 0 && vrr_max_hz > vrr_min_hz */
     uint16_t  vrr_min_hz;        /* EDID monitor_range.min_vfreq */
     uint16_t  vrr_max_hz;        /* EDID monitor_range.max_vfreq */
+    uint8_t   hdr_eotf_mask;     /* 1.2.14: CTA-861 Ext 0x06 EOTF bitmask (bit 2 = SMPTE ST 2084 / PQ) */
+    uint8_t   hdr_st2084_cap;    /* 1.2.14: 1 if EDID advertises SMPTE ST 2084 / HDR10 */
+    uint8_t   hdr_max_lum_code;  /* 1.2.14: CTA-861 Ext 0x06 Desired Content Max Luminance code */
+    uint8_t   hdr_max_fall_code; /* 1.2.14: CTA-861 Ext 0x06 Desired Content Max Frame-average Luminance code */
+    uint16_t  hdr_edid_max_nits; /* 1.2.14: decoded 50 * 2^(hdr_max_lum_code / 32) cd/m^2 */
     uint8_t   edid[512];
 } LsDdmPortInfo;
 
@@ -88,6 +107,22 @@ uint32_t ls_ddm_get_port_modes(LsDdmCtx *ctx, uint32_t port,
  * bpc: 8 (X8R8G8B8, 8 bpc) or 10 (X2R10G10B10, 10 bpc). */
 int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
                     uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc);
+
+/* 1.2.14 HDR10-aware per-port atomic hardware modeset.
+ * Grounded in disp_crtc.c:398-409, disp_dp_encoder.c:89-95,303-312,685-710,774-843,883-891,2090,
+ *             disp_hdmi_encoder.c:547-582,620-652:
+ *   hdr_enable=1: forces 10 bpc (X2R10G10B10), DISP_COLORIMETRY_RGB_BT2020, VESA full range,
+ *                 MSA MISC1[6]=1 (msa_ref_vsc), DP VSC SDP (BT.2020 RGB 10 bpc) +
+ *                 DP DRM InfoFrame SDP (0x87 v1.3, EOTF=2 ST2084, Static Metadata Type 1).
+ *   hdr_enable=0: sets DISP_COLORIMETRY_SRGB, hdr_mode=0, EOTF=0 SDR DRM InfoFrame (clean HDR exit). */
+int ls_ddm_set_mode_hdr(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
+                        uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc,
+                        int hdr_enable, const LsDdmHdrStaticMeta *hdr_meta);
+
+/* 1.2.14 Zero-flicker live DP DRM InfoFrame SDP update while HDR10 is active.
+ * Writes Reg_Dpt_Reg10..Reg18 + Reg_Dpt_Reg0d into an alternate SDP FIFO slot in the active group
+ * and clears the previous DRM slot; never blanks, never touches VSC SDP or DP Link Training. */
+int ls_ddm_update_hdr_sdp(LsDdmCtx *ctx, uint32_t port, const LsDdmHdrStaticMeta *hdr_meta);
 
 /* Per-port DPMS power control (enable=0: sleep/blank, enable=1: wake/re-train). */
 int ls_ddm_dpms(LsDdmCtx *ctx, uint32_t port, int enable);

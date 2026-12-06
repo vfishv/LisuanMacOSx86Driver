@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.13 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.14 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -13,6 +13,7 @@
  *   - Pre-reserved idle Head 1 at boot so single-display boots hotplug a 2nd monitor on any DP port
  *   - Per-head hardware cursor plane (DISP_CURSOR_PLANE, debug.lsgopfb_hwcursor)
  *   - DP Adaptive-Sync / FreeSync VRR (kIORangeSupportsVRR + kIOFBVariableRefreshRate, default OFF)
+ *   - DP HDR10 static metadata output (BT.2020/BT.2100 10-bpc VSC SDP + DRM InfoFrame SDP + kIOFBHDRMetaDataAttribute)
  *
  * Safety boot-args:
  *   -lsgopfboff      : decline completely
@@ -25,6 +26,7 @@
  *   -lsflipoff       : single-buffer mode only
  *   -lshwcursoroff   : disable hardware cursor plane completely
  *   -lsvrroff        : disable DP Adaptive-Sync / FreeSync VRR capability & writes completely
+ *   -lshdroff        : disable DP HDR10 capability advertising, modes & SDP output completely
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -65,9 +67,19 @@ static SInt64 gCntHwCursorFallbacks = 0;  /* RO sysctl debug.lsgopfb_hwcursor_fa
 static SInt64 gCntHpdWakes          = 0;  /* RO sysctl debug.lsgopfb_hpd_wakes */
 static SInt64 gCntGammaCalls        = 0;  /* RO sysctl debug.lsgopfb_gamma_calls */
 static SInt64 gCntGammaBlackIgnored = 0;  /* RO sysctl debug.lsgopfb_gamma_black_ignored */
+static int    gLsGopHdrOn           = 0;  /* RW sysctl debug.lsgopfb_hdr (1.2.14 default 0 = SDR at boot) */
+static int    gLsGopHdrCap          = 0;  /* RO sysctl debug.lsgopfb_hdr_cap (head 0 EDID ST 2084 cap) */
+static int    gLsGopHdrEotf         = 0;  /* RO sysctl debug.lsgopfb_hdr_eotf (head 0 CTA Ext 0x06 EOTF mask) */
+static int    gLsGopHdrEdidNits     = 0;  /* RO sysctl debug.lsgopfb_hdr_edid_nits (decoded EDID max cd/m^2) */
+static int    gLsGopHdrActive       = 0;  /* RO sysctl debug.lsgopfb_hdr_active (1 = DP VSC+DRM HDR10 live) */
+static int    gLsGopHdrMaxNits      = 0;  /* RO sysctl debug.lsgopfb_hdr_max_nits (active mastering max nits) */
+static int    gLsGopHdrCll          = 0;  /* RO sysctl debug.lsgopfb_hdr_cll (active MaxCLL cd/m^2) */
+static int    gLsGopHdrFall         = 0;  /* RO sysctl debug.lsgopfb_hdr_fall (active MaxFALL cd/m^2) */
+static SInt64 gCntHdrMetaUpdates    = 0;  /* RO sysctl debug.lsgopfb_hdr_meta_cnt */
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
@@ -109,6 +121,24 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_gamma_calls, CTLFLAG_RD | CTLFLAG_LOCKED |
             &gCntGammaCalls, "Number of setGammaTable calls received by LsGopFB");
 SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_gamma_black_ignored, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntGammaBlackIgnored, "Number of all-black reconnect/disconnected Gamma LUTs ignored");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_hdr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_hdr, "I", "Force DP HDR10 (VSC+DRM SDP, 10 bpc BT.2020) on head 0 (0=SDR default, 1=HDR10; -lshdroff locks OFF)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_cap, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrCap, 0, "Head 0 EDID HDR10 (CTA-861 Ext 0x06 SMPTE ST 2084 / PQ) capability");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_eotf, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrEotf, 0, "Head 0 raw EDID CTA-861 Ext 0x06 EOTF bitmask (bit 2 = ST 2084)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_edid_nits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrEdidNits, 0, "Head 0 decoded EDID max luminance (cd/m^2)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_active, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrActive, 0, "1 when Head 0 DP HDR10 (VSC BT.2020 + DRM InfoFrame ST 2084) is active");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_max_nits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrMaxNits, 0, "Head 0 last applied HDR10 mastering max luminance (cd/m^2)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_cll, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrCll, 0, "Head 0 last applied HDR10 MaxCLL (cd/m^2)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_fall, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHdrFall, 0, "Head 0 last applied HDR10 MaxFALL (cd/m^2)");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_hdr_meta_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntHdrMetaUpdates, "Number of kIOFBHDRMetaDataAttribute updates received from WindowServer");
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -158,7 +188,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.13", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.14", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -318,6 +348,15 @@ class LsGopFB : public IOFramebuffer {
     uint32_t          fVrrMaxHz = 0u;
     uint32_t          fVrrLinsert = 0u;
 
+    /* 1.2.14 DP HDR10 static metadata state (default SDR at boot; -lshdroff locks OFF) */
+    bool               fHdrBootOff = false;
+    bool               fHdrCap = false;
+    uint8_t            fHdrEotfMask = 0u;
+    uint16_t           fHdrEdidMaxNits = 0u;
+    bool               fHdrActive = false;
+    bool               fHdrForced = false;
+    LsDdmHdrStaticMeta fHdrMeta = {};
+
     static constexpr uint32_t kPlnsOffTable[4] = { 0x9000u, 0xa000u, 0xb000u, 0xc000u };
     /* Official Linux disp_reg.h:13-16, SR_register.h:73/648-657, PLNS_register.h:694-1016,1546-1559 */
     static constexpr uint32_t kSrOffTable[4]   = { 0x5010u, 0x5210u, 0x5410u, 0x5610u };
@@ -385,6 +424,32 @@ class LsGopFB : public IOFramebuffer {
         syncVrrHead0Sysctls();
     }
 
+    bool hdrCapable() const {
+        return !fHdrBootOff && fAllow10Bit && fModesetEnabled && fHdrCap;
+    }
+
+    void syncHdrHead0Sysctls() const {
+        if (fIsSecondary) return;
+        gLsGopHdrOn       = fHdrActive ? 1 : 0;
+        gLsGopHdrCap      = hdrCapable() ? 1 : 0;
+        gLsGopHdrEotf     = (int)fHdrEotfMask;
+        gLsGopHdrEdidNits = (int)fHdrEdidMaxNits;
+        gLsGopHdrActive   = fHdrActive ? 1 : 0;
+        gLsGopHdrMaxNits  = fHdrMeta.valid ? (int)fHdrMeta.max_lum : (int)fHdrEdidMaxNits;
+        gLsGopHdrCll      = fHdrMeta.valid ? (int)fHdrMeta.max_cll : 0;
+        gLsGopHdrFall     = fHdrMeta.valid ? (int)fHdrMeta.max_fall : 0;
+    }
+
+    void updateHdrCapsFromPort(const LsDdmPortInfo &pi) {
+        fHdrEotfMask    = pi.hdr_eotf_mask;
+        fHdrCap         = (pi.hdr_st2084_cap != 0u);
+        fHdrEdidMaxNits = pi.hdr_edid_max_nits;
+        if (!hdrCapable() && !fHdrForced) {
+            fHdrActive = false;
+        }
+        syncHdrHead0Sysctls();
+    }
+
     /* Publish IODisplayTimingRangeV1 (kIOFBTimingRangeKey) with kIORangeSupportsVRR when panel is VRR-capable.
      * Matches macOS 15 NVRMFB reference (nvrm-fb.cpp:4519-4545); ZERO hardware writes. */
     void publishTimingCaps() {
@@ -425,6 +490,10 @@ class LsGopFB : public IOFramebuffer {
                                            (fAllow10Bit ? kIORangeBitsPerColorComponent10 : 0u);
         r.supportedColorimetryModes     = kIORangeColorimetryNativeRGB | kIORangeColorimetrysRGB;
         r.supportedDynamicRangeModes    = kIORangeDynamicRangeSDR;
+        if (hdrCapable()) {
+            r.supportedColorimetryModes  |= kIORangeColorimetryBT2020 | kIORangeColorimetryBT2100;
+            r.supportedDynamicRangeModes |= kIORangeDynamicRangeHDR10;
+        }
         if (OSData *d = OSData::withBytes(&r, (unsigned int)sizeof(r))) {
             setProperty(kIOFBTimingRangeKey, d);
             d->release();
@@ -478,6 +547,112 @@ public:
               fHeadIndex, 'A' + (int)fPortIdx, on ? "ON" : "OFF",
               activeMode.hdisplay, activeMode.vdisplay, activeMode.vrefresh,
               fVrrLinsert, fVrrMinHz, fVrrMaxHz);
+        return kIOReturnSuccess;
+    }
+
+    /* 1.2.14 Live DP HDR10 toggle for head 0 (sysctl debug.lsgopfb_hdr=1/0) */
+    IOReturn setHdrEnabled(bool on) {
+        if (fHdrBootOff) return on ? kIOReturnNotPermitted : kIOReturnSuccess;
+        if (!fDdm || !fModesetEnabled || !fConnected || fPortIdx >= LS_DDM_MAX_PORTS) {
+            fHdrActive = false;
+            fHdrForced = false;
+            syncHdrHead0Sysctls();
+            return on ? kIOReturnNotReady : kIOReturnSuccess;
+        }
+        LsDdmMode m {};
+        if (fStateLock) IOLockLock(fStateLock);
+        if (fCurModeId >= 1 && fCurModeId <= (IODisplayModeID)fModeCount) {
+            m = fModes[fCurModeId - 1];
+        } else {
+            m = synthesizeTiming(fWidth ? fWidth : fGopWidth, fHeight ? fHeight : fGopHeight, 60u);
+        }
+        if (fStateLock) IOLockUnlock(fStateLock);
+
+        const uint32_t newPitch = alignPitch(m.hdisplay);
+        const uint64_t newBytes = (uint64_t)newPitch * (uint64_t)m.vdisplay;
+        if (newBytes > fSlotBytes) return kIOReturnUnsupportedMode;
+
+        hwCursorDisableSafe(true);
+        if (fStateLock) IOLockLock(fStateLock);
+        fFlipReady = false;
+        fVblPaused = true;
+        if (fStateLock) IOLockUnlock(fStateLock);
+        IODelay(200);
+
+        const uint8_t bpc = (on || fCurDepth == 1) ? 10u : 8u;
+        int rc = ls_ddm_set_mode_hdr(fDdm, fPortIdx, &m, fBar0Off, newPitch, bpc,
+                                     on ? 1 : 0, on ? &fHdrMeta : nullptr);
+        if (rc != 0) {
+            if (fStateLock) IOLockLock(fStateLock);
+            updateDoubleBufferGeometry(fWidth, fHeight, fRowBytes);
+            fVblPaused = false;
+            if (fStateLock) IOLockUnlock(fStateLock);
+            IOLog("LsGopFB: head %u (DP_%c): setHdr(%d) FAILED rc=%d\n",
+                  fHeadIndex, portChar(fPortIdx), on ? 1 : 0, rc);
+            return kIOReturnError;
+        }
+
+        if (fStateLock) IOLockLock(fStateLock);
+        updateDoubleBufferGeometry(m.hdisplay, m.vdisplay, newPitch);
+        fHwModeApplied     = true;
+        fModeSwitchedByDdm = true;
+        fHdrActive         = on;
+        fHdrForced         = on;
+        applyVsyncOnFlip(gLsGopVsyncFlip != 0);
+        if (!on) reapplyCachedGamma();
+        updateTimingLocked(m);
+        fVblPaused = false;
+        syncHdrHead0Sysctls();
+        const bool restoreVrr = fVrrOn && vrrCapable();
+        if (fStateLock) IOLockUnlock(fStateLock);
+
+        if (restoreVrr) {
+            uint32_t lins = 0u;
+            if (ls_ddm_set_freesync(fDdm, fPortIdx, &m, 1, &lins) == 0) {
+                fVrrLinsert = lins;
+                syncVrrHead0Sysctls();
+            }
+        }
+        IOLog("LsGopFB: head %u (DP_%c): HDR10 %s via sysctl (%ux%u@%uHz %ubpc edid_hdr_cap=%d)\n",
+              fHeadIndex, portChar(fPortIdx), on ? "ON" : "OFF",
+              m.hdisplay, m.vdisplay, m.vrefresh, (unsigned)bpc, fHdrCap ? 1 : 0);
+        return kIOReturnSuccess;
+    }
+
+    /* 1.2.14 kIOFBHDRMetaDataAttribute ('hdrm', IOFBHDRMetaDataV1): cache mastering metadata and
+     * push zero-flicker live DP DRM InfoFrame SDP update when HDR10 is active (nvrm-fb.cpp:5332-5359). */
+    IOReturn setHdrMeta(const void *meta) {
+        if (fHdrBootOff || !meta) return kIOReturnUnsupported;
+        const IOFBHDRMetaDataV1 &v = ((const IOFBHDRMetaData *)meta)->v1;
+        LsDdmHdrStaticMeta hm {};
+        hm.eotf         = 2u; /* DISP_EOTF_SMPTE_ST2084 */
+        hm.valid        = 1u;
+        hm.primary_x[0] = v.displayPrimary_X0; hm.primary_y[0] = v.displayPrimary_Y0;
+        hm.primary_x[1] = v.displayPrimary_X1; hm.primary_y[1] = v.displayPrimary_Y1;
+        hm.primary_x[2] = v.displayPrimary_X2; hm.primary_y[2] = v.displayPrimary_Y2;
+        hm.white_x      = v.displayPrimary_X;  hm.white_y      = v.displayPrimary_Y;
+        hm.max_lum      = v.desiredLuminance_Max;
+        hm.min_lum      = v.desiredLuminance_Min;
+        hm.max_cll      = v.desiredLightLevel_Max;
+        hm.max_fall     = v.desiredLightLevel_Avg;
+
+        if (fStateLock) IOLockLock(fStateLock);
+        fHdrMeta = hm;
+        const bool pushLive = fHdrActive && fConnected && fPoweredOn && fDdm && fPortIdx < LS_DDM_MAX_PORTS;
+        syncHdrHead0Sysctls();
+        if (fStateLock) IOLockUnlock(fStateLock);
+
+        SInt64 cnt = OSAddAtomic64(1, &gCntHdrMetaUpdates);
+        if (cnt < 16) {
+            IOLog("LsGopFB: head %u (DP_%c): kIOFBHDRMetaDataAttribute #%lld max=%u min=%u cll=%u fall=%u live=%d\n",
+                  fHeadIndex, portChar(fPortIdx), (long long)(cnt + 1),
+                  (unsigned)hm.max_lum, (unsigned)hm.min_lum,
+                  (unsigned)hm.max_cll, (unsigned)hm.max_fall, pushLive ? 1 : 0);
+        }
+        if (pushLive) {
+            int rc = ls_ddm_update_hdr_sdp(fDdm, fPortIdx, &hm);
+            return (rc == 0) ? kIOReturnSuccess : kIOReturnError;
+        }
         return kIOReturnSuccess;
     }
 
@@ -648,12 +823,14 @@ private:
             if ((int)i == bootMatch) continue;
             fModes[fModeCount] = edidModes[i];
             fModes[fModeCount].is_vrr = 0u;
+            fModes[fModeCount].is_hdr = 0u;
             if (edidModes[i].preferred && fDefaultModeId == 1) {
                 fDefaultModeId = (IODisplayModeID)(fModeCount + 1u);
             }
             fModeCount++;
         }
         fModes[0].is_vrr = 0u;
+        fModes[0].is_hdr = 0u;
         if (fModes[0].preferred) {
             fDefaultModeId = 1;
         }
@@ -683,16 +860,30 @@ private:
                 if (bestIdx >= 0) {
                     LsDdmMode vrrTwin = fModes[bestIdx];
                     vrrTwin.is_vrr    = 1u;
+                    vrrTwin.is_hdr    = 0u;
                     vrrTwin.preferred = 0u;
                     fModes[fModeCount++] = vrrTwin;
                 }
             }
         }
+
+        /* 1.2.14: When panel advertises EDID CTA-861 Ext 0x06 ST 2084 / PQ, append HDR10 twin modes
+         * (is_hdr=1, BT.2100 10-bpc) alongside the SDR modes so macOS System Settings can offer HDR. */
+        const uint32_t sdrCount = fModeCount;
+        if (hdrCapable()) {
+            for (uint32_t i = 0; i < sdrCount && fModeCount < LS_DDM_MAX_MODES; i++) {
+                if (!modeSupports10Bit(fModes[i])) continue;
+                LsDdmMode hdrTwin = fModes[i];
+                hdrTwin.is_hdr    = 1u;
+                hdrTwin.preferred = 0u;
+                fModes[fModeCount++] = hdrTwin;
+            }
+        }
         fCurModeId = 1;
         updateTimingLocked(fModes[0]);
 
-        LSFB_LOG("head %u (DP_%c): mode list built (%u modes: %u fixed + %u VRR, startup=%ux%u@%uHz, default_id=%u=%ux%u@%uHz)",
-                 fHeadIndex, portChar(fPortIdx), fModeCount, baseCount, fModeCount - baseCount,
+        LSFB_LOG("head %u (DP_%c): mode list built (%u modes: %u fixed + %u VRR + %u HDR10, startup=%ux%u@%uHz, default_id=%u=%ux%u@%uHz)",
+                 fHeadIndex, portChar(fPortIdx), fModeCount, baseCount, sdrCount - baseCount, fModeCount - sdrCount,
                  fModes[0].hdisplay, fModes[0].vdisplay, fModes[0].vrefresh,
                  (unsigned)fDefaultModeId,
                  fModes[fDefaultModeId - 1].hdisplay, fModes[fDefaultModeId - 1].vdisplay,
@@ -825,12 +1016,14 @@ private:
         fb->fHwCursorBootOff = fHwCursorBootOff;
         fb->fHpdWakeBootOff  = fHpdWakeBootOff;
         fb->fVrrBootOff      = fVrrBootOff;
+        fb->fHdrBootOff      = fHdrBootOff;
 
         if (portInfo.connected && portInfo.edid_blocks > 0) {
             fb->fEdidBlocks = portInfo.edid_blocks;
             memcpy(fb->fEdid, portInfo.edid, (size_t)fb->fEdidBlocks * 128u);
         }
         fb->updateVrrCapsFromPort(portInfo);
+        fb->updateHdrCapsFromPort(portInfo);
 
         fb->updateDoubleBufferGeometry(initW, initH, initPitch);
         fb->rebuildModeList(initW, initH);
@@ -933,6 +1126,7 @@ private:
         fb->fHwCursorBootOff = fHwCursorBootOff;
         fb->fHpdWakeBootOff  = fHpdWakeBootOff;
         fb->fVrrBootOff      = fVrrBootOff;
+        fb->fHdrBootOff      = fHdrBootOff;
 
         fb->updateDoubleBufferGeometry(initW, initH, initPitch);
         fb->rebuildModeList(initW, initH);
@@ -947,7 +1141,7 @@ private:
         nub->registerService();
         fHeadNubs[headIdx] = nub;
         fHeadFBs[headIdx]  = fb;
-        IOLog("LsGopFB: v1.2.13 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
+        IOLog("LsGopFB: v1.2.14 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
               headIdx, (unsigned long long)slotBaseOff, (unsigned long long)(slotBytes >> 20));
         return true;
     }
@@ -967,6 +1161,12 @@ private:
         fVrrMaxHz   = 0u;
         fVrrLinsert = 0u;
         syncVrrHead0Sysctls();
+        fHdrActive      = false;
+        fHdrForced      = false;
+        fHdrCap         = false;
+        fHdrEotfMask    = 0u;
+        fHdrEdidMaxNits = 0u;
+        syncHdrHead0Sysctls();
         hwCursorDisableSafe(true);
         if (fDdm && fDpmsEnabled && port < LS_DDM_MAX_PORTS) {
             ls_ddm_dpms(fDdm, port, 0);
@@ -1030,6 +1230,7 @@ private:
                 }
             }
             updateVrrCapsFromPort(pi);
+            updateHdrCapsFromPort(pi);
         }
         fConnected          = true;
         fHwModeApplied      = false; /* force re-apply on next setDisplayMode or wake */
@@ -1197,7 +1398,9 @@ private:
                         bzero((void *)fSurfMap->getVirtualAddress(), (size_t)clearBytes);
                         __sync_synchronize();
                     }
-                    if (ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, pitch, (fCurDepth == 1) ? 10u : 8u) == 0) {
+                    if (ls_ddm_set_mode_hdr(fDdm, fPortIdx, &m, fBar0Off, pitch,
+                                            (fHdrActive || fCurDepth == 1) ? 10u : 8u,
+                                            fHdrActive ? 1 : 0, fHdrActive ? &fHdrMeta : nullptr) == 0) {
                         if (fStateLock) IOLockLock(fStateLock);
                         updateDoubleBufferGeometry(m.hdisplay, m.vdisplay, pitch);
                         fHwModeApplied = true;
@@ -1354,10 +1557,10 @@ public:
             }
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.13 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d)",
+            LSFB_LOG("v1.2.14 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
-                     vrrCapable() ? 1 : 0);
+                     vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
             return true;
         }
 
@@ -1376,6 +1579,7 @@ public:
         fHwCursorBootOff = PE_parse_boot_argn("-lshwcursoroff", nullptr, 0);
         fHpdWakeBootOff  = PE_parse_boot_argn("-lshpdwakeoff", nullptr, 0);
         fVrrBootOff      = PE_parse_boot_argn("-lsvrroff", nullptr, 0);
+        fHdrBootOff      = PE_parse_boot_argn("-lshdroff", nullptr, 0);
         if (PE_parse_boot_argn("-lsvsyncoff", nullptr, 0)) gLsGopVsyncFlip = 0;
 
         pci->setMemoryEnable(true);
@@ -1434,15 +1638,17 @@ public:
                 memcpy(fEdid, ddmRes.ports[fPortIdx].edid, (size_t)fEdidBlocks * 128u);
             }
             updateVrrCapsFromPort(ddmRes.ports[fPortIdx]);
+            updateHdrCapsFromPort(ddmRes.ports[fPortIdx]);
         }
 
         updateDoubleBufferGeometry(fGopWidth, fGopHeight, fGopRowBytes);
         if (fMmio && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            IOLog("LsGopFB: v1.2.13 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d, default=OFF)\n",
+            IOLog("LsGopFB: v1.2.14 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR)\n",
                   'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
-                  vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0);
+                  vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
+                  hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0);
         }
         if (fFlipReady && fMmio && fPlnsOff) {
             uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
@@ -1483,14 +1689,23 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_hpd_wakes);
             sysctl_register_oid(&sysctl__debug_lsgopfb_gamma_calls);
             sysctl_register_oid(&sysctl__debug_lsgopfb_gamma_black_ignored);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_cap);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_eotf);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_edid_nits);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_active);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_max_nits);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_cll);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_fall);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
             fSysctlInstalled = true;
         }
         armVbl();
         registerPowerDriver(this, kPowerStates, 2);
-        LSFB_LOG("v1.2.13 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.14 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
-                 vrrCapable() ? 1 : 0,
+                 vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0,
                  (unsigned long long)fFrameNs, fActivePlnsCount,
                  fModesetEnabled ? 1 : 0, fDpmsEnabled ? 1 : 0, fAllow10Bit ? 1 : 0);
 
@@ -1576,6 +1791,15 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hpd_wakes);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_gamma_calls);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_gamma_black_ignored);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_cap);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_eotf);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_edid_nits);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_active);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_max_nits);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_cll);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_fall);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
             fSysctlInstalled = false;
         }
         hwCursorDisableSafe(true);
@@ -1644,8 +1868,8 @@ public:
         if (!fConnected || fPortIdx >= LS_DDM_MAX_PORTS) {
             return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
         }
-        if (mode == fCurModeId && depth == fCurDepth && fHwModeApplied) return kIOReturnSuccess;
-        if (mode == 1 && depth == 0 && !fHwModeApplied &&
+        if (mode == fCurModeId && depth == fCurDepth && fHwModeApplied && !fHdrForced) return kIOReturnSuccess;
+        if (mode == 1 && depth == 0 && !fHwModeApplied && !fHdrActive &&
             !fIsSecondary && fWidth == m.hdisplay && fHeight == m.vdisplay &&
             fRowBytes == alignPitch(m.hdisplay)) {
             fHwModeApplied = true;
@@ -1656,14 +1880,14 @@ public:
         }
 
         /* 1.2.12 Zero-flicker fast path: switching between a VRR twin mode ("Variable 48-120 Hz") and
-         * its identical fixed twin ("120 Hz") at the same timing & depth toggles hardware FreeSync
-         * directly without blanking or retraining the DP link! */
-        if (fHwModeApplied && depth == fCurDepth &&
+         * its identical fixed twin ("120 Hz") at the same timing, depth & HDR state toggles hardware
+         * FreeSync directly without blanking or retraining the DP link! */
+        if (fHwModeApplied && depth == fCurDepth && !fHdrForced &&
             fCurModeId >= 1 && fCurModeId <= (IODisplayModeID)fModeCount) {
             const LsDdmMode &cur = fModes[fCurModeId - 1];
             if (cur.hdisplay == m.hdisplay && cur.vdisplay == m.vdisplay &&
                 cur.htotal == m.htotal && cur.vtotal == m.vtotal &&
-                cur.clock_khz == m.clock_khz && cur.is_vrr != m.is_vrr) {
+                cur.clock_khz == m.clock_khz && cur.is_hdr == m.is_hdr && cur.is_vrr != m.is_vrr) {
                 if (fStateLock) IOLockLock(fStateLock);
                 fCurModeId = mode;
                 if (fStateLock) IOLockUnlock(fStateLock);
@@ -1699,16 +1923,18 @@ public:
             bzero((void *)fSurfMap->getVirtualAddress(), (size_t)clearBytes);
             __sync_synchronize();
         }
-        const uint8_t bpc = (depth == 1) ? 10u : 8u;
-        int rc = ls_ddm_set_mode(fDdm, fPortIdx, &m, fBar0Off, newPitch, bpc);
+        const bool wantHdr = (m.is_hdr != 0u) && hdrCapable();
+        const uint8_t bpc = (wantHdr || depth == 1) ? 10u : 8u;
+        int rc = ls_ddm_set_mode_hdr(fDdm, fPortIdx, &m, fBar0Off, newPitch, bpc,
+                                     wantHdr ? 1 : 0, wantHdr ? &fHdrMeta : nullptr);
         if (rc != 0) {
             if (fStateLock) IOLockLock(fStateLock);
             updateDoubleBufferGeometry(fWidth, fHeight, fRowBytes);
             fVblPaused = false;
             if (fStateLock) IOLockUnlock(fStateLock);
-            LSFB_LOG("head %u (DP_%c): setDisplayMode(%u=%ux%u@%uHz %ubpc) FAILED rc=%d",
+            LSFB_LOG("head %u (DP_%c): setDisplayMode(%u=%ux%u@%uHz %ubpc hdr=%d) FAILED rc=%d",
                      fHeadIndex, 'A' + (int)fPortIdx, (unsigned)mode,
-                     m.hdisplay, m.vdisplay, m.vrefresh, (unsigned)bpc, rc);
+                     m.hdisplay, m.vdisplay, m.vrefresh, (unsigned)bpc, wantHdr ? 1 : 0, rc);
             return kIOReturnError;
         }
 
@@ -1718,13 +1944,16 @@ public:
         fCurDepth  = depth;
         fHwModeApplied = true;
         fModeSwitchedByDdm = true;
+        fHdrActive = wantHdr;
+        fHdrForced = false;
         applyVsyncOnFlip(gLsGopVsyncFlip != 0);
-        reapplyCachedGamma();
+        if (!fHdrActive) reapplyCachedGamma();
         updateTimingLocked(m);
         bool wantVrr = (m.is_vrr != 0u) && vrrCapable();
         bool wasVrr  = fVrrOn;
         fVblPaused = false;
         uint32_t hz = m.vrefresh ? m.vrefresh : 60u;
+        syncHdrHead0Sysctls();
         if (fStateLock) IOLockUnlock(fStateLock);
 
         if (wantVrr) {
@@ -1812,6 +2041,16 @@ public:
             v2.horizontalSyncConfig     = m.hsync_pos ? kIOSyncPositivePolarity : 0;
             v2.verticalSyncConfig       = m.vsync_pos ? kIOSyncPositivePolarity : 0;
             v2.verticalBlankingExtension = m.is_vrr ? computeVrrBlankExt(m) : 0u;
+            v2.pixelEncoding            = kIOPixelEncodingRGB444;
+            if (m.is_hdr && hdrCapable()) {
+                v2.bitsPerColorComponent = kIOBitsPerColorComponent10;
+                v2.colorimetry           = kIOColorimetryBT2100;
+                v2.dynamicRange          = kIODynamicRangeHDR10;
+            } else {
+                v2.bitsPerColorComponent = modeSupports10Bit(m) ? kIOBitsPerColorComponent10 : kIOBitsPerColorComponent8;
+                v2.colorimetry           = kIOColorimetrysRGB;
+                v2.dynamicRange          = kIODynamicRangeSDR;
+            }
         }
         return kIOReturnSuccess;
     }
@@ -1824,7 +2063,7 @@ public:
     IOReturn unregisterInterrupt(void *) override { return kIOReturnSuccess; }
     IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
     void reapplyCachedGamma() {
-        if (!fGammaEnabled || gLsGopGamma == 0 || !fGammaCached || !fDdm || !fConnected || !fPoweredOn || fPortIdx >= LS_DDM_MAX_PORTS) return;
+        if (fHdrActive || !fGammaEnabled || gLsGopGamma == 0 || !fGammaCached || !fDdm || !fConnected || !fPoweredOn || fPortIdx >= LS_DDM_MAX_PORTS) return;
         ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
     }
 
@@ -1833,13 +2072,13 @@ public:
         for (uint32_t h = 0; h < kMaxHeads; h++) {
             LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
             if (!fb || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
-            if (on && fb->fGammaEnabled && fb->fGammaCached) {
+            if (on && !fb->fHdrActive && fb->fGammaEnabled && fb->fGammaCached) {
                 ls_ddm_set_gamma(fb->fDdm, fb->fPortIdx, fb->fGammaR, fb->fGammaG, fb->fGammaB, 1);
             } else {
                 ls_ddm_set_gamma(fb->fDdm, fb->fPortIdx, nullptr, nullptr, nullptr, 0);
             }
-            IOLog("LsGopFB: head %u (DP_%c): debug.lsgopfb_gamma -> %d (cached=%d)\n",
-                  fb->fHeadIndex, portChar(fb->fPortIdx), on ? 1 : 0, fb->fGammaCached ? 1 : 0);
+            IOLog("LsGopFB: head %u (DP_%c): debug.lsgopfb_gamma -> %d (cached=%d hdr=%d)\n",
+                  fb->fHeadIndex, portChar(fb->fPortIdx), on ? 1 : 0, fb->fGammaCached ? 1 : 0, fb->fHdrActive ? 1 : 0);
         }
     }
 
@@ -1923,7 +2162,7 @@ public:
                   (fGammaEnabled && gLsGopGamma != 0 && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS) ? 1 : 0);
         }
 
-        if (fGammaEnabled && gLsGopGamma != 0 && fDdm && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS) {
+        if (!fHdrActive && fGammaEnabled && gLsGopGamma != 0 && fDdm && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
         }
         return kIOReturnSuccess;
@@ -2044,6 +2283,9 @@ public:
 
     IOReturn setAttribute(IOSelect attr, uintptr_t val) override {
         if (attr == kIOFBVariableRefreshRate) return setVrrEnabled(val != 0);
+        if (attr == kIOFBHDRMetaDataAttribute) {
+            return (val > 0x1000u) ? setHdrMeta((const void *)val) : kIOReturnBadArgument;
+        }
         if (attr == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
         if (attr == kIOPowerAttribute) {
             if (val) {
@@ -2101,8 +2343,15 @@ public:
         case kConnectionColorModesSupported: case kConnectionColorMode:
             if (val) *val = 1;
             return kIOReturnSuccess;
-        case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
-            if (val) *val = 2;
+        case kConnectionColorDepthsSupported: case kConnectionControllerDepthsSupported:
+            if (val) *val = fAllow10Bit
+                            ? (kIODisplayRGBColorComponentBits8 | kIODisplayRGBColorComponentBits10)
+                            : kIODisplayRGBColorComponentBits8;
+            return kIOReturnSuccess;
+        case kConnectionControllerColorDepth:
+            if (val) *val = (fCurDepth == 1 || fHdrActive)
+                            ? kIODisplayRGBColorComponentBits10
+                            : kIODisplayRGBColorComponentBits8;
             return kIOReturnSuccess;
         case kConnectionSupportsHLDDCSense:
             return (fConnected && fEdidBlocks > 0) ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -2176,7 +2425,7 @@ public:
                 r->connected   = fConnected ? 1u : 0u;
             }
             if (r->version >= LS_GOPFB_ABI_VERSION4) {
-                r->scanout_30bit = (fCurDepth == 1) ? 1u : 0u;
+                r->scanout_30bit = (fCurDepth == 1 || fHdrActive) ? 1u : 0u;
             }
             if (fStateLock) IOLockUnlock(fStateLock);
             return kIOReturnSuccess;
@@ -2236,4 +2485,19 @@ static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS {
     if (!fb) return ENODEV;
     fb->setGlobalGammaEnabled(val != 0);
     return 0;
+}
+
+static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = gLsGopHdrOn;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    LsGopFB *fb = gHead0Fb;
+    if (!fb) return ENODEV;
+    IOReturn r = fb->setHdrEnabled(val != 0);
+    if (r == kIOReturnSuccess) return 0;
+    if (r == kIOReturnNotPermitted) return EPERM;
+    if (r == kIOReturnUnsupported || r == kIOReturnUnsupportedMode) return ENOTSUP;
+    if (r == kIOReturnNotReady) return EAGAIN;
+    return EIO;
 }

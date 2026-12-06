@@ -24,6 +24,9 @@
 #include "disp_device.h"
 #include "disp_crtc.h"
 #include "disp_encoder.h"
+#include "disp_dp_aux.h"
+#include "disp_dp_encoder.h"
+#include "disp_hdmi_encoder.h"
 #include "disp_dhi.h"
 #include "disp_mode.h"
 #include "disp_reg.h"
@@ -43,6 +46,7 @@ struct LsDdmCtx {
     pdisp_device_t dd;
     IOLock        *lock;
     uint8_t        port_hw_inited[LS_DDM_MAX_PORTS];
+    uint8_t        port_drm_slot[LS_DDM_MAX_PORTS];
     uint8_t        unlocked;
 };
 
@@ -178,6 +182,19 @@ static disp_u64_t cb_do_div(disp_u64_t a, disp_u64_t b) {
     return b ? (a / b) : 0;
 }
 
+/* CTA-861-G Table 93: Max Luminance = 50 * 2^(code / 32) cd/m^2, 0 = unspecified */
+static uint16_t ls_hdr_nits_from_code(uint8_t code) {
+    if (code == 0u) return 0u;
+    static const uint16_t frac[32] = {
+        1000, 1022, 1044, 1067, 1091, 1114, 1139, 1164,
+        1189, 1215, 1242, 1269, 1297, 1325, 1354, 1384,
+        1414, 1445, 1477, 1509, 1542, 1576, 1610, 1646,
+        1682, 1719, 1756, 1795, 1834, 1874, 1915, 1957
+    };
+    uint64_t v = (50ULL << (code / 32u)) * (uint64_t)frac[code % 32u] / 1000ULL;
+    return (v > 65535ULL) ? 65535u : (uint16_t)v;
+}
+
 static void fill_port_info(pdisp_connector_t conn, uint32_t idx, LsDdmPortInfo *pi) {
     memset(pi, 0, sizeof(*pi));
     if (conn->state.connected != DISP_CONNECTTED) return;
@@ -214,12 +231,20 @@ static void fill_port_info(pdisp_connector_t conn, uint32_t idx, LsDdmPortInfo *
     pi->vrr_max_hz    = (uint16_t)conn->disp_info.monitor_range.max_vfreq;
     pi->vrr_supported = (pi->vrr_dpcd_support && pi->vrr_min_hz > 0u && pi->vrr_max_hz > pi->vrr_min_hz) ? 1u : 0u;
 
-    IOLog("LsGopFB/DDM: DP_%c CONNECTED edid=%u blk (%u B) mfg=0x%04x prod=0x%04x (%ux%u cm) modes=%u native=%ux%u@%uHz (pclk=%u kHz) vrr=%u(dpcd=%u %u..%uHz)\n",
+    /* 1.2.14 EDID CTA-861 Ext 0x06 HDR static metadata capability (disp_edid.c:3997-4014, display.c:339-341) */
+    pi->hdr_eotf_mask     = (uint8_t)conn->disp_info.hdr_sink_metadata.data.hdmi_type1.eotf;
+    pi->hdr_st2084_cap    = (pi->hdr_eotf_mask & (1u << DISP_EOTF_SMPTE_ST2084)) ? 1u : 0u;
+    pi->hdr_max_lum_code  = (uint8_t)conn->disp_info.hdr_sink_metadata.data.hdmi_type1.max_cll;
+    pi->hdr_max_fall_code = (uint8_t)conn->disp_info.hdr_sink_metadata.data.hdmi_type1.max_fall;
+    pi->hdr_edid_max_nits = ls_hdr_nits_from_code(pi->hdr_max_lum_code);
+
+    IOLog("LsGopFB/DDM: DP_%c CONNECTED edid=%u blk (%u B) mfg=0x%04x prod=0x%04x (%ux%u cm) modes=%u native=%ux%u@%uHz (pclk=%u kHz) vrr=%u(dpcd=%u %u..%uHz) hdr=%u(eotf=0x%02x max=%u)\n",
           'A' + (int)idx, pi->edid_blocks, (unsigned)pi->edid_blocks * 128u,
           pi->edid_mfg, pi->edid_prod, pi->width_cm, pi->height_cm,
           pi->mode_count, pi->native_w, pi->native_h, pi->native_hz, pi->native_clock_khz,
           (unsigned)pi->vrr_supported, (unsigned)pi->vrr_dpcd_support,
-          (unsigned)pi->vrr_min_hz, (unsigned)pi->vrr_max_hz);
+          (unsigned)pi->vrr_min_hz, (unsigned)pi->vrr_max_hz,
+          (unsigned)pi->hdr_st2084_cap, (unsigned)pi->hdr_eotf_mask, (unsigned)pi->hdr_edid_max_nits);
 }
 
 LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
@@ -257,6 +282,7 @@ LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
     LsDdmCtx *ctx = (LsDdmCtx *)cb_malloc((disp_u32_t)sizeof(LsDdmCtx));
     if (!ctx) return NULL;
     memset(ctx, 0, sizeof(*ctx));
+    for (uint32_t i = 0; i < LS_DDM_MAX_PORTS; i++) ctx->port_drm_slot[i] = 0xFFu;
     ctx->adapter.mmio     = mmio;
     ctx->adapter.mmio_len = mmio_len;
     ctx->lock             = IOLockAlloc();
@@ -423,14 +449,54 @@ static void ensure_port_hw_inited_locked(LsDdmCtx *ctx, uint32_t port) {
     }
 }
 
-int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
-                    uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc) {
+static void fill_ddm_hdr_static_meta(pdisp_connector_t conn, int hdr_enable,
+                                     const LsDdmHdrStaticMeta *in, disp_hdr_metadata_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->type = DISP_HDR_METADATA_TYPE_HDR10;
+    if (!hdr_enable) {
+        out->data.static_data.eotf = DISP_EOTF_TRADITIONAL_GAMMA_SDR;
+        return;
+    }
+
+    pdisp_hdr_static_metadata_t sd = &out->data.static_data;
+    sd->eotf = (in && in->eotf != 0u) ? (DISP_EOTF_TYPE)in->eotf : DISP_EOTF_SMPTE_ST2084;
+    if (in && in->valid) {
+        for (int i = 0; i < 3; i++) {
+            sd->primary_point[i].x = in->primary_x[i];
+            sd->primary_point[i].y = in->primary_y[i];
+        }
+        sd->white_point.x              = in->white_x;
+        sd->white_point.y              = in->white_y;
+        sd->max_luminance              = in->max_lum;
+        sd->min_luminance              = in->min_lum;
+        sd->max_content_light_level    = in->max_cll;
+        sd->max_frame_average_luminance = in->max_fall;
+    } else {
+        /* BT.2020 / D65 defaults (0.00002 units) + EDID max luminance when OS metadata hasn't arrived yet */
+        sd->primary_point[0].x = 35400u; sd->primary_point[0].y = 14600u; /* R (0.708, 0.292) */
+        sd->primary_point[1].x =  8500u; sd->primary_point[1].y = 39850u; /* G (0.170, 0.797) */
+        sd->primary_point[2].x =  6550u; sd->primary_point[2].y =  2300u; /* B (0.131, 0.046) */
+        sd->white_point.x      = 15635u; sd->white_point.y      = 16450u; /* D65 (0.3127, 0.3290) */
+        uint16_t edidMax = conn ? ls_hdr_nits_from_code((uint8_t)conn->disp_info.hdr_sink_metadata.data.hdmi_type1.max_cll) : 0u;
+        uint16_t edidFall = conn ? ls_hdr_nits_from_code((uint8_t)conn->disp_info.hdr_sink_metadata.data.hdmi_type1.max_fall) : 0u;
+        uint16_t peak = edidMax ? edidMax : 1000u;
+        sd->max_luminance              = peak;
+        sd->min_luminance              = 50u; /* 0.005 cd/m^2 */
+        sd->max_content_light_level    = peak;
+        sd->max_frame_average_luminance = edidFall ? edidFall : (uint16_t)(peak / 2u);
+    }
+}
+
+int ls_ddm_set_mode_hdr(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
+                        uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc,
+                        int hdr_enable, const LsDdmHdrStaticMeta *hdr_meta) {
     if (!ctx || !ctx->dd || !mode || port >= LS_DDM_MAX_PORTS) return -1;
-    const uint8_t want_bpc = (bpc == 10u) ? 10u : 8u;
+    const uint8_t want_bpc = (hdr_enable || bpc == 10u) ? 10u : 8u;
 
     IOLockLock(ctx->lock);
     pdisp_device_t dd = ctx->dd;
     pdisp_connector_t conn = &dd->disp_connector[port];
+    pdisp_encoder_t enc    = &dd->disp_encoder[port];
 
     /* Build disp_display_mode_t: prefer original DDM mode struct if available */
     disp_display_mode_t dm;
@@ -449,10 +515,20 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
         dm.vtotal      = mode->vtotal;
         dm.flags       = mode->flags;
         dm.output_format_mask   = DISP_COLOR_FORMAT_RGB444;
-        dm.output_444_bpc_mask  = (1u << DISP_COLOR_DEPTH_8);
+        dm.output_444_bpc_mask  = (1u << DISP_COLOR_DEPTH_8) |
+                                  ((want_bpc == 10u) ? (1u << DISP_COLOR_DEPTH_10) : 0u);
     }
 
     ensure_port_hw_inited_locked(ctx, port);
+
+    /* 1.2.14: Ensure encoder policy hdr_metadata is armed when enabling HDR or exiting a prior HDR session
+     * (disp_crtc.c:404, disp_dp_encoder.c:89-93,781), and set VESA Full Range (0..1023) for macOS HDR10 RGB444
+     * instead of DDM's default DISP_RANGE_TYPE_CEA (disp_dp_encoder.c:310,2090). */
+    const uint8_t edid_hdr = (conn->disp_info.hdr_sink_metadata.data.hdmi_type1.eotf &
+                              (1u << DISP_EOTF_SMPTE_ST2084)) ? 1u : 0u;
+    const uint8_t was_hdr  = enc->policy.flag.bits.hdr_on ? 1u : 0u;
+    enc->policy.flag.bits.hdr_metadata = (hdr_enable || edid_hdr || was_hdr) ? 1u : 0u;
+    enc->policy.custom.dp.range_type   = hdr_enable ? DISP_RANGE_TYPE_VESA : DISP_RANGE_TYPE_CEA;
 
     /* 1. Blank ONLY this port before reprogramming PLL/PIPE/DP */
     disp_encoder_dpms_t enc_dpms = { (disp_u8_t)port, DISP_POWER_OFF };
@@ -460,19 +536,21 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     display_encoder_dpms(dd, enc_dpms);
     display_crtc_dpms(dd, crtc_dpms);
 
-    /* 2. Program CRTC timing generator, LUT/CSC/dither & encoder policy */
+    /* 2. Program CRTC timing generator, LUT/CSC/dither & encoder policy (incl. HDR10 metadata) */
     disp_crtc_set_mode_t cm;
     memset(&cm, 0, sizeof(cm));
     cm.index         = (disp_u8_t)port;
     cm.mode          = dm;
     cm.hw_mode       = dm;
     cm.output_signal = DISP_COLOR_FORMAT_RGB444;
-    cm.colorimetry   = DISP_COLORIMETRY_SRGB;
+    cm.colorimetry   = hdr_enable ? DISP_COLORIMETRY_RGB_BT2020 : DISP_COLORIMETRY_SRGB;
     cm.bpc           = want_bpc;
+    cm.hdr_mode      = hdr_enable ? 1u : 0u;
+    fill_ddm_hdr_static_meta(conn, hdr_enable, hdr_meta, &cm.hdr_metadata);
     DISP_STATUS st = display_crtc_set_mode(dd, cm);
     if (st != DISP_OK) {
-        IOLog("LsGopFB/DDM: port %u display_crtc_set_mode(%ux%u@%uHz) failed (%d)\n",
-              port, mode->hdisplay, mode->vdisplay, mode->vrefresh, (int)st);
+        IOLog("LsGopFB/DDM: port %u display_crtc_set_mode(%ux%u@%uHz hdr=%d) failed (%d)\n",
+              port, mode->hdisplay, mode->vdisplay, mode->vrefresh, hdr_enable ? 1 : 0, (int)st);
         IOLockUnlock(ctx->lock);
         return -(int)st;
     }
@@ -504,11 +582,19 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
         IOLog("LsGopFB/DDM: port %u display_plane_update failed (%d)\n", port, (int)st);
     }
 
-    /* 4. Program DP encoder MSA / stream attributes */
+    /* 4. Program DP encoder MSA / VSC SDP / DRM InfoFrame SDP / stream attributes */
     disp_encoder_set_mode_t em = { (disp_u8_t)port };
     st = display_encoder_set_mode(dd, em);
     if (st != DISP_OK) {
         IOLog("LsGopFB/DDM: port %u display_encoder_set_mode failed (%d)\n", port, (int)st);
+    }
+
+    /* Track the SDP FIFO slot that encoder_dp_set_sdp (disp_dp_encoder.c:809-834) programmed for DRM InfoFrame */
+    if (enc->policy.flag.bits.hdr_metadata && enc->state.priv.dp.flag.bits.fifo_in_use) {
+        uint8_t base = enc->state.priv.dp.flag.bits.fifo_idle_group ? 0u : (uint8_t)DP_SDP_FIFO_STATE_COUNT;
+        ctx->port_drm_slot[port] = enc->state.priv.dp.flag.bits.fifo_have_vsc ? (uint8_t)(base + 1u) : base;
+    } else {
+        ctx->port_drm_slot[port] = 0xFFu;
     }
 
     /* 5. Unblank CRTC & bring up PLL + DP Link Training + Video Enable */
@@ -522,12 +608,112 @@ int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     disp_u32_t r1 = cb_read_u32(&ctx->adapter, plns_off + 0x04u);
     cb_write_u32(&ctx->adapter, plns_off + 0x04u, r1 | (1u << 16) | 1u);
 
-    IOLog("LsGopFB/DDM: DP_%c modeset %ux%u@%uHz %ubpc (pclk=%u kHz, fb=0x%llx pitch=%u) -> st=%d\n",
+    IOLog("LsGopFB/DDM: DP_%c modeset %ux%u@%uHz %ubpc hdr=%d(eotf=%u vsc=%u drm_slot=%u max=%u cll=%u fall=%u) -> st=%d\n",
           'A' + (int)port, mode->hdisplay, mode->vdisplay, mode->vrefresh,
-          (unsigned)want_bpc, mode->clock_khz, (unsigned long long)fb_vram_off, fb_pitch, (int)st);
+          (unsigned)want_bpc, hdr_enable ? 1 : 0,
+          (unsigned)cm.hdr_metadata.data.static_data.eotf,
+          (unsigned)enc->policy.flag.bits.msa_ref_vsc,
+          (unsigned)ctx->port_drm_slot[port],
+          (unsigned)cm.hdr_metadata.data.static_data.max_luminance,
+          (unsigned)cm.hdr_metadata.data.static_data.max_content_light_level,
+          (unsigned)cm.hdr_metadata.data.static_data.max_frame_average_luminance,
+          (int)st);
 
     IOLockUnlock(ctx->lock);
     return (st == DISP_OK) ? 0 : -(int)st;
+}
+
+int ls_ddm_set_mode(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
+                    uint64_t fb_vram_off, uint32_t fb_pitch, uint8_t bpc) {
+    return ls_ddm_set_mode_hdr(ctx, port, mode, fb_vram_off, fb_pitch, bpc, 0, NULL);
+}
+
+/* 1.2.14 Zero-flicker live DP DRM InfoFrame SDP update (disp_dp_encoder.c:185-213,608-625,685-710) */
+int ls_ddm_update_hdr_sdp(LsDdmCtx *ctx, uint32_t port, const LsDdmHdrStaticMeta *hdr_meta) {
+    if (!ctx || !ctx->dd || !hdr_meta || port >= LS_DDM_MAX_PORTS) return -1;
+
+    IOLockLock(ctx->lock);
+    pdisp_device_t pdd     = ctx->dd;
+    pdisp_connector_t conn = &pdd->disp_connector[port];
+    pdisp_encoder_t enc    = &pdd->disp_encoder[port];
+
+    if (!ctx->unlocked) {
+        disp_register_unlock(pdd, 1);
+        ctx->unlocked = 1;
+    }
+
+    fill_ddm_hdr_static_meta(conn, 1, hdr_meta, &enc->policy.hdr_metadata);
+
+    hdmi_drm_infoframe_t drm_if;
+    disp_u8_t if_buf[32];
+    memset(&drm_if, 0, sizeof(drm_if));
+    memset(if_buf, 0, sizeof(if_buf));
+    hdmi_drm_infoframe_construct(enc, &drm_if);
+    hdmi_drm_infoframe_pack(&drm_if, if_buf, sizeof(if_buf));
+
+    /* Build DP SDP v1.3 DRM InfoFrame packet (exact byte match to disp_dp_encoder.c:608-625,700-709) */
+    struct dp_sdp sdp;
+    memset(&sdp, 0, sizeof(sdp));
+    const uint32_t byte_count_1 = 0x1eu - 1u; /* 29 -> 30 payload bytes (ver + len + 26 data + 2 pad) */
+    sdp.header.byte.b0 = 0u;
+    sdp.header.byte.b1 = (disp_u8_t)drm_if.type; /* 0x87 = HDMI_INFOFRAME_TYPE_DRM */
+    sdp.header.byte.b2 = (disp_u8_t)(byte_count_1 & 0xffu);
+    sdp.header.byte.b3 = (disp_u8_t)(((byte_count_1 & 0x300u) >> 8) | (0x13u << 2)); /* SDP v1.3 */
+    sdp.payload.u8[0]  = 0x01u; /* infoframe_ver = 1 */
+    sdp.payload.u8[1]  = 0x1au; /* infoframe_len = 26 */
+    memcpy(&sdp.payload.u8[2], &if_buf[HDMI_INFOFRAME_HEADER_SIZE], DP_SDP_INFOFRAME_MAX_DATA_BYTES);
+
+    /* Alternate between base+1 and base+2 in the active SDP FIFO group (base+0 holds VSC SDP) so we
+     * never overwrite a live TX_EVERY_FRAME slot (disp_dp_aux.h:1278) and never drop a frame. */
+    uint8_t base = 0u;
+    if (enc->state.priv.dp.flag.bits.fifo_in_use) {
+        base = enc->state.priv.dp.flag.bits.fifo_idle_group ? 0u : (uint8_t)DP_SDP_FIFO_STATE_COUNT;
+    } else {
+        enc->state.priv.dp.flag.bits.fifo_in_use     = 1;
+        enc->state.priv.dp.flag.bits.fifo_idle_group = 1;
+        enc->state.priv.dp.fifo_index_idle           = 3;
+    }
+    const uint8_t old_slot = ctx->port_drm_slot[port];
+    const uint8_t slot_a   = (uint8_t)(base + 1u);
+    const uint8_t slot_b   = (uint8_t)(base + 2u);
+    const uint8_t new_slot = (old_slot == slot_a) ? slot_b : slot_a;
+
+    /* Ensure target slot is clear before programming (disp_dp_encoder.c:174-213) */
+    dp_write_field(port, Reg_Dpt_Reg0d, Register_Dpt_Reg0d_Start, 2,
+        Sdp_Req, DPT_REG0D_SDP_REQ_TX_CLEAR,
+        Sdp_Req_Addr, new_slot);
+
+    dp_write_field(port, Reg_Dpt_Reg10, Register_Dpt_Reg10_Start, 1, Sdp_Header,    sdp.header.uint);
+    dp_write_field(port, Reg_Dpt_Reg11, Register_Dpt_Reg11_Start, 1, Sdp_Payload_0, sdp.payload.u32[0]);
+    dp_write_field(port, Reg_Dpt_Reg12, Register_Dpt_Reg12_Start, 1, Sdp_Payload_1, sdp.payload.u32[1]);
+    dp_write_field(port, Reg_Dpt_Reg13, Register_Dpt_Reg13_Start, 1, Sdp_Payload_2, sdp.payload.u32[2]);
+    dp_write_field(port, Reg_Dpt_Reg14, Register_Dpt_Reg14_Start, 1, Sdp_Payload_3, sdp.payload.u32[3]);
+    dp_write_field(port, Reg_Dpt_Reg15, Register_Dpt_Reg15_Start, 1, Sdp_Payload_4, sdp.payload.u32[4]);
+    dp_write_field(port, Reg_Dpt_Reg16, Register_Dpt_Reg16_Start, 1, Sdp_Payload_5, sdp.payload.u32[5]);
+    dp_write_field(port, Reg_Dpt_Reg17, Register_Dpt_Reg17_Start, 1, Sdp_Payload_6, sdp.payload.u32[6]);
+    dp_write_field(port, Reg_Dpt_Reg18, Register_Dpt_Reg18_Start, 1, Sdp_Payload_7, sdp.payload.u32[7]);
+    dp_write_field(port, Reg_Dpt_Reg0d, Register_Dpt_Reg0d_Start, 3,
+        Sdp_Len, DPT_REG0D_SDP_LEN_LEN_256,
+        Sdp_Req, DPT_REG0D_SDP_REQ_TX_EVERY_FRAME,
+        Sdp_Req_Addr, new_slot);
+
+    if (old_slot != 0xFFu && old_slot != new_slot) {
+        dp_write_field(port, Reg_Dpt_Reg0d, Register_Dpt_Reg0d_Start, 2,
+            Sdp_Req, DPT_REG0D_SDP_REQ_TX_CLEAR,
+            Sdp_Req_Addr, old_slot);
+    }
+    ctx->port_drm_slot[port] = new_slot;
+
+    IOLog("LsGopFB/DDM: DP_%c live HDR DRM SDP updated (slot %u->%u eotf=%u max=%u min=%u cll=%u fall=%u)\n",
+          'A' + (int)port, (unsigned)old_slot, (unsigned)new_slot,
+          (unsigned)enc->policy.hdr_metadata.data.static_data.eotf,
+          (unsigned)enc->policy.hdr_metadata.data.static_data.max_luminance,
+          (unsigned)enc->policy.hdr_metadata.data.static_data.min_luminance,
+          (unsigned)enc->policy.hdr_metadata.data.static_data.max_content_light_level,
+          (unsigned)enc->policy.hdr_metadata.data.static_data.max_frame_average_luminance);
+
+    IOLockUnlock(ctx->lock);
+    return 0;
 }
 
 int ls_ddm_dpms(LsDdmCtx *ctx, uint32_t port, int enable) {
