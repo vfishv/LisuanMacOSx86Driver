@@ -38,6 +38,8 @@ ls-drm/verify_hw_primitives
 ls-drm/test_render_core_offline
 ls-accel/build/
 ls-gopfb/build/
+ls-audio/build/
+ls-audio/test_lsaudio_offline
 ls-metal-plugin/build/
 ls-metal-plugin/test_nvmtl_live
 ls-metal-plugin/stage2_metal_test

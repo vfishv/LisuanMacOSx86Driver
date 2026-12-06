@@ -28,10 +28,12 @@
 #include "disp_dp_encoder.h"
 #include "disp_hdmi_encoder.h"
 #include "disp_dhi.h"
+#include "disp_codec.h"
 #include "disp_mode.h"
 #include "disp_reg.h"
 #include "SR_register.h"
 #include "DP_register.h"
+#include "HAU_register.h"
 
 /* Official DDM symbol in disp_dp_connector.c:990 (compiled into liblsdisp.a) */
 extern disp_void_t dp_free_sync_set_sink(pdisp_connector_t pdisp_connector, disp_u8_t enable);
@@ -47,6 +49,7 @@ struct LsDdmCtx {
     IOLock        *lock;
     uint8_t        port_hw_inited[LS_DDM_MAX_PORTS];
     uint8_t        port_drm_slot[LS_DDM_MAX_PORTS];
+    uint8_t        codec_hw_inited;
     uint8_t        unlocked;
 };
 
@@ -298,8 +301,9 @@ LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
         return NULL;
     }
     memset(dd, 0, sizeof(disp_device_t));
-    dd->disp_adapter = (pdisp_void_t)&ctx->adapter;
-    dd->device_id    = DISP_DEVICE_G100;
+    dd->disp_adapter          = (pdisp_void_t)&ctx->adapter;
+    dd->device_id             = DISP_DEVICE_G100;
+    dd->flag.info.hau_asp_8ch = 1; /* gf_kms_dm.c:87: 7G100 2ch ASP 8-slot quirk */
 
     /* SW-only init: populates reg_off & DP AUX structs, ZERO hardware writes */
     st = disp_device_sw_init(dd);
@@ -894,6 +898,80 @@ int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
         enc->state.flag.bits.free_sync_on = 0;
         IOLog("LsGopFB/DDM: DP_%c FreeSync OFF\n", 'A' + (int)port);
     }
+
+    IOLockUnlock(ctx->lock);
+    return 0;
+}
+
+/* 1.2.15 GPU-side HDAudio (HAU) ELD FIFO + PinSense + DP encoder audio + 2ch ASP 8-slot map.
+ * Grounded in disp_codec.c:242-292, disp_dp_encoder.c:1016-1058,1771, gf_kms_dm.c:87,218-245. */
+int ls_ddm_set_audio(LsDdmCtx *ctx, uint32_t port, int enable) {
+    if (!ctx || !ctx->dd || port >= LS_DDM_MAX_PORTS) return -1;
+
+    IOLockLock(ctx->lock);
+    pdisp_device_t pdd     = ctx->dd;
+    pdisp_connector_t conn = &pdd->disp_connector[port];
+
+    if (!ctx->unlocked) {
+        disp_register_unlock(pdd, 1);
+        ctx->unlocked = 1;
+    }
+    if (!ctx->codec_hw_inited) {
+        /* disp_codec.c:251-269: Duration_48k=562 (27MHz refclk), Clk_Sel=0, clear ELD FIFOs 7..10 */
+        disp_codec_hw_init(pdd);
+        ctx->codec_hw_inited = 1;
+    }
+
+    const uint8_t connected = (conn->state.connected == DISP_CONNECTTED) ? 1u : 0u;
+    const uint8_t on        = (enable && connected) ? 1u : 0u;
+
+    /* Program DP encoder audio enable registers (disp_dp_encoder.c:1016-1036,1056) so UEFI-lit
+     * ports that never ran display_encoder_dpms() still transmit audio packets & timestamps. */
+    dp_write_field(port, Reg_Dpt_Reg0, Register_Dpt_Reg0_Start, 2,
+        Audio_En, on,
+        En_Audio_Timestamp, 1);
+    dp_write_field(port, Reg_Dpt_Reg0b, Register_Dpt_Reg0b_Start, 5,
+        Hau_Info_Tx_En, on,
+        Audio_N_Sel, 2,
+        Block_Audio_Before_Maud, 0,
+        Mute_Audio_Before_Maud, 0,
+        Maud_Mod, 1);
+    dp_write_field(port, Reg_Dpt_Reg0c, Register_Dpt_Reg0c_Start, 2,
+        Hau_Info_Tx_Num, 0,
+        Naud, 0x8000);
+    if (on) {
+        disp_u32_t sdp_ver = 0;
+        dp_read_field(port, Reg_Dpt_Reg0d, Register_Dpt_Reg0d_Start, 1,
+            Sdp_Version, &sdp_ver);
+        if (sdp_ver != 0x12u) {
+            dp_write_field(port, Reg_Dpt_Reg0d, Register_Dpt_Reg0d_Start, 2,
+                Sdp_Version, 0x12,
+                Sdp_Req, DPT_REG0D_SDP_REQ_IDLE);
+        }
+    }
+
+    /* Program HAU ELD FIFO (7+port), PinSense, Enable_Dip_Pin, Hdaudio_En_Pin, Ratio_Auto_En,
+     * Link_Pos_Readmod=1, Enable_Converter_Channel=1, and Sw_Unsolid_Req (disp_codec.c:89-292). */
+    disp_codec_para_t cp;
+    memset(&cp, 0, sizeof(cp));
+    cp.encoder_index = (disp_u8_t)port;
+    cp.present       = connected;
+    cp.eld_valid     = on;
+    cp.power         = on ? DISP_POWER_ON : DISP_POWER_OFF;
+    display_codec_dpms(pdd, &cp);
+
+    /* 7G100 silicon quirk (gf_kms_dm.c:87, disp_codec.c:242-249): pre-arm 8-slot 2ch ASP map
+     * (0x01010101 -> slots 0..7 = ch0,ch1,ch0,ch1,ch0,ch1,ch0,ch1) in HAU_REG65 + port*10. */
+    if (on) {
+        const disp_u32_t reg_idx = (disp_u32_t)(Register_Hau_Reg65_Start + port * 10u);
+        cb_write_u32(&ctx->adapter, pdd->reg_off.hau + reg_idx * 4u, 0x01010101u);
+    }
+
+    const uint32_t eld_len = (uint32_t)conn->audio_info.eld[2] * 4u;
+    IOLog("LsGopFB/DDM: DP_%c HAU audio %s (conn=%u eld_len=%uB sad=%u)\n",
+          'A' + (int)port, on ? "ON" : "OFF",
+          (unsigned)connected, eld_len,
+          (unsigned)((conn->audio_info.eld[5] >> 4) & 0x0Fu));
 
     IOLockUnlock(ctx->lock);
     return 0;

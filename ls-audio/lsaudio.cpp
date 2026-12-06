@@ -1,0 +1,1407 @@
+/*
+ * LsAudio v1.0.0 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
+ *
+ * Architecture:
+ *   - Pure standalone IOAudioDevice + IOAudioEngine kext linking ONLY Apple public KPIs
+ *     (IOAudioFamily + IOPCIFamily + Kernel KPIs). ZERO Lilu, ZERO AppleALC, ZERO AppleHDA patching.
+ *   - Matches strictly PCI 4c54:5010 (Lisuan 7G100 Function 1 HDA controller, AZX_DRIVER_GENERIC,
+ *     codec 0x4c545020), leaving onboard Intel/Realtek AppleHDAController untouched.
+ *   - Discovers AFG, digital output converters, digital DP/HDMI pins, connection lists & ELD
+ *     dynamically via CORB/RIRB (with ICW/IRR/ICS immediate-command fallback).
+ *   - Implements 7G100 silicon audio requirements:
+ *       * 8-slot 2ch ASP channel map (0x01010101 via SET_ASP_CHAN_MAP verbs; disp_codec.c:242-249)
+ *       * DisplayPort / HDMI CEA-861 Audio InfoFrame DIP programming (verbs 0x730/0x731/0x732)
+ *       * Pure-integer IEEE-754 float32 -> S16LE / S24_in_32_MSB clipper with cubic Q16 software
+ *         volume & mute controls (zero SSE/AVX/x87 instructions, verified 0 LSB error offline).
+ *   - Uses MSI (with legacy INTx fallback) via IOFilterInterruptEventSource for ring-wrap
+ *     timestamps, plus a self-disarming backup poll watchdog if IRQ count stays 0.
+ *
+ * Safety boot-args:
+ *   -lsaudiooff : decline probe() completely (also disables GPU HAU programming in LsGopFB 1.2.15)
+ *   lsaudio=0   : decline probe() completely
+ *   -lsverbose  : enable verbose IOLog diagnostics
+ *
+ * SPDX-License-Identifier: Dual MIT/GPLv2
+ */
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#pragma clang diagnostic ignored "-Woverloaded-virtual"
+#pragma clang diagnostic ignored "-Winconsistent-missing-override"
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/audio/IOAudioDevice.h>
+#include <IOKit/audio/IOAudioEngine.h>
+#include <IOKit/audio/IOAudioStream.h>
+#include <IOKit/audio/IOAudioLevelControl.h>
+#include <IOKit/audio/IOAudioToggleControl.h>
+#include <IOKit/audio/IOAudioDefines.h>
+#include <IOKit/audio/IOAudioTypes.h>
+#pragma clang diagnostic pop
+#include <libkern/OSAtomic.h>
+#include <libkern/version.h>
+#include <pexpert/pexpert.h>
+#include <kern/clock.h>
+#include <mach/kmod.h>
+#include <sys/sysctl.h>
+
+#include "lsaudio_hda.h"
+
+extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.0", _start, _stop) }
+extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
+extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
+
+static int    gLsAudioVerbose  = 0;
+static int    gLsAudioGcap     = 0;
+static int    gLsAudioStatests = 0;
+static int    gLsAudioCodecId  = 0;
+static int    gLsAudioPins     = 0;
+static int    gLsAudioEldMask  = 0;
+static int    gLsAudioActive   = 0;
+static int    gLsAudioMsi      = -1;
+static int    gLsAudioLpib     = 0;
+static SInt64 gLsAudioIrqCnt   = 0;
+static SInt64 gLsAudioTimerCnt = 0;
+static SInt64 gLsAudioStarts   = 0;
+
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_gcap, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioGcap, 0, "Lisuan 7G100 HDA GCAP register (0x00)");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_statests, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioStatests, 0, "Lisuan 7G100 HDA STATESTS register after reset (0x0E)");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_codec_id, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioCodecId, 0, "Lisuan 7G100 HDA Codec Vendor/Device ID (expected 0x4c545020)");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_pins, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioPins, 0, "Number of discovered Lisuan 7G100 DP/HDMI audio output pins");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_eld_mask, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioEldMask, 0, "Bitmask of DP/HDMI pins with Presence Detect + Valid ELD");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_active, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioActive, 0, "Bitmask of actively streaming LsAudioEngine instances");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_msi, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioMsi, 0, "HDA interrupt mode (1=MSI, 0=INTx, -1=none/timer)");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_lpib, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioLpib, 0, "Most recent hardware OSD LPIB byte position");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_irq_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAudioIrqCnt, "Hardware HDA stream wrap (BCIS) interrupt count");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_timer_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAudioTimerCnt, "Backup poll timer wrap timestamp fallback count");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_starts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAudioStarts, "Total LsAudioEngine playback start count");
+
+#define LSAUD_LOG(fmt, ...) IOLog("LsAudio: " fmt "\n", ##__VA_ARGS__)
+#define LSAUD_DBG(fmt, ...) do { if (gLsAudioVerbose) IOLog("LsAudio: " fmt "\n", ##__VA_ARGS__); } while (0)
+
+static constexpr uint32_t kMaxPins       = 4u;
+static constexpr uint32_t kMaxConns      = 16u;
+static constexpr uint32_t kNumFrames     = 4096u;
+static constexpr uint32_t kBdlCount      = 4u;
+static constexpr uint32_t kMaxFrameBytes = 8u; /* 2ch x 32-bit container */
+static constexpr uint32_t kMaxPcmBytes   = kNumFrames * kMaxFrameBytes; /* 32 KiB */
+static constexpr uint32_t kBackupPollMs  = 8u;
+
+struct LsPinRoute {
+    uint8_t  pinIdx;
+    uint8_t  cad;
+    uint8_t  afgNid;
+    uint8_t  pinNid;
+    uint8_t  cvtNid;
+    uint8_t  connSelIdx;
+    uint8_t  connLen;
+    uint8_t  pinHasAmp;
+    uint8_t  cvtHasAmp;
+    uint8_t  pinHasPower;
+    uint8_t  cvtHasPower;
+    uint8_t  sdIdx;      /* HDA stream descriptor index (iss + pinIdx) */
+    uint8_t  streamTag;  /* 1..15 */
+    uint8_t  isDp;       /* 1 = DP, 0 = HDMI */
+    uint8_t  eldPresent; /* 1 if PD & ELDV */
+    char     label[48];
+};
+
+class LsAudioDevice;
+
+/* ============================================================================
+ * LsAudioEngine - One per discovered Lisuan 7G100 Digital Output Pin (DP A..D)
+ * ============================================================================ */
+class LsAudioEngine : public IOAudioEngine {
+    OSDeclareDefaultStructors(LsAudioEngine)
+
+    friend class LsAudioDevice;
+
+    LsAudioDevice            *fDev         = nullptr;
+    LsPinRoute                fRoute       = {};
+    IOAudioStream            *fStream      = nullptr;
+    IOBufferMemoryDescriptor *fPcmDesc     = nullptr;
+    IOBufferMemoryDescriptor *fBdlDesc     = nullptr;
+    void                     *fPcmVirt     = nullptr;
+    uint64_t                  fPcmPhys     = 0;
+    LsHdaBdlEntry            *fBdlVirt     = nullptr;
+    uint64_t                  fBdlPhys     = 0;
+    IOTimerEventSource       *fBackupTimer = nullptr;
+
+    uint32_t                  fSampleRate  = 48000u;
+    uint32_t                  fBitDepth    = 24u;
+    uint32_t                  fBitWidth    = 32u;
+    uint32_t                  fFrameBytes  = 8u; /* 2ch * (fBitWidth/8) */
+    volatile SInt32           fVolumeLevel = LSAUDIO_LEVEL_MAX;
+    volatile SInt32           fMuted       = 0;
+    volatile bool             fRunning     = false;
+    uint32_t                  fLastPollFrame = 0u;
+    uint64_t                  fIrqCountAtStart = 0u;
+    bool                      fIrqSeenWhileRunning = false;
+
+public:
+    bool initWithRoute(LsAudioDevice *dev, const LsPinRoute &route) {
+        if (!dev) return false;
+        if (!IOAudioEngine::init(nullptr)) return false;
+        fDev   = dev;
+        fRoute = route;
+        return true;
+    }
+
+    bool initHardware(IOService *provider) override;
+    void free() override;
+    void stop(IOService *provider) override;
+
+    IOReturn performAudioEngineStart() override;
+    IOReturn performAudioEngineStop() override;
+    UInt32   getCurrentSampleFrame() override;
+
+    IOReturn performFormatChange(IOAudioStream *audioStream,
+                                 const IOAudioStreamFormat *newFormat,
+                                 const IOAudioSampleRate *newSampleRate) override;
+    IOReturn performFormatChange(IOAudioStream *audioStream,
+                                 const IOAudioStreamFormat *newFormat,
+                                 const IOAudioStreamFormatExtension *formatExtension,
+                                 const IOAudioSampleRate *newSampleRate) override;
+
+    IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf,
+                               UInt32 firstSampleFrame, UInt32 numSampleFrames,
+                               const IOAudioStreamFormat *streamFormat,
+                               IOAudioStream *audioStream) override;
+
+    void onHardwareWrapIrq(AbsoluteTime ts) {
+        if (!fRunning) return;
+        fIrqSeenWhileRunning = true;
+        takeTimeStamp(true, &ts);
+    }
+
+    void updateLabelFromEld(const char *name) {
+        if (!name || !name[0]) return;
+        strlcpy(fRoute.label, name, sizeof(fRoute.label));
+        setDescription(fRoute.label);
+    }
+
+private:
+    static IOReturn volumeChangeHandler(OSObject *target, IOAudioControl *ctrl, SInt32 oldVal, SInt32 newVal) {
+        (void)ctrl; (void)oldVal;
+        LsAudioEngine *me = OSDynamicCast(LsAudioEngine, target);
+        if (!me) return kIOReturnBadArgument;
+        SInt32 v = (newVal < LSAUDIO_LEVEL_MIN) ? LSAUDIO_LEVEL_MIN :
+                   (newVal > LSAUDIO_LEVEL_MAX) ? LSAUDIO_LEVEL_MAX : newVal;
+        __atomic_store_n(&me->fVolumeLevel, v, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+
+    static IOReturn muteChangeHandler(OSObject *target, IOAudioControl *ctrl, SInt32 oldVal, SInt32 newVal) {
+        (void)ctrl; (void)oldVal;
+        LsAudioEngine *me = OSDynamicCast(LsAudioEngine, target);
+        if (!me) return kIOReturnBadArgument;
+        __atomic_store_n(&me->fMuted, newVal ? 1 : 0, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
+
+    static void backupTimerFired(OSObject *owner, IOTimerEventSource *sender) {
+        LsAudioEngine *me = OSDynamicCast(LsAudioEngine, owner);
+        if (!me || !me->fRunning) return;
+
+        /* Once hardware MSI/INTx wrap IRQs are verified firing, disarm backup timer completely */
+        if (me->fIrqSeenWhileRunning &&
+            (uint64_t)gLsAudioIrqCnt >= me->fIrqCountAtStart + 2ULL) {
+            return;
+        }
+
+        uint32_t curFrame = me->getCurrentSampleFrame();
+        if (curFrame < me->fLastPollFrame && !me->fIrqSeenWhileRunning) {
+            OSAddAtomic64(1, &gLsAudioTimerCnt);
+            me->takeTimeStamp(true, nullptr);
+        }
+        me->fLastPollFrame = curFrame;
+
+        if (me->fRunning && sender) {
+            sender->setTimeoutMS(kBackupPollMs);
+        }
+    }
+
+    void rebuildBdl() {
+        const uint32_t totalBytes = kNumFrames * fFrameBytes;
+        const uint32_t chunkBytes = totalBytes / kBdlCount;
+        for (uint32_t i = 0u; i < kBdlCount; i++) {
+            fBdlVirt[i].addr = fPcmPhys + (uint64_t)i * (uint64_t)chunkBytes;
+            fBdlVirt[i].len  = chunkBytes;
+            fBdlVirt[i].ioc  = (i == (kBdlCount - 1u)) ? 1u : 0u; /* IOC strictly on ring wrap */
+        }
+        __asm__ __volatile__("sfence" ::: "memory");
+    }
+};
+
+OSDefineMetaClassAndStructors(LsAudioEngine, IOAudioEngine)
+
+/* ============================================================================
+ * LsAudioDevice - Intel HDA Controller Driver for Lisuan 7G100 (4c54:5010)
+ * ============================================================================ */
+class LsAudioDevice : public IOAudioDevice {
+    OSDeclareDefaultStructors(LsAudioDevice)
+
+    friend class LsAudioEngine;
+
+    IOPCIDevice                  *fPci            = nullptr;
+    IOMemoryMap                  *fMmioMap        = nullptr;
+    volatile uint8_t             *fMmio           = nullptr;
+    uint32_t                      fMmioLen        = 0;
+
+    IOBufferMemoryDescriptor     *fRingDesc       = nullptr;
+    void                         *fRingVirt       = nullptr;
+    uint64_t                      fRingPhys       = 0;
+    volatile uint32_t            *fCorb           = nullptr;
+    volatile LsHdaRirbEntry      *fRirb           = nullptr;
+    uint32_t                      fCorbEntries    = 0;
+    uint32_t                      fRirbEntries    = 0;
+    uint16_t                      fCorbWp         = 0;
+    uint16_t                      fRirbRp         = 0;
+    bool                          fUseCorbRirb    = false;
+
+    IOLock                       *fVerbLock       = nullptr;
+    IOFilterInterruptEventSource *fIntSrc         = nullptr;
+    IOTimerEventSource           *fEldTimer       = nullptr;
+
+    uint16_t                      fGcap           = 0;
+    uint16_t                      fStatests       = 0;
+    uint8_t                       fIss            = 0;
+    uint8_t                       fOss            = 0;
+    uint8_t                       fBss            = 0;
+    uint8_t                       fCodecAddr      = 0xFFu;
+    uint32_t                      fCodecVendorId  = 0;
+
+    LsPinRoute                    fRoutes[kMaxPins]     = {};
+    LsAudioEngine                *fEngines[kMaxPins]    = {};
+    uint32_t                      fEngineCount          = 0;
+    volatile uint32_t             fPendingIrqMask       = 0;
+    AbsoluteTime                  fPendingIrqTs[kMaxPins] = {};
+
+    bool                          fSysctlInstalled = false;
+    volatile bool                 fStopping        = false;
+
+    uint8_t mmioR8(uint32_t off) const {
+        return *(volatile const uint8_t *)(fMmio + off);
+    }
+    uint16_t mmioR16(uint32_t off) const {
+        return *(volatile const uint16_t *)(fMmio + off);
+    }
+    uint32_t mmioR32(uint32_t off) const {
+        return *(volatile const uint32_t *)(fMmio + off);
+    }
+    void mmioW8(uint32_t off, uint8_t v) const {
+        *(volatile uint8_t *)(fMmio + off) = v;
+    }
+    void mmioW16(uint32_t off, uint16_t v) const {
+        *(volatile uint16_t *)(fMmio + off) = v;
+    }
+    void mmioW32(uint32_t off, uint32_t v) const {
+        *(volatile uint32_t *)(fMmio + off) = v;
+    }
+
+    bool sendVerbImmediateLocked(uint32_t cmd, uint32_t *respOut) {
+        /* Clear any stale IRV and wait for ICB == 0 */
+        for (int i = 0; i < 1000; i++) {
+            uint16_t ics = mmioR16(HDA_REG_ICS);
+            if (!(ics & HDA_ICS_ICB)) break;
+            IODelay(10);
+        }
+        mmioW16(HDA_REG_ICS, HDA_ICS_IRV);
+        mmioW32(HDA_REG_ICW, cmd);
+        mmioW16(HDA_REG_ICS, HDA_ICS_ICB);
+
+        for (int i = 0; i < 2000; i++) {
+            uint16_t ics = mmioR16(HDA_REG_ICS);
+            if (!(ics & HDA_ICS_ICB) && (ics & HDA_ICS_IRV)) {
+                uint32_t r = mmioR32(HDA_REG_IRR);
+                mmioW16(HDA_REG_ICS, HDA_ICS_IRV);
+                if (respOut) *respOut = r;
+                return true;
+            }
+            IODelay(10);
+        }
+        return false;
+    }
+
+    bool sendVerbCorbLocked(uint32_t cmd, uint32_t *respOut) {
+        if (!fUseCorbRirb || !fCorb || !fRirb || fCorbEntries == 0u || fRirbEntries == 0u) {
+            return false;
+        }
+        /* Sync RIRB RP before issuing verb to drain any unsolicited events */
+        uint16_t wp0 = mmioR16(HDA_REG_RIRBWP) & 0xFFu;
+        fRirbRp = (uint16_t)(wp0 % fRirbEntries);
+
+        fCorbWp = (uint16_t)((fCorbWp + 1u) % fCorbEntries);
+        fCorb[fCorbWp] = cmd;
+        __asm__ __volatile__("sfence" ::: "memory");
+        mmioW16(HDA_REG_CORBWP, fCorbWp);
+
+        for (int i = 0; i < 500; i++) {
+            uint16_t wp = (uint16_t)((mmioR16(HDA_REG_RIRBWP) & 0xFFu) % fRirbEntries);
+            while (fRirbRp != wp) {
+                fRirbRp = (uint16_t)((fRirbRp + 1u) % fRirbEntries);
+                __asm__ __volatile__("lfence" ::: "memory");
+                uint32_t eResp   = fRirb[fRirbRp].resp;
+                uint32_t eRespEx = fRirb[fRirbRp].resp_ex;
+                if (eRespEx & HDA_RIRB_EX_UNSOL) {
+                    continue; /* skip unsolicited response */
+                }
+                if (respOut) *respOut = eResp;
+                return true;
+            }
+            IODelay(20);
+        }
+        return false;
+    }
+
+public:
+    bool sendVerb(uint32_t cmd, uint32_t *respOut = nullptr) {
+        if (!fMmio || !fVerbLock) return false;
+        IOLockLock(fVerbLock);
+        bool ok = false;
+        if (fUseCorbRirb) {
+            ok = sendVerbCorbLocked(cmd, respOut);
+        }
+        if (!ok) {
+            ok = sendVerbImmediateLocked(cmd, respOut);
+        }
+        IOLockUnlock(fVerbLock);
+        return ok;
+    }
+
+    bool sendVerb12(uint8_t cad, uint8_t nid, uint16_t verb12, uint8_t param8, uint32_t *respOut = nullptr) {
+        return sendVerb(HDA_CMD12(cad, nid, verb12, param8), respOut);
+    }
+
+    bool sendVerb4(uint8_t cad, uint8_t nid, uint8_t verb4, uint16_t param16, uint32_t *respOut = nullptr) {
+        return sendVerb(HDA_CMD4(cad, nid, verb4, param16), respOut);
+    }
+
+    bool readPinEld(uint8_t cad, uint8_t pinNid, LsEldInfo *eldOut, uint32_t *senseOut = nullptr) {
+        if (eldOut) memset(eldOut, 0, sizeof(*eldOut));
+        uint32_t sense = 0u;
+        if (!sendVerb12(cad, pinNid, HDA_VERB_GET_PIN_SENSE, 0u, &sense)) return false;
+        if (senseOut) *senseOut = sense;
+
+        const bool present = ((sense & (1u << 31)) != 0u);
+        const bool eldValid = ((sense & (1u << 30)) != 0u);
+        if (!present || !eldValid) return false;
+
+        uint32_t eldSz = 0u;
+        if (!sendVerb12(cad, pinNid, HDA_VERB_GET_DIP_SIZE, 0x08u, &eldSz)) return false;
+        eldSz &= 0xFFu;
+        if (eldSz < 20u) return false;
+        if (eldSz > 128u) eldSz = 128u;
+
+        uint8_t buf[128];
+        memset(buf, 0, sizeof(buf));
+        for (uint32_t off = 0u; off < eldSz; off++) {
+            uint32_t v = 0u;
+            if (!sendVerb12(cad, pinNid, HDA_VERB_GET_ELDD, (uint8_t)off, &v)) return false;
+            if ((v & (1u << 31)) == 0u) return false;
+            buf[off] = (uint8_t)(v & 0xFFu);
+        }
+        return (eldOut && lsaudio_parse_eld(buf, eldSz, eldOut) == 0);
+    }
+
+private:
+    bool initCorbRirb() {
+        if (!fRingVirt || !fRingPhys) return false;
+
+        /* Stop CORB & RIRB first */
+        mmioW8(HDA_REG_CORBCTL, 0u);
+        mmioW8(HDA_REG_RIRBCTL, 0u);
+        for (int i = 0; i < 100; i++) {
+            if (!(mmioR8(HDA_REG_CORBCTL) & HDA_CORBCTL_RUN) &&
+                !(mmioR8(HDA_REG_RIRBCTL) & HDA_RIRBCTL_DMAEN)) break;
+            IODelay(50);
+        }
+
+        /* Select largest supported CORB size (256 -> 16 -> 2) */
+        uint8_t csizeCap = mmioR8(HDA_REG_CORBSIZE);
+        uint8_t csizeSel = 0u;
+        if (csizeCap & 0x40u)      { csizeSel = 2u; fCorbEntries = 256u; }
+        else if (csizeCap & 0x20u) { csizeSel = 1u; fCorbEntries = 16u; }
+        else                       { csizeSel = 0u; fCorbEntries = 2u; }
+        mmioW8(HDA_REG_CORBSIZE, (uint8_t)((csizeCap & 0xFCu) | csizeSel));
+
+        /* Select largest supported RIRB size (256 -> 16 -> 2) */
+        uint8_t rsizeCap = mmioR8(HDA_REG_RIRBSIZE);
+        uint8_t rsizeSel = 0u;
+        if (rsizeCap & 0x40u)      { rsizeSel = 2u; fRirbEntries = 256u; }
+        else if (rsizeCap & 0x20u) { rsizeSel = 1u; fRirbEntries = 16u; }
+        else                       { rsizeSel = 0u; fRirbEntries = 2u; }
+        mmioW8(HDA_REG_RIRBSIZE, (uint8_t)((rsizeCap & 0xFCu) | rsizeSel));
+
+        /* Single 4 KiB page layout: CORB @ +0x000 (1024 B), RIRB @ +0x400 (2048 B) */
+        bzero(fRingVirt, 4096u);
+        __asm__ __volatile__("sfence" ::: "memory");
+        fCorb = (volatile uint32_t *)fRingVirt;
+        fRirb = (volatile LsHdaRirbEntry *)((uint8_t *)fRingVirt + 0x400u);
+
+        const uint64_t corbPhys = fRingPhys;
+        const uint64_t rirbPhys = fRingPhys + 0x400ULL;
+
+        mmioW32(HDA_REG_CORBLBASE, (uint32_t)(corbPhys & 0xFFFFFFFFULL));
+        mmioW32(HDA_REG_CORBUBASE, (uint32_t)(corbPhys >> 32));
+        mmioW32(HDA_REG_RIRBLBASE, (uint32_t)(rirbPhys & 0xFFFFFFFFULL));
+        mmioW32(HDA_REG_RIRBUBASE, (uint32_t)(rirbPhys >> 32));
+
+        /* Reset CORBRP (tolerate HAU_REG0.Corbrst_Read_Mod auto-clear) */
+        mmioW16(HDA_REG_CORBRP, HDA_CORBRP_RST);
+        for (int i = 0; i < 40; i++) {
+            if (mmioR16(HDA_REG_CORBRP) & HDA_CORBRP_RST) break;
+            IODelay(50);
+        }
+        mmioW16(HDA_REG_CORBRP, 0u);
+        for (int i = 0; i < 100; i++) {
+            if (!(mmioR16(HDA_REG_CORBRP) & HDA_CORBRP_RST)) break;
+            IODelay(50);
+        }
+        mmioW16(HDA_REG_CORBWP, 0u);
+        fCorbWp = 0u;
+
+        /* Reset RIRBWP; poll-mode RIRB (RIRBCTL = DMAEN only, no RIRB IRQ storm) */
+        mmioW16(HDA_REG_RIRBWP, HDA_RIRBWP_RST);
+        mmioW16(HDA_REG_RINTCNT, 1u);
+        mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
+        fRirbRp = 0u;
+
+        /* Disable DMA position buffer (we read LPIB directly; Link_Pos_Readmod=1 in disp_codec.c) */
+        mmioW32(HDA_REG_DPLBASE, 0u);
+        mmioW32(HDA_REG_DPUBASE, 0u);
+
+        mmioW8(HDA_REG_CORBCTL, HDA_CORBCTL_RUN);
+        mmioW8(HDA_REG_RIRBCTL, HDA_RIRBCTL_DMAEN);
+        IODelay(200);
+
+        fUseCorbRirb = ((mmioR8(HDA_REG_CORBCTL) & HDA_CORBCTL_RUN) != 0u) &&
+                       ((mmioR8(HDA_REG_RIRBCTL) & HDA_RIRBCTL_DMAEN) != 0u);
+        LSAUD_DBG("CORB/RIRB %s (corb=%u rirb=%u ringPhys=0x%llx)",
+                  fUseCorbRirb ? "READY" : "FALLBACK-ICW",
+                  fCorbEntries, fRirbEntries, (unsigned long long)fRingPhys);
+        return fUseCorbRirb;
+    }
+
+    bool resetController() {
+        if (!fMmio) return false;
+        fGcap = mmioR16(HDA_REG_GCAP);
+        fOss  = (uint8_t)((fGcap >> 12) & 0x0Fu);
+        fIss  = (uint8_t)((fGcap >> 8)  & 0x0Fu);
+        fBss  = (uint8_t)((fGcap >> 3)  & 0x1Fu);
+        gLsAudioGcap = (int)fGcap;
+
+        /* Mask interrupts and enter controller reset (HDA Spec §4.3) */
+        mmioW32(HDA_REG_INTCTL, 0u);
+        mmioW8(HDA_REG_CORBCTL, 0u);
+        mmioW8(HDA_REG_RIRBCTL, 0u);
+        mmioW16(HDA_REG_STATESTS, 0x7FFFu);
+
+        uint32_t gctl = mmioR32(HDA_REG_GCTL);
+        mmioW32(HDA_REG_GCTL, gctl & ~HDA_GCTL_CRST);
+        for (int i = 0; i < 500; i++) {
+            if ((mmioR32(HDA_REG_GCTL) & HDA_GCTL_CRST) == 0u) break;
+            IODelay(100);
+        }
+        IOSleep(2);
+
+        /* Release controller reset */
+        mmioW32(HDA_REG_GCTL, HDA_GCTL_CRST);
+        bool resetDone = false;
+        for (int i = 0; i < 500; i++) {
+            if ((mmioR32(HDA_REG_GCTL) & HDA_GCTL_CRST) != 0u) {
+                resetDone = true;
+                break;
+            }
+            IODelay(100);
+        }
+        if (!resetDone) {
+            LSAUD_LOG("ERROR: HDA controller CRST failed to come out of reset (GCTL=0x%08x)", mmioR32(HDA_REG_GCTL));
+            return false;
+        }
+
+        /* Wait >= 5 ms for codecs to complete link enumeration & assert STATESTS */
+        IOSleep(10);
+        fStatests = mmioR16(HDA_REG_STATESTS) & 0x7FFFu;
+        gLsAudioStatests = (int)fStatests;
+
+        /* Accept unsolicited responses at controller level (no RIRB IRQ enabled) */
+        mmioW32(HDA_REG_GCTL, mmioR32(HDA_REG_GCTL) | HDA_GCTL_UNSOL);
+
+        initCorbRirb();
+
+        LSAUD_LOG("HDA controller v%u.%u reset OK: GCAP=0x%04x (OSS=%u ISS=%u BSS=%u 64OK=%u) STATESTS=0x%04x corb=%d",
+                  (unsigned)mmioR8(HDA_REG_VMAJ), (unsigned)mmioR8(HDA_REG_VMIN),
+                  (unsigned)fGcap, (unsigned)fOss, (unsigned)fIss, (unsigned)fBss,
+                  (unsigned)(fGcap & 1u), (unsigned)fStatests, fUseCorbRirb ? 1 : 0);
+        return true;
+    }
+
+    uint32_t readConnList(uint8_t cad, uint8_t nid, uint8_t out[kMaxConns]) {
+        uint32_t lenReg = 0u;
+        if (!sendVerb12(cad, nid, HDA_VERB_GET_PARAM, HDA_PARAM_CONN_LIST_LEN, &lenReg)) return 0u;
+        bool isLong = ((lenReg & 0x80u) != 0u);
+        uint32_t n  = lenReg & 0x7Fu;
+        if (n > kMaxConns) n = kMaxConns;
+
+        uint32_t step = isLong ? 2u : 4u;
+        uint32_t got  = 0u;
+        for (uint32_t off = 0u; off < n; off += step) {
+            uint32_t w = 0u;
+            if (!sendVerb12(cad, nid, HDA_VERB_GET_CONNECT_LIST, (uint8_t)off, &w)) break;
+            for (uint32_t k = 0u; k < step && got < n; k++) {
+                uint32_t entry = isLong ? ((w >> (k * 16u)) & 0xFFFFu) : ((w >> (k * 8u)) & 0xFFu);
+                out[got++] = (uint8_t)(entry & 0x7Fu);
+            }
+        }
+        return got;
+    }
+
+    bool discoverCodecAndRoutes() {
+        uint16_t mask = fStatests ? fStatests : 0x0001u; /* try cad 0 if STATESTS cleared */
+        uint8_t foundCad = 0xFFu;
+        uint32_t vid = 0u;
+        for (uint8_t cad = 0u; cad < 15u; cad++) {
+            if (!(mask & (1u << cad))) continue;
+            uint32_t v = 0u;
+            if (sendVerb12(cad, 0u, HDA_VERB_GET_PARAM, HDA_PARAM_VENDOR_ID, &v) && v != 0u && v != 0xFFFFFFFFu) {
+                foundCad = cad;
+                vid = v;
+                break;
+            }
+        }
+        if (foundCad == 0xFFu) {
+            LSAUD_LOG("ERROR: no responding HDA codec (STATESTS=0x%04x)", (unsigned)fStatests);
+            return false;
+        }
+        fCodecAddr     = foundCad;
+        fCodecVendorId = vid;
+        gLsAudioCodecId = (int)vid;
+
+        uint32_t rootNodes = 0u;
+        if (!sendVerb12(foundCad, 0u, HDA_VERB_GET_PARAM, HDA_PARAM_SUB_NODE_CNT, &rootNodes)) return false;
+        uint8_t fgStart = (uint8_t)((rootNodes >> 16) & 0xFFu);
+        uint8_t fgCount = (uint8_t)(rootNodes & 0xFFu);
+
+        uint8_t afgNid = 0u;
+        for (uint8_t i = 0u; i < fgCount; i++) {
+            uint8_t nid = (uint8_t)(fgStart + i);
+            uint32_t ftype = 0u;
+            if (sendVerb12(foundCad, nid, HDA_VERB_GET_PARAM, HDA_PARAM_FN_GROUP_TYPE, &ftype) &&
+                (ftype & 0xFFu) == 0x01u) {
+                afgNid = nid;
+                break;
+            }
+        }
+        if (afgNid == 0u) {
+            LSAUD_LOG("ERROR: codec 0x%08x (cad=%u) has no AFG", vid, (unsigned)foundCad);
+            return false;
+        }
+
+        /* Power up AFG to D0 */
+        sendVerb12(foundCad, afgNid, HDA_VERB_SET_POWER_STATE, 0x00u);
+        IODelay(500);
+
+        uint32_t afgNodes = 0u;
+        if (!sendVerb12(foundCad, afgNid, HDA_VERB_GET_PARAM, HDA_PARAM_SUB_NODE_CNT, &afgNodes)) return false;
+        uint8_t wStart = (uint8_t)((afgNodes >> 16) & 0xFFu);
+        uint8_t wCount = (uint8_t)(afgNodes & 0xFFu);
+
+        struct CvtInfo { uint8_t nid; uint8_t hasAmp; uint8_t hasPow; bool used; };
+        struct PinInfo {
+            uint8_t nid; uint8_t hasAmp; uint8_t hasPow; uint8_t isDp;
+            uint8_t connLen; uint8_t conns[kMaxConns];
+        };
+        CvtInfo cvts[8] = {};
+        PinInfo pins[8] = {};
+        uint32_t nCvts = 0u, nPins = 0u;
+
+        for (uint8_t i = 0u; i < wCount; i++) {
+            uint8_t nid = (uint8_t)(wStart + i);
+            uint32_t wcap = 0u;
+            if (!sendVerb12(foundCad, nid, HDA_VERB_GET_PARAM, HDA_PARAM_WIDGET_CAP, &wcap)) continue;
+            uint8_t wtype = (uint8_t)((wcap >> 20) & 0x0Fu);
+            if (wtype == HDA_WTYPE_AUDIO_OUT && (wcap & HDA_WCAP_DIGITAL) && nCvts < 8u) {
+                cvts[nCvts].nid    = nid;
+                cvts[nCvts].hasAmp = (wcap & HDA_WCAP_OUT_AMP) ? 1u : 0u;
+                cvts[nCvts].hasPow = (wcap & HDA_WCAP_POWER)   ? 1u : 0u;
+                nCvts++;
+            } else if (wtype == HDA_WTYPE_PIN && nPins < 8u) {
+                uint32_t pcap = 0u;
+                if (!sendVerb12(foundCad, nid, HDA_VERB_GET_PARAM, HDA_PARAM_PIN_CAP, &pcap)) continue;
+                if ((pcap & HDA_PINCAP_OUT) && (pcap & (HDA_PINCAP_HDMI | HDA_PINCAP_DP))) {
+                    pins[nPins].nid    = nid;
+                    pins[nPins].hasAmp = (wcap & HDA_WCAP_OUT_AMP) ? 1u : 0u;
+                    pins[nPins].hasPow = (wcap & HDA_WCAP_POWER)   ? 1u : 0u;
+                    pins[nPins].isDp   = (pcap & HDA_PINCAP_DP)    ? 1u : 0u;
+                    if (wcap & HDA_WCAP_CONN_LIST) {
+                        pins[nPins].connLen = (uint8_t)readConnList(foundCad, nid, pins[nPins].conns);
+                    }
+                    nPins++;
+                }
+            }
+        }
+
+        uint32_t maxRoutes = nPins;
+        if (nCvts < maxRoutes) maxRoutes = nCvts;
+        if (fOss > 0u && fOss < maxRoutes) maxRoutes = fOss;
+        if (maxRoutes > kMaxPins) maxRoutes = kMaxPins;
+
+        LSAUD_LOG("codec 0x%08x (cad=%u afg=0x%02x widgets=0x%02x..0x%02x): found %u digital cvt, %u digital pin -> creating %u routes",
+                  vid, (unsigned)foundCad, (unsigned)afgNid, (unsigned)wStart, (unsigned)(wStart + wCount - 1u),
+                  nCvts, nPins, maxRoutes);
+
+        fEngineCount = 0u;
+        int eldMask = 0;
+        for (uint32_t i = 0u; i < maxRoutes; i++) {
+            /* Pick an unused converter from this pin's connection list, else fallback to cvts[i] */
+            int chosenCvt = -1;
+            uint8_t chosenSel = 0u;
+            for (uint8_t ci = 0u; ci < pins[i].connLen && chosenCvt < 0; ci++) {
+                for (uint32_t k = 0u; k < nCvts; k++) {
+                    if (!cvts[k].used && cvts[k].nid == pins[i].conns[ci]) {
+                        chosenCvt = (int)k;
+                        chosenSel = ci;
+                        break;
+                    }
+                }
+            }
+            if (chosenCvt < 0) {
+                for (uint32_t k = 0u; k < nCvts; k++) {
+                    if (!cvts[k].used) { chosenCvt = (int)k; break; }
+                }
+            }
+            if (chosenCvt < 0) break;
+            cvts[chosenCvt].used = true;
+
+            LsPinRoute &r = fRoutes[fEngineCount];
+            memset(&r, 0, sizeof(r));
+            r.pinIdx      = (uint8_t)fEngineCount;
+            r.cad         = foundCad;
+            r.afgNid      = afgNid;
+            r.pinNid      = pins[i].nid;
+            r.cvtNid      = cvts[chosenCvt].nid;
+            r.connSelIdx  = chosenSel;
+            r.connLen     = pins[i].connLen;
+            r.pinHasAmp   = pins[i].hasAmp;
+            r.cvtHasAmp   = cvts[chosenCvt].hasAmp;
+            r.pinHasPower = pins[i].hasPow;
+            r.cvtHasPower = cvts[chosenCvt].hasPow;
+            r.sdIdx       = (uint8_t)(fIss + fEngineCount);
+            r.streamTag   = (uint8_t)(fEngineCount + 1u);
+            r.isDp        = pins[i].isDp;
+
+            LsEldInfo eld {};
+            uint32_t sense = 0u;
+            if (readPinEld(foundCad, r.pinNid, &eld, &sense) && eld.valid) {
+                r.eldPresent = 1u;
+                r.isDp = (eld.conn_type == 1u) ? 1u : 0u;
+                eldMask |= (1 << r.pinIdx);
+                if (eld.monitor_name[0]) {
+                    snprintf(r.label, sizeof(r.label), "%s (DP %c)", eld.monitor_name, 'A' + (int)r.pinIdx);
+                } else {
+                    snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
+                }
+            } else {
+                snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
+            }
+
+            LSAUD_LOG("  route[%u]: pin=0x%02x <- cvt=0x%02x (sel=%u/%u) OSD=%u tag=%u sense=0x%08x eld=%u label=\"%s\"",
+                      fEngineCount, (unsigned)r.pinNid, (unsigned)r.cvtNid,
+                      (unsigned)r.connSelIdx, (unsigned)r.connLen,
+                      (unsigned)r.sdIdx, (unsigned)r.streamTag,
+                      sense, (unsigned)r.eldPresent, r.label);
+            fEngineCount++;
+        }
+        gLsAudioPins    = (int)fEngineCount;
+        gLsAudioEldMask = eldMask;
+        return (fEngineCount > 0u);
+    }
+
+    static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *src) {
+        (void)src;
+        LsAudioDevice *me = (LsAudioDevice *)owner;
+        if (!me || me->fStopping || !me->fMmio) return false;
+
+        uint32_t intsts = me->mmioR32(HDA_REG_INTSTS);
+        if ((intsts & HDA_INTSTS_GIS) == 0u) return false;
+
+        /* Acknowledge any stray controller interrupt (RIRB/STATESTS) so level INTx cannot storm */
+        if (intsts & HDA_INTSTS_CIS) {
+            uint8_t rsts = me->mmioR8(HDA_REG_RIRBSTS);
+            if (rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS)) {
+                me->mmioW8(HDA_REG_RIRBSTS, rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS));
+            }
+            uint16_t ssts = me->mmioR16(HDA_REG_STATESTS);
+            if (ssts) me->mmioW16(HDA_REG_STATESTS, ssts);
+        }
+
+        bool wakeWorkLoop = false;
+        for (uint32_t i = 0u; i < me->fEngineCount; i++) {
+            const uint8_t sdIdx = me->fRoutes[i].sdIdx;
+            if ((intsts & (1u << sdIdx)) == 0u) continue;
+            const uint32_t base = HDA_SD_BASE(sdIdx);
+            uint8_t sdsts = me->mmioR8(base + HDA_SD_STS);
+            if (sdsts & HDA_SD_STS_W1C_MASK) {
+                me->mmioW8(base + HDA_SD_STS, sdsts & HDA_SD_STS_W1C_MASK);
+                if (sdsts & HDA_SD_STS_BCIS) {
+                    AbsoluteTime now;
+                    clock_get_uptime(&now);
+                    me->fPendingIrqTs[i] = now;
+                    __atomic_fetch_or(&me->fPendingIrqMask, (1u << i), __ATOMIC_RELEASE);
+                    OSAddAtomic64(1, &gLsAudioIrqCnt);
+                    wakeWorkLoop = true;
+                }
+            }
+        }
+        return wakeWorkLoop;
+    }
+
+    static void interruptAction(OSObject *owner, IOInterruptEventSource *src, int count) {
+        (void)src; (void)count;
+        LsAudioDevice *me = OSDynamicCast(LsAudioDevice, owner);
+        if (!me || me->fStopping) return;
+
+        uint32_t mask = __atomic_exchange_n(&me->fPendingIrqMask, 0u, __ATOMIC_ACQ_REL);
+        for (uint32_t i = 0u; i < me->fEngineCount; i++) {
+            if ((mask & (1u << i)) && me->fEngines[i]) {
+                me->fEngines[i]->onHardwareWrapIrq(me->fPendingIrqTs[i]);
+            }
+        }
+    }
+
+    /* Post-boot 4-second ELD refresh: picks up monitor names populated by LsGopFB if LsAudio started first */
+    static void eldRefreshFired(OSObject *owner, IOTimerEventSource *sender) {
+        (void)sender;
+        LsAudioDevice *me = OSDynamicCast(LsAudioDevice, owner);
+        if (!me || me->fStopping) return;
+
+        int eldMask = 0;
+        for (uint32_t i = 0u; i < me->fEngineCount; i++) {
+            LsPinRoute &r = me->fRoutes[i];
+            LsEldInfo eld {};
+            uint32_t sense = 0u;
+            if (me->readPinEld(r.cad, r.pinNid, &eld, &sense) && eld.valid) {
+                r.eldPresent = 1u;
+                r.isDp = (eld.conn_type == 1u) ? 1u : 0u;
+                eldMask |= (1 << i);
+                if (eld.monitor_name[0] && me->fEngines[i]) {
+                    char lbl[48];
+                    snprintf(lbl, sizeof(lbl), "%s (DP %c)", eld.monitor_name, 'A' + (int)i);
+                    if (strcmp(lbl, r.label) != 0) {
+                        strlcpy(r.label, lbl, sizeof(r.label));
+                        me->fEngines[i]->fRoute.isDp       = r.isDp;
+                        me->fEngines[i]->fRoute.eldPresent = 1u;
+                        me->fEngines[i]->updateLabelFromEld(lbl);
+                        LSAUD_LOG("ELD refresh: route[%u] pin=0x%02x sense=0x%08x -> \"%s\" (sad=%u lpcm=%uch rates=0x%02x bits=0x%02x)",
+                                  i, (unsigned)r.pinNid, sense, lbl,
+                                  (unsigned)eld.sad_count, (unsigned)eld.lpcm_max_ch,
+                                  (unsigned)eld.lpcm_rates_mask, (unsigned)eld.lpcm_bits_mask);
+                    }
+                }
+            }
+        }
+        gLsAudioEldMask = eldMask;
+    }
+
+    void setupInterrupt() {
+        IOWorkLoop *wl = getWorkLoop();
+        if (!wl || !fPci) return;
+
+        int msiIdx = -1;
+        for (int idx = 0; idx < 16; idx++) {
+            int intType = 0;
+            if (fPci->getInterruptType(idx, &intType) != kIOReturnSuccess) break;
+            if (intType & kIOInterruptTypePCIMessaged) {
+                msiIdx = idx;
+                break;
+            }
+        }
+
+        int chosenIdx = (msiIdx >= 0) ? msiIdx : 0;
+        fIntSrc = IOFilterInterruptEventSource::filterInterruptEventSource(
+            this,
+            &LsAudioDevice::interruptAction,
+            &LsAudioDevice::interruptFilter,
+            fPci, chosenIdx);
+        if (fIntSrc && wl->addEventSource(fIntSrc) == kIOReturnSuccess) {
+            fIntSrc->enable();
+            gLsAudioMsi = (msiIdx >= 0) ? 1 : 0;
+            LSAUD_LOG("interrupt registered (idx=%d mode=%s)", chosenIdx, (msiIdx >= 0) ? "MSI" : "INTx");
+        } else {
+            OSSafeReleaseNULL(fIntSrc);
+            gLsAudioMsi = -1;
+            LSAUD_LOG("WARNING: interrupt registration failed (idx=%d) - using timer fallback", chosenIdx);
+        }
+    }
+
+    void registerSysctls() {
+        if (fSysctlInstalled) return;
+        sysctl_register_oid(&sysctl__debug_lsaudio_gcap);
+        sysctl_register_oid(&sysctl__debug_lsaudio_statests);
+        sysctl_register_oid(&sysctl__debug_lsaudio_codec_id);
+        sysctl_register_oid(&sysctl__debug_lsaudio_pins);
+        sysctl_register_oid(&sysctl__debug_lsaudio_eld_mask);
+        sysctl_register_oid(&sysctl__debug_lsaudio_active);
+        sysctl_register_oid(&sysctl__debug_lsaudio_msi);
+        sysctl_register_oid(&sysctl__debug_lsaudio_lpib);
+        sysctl_register_oid(&sysctl__debug_lsaudio_irq_cnt);
+        sysctl_register_oid(&sysctl__debug_lsaudio_timer_cnt);
+        sysctl_register_oid(&sysctl__debug_lsaudio_starts);
+        fSysctlInstalled = true;
+    }
+
+    void unregisterSysctls() {
+        if (!fSysctlInstalled) return;
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_gcap);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_statests);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_codec_id);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_pins);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_eld_mask);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_active);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_msi);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_lpib);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_irq_cnt);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_timer_cnt);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_starts);
+        fSysctlInstalled = false;
+    }
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override {
+        if (version_major != 24 && version_major != 25) return nullptr;
+        if (PE_parse_boot_argn("-lsaudiooff", nullptr, 0)) return nullptr;
+        int on = 1;
+        if (PE_parse_boot_argn("lsaudio", &on, sizeof(on)) && !on) return nullptr;
+
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+        if (!pci) return nullptr;
+        uint16_t vid = pci->configRead16(kIOPCIConfigVendorID);
+        uint16_t did = pci->configRead16(kIOPCIConfigDeviceID);
+        if (vid != LSAUDIO_PCI_VENDOR_ID || did != LSAUDIO_PCI_DEVICE_ID) return nullptr;
+        return IOAudioDevice::probe(provider, score);
+    }
+
+    bool initHardware(IOService *provider) override {
+        if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsAudioVerbose = 1;
+        if (!IOAudioDevice::initHardware(provider)) return false;
+
+        fPci = OSDynamicCast(IOPCIDevice, provider);
+        if (!fPci) return false;
+
+        fVerbLock = IOLockAlloc();
+        if (!fVerbLock) return false;
+
+        fPci->setMemoryEnable(true);
+        fPci->setBusMasterEnable(true);
+
+        IODeviceMemory *bar0 = fPci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+        if (!bar0) {
+            LSAUD_LOG("ERROR: BAR0 missing on 4c54:5010");
+            return false;
+        }
+        fMmioMap = bar0->map(kIOMapInhibitCache);
+        if (!fMmioMap) {
+            LSAUD_LOG("ERROR: BAR0 map failed");
+            return false;
+        }
+        fMmio    = (volatile uint8_t *)fMmioMap->getVirtualAddress();
+        fMmioLen = (uint32_t)bar0->getLength();
+
+        /* Allocate 4 KiB physically contiguous < 4 GiB page for CORB + RIRB */
+        fRingDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+            kernel_task,
+            kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+            4096u,
+            0xFFFFF000ULL);
+        if (!fRingDesc || fRingDesc->prepare() != kIOReturnSuccess) {
+            LSAUD_LOG("ERROR: CORB/RIRB DMA page alloc failed");
+            return false;
+        }
+        fRingVirt = fRingDesc->getBytesNoCopy();
+        fRingPhys = (uint64_t)fRingDesc->getPhysicalAddress();
+
+        setDeviceName("Lisuan 7G100 DisplayPort Audio");
+        setDeviceShortName("Lisuan DP Audio");
+        setManufacturerName("Lisuan Tech");
+        setDeviceModelName("7G100 HDA");
+        setDeviceTransportType(kIOAudioDeviceTransportTypeDisplayPort);
+        setDeviceCanBeDefault(kIOAudioDeviceCanBeDefaultOutput | kIOAudioDeviceCanBeSystemOutput);
+
+        if (!resetController()) return false;
+        if (!discoverCodecAndRoutes()) return false;
+
+        setupInterrupt();
+
+        uint32_t activated = 0u;
+        for (uint32_t i = 0u; i < fEngineCount; i++) {
+            LsAudioEngine *eng = OSTypeAlloc(LsAudioEngine);
+            if (!eng || !eng->initWithRoute(this, fRoutes[i])) {
+                OSSafeReleaseNULL(eng);
+                continue;
+            }
+            if (activateAudioEngine(eng) == kIOReturnSuccess) {
+                fEngines[i] = eng; /* retained by IOAudioDevice::audioEngines; keep ref until stop */
+                eng->retain();
+                activated++;
+            }
+            eng->release();
+        }
+        if (activated == 0u) {
+            LSAUD_LOG("ERROR: failed to activate any LsAudioEngine");
+            return false;
+        }
+
+        /* Schedule one-shot 4s ELD refresh so monitor names appear even if LsGopFB loaded after LsAudio */
+        if (IOWorkLoop *wl = getWorkLoop()) {
+            fEldTimer = IOTimerEventSource::timerEventSource(this, &LsAudioDevice::eldRefreshFired);
+            if (fEldTimer && wl->addEventSource(fEldTimer) == kIOReturnSuccess) {
+                fEldTimer->setTimeoutMS(4000u);
+            } else {
+                OSSafeReleaseNULL(fEldTimer);
+            }
+        }
+
+        registerSysctls();
+        LSAUD_LOG("v1.0.0 ready: %u DisplayPort/HDMI audio engine(s) published (codec=0x%08x msi=%d)",
+                  activated, fCodecVendorId, gLsAudioMsi);
+        return true;
+    }
+
+    IOReturn performPowerStateChange(IOAudioDevicePowerState oldPowerState,
+                                     IOAudioDevicePowerState newPowerState,
+                                     UInt32 *microsecondsUntilComplete) override {
+        (void)microsecondsUntilComplete;
+        if (newPowerState == kIOAudioDeviceSleep && oldPowerState != kIOAudioDeviceSleep) {
+            if (fMmio) {
+                mmioW32(HDA_REG_INTCTL, 0u);
+                mmioW8(HDA_REG_CORBCTL, 0u);
+                mmioW8(HDA_REG_RIRBCTL, 0u);
+            }
+        } else if (newPowerState == kIOAudioDeviceActive && oldPowerState == kIOAudioDeviceSleep) {
+            if (fPci) {
+                fPci->setMemoryEnable(true);
+                fPci->setBusMasterEnable(true);
+            }
+            resetController();
+            if (fEldTimer) fEldTimer->setTimeoutMS(1500u);
+        }
+        return kIOReturnSuccess;
+    }
+
+    void stop(IOService *provider) override {
+        fStopping = true;
+        unregisterSysctls();
+
+        IOWorkLoop *wl = getWorkLoop();
+        if (fEldTimer) {
+            fEldTimer->cancelTimeout();
+            if (wl) wl->removeEventSource(fEldTimer);
+            OSSafeReleaseNULL(fEldTimer);
+        }
+        if (fIntSrc) {
+            fIntSrc->disable();
+            if (wl) wl->removeEventSource(fIntSrc);
+            OSSafeReleaseNULL(fIntSrc);
+        }
+        if (fMmio) {
+            mmioW32(HDA_REG_INTCTL, 0u);
+            mmioW8(HDA_REG_CORBCTL, 0u);
+            mmioW8(HDA_REG_RIRBCTL, 0u);
+        }
+        for (uint32_t i = 0u; i < kMaxPins; i++) {
+            OSSafeReleaseNULL(fEngines[i]);
+        }
+        IOAudioDevice::stop(provider);
+    }
+
+    void free() override {
+        if (fRingDesc) {
+            fRingDesc->complete();
+            OSSafeReleaseNULL(fRingDesc);
+        }
+        fRingVirt = nullptr;
+        fRingPhys = 0;
+        fCorb     = nullptr;
+        fRirb     = nullptr;
+        fMmio     = nullptr;
+        OSSafeReleaseNULL(fMmioMap);
+        if (fVerbLock) {
+            IOLockFree(fVerbLock);
+            fVerbLock = nullptr;
+        }
+        IOAudioDevice::free();
+    }
+};
+
+OSDefineMetaClassAndStructors(LsAudioDevice, IOAudioDevice)
+
+/* ============================================================================
+ * LsAudioEngine Method Implementations
+ * ============================================================================ */
+
+bool LsAudioEngine::initHardware(IOService *provider) {
+    if (!IOAudioEngine::initHardware(provider)) return false;
+    if (!fDev) return false;
+
+    fPcmDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        kMaxPcmBytes,
+        0xFFFFF000ULL);
+    if (!fPcmDesc || fPcmDesc->prepare() != kIOReturnSuccess) {
+        LSAUD_LOG("route[%u]: PCM DMA buffer alloc failed", (unsigned)fRoute.pinIdx);
+        return false;
+    }
+    fPcmVirt = fPcmDesc->getBytesNoCopy();
+    fPcmPhys = (uint64_t)fPcmDesc->getPhysicalAddress();
+    bzero(fPcmVirt, kMaxPcmBytes);
+
+    fBdlDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+        kernel_task,
+        kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        4096u,
+        0xFFFFF000ULL);
+    if (!fBdlDesc || fBdlDesc->prepare() != kIOReturnSuccess) {
+        LSAUD_LOG("route[%u]: BDL DMA page alloc failed", (unsigned)fRoute.pinIdx);
+        return false;
+    }
+    fBdlVirt = (LsHdaBdlEntry *)fBdlDesc->getBytesNoCopy();
+    fBdlPhys = (uint64_t)fBdlDesc->getPhysicalAddress();
+    bzero(fBdlVirt, 4096u);
+
+    fSampleRate = 48000u;
+    fBitDepth   = 24u;
+    fBitWidth   = 32u;
+    fFrameBytes = 8u;
+    rebuildBdl();
+
+    IOAudioSampleRate initRate = { 48000, 0 };
+    setDescription(fRoute.label);
+    setNumSampleFramesPerBuffer(kNumFrames);
+    setSampleRate(&initRate);
+    setSampleOffset(256u);
+    setOutputSampleLatency(256u);
+
+    fStream = OSTypeAlloc(IOAudioStream);
+    if (!fStream || !fStream->initWithAudioEngine(this, kIOAudioStreamDirectionOutput, 1u, fRoute.label)) {
+        OSSafeReleaseNULL(fStream);
+        return false;
+    }
+    fStream->setTerminalType(EXTERNAL_DIGITAL_AUDIO_INTERFACE);
+    fStream->setSampleBuffer(fPcmVirt, kNumFrames * fFrameBytes);
+
+    /* 24-bit PCM in 32-bit MSB-aligned container (Intel HDA Spec §3.7.1) */
+    IOAudioStreamFormat fmt24 {};
+    fmt24.fNumChannels           = 2u;
+    fmt24.fSampleFormat          = kIOAudioStreamSampleFormatLinearPCM;
+    fmt24.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
+    fmt24.fBitDepth              = 24u;
+    fmt24.fBitWidth              = 32u;
+    fmt24.fAlignment             = kIOAudioStreamAlignmentHighByte;
+    fmt24.fByteOrder             = kIOAudioStreamByteOrderLittleEndian;
+    fmt24.fIsMixable             = true;
+    fmt24.fDriverTag             = 24u;
+
+    /* 16-bit PCM in 16-bit container */
+    IOAudioStreamFormat fmt16 {};
+    fmt16.fNumChannels           = 2u;
+    fmt16.fSampleFormat          = kIOAudioStreamSampleFormatLinearPCM;
+    fmt16.fNumericRepresentation = kIOAudioStreamNumericRepresentationSignedInt;
+    fmt16.fBitDepth              = 16u;
+    fmt16.fBitWidth              = 16u;
+    fmt16.fAlignment             = kIOAudioStreamAlignmentLowByte;
+    fmt16.fByteOrder             = kIOAudioStreamByteOrderLittleEndian;
+    fmt16.fIsMixable             = true;
+    fmt16.fDriverTag             = 16u;
+
+    static const UInt32 kRates[] = { 44100u, 48000u, 96000u, 192000u };
+    for (UInt32 rateVal : kRates) {
+        IOAudioSampleRate sr = { rateVal, 0 };
+        fStream->addAvailableFormat(&fmt24, nullptr, &sr, &sr);
+        fStream->addAvailableFormat(&fmt16, nullptr, &sr, &sr);
+    }
+    fStream->setFormat(&fmt24, false);
+
+    if (addAudioStream(fStream) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(fStream);
+        return false;
+    }
+
+    /* Native macOS Sound Settings Volume Slider (-60..0 dB) & Mute Control */
+    IOAudioLevelControl *vol = IOAudioLevelControl::createVolumeControl(
+        LSAUDIO_LEVEL_MAX, LSAUDIO_LEVEL_MIN, LSAUDIO_LEVEL_MAX,
+        (IOFixed)(-60 * 65536), (IOFixed)0,
+        kIOAudioControlChannelIDAll, kIOAudioControlChannelNameAll,
+        0u, kIOAudioControlUsageOutput);
+    if (vol) {
+        vol->setValueChangeHandler(&LsAudioEngine::volumeChangeHandler, this);
+        addDefaultAudioControl(vol);
+        vol->release();
+    }
+
+    IOAudioToggleControl *mute = IOAudioToggleControl::createMuteControl(
+        false,
+        kIOAudioControlChannelIDAll, kIOAudioControlChannelNameAll,
+        0u, kIOAudioControlUsageOutput);
+    if (mute) {
+        mute->setValueChangeHandler(&LsAudioEngine::muteChangeHandler, this);
+        addDefaultAudioControl(mute);
+        mute->release();
+    }
+
+    if (IOWorkLoop *wl = getWorkLoop()) {
+        fBackupTimer = IOTimerEventSource::timerEventSource(this, &LsAudioEngine::backupTimerFired);
+        if (fBackupTimer && wl->addEventSource(fBackupTimer) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(fBackupTimer);
+        }
+    }
+
+    return true;
+}
+
+void LsAudioEngine::stop(IOService *provider) {
+    if (fRunning) {
+        performAudioEngineStop();
+    }
+    if (fBackupTimer) {
+        fBackupTimer->cancelTimeout();
+        if (IOWorkLoop *wl = getWorkLoop()) {
+            wl->removeEventSource(fBackupTimer);
+        }
+        OSSafeReleaseNULL(fBackupTimer);
+    }
+    IOAudioEngine::stop(provider);
+}
+
+void LsAudioEngine::free() {
+    OSSafeReleaseNULL(fStream);
+    if (fBdlDesc) {
+        fBdlDesc->complete();
+        OSSafeReleaseNULL(fBdlDesc);
+    }
+    if (fPcmDesc) {
+        fPcmDesc->complete();
+        OSSafeReleaseNULL(fPcmDesc);
+    }
+    fPcmVirt = nullptr;
+    fBdlVirt = nullptr;
+    fDev     = nullptr;
+    IOAudioEngine::free();
+}
+
+IOReturn LsAudioEngine::performFormatChange(IOAudioStream *audioStream,
+                                            const IOAudioStreamFormat *newFormat,
+                                            const IOAudioSampleRate *newSampleRate) {
+    if (newFormat) {
+        fBitDepth   = (newFormat->fBitDepth == 16u) ? 16u : 24u;
+        fBitWidth   = (newFormat->fBitWidth == 16u) ? 16u : 32u;
+        fFrameBytes = (fBitWidth / 8u) * 2u;
+        if (audioStream && fPcmVirt) {
+            audioStream->setSampleBuffer(fPcmVirt, kNumFrames * fFrameBytes);
+        }
+    }
+    if (newSampleRate && newSampleRate->whole > 0u) {
+        fSampleRate = (uint32_t)newSampleRate->whole;
+    }
+    LSAUD_DBG("route[%u]: format -> %u Hz, %u-bit (%u-bit container, %u B/frame)",
+              (unsigned)fRoute.pinIdx, fSampleRate, fBitDepth, fBitWidth, fFrameBytes);
+    return kIOReturnSuccess;
+}
+
+IOReturn LsAudioEngine::performFormatChange(IOAudioStream *audioStream,
+                                            const IOAudioStreamFormat *newFormat,
+                                            const IOAudioStreamFormatExtension *formatExtension,
+                                            const IOAudioSampleRate *newSampleRate) {
+    (void)formatExtension;
+    return performFormatChange(audioStream, newFormat, newSampleRate);
+}
+
+IOReturn LsAudioEngine::performAudioEngineStart() {
+    if (!fDev || !fDev->fMmio || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
+
+    const uint16_t sdFmt = lsaudio_encode_fmt(fSampleRate, fBitDepth, 2u);
+    if (sdFmt == 0u) {
+        LSAUD_LOG("route[%u]: unsupported format %u Hz / %u-bit", (unsigned)fRoute.pinIdx, fSampleRate, fBitDepth);
+        return kIOReturnUnsupported;
+    }
+
+    const uint32_t cbl = kNumFrames * fFrameBytes;
+    bzero(fPcmVirt, cbl);
+    rebuildBdl();
+
+    /* 1. Reset Output Stream Descriptor OSD[k] */
+    const uint32_t sdBase = HDA_SD_BASE(fRoute.sdIdx);
+    fDev->mmioW32(sdBase + HDA_SD_CTL, 0u);
+    for (int i = 0; i < 200; i++) {
+        if (!(fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_RUN)) break;
+        IODelay(20);
+    }
+    fDev->mmioW32(sdBase + HDA_SD_CTL, HDA_SD_CTL_SRST);
+    for (int i = 0; i < 200; i++) {
+        if (fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_SRST) break;
+        IODelay(20);
+    }
+    fDev->mmioW32(sdBase + HDA_SD_CTL, 0u);
+    for (int i = 0; i < 200; i++) {
+        if (!(fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_SRST)) break;
+        IODelay(20);
+    }
+    fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+
+    /* 2. Program HDA Codec widgets: AFG/Converter/Pin power, routing, amp, format, ASP 8-slot map, Audio InfoFrame DIP */
+    const uint8_t cad = fRoute.cad;
+    const uint8_t cvt = fRoute.cvtNid;
+    const uint8_t pin = fRoute.pinNid;
+
+    fDev->sendVerb12(cad, fRoute.afgNid, HDA_VERB_SET_POWER_STATE, 0x00u);
+    if (fRoute.cvtHasPower) fDev->sendVerb12(cad, cvt, HDA_VERB_SET_POWER_STATE, 0x00u);
+    if (fRoute.pinHasPower) fDev->sendVerb12(cad, pin, HDA_VERB_SET_POWER_STATE, 0x00u);
+    if (fRoute.connLen > 1u) {
+        fDev->sendVerb12(cad, pin, HDA_VERB_SET_CONNECT_SEL, fRoute.connSelIdx);
+    }
+    if (fRoute.cvtHasAmp) fDev->sendVerb4(cad, cvt, HDA_VERB4_SET_AMP_GAIN_MUTE, HDA_AMP_SET_OUT_LR_UNMUTE);
+    if (fRoute.pinHasAmp) fDev->sendVerb4(cad, pin, HDA_VERB4_SET_AMP_GAIN_MUTE, HDA_AMP_SET_OUT_LR_UNMUTE);
+
+    fDev->sendVerb12(cad, cvt, HDA_VERB_SET_CVT_CHAN_CNT, 1u); /* 2 channels = count - 1 */
+    fDev->sendVerb12(cad, cvt, HDA_VERB_SET_CHAN_STREAMID, (uint8_t)(((uint32_t)fRoute.streamTag << 4) | 0u));
+    fDev->sendVerb4(cad, cvt, HDA_VERB4_SET_STREAM_FMT, sdFmt);
+    fDev->sendVerb12(cad, cvt, HDA_VERB_SET_DIGI_CONV_1, HDA_DIG1_ENABLE);
+    fDev->sendVerb12(cad, pin, HDA_VERB_SET_PIN_CTL, HDA_PINCTL_OUT_EN);
+
+    /* Program all 8 ASP slots -> {ch0, ch1, ch0, ch1, ch0, ch1, ch0, ch1} = 0x01010101 in HAU_REG65
+     * (satisfies standard HDA stereo + Lisuan 7G100 hau_asp_8ch quirk in disp_codec.c:242-249). */
+    for (uint8_t slot = 0u; slot < 8u; slot++) {
+        uint8_t ch = slot & 1u;
+        fDev->sendVerb12(cad, pin, HDA_VERB_SET_ASP_CHAN_MAP, (uint8_t)((ch << 4) | slot));
+    }
+
+    /* Refresh ELD conn_type & program CEA-861 Audio InfoFrame DIP (verbs 0x730/0x731/0x732) */
+    LsEldInfo eld {};
+    if (fDev->readPinEld(cad, pin, &eld) && eld.valid) {
+        fRoute.isDp       = (eld.conn_type == 1u) ? 1u : 0u;
+        fRoute.eldPresent = 1u;
+    }
+    uint8_t dip[16];
+    uint32_t dipLen = lsaudio_build_audio_infoframe(fRoute.isDp ? 1 : 0, 2u, dip);
+    fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_DISABLE);
+    fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_INDEX, 0x00u);
+    for (uint32_t i = 0u; i < dipLen; i++) {
+        fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_DATA, dip[i]);
+    }
+    fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_BEST);
+
+    /* 3. Program OSD registers and start DMA */
+    fDev->mmioW32(sdBase + HDA_SD_CBL, cbl);
+    fDev->mmioW16(sdBase + HDA_SD_LVI, (uint16_t)(kBdlCount - 1u));
+    fDev->mmioW16(sdBase + HDA_SD_FMT, sdFmt);
+    fDev->mmioW32(sdBase + HDA_SD_BDPL, (uint32_t)(fBdlPhys & 0xFFFFFFFFULL));
+    fDev->mmioW32(sdBase + HDA_SD_BDPU, (uint32_t)(fBdlPhys >> 32));
+    fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+
+    /* Enable controller GIE + this stream's SIE */
+    uint32_t intctl = fDev->mmioR32(HDA_REG_INTCTL);
+    fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE | HDA_INTCTL_CIE | (1u << fRoute.sdIdx));
+
+    fRunning             = true;
+    fLastPollFrame       = 0u;
+    fIrqCountAtStart     = (uint64_t)gLsAudioIrqCnt;
+    fIrqSeenWhileRunning = false;
+
+    const uint32_t ctl = ((uint32_t)fRoute.streamTag << HDA_SD_CTL_STRM_SHIFT) |
+                         HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN;
+    fDev->mmioW32(sdBase + HDA_SD_CTL, ctl);
+
+    takeTimeStamp(false);
+
+    if (fBackupTimer) {
+        fBackupTimer->setTimeoutMS(kBackupPollMs);
+    }
+
+    gLsAudioActive |= (1 << fRoute.pinIdx);
+    OSAddAtomic64(1, &gLsAudioStarts);
+    LSAUD_LOG("START route[%u] \"%s\": %uHz/%ubit/2ch fmt=0x%04x OSD=%u tag=%u cbl=%u dip=%s(%uB)",
+              (unsigned)fRoute.pinIdx, fRoute.label, fSampleRate, fBitDepth,
+              (unsigned)sdFmt, (unsigned)fRoute.sdIdx, (unsigned)fRoute.streamTag,
+              cbl, fRoute.isDp ? "DP" : "HDMI", dipLen);
+    return kIOReturnSuccess;
+}
+
+IOReturn LsAudioEngine::performAudioEngineStop() {
+    fRunning = false;
+    if (fBackupTimer) {
+        fBackupTimer->cancelTimeout();
+    }
+    gLsAudioActive &= ~(1 << fRoute.pinIdx);
+
+    if (fDev && fDev->fMmio) {
+        const uint32_t sdBase = HDA_SD_BASE(fRoute.sdIdx);
+        uint32_t ctl = fDev->mmioR32(sdBase + HDA_SD_CTL);
+        fDev->mmioW32(sdBase + HDA_SD_CTL, ctl & ~(HDA_SD_CTL_RUN | HDA_SD_CTL_IOCE));
+        for (int i = 0; i < 200; i++) {
+            if (!(fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_RUN)) break;
+            IODelay(20);
+        }
+        fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+
+        uint32_t intctl = fDev->mmioR32(HDA_REG_INTCTL);
+        fDev->mmioW32(HDA_REG_INTCTL, intctl & ~(1u << fRoute.sdIdx));
+
+        fDev->sendVerb12(fRoute.cad, fRoute.cvtNid, HDA_VERB_SET_CHAN_STREAMID, 0x00u);
+        fDev->sendVerb12(fRoute.cad, fRoute.pinNid, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_DISABLE);
+    }
+    LSAUD_DBG("STOP route[%u] \"%s\"", (unsigned)fRoute.pinIdx, fRoute.label);
+    return kIOReturnSuccess;
+}
+
+UInt32 LsAudioEngine::getCurrentSampleFrame() {
+    if (!fDev || !fDev->fMmio || fFrameBytes == 0u) return 0u;
+    const uint32_t lpib = fDev->mmioR32(HDA_SD_BASE(fRoute.sdIdx) + HDA_SD_LPIB);
+    gLsAudioLpib = (int)lpib;
+    return (UInt32)((lpib / fFrameBytes) % kNumFrames);
+}
+
+IOReturn LsAudioEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,
+                                          UInt32 firstSampleFrame, UInt32 numSampleFrames,
+                                          const IOAudioStreamFormat *streamFormat,
+                                          IOAudioStream *audioStream) {
+    (void)audioStream;
+    if (!mixBuf || !sampleBuf || !streamFormat || numSampleFrames == 0u) return kIOReturnSuccess;
+    if (firstSampleFrame >= kNumFrames) return kIOReturnBadArgument;
+    if (numSampleFrames > kNumFrames - firstSampleFrame) {
+        numSampleFrames = kNumFrames - firstSampleFrame;
+    }
+
+    const uint32_t gain = lsaudio_gain_q16(
+        (int)__atomic_load_n(&fVolumeLevel, __ATOMIC_RELAXED),
+        (int)__atomic_load_n(&fMuted, __ATOMIC_RELAXED));
+    const uint32_t *srcBits = (const uint32_t *)mixBuf;
+    const uint32_t channels = streamFormat->fNumChannels ? streamFormat->fNumChannels : 2u;
+
+    if (streamFormat->fBitWidth == 16u) {
+        lsaudio_clip_f32_to_s16(srcBits, (int16_t *)sampleBuf,
+                                firstSampleFrame, numSampleFrames, channels, gain);
+    } else {
+        lsaudio_clip_f32_to_s24_32msb(srcBits, (int32_t *)sampleBuf,
+                                      firstSampleFrame, numSampleFrames, channels, gain);
+    }
+    return kIOReturnSuccess;
+}

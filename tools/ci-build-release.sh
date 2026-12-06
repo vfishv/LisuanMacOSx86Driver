@@ -6,6 +6,7 @@
 # Builds & packages (strictly x86_64, excluding official closed-source .so per LICENSE):
 #   - kexts/LsDRM.kext
 #   - kexts/LsGopFB.kext
+#   - kexts/LsAudio.kext
 #   - kexts/LsAccel.kext
 #   - gpubundles/NVMTLDriver.bundle (NVMTLDriver + nvmtl-air-dis + Info.plist)
 #   - gpubundles/nvmtl/libnvmtl_translate.dylib
@@ -38,6 +39,7 @@ SHORT_SHA=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "nogit")
 FULL_SHA=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo "nogit")
 DRM_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-drm/Info.plist")
 GOP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-gopfb/Info.plist")
+AUD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-audio/Info.plist")
 ACC_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-accel/Info.plist")
 MON_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/ls-gpu-monitor/Info.plist")
 
@@ -53,7 +55,7 @@ echo "  Release   : $RELEASE_VERSION"
 echo "  Commit    : $FULL_SHA"
 echo "  Host      : $(uname -s) $(uname -m) / $(sw_vers -productVersion)"
 echo "  SDK       : $(xcrun --sdk macosx --show-sdk-path)"
-echo "  Versions  : LsDRM=$DRM_VER  LsGopFB=$GOP_VER  LsAccel=$ACC_VER  LisuanMonitor=$MON_VER"
+echo "  Versions  : LsDRM=$DRM_VER  LsGopFB=$GOP_VER  LsAudio=$AUD_VER  LsAccel=$ACC_VER  LisuanMonitor=$MON_VER"
 echo "======================================================================"
 
 # ------------------------------------------------------------------------------
@@ -151,23 +153,27 @@ fi
 export LISUAN_DIR="$LISUAN_MOCK_DIR"
 
 # ------------------------------------------------------------------------------
-# 1. Build 3 Kernel Extensions (strictly x86_64)
+# 1. Build 4 Kernel Extensions (strictly x86_64)
 # ------------------------------------------------------------------------------
-echo "[Build 1/8] LsDRM.kext (v${DRM_VER}) ..."
+echo "[Build 1/9] LsDRM.kext (v${DRM_VER}) ..."
 (cd "$ROOT/ls-drm" && ./build.sh)
 
-echo "[Build 2/8] LsGopFB.kext (v${GOP_VER}) ..."
+echo "[Build 2/9] LsGopFB.kext (v${GOP_VER}) ..."
 rm -rf "$ROOT/ls-gopfb/build"
 (cd "$ROOT/ls-gopfb" && ./build.sh)
 
-echo "[Build 3/8] LsAccel.kext (v${ACC_VER}) ..."
+echo "[Build 3/9] LsAudio.kext (v${AUD_VER}) ..."
+rm -rf "$ROOT/ls-audio/build"
+(cd "$ROOT/ls-audio" && ./build.sh)
+
+echo "[Build 4/9] LsAccel.kext (v${ACC_VER}) ..."
 rm -rf "$ROOT/ls-accel/build"
 (cd "$ROOT/ls-accel" && ./build.sh)
 
 # ------------------------------------------------------------------------------
 # 2. Build libvulkan_lisuan.dylib (x86_64)
 # ------------------------------------------------------------------------------
-echo "[Build 4/8] libvulkan_lisuan.dylib ..."
+echo "[Build 5/9] libvulkan_lisuan.dylib ..."
 (
     cd "$ROOT/ls-vk-bridge"
     rm -f libvulkan_lisuan.dylib
@@ -180,7 +186,7 @@ echo "[Build 4/8] libvulkan_lisuan.dylib ..."
 # ------------------------------------------------------------------------------
 # 3. Build NVMTLDriver.bundle (NVMTLDriver + nvmtl-air-dis + Info.plist, x86_64)
 # ------------------------------------------------------------------------------
-echo "[Build 5/8] NVMTLDriver.bundle (-O2, x86_64) ..."
+echo "[Build 6/9] NVMTLDriver.bundle (-O2, x86_64) ..."
 NVMTL_BUNDLE="$ROOT/ls-metal-plugin/build/NVMTLDriver.bundle"
 rm -rf "$NVMTL_BUNDLE"
 mkdir -p "$NVMTL_BUNDLE/Contents/MacOS"
@@ -208,10 +214,10 @@ plutil -lint "$NVMTL_BUNDLE/Contents/Info.plist"
 # ------------------------------------------------------------------------------
 XLATE_OUT="$WORK_TMP/libnvmtl_translate.dylib"
 if [ -n "${PREBUILT_XLATE_DYLIB:-}" ] && [ -f "$PREBUILT_XLATE_DYLIB" ]; then
-    echo "[Build 6/8] Using PREBUILT_XLATE_DYLIB=$PREBUILT_XLATE_DYLIB"
+    echo "[Build 7/9] Using PREBUILT_XLATE_DYLIB=$PREBUILT_XLATE_DYLIB"
     cp "$PREBUILT_XLATE_DYLIB" "$XLATE_OUT"
 else
-    echo "[Build 6/8] libnvmtl_translate.dylib (Rust x86_64-apple-darwin) ..."
+    echo "[Build 7/9] libnvmtl_translate.dylib (Rust x86_64-apple-darwin) ..."
     export PATH="$HOME/.cargo/bin:$PATH"
     command -v cargo >/dev/null 2>&1 || { echo "ERROR: cargo not found" >&2; exit 1; }
     XLATE_TARGET_DIR="${CARGO_TARGET_DIR:-$WORK_TMP/xlate-target}"
@@ -245,7 +251,7 @@ codesign -f -s - "$XLATE_OUT"
 # ------------------------------------------------------------------------------
 # 5. Build liblsvt_h264.dylib (VideoToolbox VC9000D decode + VC9000E encode, x86_64)
 # ------------------------------------------------------------------------------
-echo "[Build 7/8] liblsvt_h264.dylib (x86_64) ..."
+echo "[Build 8/9] liblsvt_h264.dylib (x86_64) ..."
 (
     cd "$ROOT/ls-vpu"
     rm -f liblsvt_h264.dylib
@@ -257,7 +263,7 @@ echo "[Build 7/8] liblsvt_h264.dylib (x86_64) ..."
 # ------------------------------------------------------------------------------
 # 6. Build LisuanMonitor.app (x86_64)
 # ------------------------------------------------------------------------------
-echo "[Build 8/8] LisuanMonitor.app (v${MON_VER}, x86_64) ..."
+echo "[Build 9/9] LisuanMonitor.app (v${MON_VER}, x86_64) ..."
 MON_APP="$ROOT/ls-gpu-monitor/build/LisuanMonitor.app"
 rm -rf "$MON_APP"
 mkdir -p "$MON_APP/Contents/MacOS" "$MON_APP/Contents/Resources"
@@ -297,6 +303,7 @@ mkdir -p "$STAGE/kexts" "$STAGE/gpubundles/nvmtl" "$STAGE/apps"
 
 cp -R "$ROOT/ls-drm/build/LsDRM.kext"            "$STAGE/kexts/"
 cp -R "$ROOT/ls-gopfb/build/LsGopFB.kext"        "$STAGE/kexts/"
+cp -R "$ROOT/ls-audio/build/LsAudio.kext"        "$STAGE/kexts/"
 cp -R "$ROOT/ls-accel/build/LsAccel.kext"        "$STAGE/kexts/"
 cp -R "$NVMTL_BUNDLE"                             "$STAGE/gpubundles/NVMTLDriver.bundle"
 cp    "$XLATE_OUT"                                "$STAGE/gpubundles/nvmtl/libnvmtl_translate.dylib"
@@ -351,6 +358,7 @@ check_no_brew_link() {
 KEXT_BINS=(
     "$STAGE/kexts/LsDRM.kext/Contents/MacOS/LsDRM"
     "$STAGE/kexts/LsGopFB.kext/Contents/MacOS/LsGopFB"
+    "$STAGE/kexts/LsAudio.kext/Contents/MacOS/LsAudio"
     "$STAGE/kexts/LsAccel.kext/Contents/MacOS/LsAccel"
 )
 USER_BINS=(
@@ -404,7 +412,7 @@ if [ "$FAIL" != 0 ]; then
     echo "!!! Verification Gate FAILED" >&2
     exit 1
 fi
-echo "  ALL CHECKS PASSED (9 Mach-O x86_64 binaries, symbols OK, 0 Homebrew links, 0 proprietary .so)"
+echo "  ALL CHECKS PASSED (10 Mach-O x86_64 binaries, symbols OK, 0 Homebrew links, 0 proprietary .so)"
 
 # ------------------------------------------------------------------------------
 # 9. Generate BUILD_MANIFEST.txt, tarball, SHA256SUMS.txt, and RELEASE_NOTES.md
@@ -424,6 +432,7 @@ MANIFEST="$STAGE/BUILD_MANIFEST.txt"
     echo "Component Versions:"
     echo "  LsDRM.kext         : ${DRM_VER}"
     echo "  LsGopFB.kext       : ${GOP_VER}"
+    echo "  LsAudio.kext       : ${AUD_VER}"
     echo "  LsAccel.kext       : ${ACC_VER}"
     echo "  LisuanMonitor.app  : ${MON_VER}"
     echo ""
@@ -458,7 +467,8 @@ cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 | 组件 | 版本 | 说明 |
 |---|---|---|
 | \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、Ring0 \`mmio_head\` 防套圈 + 64 KiB \`kcmd\` + 非强抢 LRU \`procid\`、真实 DRM \`syncobj\`、WindowServer 高优门禁 + \`hw_limit=2\`、16 槽 \`LS_BLIT_SLOTS\`、开机默认 \`zerocopy=1\`（带 \`UNPUBLISH\` + seed 校验与 \`-lszerocopyoff\` 急停）、逐进程 GPU 时间统计、三段亚毫秒 \`fastwait\`、GPU 软复位、MCU 传感器、VC9000D/E VPU VCMD |
-| \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、**4K@120Hz（HBR3+DSC+1C4P）+ 2K@60Hz 混刷双屏**、**10-bit \`X2R10G10B10\` 硬件扫描（ABI v4，支持 \`-lsno10bit\`）**、DP 热插拔、DPMS 息屏唤醒、\`Reg_Sr_2f\` 硬件 VSync 边沿翻页 + \`Rback_Vcounter\` 锁相 VBL、256×30-bit 硬件 Gamma LUT |
+| \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、4K@120Hz + 2K@60Hz 混刷双屏、DP VRR（48–120Hz 孪生模式）、DP HDR10 静态元数据（BT.2020/BT.2100 10-bpc VSC+DRM SDP）、原生硬件光标、GPU 侧 HAU/ELD DP 音频桥接、单屏热插副屏、DPMS、硬件 VSync Flip 与 Gamma LUT |
+| \`LsAudio.kext\` | **\`${AUD_VER}\`** | 独立原生 \`IOAudioFamily\` DP / HDMI 硬件音频驱动（PCI \`4c54:5010\`、Codec \`0x4c545020\`、零 Lilu / 零 \`AppleALC\`、44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器 + 原生音量/静音滑块、MSI 硬件中断、\`-lsaudiooff\` 急停） |
 | \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、活动监视器整卡遥测 + **逐进程 \`IOAccelSubmitter2\`（\`% GPU\` / \`GPU 时间\`，支持 \`-lsprocstatsoff\`）**、\`IOSurface::getLockSeed()\` ABI v2 零拷贝一致性传递、10-bit \`l10r\` 零拷贝 DMA Blit / \`BGRA\`/\`RGhA\` 转换、跨进程共享显存钉住与硬件 DMA Blit 呈现管线 |
 | \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（16 槽双缓冲乒乓零拷贝 + 片上 GDDR6 局部脏区恢复 + \`UNPUBLISH\`、Compute PSO SHA-256 内存缓存 + 16 槽可复用异步上传池 + \`200 ms\` 扫描查询缓存 + 融合 \`SurfaceOut\` + \`HOST_CACHED\` 读回池、\`Lisuan 7G100 Series\`、含 \`nvmtl-air-dis\`） |
 | \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器（含单元素 \`array<sampler, 1>\` 兼容补丁） |
@@ -485,7 +495,7 @@ cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 3. **冷启动（必做）**：关机 → **拔掉主机 AC 电源 30 秒** → 重新开机。
 4. **开机核对**：
    \`\`\`bash
-   kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB'
+   kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
    \`\`\`
 
 ---

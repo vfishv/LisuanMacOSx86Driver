@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.14 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.15 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -14,6 +14,7 @@
  *   - Per-head hardware cursor plane (DISP_CURSOR_PLANE, debug.lsgopfb_hwcursor)
  *   - DP Adaptive-Sync / FreeSync VRR (kIORangeSupportsVRR + kIOFBVariableRefreshRate, default OFF)
  *   - DP HDR10 static metadata output (BT.2020/BT.2100 10-bpc VSC SDP + DRM InfoFrame SDP + kIOFBHDRMetaDataAttribute)
+ *   - DP / HDMI GPU-side HDAudio (HAU) ELD FIFO + PinSense + DP encoder audio wiring for LsAudio
  *
  * Safety boot-args:
  *   -lsgopfboff      : decline completely
@@ -27,6 +28,7 @@
  *   -lshwcursoroff   : disable hardware cursor plane completely
  *   -lsvrroff        : disable DP Adaptive-Sync / FreeSync VRR capability & writes completely
  *   -lshdroff        : disable DP HDR10 capability advertising, modes & SDP output completely
+ *   -lsaudiooff      : disable GPU-side HAU/ELD DP audio programming completely
  */
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
@@ -76,6 +78,7 @@ static int    gLsGopHdrMaxNits      = 0;  /* RO sysctl debug.lsgopfb_hdr_max_nit
 static int    gLsGopHdrCll          = 0;  /* RO sysctl debug.lsgopfb_hdr_cll (active MaxCLL cd/m^2) */
 static int    gLsGopHdrFall         = 0;  /* RO sysctl debug.lsgopfb_hdr_fall (active MaxFALL cd/m^2) */
 static SInt64 gCntHdrMetaUpdates    = 0;  /* RO sysctl debug.lsgopfb_hdr_meta_cnt */
+static int    gLsGopAudioMask       = 0;  /* RO sysctl debug.lsgopfb_audio_mask (bit 0..3 = DP_A..DP_D HAU audio enabled) */
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
@@ -139,6 +142,8 @@ SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hdr_fall, CTLFLAG_RD | CTLFLAG_LOCKED | CTL
            &gLsGopHdrFall, 0, "Head 0 last applied HDR10 MaxFALL (cd/m^2)");
 SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_hdr_meta_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntHdrMetaUpdates, "Number of kIOFBHDRMetaDataAttribute updates received from WindowServer");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_audio_mask, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopAudioMask, 0, "Bitmask of DP ports (bit 0..3 = DP_A..DP_D) with GPU HAU ELD audio enabled");
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -188,7 +193,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.14", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.15", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -357,6 +362,9 @@ class LsGopFB : public IOFramebuffer {
     bool               fHdrForced = false;
     LsDdmHdrStaticMeta fHdrMeta = {};
 
+    /* 1.2.15 DP/HDMI GPU-side HAU ELD audio state (-lsaudiooff locks OFF) */
+    bool               fAudioBootOff = false;
+
     static constexpr uint32_t kPlnsOffTable[4] = { 0x9000u, 0xa000u, 0xb000u, 0xc000u };
     /* Official Linux disp_reg.h:13-16, SR_register.h:73/648-657, PLNS_register.h:694-1016,1546-1559 */
     static constexpr uint32_t kSrOffTable[4]   = { 0x5010u, 0x5210u, 0x5410u, 0x5610u };
@@ -428,16 +436,49 @@ class LsGopFB : public IOFramebuffer {
         return !fHdrBootOff && fAllow10Bit && fModesetEnabled && fHdrCap;
     }
 
+    void syncAudioPort(bool enable) const {
+        if (fAudioBootOff || !fDdm || fPortIdx >= LS_DDM_MAX_PORTS) return;
+        const bool on = enable && fConnected && fPoweredOn;
+        if (ls_ddm_set_audio(fDdm, fPortIdx, on ? 1 : 0) == 0) {
+            if (on) {
+                gLsGopAudioMask |= (1 << fPortIdx);
+            } else {
+                gLsGopAudioMask &= ~(1 << fPortIdx);
+            }
+        }
+    }
+
     void syncHdrHead0Sysctls() const {
-        if (fIsSecondary) return;
-        gLsGopHdrOn       = fHdrActive ? 1 : 0;
-        gLsGopHdrCap      = hdrCapable() ? 1 : 0;
-        gLsGopHdrEotf     = (int)fHdrEotfMask;
-        gLsGopHdrEdidNits = (int)fHdrEdidMaxNits;
-        gLsGopHdrActive   = fHdrActive ? 1 : 0;
-        gLsGopHdrMaxNits  = fHdrMeta.valid ? (int)fHdrMeta.max_lum : (int)fHdrEdidMaxNits;
-        gLsGopHdrCll      = fHdrMeta.valid ? (int)fHdrMeta.max_cll : 0;
-        gLsGopHdrFall     = fHdrMeta.valid ? (int)fHdrMeta.max_fall : 0;
+        LsGopFB *root = gHead0Fb ? gHead0Fb : (!fIsSecondary ? const_cast<LsGopFB *>(this) : nullptr);
+        if (!root) return;
+        int capMask = 0;
+        int actMask = 0;
+        const LsGopFB *best = root;
+        const LsGopFB *firstCap = nullptr;
+        const LsGopFB *firstAct = nullptr;
+        for (uint32_t h = 0; h < kMaxHeads; h++) {
+            const LsGopFB *fb = (h == 0u) ? root : root->fHeadFBs[h];
+            if (!fb) continue;
+            if (fb->hdrCapable()) {
+                capMask |= (1 << h);
+                if (!firstCap) firstCap = fb;
+            }
+            if (fb->fHdrActive) {
+                actMask |= (1 << h);
+                if (!firstAct) firstAct = fb;
+            }
+        }
+        if (firstAct) best = firstAct;
+        else if (firstCap) best = firstCap;
+
+        gLsGopHdrOn       = actMask ? 1 : 0;
+        gLsGopHdrCap      = capMask;
+        gLsGopHdrEotf     = (int)best->fHdrEotfMask;
+        gLsGopHdrEdidNits = (int)best->fHdrEdidMaxNits;
+        gLsGopHdrActive   = actMask;
+        gLsGopHdrMaxNits  = best->fHdrMeta.valid ? (int)best->fHdrMeta.max_lum : (int)best->fHdrEdidMaxNits;
+        gLsGopHdrCll      = best->fHdrMeta.valid ? (int)best->fHdrMeta.max_cll : 0;
+        gLsGopHdrFall     = best->fHdrMeta.valid ? (int)best->fHdrMeta.max_fall : 0;
     }
 
     void updateHdrCapsFromPort(const LsDdmPortInfo &pi) {
@@ -613,10 +654,19 @@ public:
                 syncVrrHead0Sysctls();
             }
         }
+        syncAudioPort(true);
         IOLog("LsGopFB: head %u (DP_%c): HDR10 %s via sysctl (%ux%u@%uHz %ubpc edid_hdr_cap=%d)\n",
               fHeadIndex, portChar(fPortIdx), on ? "ON" : "OFF",
               m.hdisplay, m.vdisplay, m.vrefresh, (unsigned)bpc, fHdrCap ? 1 : 0);
         return kIOReturnSuccess;
+    }
+
+    LsGopFB *findHdrTargetHead() {
+        for (uint32_t h = 0; h < kMaxHeads; h++) {
+            LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
+            if (fb && fb->hdrCapable()) return fb;
+        }
+        return this;
     }
 
     /* 1.2.14 kIOFBHDRMetaDataAttribute ('hdrm', IOFBHDRMetaDataV1): cache mastering metadata and
@@ -1017,6 +1067,7 @@ private:
         fb->fHpdWakeBootOff  = fHpdWakeBootOff;
         fb->fVrrBootOff      = fVrrBootOff;
         fb->fHdrBootOff      = fHdrBootOff;
+        fb->fAudioBootOff    = fAudioBootOff;
 
         if (portInfo.connected && portInfo.edid_blocks > 0) {
             fb->fEdidBlocks = portInfo.edid_blocks;
@@ -1053,6 +1104,8 @@ private:
         fHeadNubs[headIdx]   = nub;
         fHeadFBs[headIdx]    = fb;
         fPortToHead[portIdx] = fb;
+        fb->syncAudioPort(true);
+        syncHdrHead0Sysctls();
         LSFB_LOG("head %u: PUBLISHED on DP_%c/PLNS_%c (0x%x) slot=0x%llx (%llu MiB) %ux%u (edid=%u blk, modes=%u, double=%d, uefi=%d)",
                  headIdx, 'A' + (int)portIdx, 'A' + (int)portIdx, fb->fPlnsOff,
                  (unsigned long long)slotBaseOff, (unsigned long long)(slotBytes >> 20),
@@ -1127,6 +1180,7 @@ private:
         fb->fHpdWakeBootOff  = fHpdWakeBootOff;
         fb->fVrrBootOff      = fVrrBootOff;
         fb->fHdrBootOff      = fHdrBootOff;
+        fb->fAudioBootOff    = fAudioBootOff;
 
         fb->updateDoubleBufferGeometry(initW, initH, initPitch);
         fb->rebuildModeList(initW, initH);
@@ -1141,7 +1195,7 @@ private:
         nub->registerService();
         fHeadNubs[headIdx] = nub;
         fHeadFBs[headIdx]  = fb;
-        IOLog("LsGopFB: v1.2.14 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
+        IOLog("LsGopFB: v1.2.15 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
               headIdx, (unsigned long long)slotBaseOff, (unsigned long long)(slotBytes >> 20));
         return true;
     }
@@ -1168,6 +1222,7 @@ private:
         fHdrEdidMaxNits = 0u;
         syncHdrHead0Sysctls();
         hwCursorDisableSafe(true);
+        syncAudioPort(false);
         if (fDdm && fDpmsEnabled && port < LS_DDM_MAX_PORTS) {
             ls_ddm_dpms(fDdm, port, 0);
         }
@@ -1267,6 +1322,7 @@ private:
                 }
             }
         }
+        syncAudioPort(true);
         if (fConnect.proc) {
             fConnect.proc(fConnect.target, fConnect.ref);
         }
@@ -1383,6 +1439,7 @@ private:
         if (!on) {
             LSFB_LOG("head %u (DP_%c): power OFF (DPMS sleep)", fHeadIndex, portChar(fPortIdx));
             hwCursorDisableSafe(false);
+            syncAudioPort(false);
             ls_ddm_dpms(fDdm, fPortIdx, 0);
         } else {
             LSFB_LOG("head %u (DP_%c): power ON (DPMS wake)", fHeadIndex, portChar(fPortIdx));
@@ -1426,6 +1483,7 @@ private:
                     syncVrrHead0Sysctls();
                 }
             }
+            syncAudioPort(true);
         }
     }
 
@@ -1557,7 +1615,7 @@ public:
             }
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.14 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.15 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -1580,6 +1638,7 @@ public:
         fHpdWakeBootOff  = PE_parse_boot_argn("-lshpdwakeoff", nullptr, 0);
         fVrrBootOff      = PE_parse_boot_argn("-lsvrroff", nullptr, 0);
         fHdrBootOff      = PE_parse_boot_argn("-lshdroff", nullptr, 0);
+        fAudioBootOff    = PE_parse_boot_argn("-lsaudiooff", nullptr, 0);
         if (PE_parse_boot_argn("-lsvsyncoff", nullptr, 0)) gLsGopVsyncFlip = 0;
 
         pci->setMemoryEnable(true);
@@ -1645,10 +1704,11 @@ public:
         if (fMmio && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            IOLog("LsGopFB: v1.2.14 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR)\n",
+            IOLog("LsGopFB: v1.2.15 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d\n",
                   'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
-                  hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0);
+                  hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
+                  fAudioBootOff ? 1 : 0);
         }
         if (fFlipReady && fMmio && fPlnsOff) {
             uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
@@ -1698,11 +1758,13 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_cll);
             sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_fall);
             sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_audio_mask);
             fSysctlInstalled = true;
         }
         armVbl();
         registerPowerDriver(this, kPowerStates, 2);
-        LSFB_LOG("v1.2.14 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        syncAudioPort(true);
+        LSFB_LOG("v1.2.15 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                  vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0,
@@ -1800,6 +1862,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_cll);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_fall);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_audio_mask);
             fSysctlInstalled = false;
         }
         hwCursorDisableSafe(true);
@@ -1973,6 +2036,7 @@ public:
             fVrrLinsert = 0u;
             syncVrrHead0Sysctls();
         }
+        syncAudioPort(true);
 
         LSFB_LOG("head %u (DP_%c): switched to mode %u = %ux%u@%uHz %ubpc (pitch=%u, double=%d)",
                  fHeadIndex, 'A' + (int)fPortIdx, (unsigned)mode,
@@ -2492,8 +2556,9 @@ static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS {
     int val = gLsGopHdrOn;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
-    LsGopFB *fb = gHead0Fb;
-    if (!fb) return ENODEV;
+    LsGopFB *root = gHead0Fb;
+    if (!root) return ENODEV;
+    LsGopFB *fb = root->findHdrTargetHead();
     IOReturn r = fb->setHdrEnabled(val != 0);
     if (r == kIOReturnSuccess) return 0;
     if (r == kIOReturnNotPermitted) return EPERM;

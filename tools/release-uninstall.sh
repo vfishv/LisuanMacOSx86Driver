@@ -17,7 +17,7 @@ rm -rf /Library/GPUBundles/NVMTLDriver.bundle \
        /Library/GPUBundles/nvmtl-allow.txt \
        /Applications/LisuanMonitor.app
 
-for k in LsDRM.kext LsGopFB.kext LsAccel.kext; do
+for k in LsDRM.kext LsGopFB.kext LsAudio.kext LsAccel.kext; do
     rm -rf "/Library/Extensions/$k"
 done
 

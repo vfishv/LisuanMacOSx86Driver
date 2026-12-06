@@ -273,7 +273,7 @@ fi
 # ------------------------------------------------------------------------------
 if [ "$USERSPACE_ONLY" = 0 ]; then
     echo "[4/4] Installing kexts -> /Library/Extensions and rebuilding AuxKC"
-    for k in LsDRM.kext LsGopFB.kext LsAccel.kext; do
+    for k in LsDRM.kext LsGopFB.kext LsAudio.kext LsAccel.kext; do
         SRC_K="$PKG_DIR/kexts/$k"
         DST_K="/Library/Extensions/$k"
         [ -d "$SRC_K" ] || { echo "ERROR: Missing $SRC_K" >&2; exit 2; }
@@ -285,6 +285,7 @@ if [ "$USERSPACE_ONLY" = 0 ]; then
 
     EXP_DRM=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PKG_DIR/kexts/LsDRM.kext/Contents/Info.plist")
     EXP_GOP=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PKG_DIR/kexts/LsGopFB.kext/Contents/Info.plist")
+    EXP_AUD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PKG_DIR/kexts/LsAudio.kext/Contents/Info.plist")
     EXP_ACC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$PKG_DIR/kexts/LsAccel.kext/Contents/Info.plist")
 
     KERNEL=/System/Library/Kernels/kernel
@@ -304,10 +305,11 @@ if [ "$USERSPACE_ONLY" = 0 ]; then
 
     GOT_DRM=$(echo "$INSPECT" | awk '$1=="com.lisuan.driver.LsDRM" {print $2}')
     GOT_GOP=$(echo "$INSPECT" | awk '$1=="com.lisuan.LsGopFB" {print $2}')
+    GOT_AUD=$(echo "$INSPECT" | awk '$1=="com.lisuan.LsAudio" {print $2}')
     GOT_ACC=$(echo "$INSPECT" | awk '$1=="com.lisuan.LsAccel" {print $2}')
 
-    if [ "$GOT_DRM" != "$EXP_DRM" ] || [ "$GOT_GOP" != "$EXP_GOP" ] || [ "$GOT_ACC" != "$EXP_ACC" ]; then
-        echo "ERROR: AuxKC inspection mismatch: DRM=$GOT_DRM(exp $EXP_DRM) GOP=$GOT_GOP(exp $EXP_GOP) ACC=$GOT_ACC(exp $EXP_ACC)" >&2
+    if [ "$GOT_DRM" != "$EXP_DRM" ] || [ "$GOT_GOP" != "$EXP_GOP" ] || [ "$GOT_AUD" != "$EXP_AUD" ] || [ "$GOT_ACC" != "$EXP_ACC" ]; then
+        echo "ERROR: AuxKC inspection mismatch: DRM=$GOT_DRM(exp $EXP_DRM) GOP=$GOT_GOP(exp $EXP_GOP) AUD=$GOT_AUD(exp $EXP_AUD) ACC=$GOT_ACC(exp $EXP_ACC)" >&2
         echo "System AuxKC was NOT modified." >&2
         exit 2
     fi
@@ -353,5 +355,5 @@ echo "Verify OpenCore boot-args include:  amfi=0x80 amfi_get_out_of_my_way=0x1"
 if [ "$USERSPACE_ONLY" = 0 ]; then
     echo "NEXT STEP: Perform a COLD BOOT (Shut down -> unplug AC power 30s -> power on)."
     echo "After boot, verify loaded kexts with:"
-    echo "  kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB'"
+    echo "  kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'"
 fi

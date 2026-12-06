@@ -148,6 +148,11 @@ int ls_ddm_set_gamma(LsDdmCtx *ctx, uint32_t port,
 int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
                         int enable, uint32_t *linsert_out);
 
+/* 1.2.15 Program Lisuan 7G100 GPU-side HDAudio (HAU) ELD FIFO, pin sense, DP encoder audio regs,
+ * and 2ch ASP 8-slot map (0x01010101) for a DP port.
+ * Grounded in disp_codec.c:242-292, disp_dp_encoder.c:1016-1058,1771, gf_kms_dm.c:87,218-245. */
+int ls_ddm_set_audio(LsDdmCtx *ctx, uint32_t port, int enable);
+
 #ifdef __cplusplus
 }
 #endif
