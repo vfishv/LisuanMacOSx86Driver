@@ -441,6 +441,9 @@ struct ls_render_dev {
     uint32_t      banned_vms_total;
     uint32_t      banned_cs_rejects;
     ls_guilty_info last_guilty;
+
+    /* 1.3.29 PCIe MSI Phb fence IRQ active flag (skip pre-doorbell clear_fence_irq when ISR owns 0x22c044) */
+    int           irq_active;
 };
 
 static void copy_proc_name(char dst[32], const char *src) {
@@ -1441,8 +1444,10 @@ static void ring0_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t byte
         for (uint32_t sp = 0; sp < 1000000u && *p != wait_val; sp++) {}
         __sync_synchronize();
     }
-    /* Clear any latched fence IRQ before ringing doorbell (gf_irq.c:411, misc.dis:0x18f0) */
-    if (d->env.mmio_base) ls_gf_clear_fence_irq(d->env.mmio_base);
+    /* Clear any latched fence IRQ before ringing doorbell ONLY when MSI ISR is inactive;
+     * when MSI IRQ is active, the ISR clears 0x22c044 (gf_irq.c:411) so submits cannot swallow
+     * an in-flight completion IRQ from an earlier job. */
+    if (d->env.mmio_base && !d->irq_active) ls_gf_clear_fence_irq(d->env.mmio_base);
     /* Push hardware tail register in BYTES (gf_job.c:340-345) */
     if (d->ring0_mmio_tail) g_core_ops.mmio_w32(d->ring0_mmio_tail, d->ring0_tail);
 }
@@ -1485,7 +1490,7 @@ static void ring1_push_bytes(ls_render_dev *d, const uint8_t *pkt, uint32_t byte
         for (uint32_t sp = 0; sp < 1000000u && *p != wait_val; sp++) {}
         __sync_synchronize();
     }
-    if (d->env.mmio_base) ls_gf_clear_fence_irq(d->env.mmio_base);
+    if (d->env.mmio_base && !d->irq_active) ls_gf_clear_fence_irq(d->env.mmio_base);
     if (d->ring1_mmio_tail) g_core_ops.mmio_w32(d->ring1_mmio_tail, d->ring1_tail);
 }
 
@@ -3174,6 +3179,11 @@ void ls_render_set_cf_enable(ls_render_dev *d, int enabled) {
 void ls_render_set_huge_page(ls_render_dev *d, int enabled) {
     if (!d) return;
     d->huge_page_enabled = enabled ? 1 : 0;
+}
+
+void ls_render_set_irq_active(ls_render_dev *d, int active) {
+    if (!d) return;
+    d->irq_active = active ? 1 : 0;
 }
 
 void ls_render_set_ban_config(ls_render_dev *d, int enabled, uint32_t threshold) {

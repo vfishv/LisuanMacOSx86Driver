@@ -21,6 +21,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -52,6 +54,7 @@ extern "C" {
 task_t current_task(void);
 void   clock_get_uptime(uint64_t *result);
 void   absolutetime_to_nanoseconds(uint64_t abstime, uint64_t *result);
+void   nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 void   clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
 void   clock_delay_until(uint64_t deadline);
 }
@@ -66,8 +69,8 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261205";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.19)";
+static const char kDriverDate[] = "20261207";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.29)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -189,6 +192,8 @@ static inline void lsdrm_clear_vram_surf_locked(ScanoutVramSurf &e) {
     bzero(e.ptCache, sizeof(e.ptCache));
 }
 
+class LsDRMDevice;
+
 struct LsDRMSlot {
     bool             used;
     bool             gone;
@@ -196,6 +201,7 @@ struct LsDRMSlot {
     bool             readOnly;
     bool             initMhbPci;
     bool             hwInited;
+    LsDRMDevice     *dev;
     ls_drm_pciinfo   pci;
     ls_adapter_info  cardInfo;
     char             unique[32];
@@ -237,6 +243,8 @@ struct LsDRMSlot {
 static LsDRMSlot gSlots[kMaxDevices];
 static IOLock   *gLock = nullptr;
 static IOLock   *gMailboxLock = nullptr;
+static IOLock   *gFenceWaitLock = nullptr;
+static int       gFenceWaitChan = 0;
 static int       gMajor = -1;
 static SInt32    gOpenCount = 0;
 static int       gZeroCopyEnabled     = 1; /* default 1 in 1.3.18 (ping-pong+restore+seed coherence verified); -lszerocopyoff / sysctl 0/1 */
@@ -266,6 +274,19 @@ static int       gFastWaitEnabled    = 1; /* RW sysctl debug.lsdrm_fastwait (1=a
 static uint32_t  gWaitSpinHits       = 0; /* RO sysctl debug.lsdrm_wait_spin */
 static uint32_t  gWaitUsHits         = 0; /* RO sysctl debug.lsdrm_wait_us */
 static uint32_t  gWaitMsHits         = 0; /* RO sysctl debug.lsdrm_wait_ms */
+/* 1.3.29 PCIe MSI Phb (Fence) IRQ foundation: count-only by default (debug.lsdrm_irq_wait=0),
+ * live RW hot-toggle to 1 for MSI fence wakeup, -lsnoirq boot-arg kill switch, and built-in storm guard. */
+static int       gIrqBootOff         = 0; /* set by boot-arg -lsnoirq */
+static int       gIrqWaitEnabled     = 0; /* RW sysctl debug.lsdrm_irq_wait (default 0=count-only, 1=MSI wakeup) */
+static int       gIrqActive          = 0; /* RO sysctl debug.lsdrm_irq_active (1=HW MSI + Phb mask 0x10 armed) */
+static uint32_t  gIrqCount           = 0; /* RO sysctl debug.lsdrm_irq_count (total non-spurious HW IRQs) */
+static uint32_t  gIrqPhbCount        = 0; /* RO sysctl debug.lsdrm_irq_phb (Phb 0x10 fence IRQs) */
+static uint32_t  gIrqSpuriousCount   = 0; /* RO sysctl debug.lsdrm_irq_spurious (s1==0 && s2==0 IRQs) */
+static int       gIrqStormTripped    = 0; /* RO sysctl debug.lsdrm_irq_storm (0=ok, 1=spurious, 2=rate) */
+static volatile SInt32 gFenceWaiters = 0; /* live count of threads sleeping/entering MSI fence wait */
+static uint32_t  gWaitIrqHits        = 0; /* RO sysctl debug.lsdrm_wait_irq (fence waits satisfied in IRQ loop) */
+static uint32_t  gWaitIrqWakes       = 0; /* RO sysctl debug.lsdrm_wait_irq_wakes (THREAD_AWAKENED by MSI) */
+static uint32_t  gWaitIrqTimeouts    = 0; /* RO sysctl debug.lsdrm_wait_irq_tmo (2 ms safety-cap wakeups) */
 static int       gSyncobjWaitEnabled = 1; /* RW sysctl debug.lsdrm_syncobj_wait (1=real fence wait, 0=immediate-return fallback) */
 static uint32_t  gSyncobjWaits       = 0; /* RO sysctl debug.lsdrm_syncobj_waits */
 static uint32_t  gSyncobjTimeouts    = 0; /* RO sysctl debug.lsdrm_syncobj_timeouts */
@@ -295,6 +316,16 @@ static IOPMPowerState kLsDrmPowerStates[2] = {
     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
+static void lsdrm_wake_fence_waiters(void) {
+    if (!gFenceWaitLock) return;
+    IOLockLock(gFenceWaitLock);
+    IOLockWakeup(gFenceWaitLock, (void *)&gFenceWaitChan, false);
+    IOLockUnlock(gFenceWaitLock);
+}
+
+static void lsdrm_arm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
+static void lsdrm_disarm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
+
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
     if (slotIdx < 0 || slotIdx >= kMaxDevices || !gMailboxLock || !gLock) return ENXIO;
     IOLockLock(gMailboxLock);
@@ -311,6 +342,9 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
     if (!sl.used || sl.gone || sl.readOnly || sl.suspended || !sl.hwInited || !sl.rdev) {
         rc = EAGAIN;
     } else {
+        uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
+                      ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        if (mmio) lsdrm_disarm_slot_irq_locked(sl, mmio);
         rc = ls_render_recover_gpu_ex(sl.rdev, 1, banGuilty ? 1 : 0, &guilty);
         if (rc == 0) {
             for (int i = 0; i < kMaxScanoutSurfs; i++) {
@@ -318,10 +352,12 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
                 sl.vramSurfs[i].ptNext = 0;
             }
             if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
-            if (gBoostLockEnabled && !gBoostBootOff && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
-                boostMmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+            if (mmio) lsdrm_arm_slot_irq_locked(sl, mmio);
+            if (gBoostLockEnabled && !gBoostBootOff && mmio) {
+                boostMmio = mmio;
             }
             gResetCount++;
+            lsdrm_wake_fence_waiters();
             if (guilty.found) {
                 LSDRM_LOG("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
                           gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0,
@@ -502,6 +538,10 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     }
     sl.hwInited = true;
 
+    /* 1.3.29 Arm 7G100 PCIe MSI latch + Phb-only (0x10) fence IRQ mask (count-only by default
+     * with debug.lsdrm_irq_wait=0; zero DPE/VPU/MailBox bits enabled). */
+    lsdrm_arm_slot_irq_locked(sl, mmio);
+
     /* Give GPU a tiny settle and report whether Ring0 consumed the initial GPU state packet */
     IODelay(200);
     ls_render_diag dg {};
@@ -638,8 +678,63 @@ static void umapRemoveLocked(LsDRMSlot &sl, int idx) {
     if (sl.umapCount == 0) sl.umapHighWater = 0;
 }
 
+/* 1.3.29 MSI-driven fence sleep loop (entered ONLY when debug.lsdrm_irq_wait=1 && gIrqActive=1 && !storm).
+ * Lock-protected re-check (*fv >= target) closes lost-wakeup races; 2 ms safety deadline guarantees
+ * forward progress even if an MSI pulse were ever dropped; returns -1 to seamlessly fall back to
+ * adaptive polling if debug.lsdrm_irq_wait is live-toggled back to 0 or storm guard trips. */
+static int lsdrm_wait_fence_irq_loop(volatile uint64_t *fv, uint64_t target,
+                                     uint64_t effDeadlineNs,
+                                     const volatile bool *goneFlag,
+                                     const uint32_t *startResetOpt,
+                                     bool advanceOnReset) {
+    if (!gFenceWaitLock) return -1;
+    OSIncrementAtomic(&gFenceWaiters);
+    int result = ETIMEDOUT;
+    IOLockLock(gFenceWaitLock);
+    for (;;) {
+        __sync_synchronize();
+        if (*fv >= target) {
+            OSIncrementAtomic((volatile SInt32 *)&gWaitIrqHits);
+            result = 0;
+            break;
+        }
+        if (startResetOpt && gResetCount != *startResetOpt) {
+            if (advanceOnReset && *fv < target) *fv = target;
+            result = 0;
+            break;
+        }
+        if (goneFlag && *goneFlag) {
+            result = ENXIO;
+            break;
+        }
+        if (gIrqWaitEnabled == 0 || gIrqActive == 0 || gIrqStormTripped != 0) {
+            result = -1;
+            break;
+        }
+        uint64_t t = k_now_ns();
+        if (t >= effDeadlineNs) {
+            result = ETIMEDOUT;
+            break;
+        }
+        uint64_t remUs = (effDeadlineNs - t) / 1000ULL;
+        uint32_t capUs = (remUs > 2000ULL) ? 2000u : (remUs > 0ULL ? (uint32_t)remUs : 1u);
+        uint64_t dl = 0;
+        clock_interval_to_deadline(capUs, kMicrosecondScale, &dl);
+        int wr = IOLockSleepDeadline(gFenceWaitLock, (void *)&gFenceWaitChan, dl, THREAD_UNINT);
+        if (wr == THREAD_AWAKENED) {
+            OSIncrementAtomic((volatile SInt32 *)&gWaitIrqWakes);
+        } else if (wr == THREAD_TIMED_OUT) {
+            OSIncrementAtomic((volatile SInt32 *)&gWaitIrqTimeouts);
+        }
+    }
+    IOLockUnlock(gFenceWaitLock);
+    OSDecrementAtomic(&gFenceWaiters);
+    return result;
+}
+
 /* Lock-free 3-stage adaptive GPU fence wait (zero hardware writes; official com.apple.kpi.mach):
  *   Stage 1 (0..200 us):    10 x IODelay(20)            — covers p50 short render submits (~130-180 us)
+ *   Stage 1.5 (opt-in MSI): when debug.lsdrm_irq_wait=1, sleep on MSI Phb wakeup (2 ms safety cap)
  *   Stage 2 (0.2..4.2 ms):  20 x clock_delay_until(200) — 0% CPU spin, ~200-250 us wakeup (eliminates IOSleep(1) 2.6-3.4 ms cliff)
  *   Stage 3 (>4.2 ms):      IOSleep(1) up to maxMs      — zero overhead on heavy/hang waits
  * Setting debug.lsdrm_fastwait=0 restores the legacy 100 us + IOSleep(1) path live for A/B benchmarking. */
@@ -654,6 +749,11 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
             if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
             if (goneFlag && *goneFlag) return ENXIO;
             IODelay(25);
+        }
+        if (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0 && maxMs > 0u) {
+            uint64_t effDeadline = k_now_ns() + (uint64_t)maxMs * 1000000ULL;
+            int irc = lsdrm_wait_fence_irq_loop(fv, target, effDeadline, goneFlag, startResetOpt, true);
+            if (irc >= 0) return irc;
         }
         for (uint32_t ms = 0; ms < maxMs; ms++) {
             if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
@@ -672,6 +772,11 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
         if (goneFlag && *goneFlag) return ENXIO;
         IODelay(20);
+    }
+    if (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0 && maxMs > 0u) {
+        uint64_t effDeadline = k_now_ns() + (uint64_t)maxMs * 1000000ULL;
+        int irc = lsdrm_wait_fence_irq_loop(fv, target, effDeadline, goneFlag, startResetOpt, true);
+        if (irc >= 0) return irc;
     }
     for (uint32_t i = 0; i < 20; i++) {
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitUsHits); return 0; }
@@ -721,6 +826,12 @@ static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
         IODelay(20);
     }
     if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+
+    /* Stage 1.5 (opt-in MSI wakeup when debug.lsdrm_irq_wait=1) */
+    if (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0) {
+        int irc = lsdrm_wait_fence_irq_loop(fv, target, effDeadline, goneFlag, startResetOpt, false);
+        if (irc >= 0) return irc;
+    }
 
     /* Stage 2 (0.2..4.2 ms): 200 us sub-ms sleep (0% CPU spin) */
     if (gFastWaitEnabled != 0) {
@@ -1845,8 +1956,23 @@ static uint64_t alignUp64(uint64_t v, uint64_t a) {
 
 class LsDRMDevice : public IOService {
     OSDeclareDefaultStructors(LsDRMDevice)
-    int          fSlot = -1;
-    IOPCIDevice *fPci  = nullptr;
+    int                           fSlot = -1;
+    IOPCIDevice                  *fPci  = nullptr;
+    IOWorkLoop                   *fWorkLoop = nullptr;
+    IOFilterInterruptEventSource *fIntSrc = nullptr;
+    int                           fMsiIndex = -1;
+    uint32_t                      fMsiCapOff = 0u;
+    uint8_t                      *fMmioBase = nullptr;
+    volatile SInt32               fIrqArmed = 0;
+    volatile SInt32               fStormLogPending = 0;
+    uint32_t                      fConsecSpurious = 0u;
+    uint32_t                      fRateWinCount = 0u;
+    uint64_t                      fRateWinStartAbs = 0ULL;
+    uint64_t                      fRateWinDurAbs = 0ULL;
+
+    static void togglePciMsiCb(void *ctx, int enable);
+    bool interruptFilter(IOFilterInterruptEventSource *sender);
+    void interruptOccurred(IOInterruptEventSource *sender, int count);
 public:
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
@@ -1855,8 +1981,164 @@ public:
                            OSDictionary *properties, IOUserClient **handler) override;
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                   void *param1, void *param2, void *param3, void *param4) override;
+    bool armHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev);
+    void disarmHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev);
     int slotIndex() const { return fSlot; }
 };
+
+void LsDRMDevice::togglePciMsiCb(void *ctx, int enable) {
+    auto *self = (LsDRMDevice *)ctx;
+    if (!self || !self->fPci || !self->fMsiCapOff) return;
+    /* Exact match to gf_pci_msi_set_enable (gf_os_interface.c:445-454) */
+    uint16_t ctl = self->fPci->configRead16(self->fMsiCapOff + 0x02u);
+    if (enable) ctl |= 0x0001u;
+    else        ctl &= (uint16_t)~0x0001u;
+    self->fPci->configWrite16(self->fMsiCapOff + 0x02u, ctl);
+}
+
+bool LsDRMDevice::interruptFilter(IOFilterInterruptEventSource *sender) {
+    (void)sender;
+    if (fIrqArmed == 0) return false;
+    uint8_t *mmio = fMmioBase;
+    if (!mmio) return false;
+
+    uint32_t s1 = 0u, r1 = 0u, s2 = 0u;
+    ls_gf_get_hw_irq(mmio, &s1, &r1, &s2);
+    if (s1 == 0u && s2 == 0u) {
+        OSIncrementAtomic((volatile SInt32 *)&gIrqSpuriousCount);
+        fConsecSpurious++;
+        if (fConsecSpurious >= 500u) {
+            ls_gf_interrupt_disable(mmio, 0u);
+            fIrqArmed        = 0;
+            gIrqActive       = 0;
+            gIrqStormTripped = 1;
+            fStormLogPending = 1;
+            return true;
+        }
+        return false;
+    }
+
+    fConsecSpurious = 0u;
+    ls_gf_clear_hw_irq(mmio, &s1, &s2, 0u);
+    OSIncrementAtomic((volatile SInt32 *)&gIrqCount);
+    if (s1 & LS_GF_IRQ_BIT_PHB) {
+        OSIncrementAtomic((volatile SInt32 *)&gIrqPhbCount);
+    }
+
+    /* Rate storm guard: >50,000 IRQs inside a single 100 ms window (>500k IRQ/s) disables HW IRQ */
+    uint64_t nowAbs = 0ULL;
+    clock_get_uptime(&nowAbs);
+    if (fRateWinStartAbs == 0ULL || (nowAbs - fRateWinStartAbs) >= fRateWinDurAbs) {
+        fRateWinStartAbs = nowAbs;
+        fRateWinCount    = 1u;
+    } else {
+        fRateWinCount++;
+        if (fRateWinCount > 50000u) {
+            ls_gf_interrupt_disable(mmio, 0u);
+            fIrqArmed        = 0;
+            gIrqActive       = 0;
+            gIrqStormTripped = 2;
+            fStormLogPending = 1;
+            return true;
+        }
+    }
+
+    /* In default count-only mode (debug.lsdrm_irq_wait=0), zero IOWorkLoop wakeups occur */
+    return (gIrqWaitEnabled != 0 && (s1 & LS_GF_IRQ_BIT_PHB) != 0u && gFenceWaiters > 0);
+}
+
+void LsDRMDevice::interruptOccurred(IOInterruptEventSource *sender, int count) {
+    (void)sender;
+    (void)count;
+    if (OSCompareAndSwap(1, 0, &fStormLogPending)) {
+        if (gLock && fSlot >= 0 && fSlot < kMaxDevices) {
+            IOLockLock(gLock);
+            if (gSlots[fSlot].used && !gSlots[fSlot].gone && gSlots[fSlot].rdev) {
+                ls_render_set_irq_active(gSlots[fSlot].rdev, 0);
+            }
+            IOLockUnlock(gLock);
+        }
+        LSDRM_LOG("WARNING: MSI IRQ storm guard tripped (reason=%d irq=%u phb=%u spurious=%u) — HW IRQ disabled, falling back to polling",
+                  gIrqStormTripped, gIrqCount, gIrqPhbCount, gIrqSpuriousCount);
+    }
+    lsdrm_wake_fence_waiters();
+}
+
+bool LsDRMDevice::armHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev) {
+    if (gIrqBootOff != 0 || gIrqStormTripped != 0 || !fIntSrc || !fPci || !fMsiCapOff || !mmio) {
+        gIrqActive = 0;
+        if (rdev) ls_render_set_irq_active(rdev, 0);
+        return false;
+    }
+    fIrqArmed = 0;
+    __sync_synchronize();
+    ls_gf_interrupt_disable(mmio, 0u);
+
+    /* Query PCI Config Space MSI Capability (exact match to lisuan_device.c:686-698) */
+    uint16_t msiCtl  = fPci->configRead16(fMsiCapOff + 0x02u);
+    uint32_t addrLo  = fPci->configRead32(fMsiCapOff + 0x04u);
+    uint32_t addrHi  = 0u;
+    uint16_t msiData = 0u;
+    uint32_t is64    = (msiCtl & 0x0080u) ? 1u : 0u;
+    uint32_t msiEn   = (msiCtl & 0x0001u) ? 1u : 0u;
+    uint32_t msiMmEn = (msiCtl & 0x0070u) >> 4;
+    if (is64) {
+        addrHi  = fPci->configRead32(fMsiCapOff + 0x08u);
+        msiData = fPci->configRead16(fMsiCapOff + 0x0cu);
+    } else {
+        msiData = fPci->configRead16(fMsiCapOff + 0x08u);
+    }
+    if (!msiEn || addrLo == 0u) {
+        LSDRM_LOG("MSI arm skipped: PCI MSI cap@0x%x not enabled (ctl=0x%04x addrLo=0x%08x data=0x%04x)",
+                  fMsiCapOff, msiCtl, addrLo, msiData);
+        gIrqActive = 0;
+        if (rdev) ls_render_set_irq_active(rdev, 0);
+        return false;
+    }
+
+    uint32_t hwHi = 0u, hwLo = 0u, hwData = 0u;
+    int syncRc = ls_gf_msi_sync_mmio(mmio, addrLo, msiData, is64, msiMmEn, msiEn, 0u,
+                                     togglePciMsiCb, this, &hwHi, &hwLo, &hwData);
+    if (syncRc != 0) {
+        LSDRM_LOG("WARNING: MSI MMIO latch timeout (pci=0x%08x_%08x/0x%04x hw=0x%08x/0x%04x) — keeping polling",
+                  addrHi, addrLo, msiData, hwLo, hwData);
+        gIrqActive = 0;
+        if (rdev) ls_render_set_irq_active(rdev, 0);
+        return false;
+    }
+
+    fMmioBase        = mmio;
+    fConsecSpurious  = 0u;
+    fRateWinCount    = 0u;
+    fRateWinStartAbs = 0ULL;
+    fIrqArmed        = 1;
+    __sync_synchronize();
+
+    /* Enable ONLY Phb (bit 4 = 0x10) fence IRQ; zero DPE/VPU/MailBox bits */
+    ls_gf_interrupt_enable_mask(mmio, LS_GF_IRQ_BIT_PHB, 0u);
+    gIrqActive = 1;
+    if (rdev) ls_render_set_irq_active(rdev, 1);
+    LSDRM_LOG("MSI Phb fence IRQ armed (vec=%d cap=0x%x ctl=0x%04x 64b=%u pci=0x%08x_%08x/0x%04x hw=0x%08x_%08x/0x%04x mask=0x%08x irq_wait=%d)",
+              fMsiIndex, fMsiCapOff, msiCtl, is64, addrHi, addrLo, msiData,
+              hwHi, hwLo, hwData, LS_GF_IRQ_BIT_PHB, gIrqWaitEnabled);
+    return true;
+}
+
+void LsDRMDevice::disarmHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev) {
+    fIrqArmed = 0;
+    __sync_synchronize();
+    if (mmio) ls_gf_interrupt_disable(mmio, 0u);
+    gIrqActive = 0;
+    if (rdev) ls_render_set_irq_active(rdev, 0);
+}
+
+static void lsdrm_arm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio) {
+    if (sl.dev) sl.dev->armHwMsiIrqLocked(mmio, sl.rdev);
+}
+
+static void lsdrm_disarm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio) {
+    if (sl.dev) sl.dev->disarmHwMsiIrqLocked(mmio, sl.rdev);
+}
 
 static uint64_t k_md_page_pa(void *ctx, uint64_t page_index) {
     auto *md = (IOMemoryDescriptor *)ctx;
@@ -2425,6 +2707,11 @@ bool LsDRMDevice::start(IOService *provider) {
         gBanEnabled = 0;
         LSDRM_LOG("Guilty VM fault isolation locked OFF by -lsnoban boot-arg");
     }
+    if (PE_parse_boot_argn("-lsnoirq", nullptr, 0)) {
+        gIrqBootOff     = 1;
+        gIrqWaitEnabled = 0;
+        LSDRM_LOG("PCIe MSI fence IRQ locked OFF by -lsnoirq boot-arg");
+    }
     int roFlag = 0, noMhbFlag = 0;
     PE_parse_boot_argn("lsdrm_ro", &roFlag, sizeof roFlag);
     PE_parse_boot_argn("lsdrm_nomhb", &noMhbFlag, sizeof noMhbFlag);
@@ -2662,9 +2949,51 @@ bool LsDRMDevice::start(IOService *provider) {
     IOLockLock(gLock);
     gSlots[s].cardNode = card;
     gSlots[s].renderNode = render;
+    gSlots[s].dev = this;
     IOLockUnlock(gLock);
     fSlot = s;
     fPci  = pci;
+    nanoseconds_to_absolutetime(100000000ULL, &fRateWinDurAbs); /* 100 ms storm guard window */
+
+    /* 1.3.29 Register PCIe MSI vector on IOPCIDevice (zero BAR2 MMIO writes at boot;
+     * hardware 0x22c00c/0x22c028 Phb-only mask is armed lazily in ensureRenderInitedLocked). */
+    if (!effectiveRO && gIrqBootOff == 0 && bar2Map && bar2Map->getLength() >= kMinMmioLen) {
+        int msiIdx = -1;
+        for (int idx = 0; idx < 8; idx++) {
+            int intType = 0;
+            if (pci->getInterruptType(idx, &intType) != kIOReturnSuccess) break;
+            if (intType & kIOInterruptTypePCIMessaged) {
+                msiIdx = idx;
+                break;
+            }
+        }
+        IOByteCount capOff = 0;
+        if (msiIdx >= 0 && pci->extendedFindPCICapability(kIOPCIMSICapability, &capOff) != 0 && capOff != 0) {
+            fWorkLoop = IOWorkLoop::workLoop();
+            if (fWorkLoop) {
+                fIntSrc = IOFilterInterruptEventSource::filterInterruptEventSource(
+                    this,
+                    OSMemberFunctionCast(IOInterruptEventSource::Action, this, &LsDRMDevice::interruptOccurred),
+                    OSMemberFunctionCast(IOFilterInterruptEventSource::Filter, this, &LsDRMDevice::interruptFilter),
+                    pci, msiIdx);
+                if (fIntSrc && fWorkLoop->addEventSource(fIntSrc) == kIOReturnSuccess) {
+                    fMsiIndex  = msiIdx;
+                    fMsiCapOff = (uint32_t)capOff;
+                    fMmioBase  = (uint8_t *)bar2Map->getVirtualAddress();
+                    fIntSrc->enable();
+                    uint16_t ctl = pci->configRead16(fMsiCapOff + 0x02u);
+                    LSDRM_LOG("MSI vector registered (vec=%d cap=0x%x pci_msi_ctl=0x%04x pre_22c00c=0x%08x; lazy HW arm on render init, default irq_wait=0)",
+                              fMsiIndex, fMsiCapOff, ctl, k_mmio_r32(fMmioBase + 0x22c00cu));
+                } else {
+                    LSDRM_LOG("WARNING: IOFilterInterruptEventSource init/add failed (vec=%d) — polling only", msiIdx);
+                    OSSafeReleaseNULL(fIntSrc);
+                    OSSafeReleaseNULL(fWorkLoop);
+                }
+            }
+        } else {
+            LSDRM_LOG("MSI not registered (msiIdx=%d cap=0x%x) — polling only", msiIdx, (unsigned)capOff);
+        }
+    }
 
     PMinit();
     provider->joinPMtree(this);
@@ -2713,7 +3042,11 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
             if (sl.hwInited && sl.rdev) {
                 ls_render_drain_idle(sl.rdev, 200u);
             }
-            LSDRM_LOG("S3 suspend: slot %d drained & paused", fSlot);
+            uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
+                          ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+            disarmHwMsiIrqLocked(mmio, sl.rdev);
+            lsdrm_wake_fence_waiters();
+            LSDRM_LOG("S3 suspend: slot %d drained, MSI IRQ disarmed & paused", fSlot);
         }
         IOLockUnlock(gLock);
         IOLockUnlock(gMailboxLock);
@@ -2739,6 +3072,9 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
             }
             if (sl.hwInited && sl.rdev && !sl.readOnly) {
                 ls_render_recover_gpu(sl.rdev, 0 /* S3 resume: full MHB+CF+PCIe+MMU+Ring0 reinit */);
+                if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                    armHwMsiIrqLocked((uint8_t *)sl.bar2Map->getVirtualAddress(), sl.rdev);
+                }
             }
             sl.suspended = false;
             if (gBoostLockEnabled && !gBoostBootOff && !sl.readOnly &&
@@ -2762,10 +3098,14 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
 
 void LsDRMDevice::stop(IOService *provider) {
     PMstop();
+    IOMemoryMap *bar2ToFree = nullptr;
     if (fSlot >= 0) {
         if (gMailboxLock) IOLockLock(gMailboxLock);
         IOLockLock(gLock);
         LsDRMSlot &sl = gSlots[fSlot];
+        uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
+                      ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        disarmHwMsiIrqLocked(mmio, sl.rdev);
         void *card = sl.cardNode, *render = sl.renderNode;
         UserBoMap *uFree = sl.umaps;
         int *boFree      = sl.umapBoBuckets;
@@ -2776,12 +3116,24 @@ void LsDRMDevice::stop(IOService *provider) {
         sl.umapBoBuckets   = nullptr;
         sl.umapAddrBuckets = nullptr;
         sl.accelSvc = nullptr;
+        sl.dev      = nullptr;
         sl.gone = true;
         if (sl.rdev) { ls_render_destroy(sl.rdev); sl.rdev = nullptr; }
         OSSafeReleaseNULL(sl.bar0Map);
-        OSSafeReleaseNULL(sl.bar2Map);
+        /* Defer bar2Map release until AFTER fIntSrc is disabled & removed from fWorkLoop */
+        bar2ToFree = sl.bar2Map;
+        sl.bar2Map = nullptr;
         IOLockUnlock(gLock);
         if (gMailboxLock) IOLockUnlock(gMailboxLock);
+        lsdrm_wake_fence_waiters();
+        if (fIntSrc) {
+            fIntSrc->disable();
+            if (fWorkLoop) fWorkLoop->removeEventSource(fIntSrc);
+            OSSafeReleaseNULL(fIntSrc);
+        }
+        OSSafeReleaseNULL(fWorkLoop);
+        fMmioBase = nullptr;
+        OSSafeReleaseNULL(bar2ToFree);
         if (accelFree) accelFree->release();
         if (adFree) IOFree(adFree, kUmapBucketsBytes);
         if (boFree) IOFree(boFree, kUmapBucketsBytes);
@@ -3179,6 +3531,25 @@ static int lsdrm_sysctl_ban_threshold SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_irq_wait SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gIrqBootOff != 0 || gIrqStormTripped != 0) ? 0 : gIrqWaitEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val != 0) {
+        if (gIrqBootOff != 0) return EPERM;
+        if (gIrqStormTripped != 0) return EIO;
+        if (gIrqActive == 0) return ENODEV;
+        gIrqWaitEnabled = 1;
+    } else {
+        gIrqWaitEnabled = 0;
+        lsdrm_wake_fence_waiters();
+    }
+    LSDRM_LOG("debug.lsdrm_irq_wait set to %d (active=%d irq=%u phb=%u spurious=%u storm=%d)",
+              gIrqWaitEnabled, gIrqActive, gIrqCount, gIrqPhbCount, gIrqSpuriousCount, gIrqStormTripped);
+    return 0;
+}
+
 static int lsdrm_sysctl_last_guilty SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     char buf[160];
@@ -3504,6 +3875,15 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_threshold, CTLTYPE_INT | CTLFLAG_RW | CT
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_vms,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 26, lsdrm_sysctl_stat, "IU", "LsDRM cumulative non-WindowServer VMs banned after GPU hangs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_rejects,CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 27, lsdrm_sysctl_stat, "IU", "LsDRM cumulative CS/SYNC/VPU submits rejected from banned VMs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_last_guilty,   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_last_guilty, "A", "Last GPU hang guilty VM summary");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_wait,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_wait, "I", "Enable PCIe MSI Phb fence wakeup (0=count-only default, 1=MSI wakeup; -lsnoirq locks OFF)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_active,    CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqActive,        0, "LsDRM PCIe MSI + Phb (0x10) hardware IRQ armed (0/1)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_count,     CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqCount,         0, "LsDRM total non-spurious PCIe MSI hardware IRQs");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_phb,       CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqPhbCount,      0, "LsDRM Phb (0x10) fence completion MSI IRQs");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_spurious,  CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqSpuriousCount, 0, "LsDRM spurious (s1==0 && s2==0) PCIe MSI IRQs");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_storm,     CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqStormTripped,  0, "LsDRM MSI IRQ storm guard state (0=ok, 1=spurious, 2=rate)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqHits,      0, "LsDRM fence waits satisfied via MSI IRQ sleep loop");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_wakes,CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqWakes,     0, "LsDRM fence wait sleeps woken by MSI THREAD_AWAKENED");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 2 ms safety cap");
 
 static bool gSysctlRegistered = false;
 
@@ -3511,7 +3891,9 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
     gLock = IOLockAlloc();
     gMailboxLock = IOLockAlloc();
-    if (!gLock || !gMailboxLock) {
+    gFenceWaitLock = IOLockAlloc();
+    if (!gLock || !gMailboxLock || !gFenceWaitLock) {
+        if (gFenceWaitLock) { IOLockFree(gFenceWaitLock); gFenceWaitLock = nullptr; }
         if (gMailboxLock) { IOLockFree(gMailboxLock); gMailboxLock = nullptr; }
         if (gLock) { IOLockFree(gLock); gLock = nullptr; }
         return KERN_FAILURE;
@@ -3520,6 +3902,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     ls_render_bind_ops(&ops);
     gMajor = cdevsw_add(-1, &gCdevsw);
     if (gMajor < 0) {
+        IOLockFree(gFenceWaitLock); gFenceWaitLock = nullptr;
         IOLockFree(gMailboxLock); gMailboxLock = nullptr;
         IOLockFree(gLock); gLock = nullptr;
         LSDRM_LOG("cdevsw_add failed");
@@ -3596,10 +3979,19 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_banned_vms);
         sysctl_register_oid(&sysctl__debug_lsdrm_banned_rejects);
         sysctl_register_oid(&sysctl__debug_lsdrm_last_guilty);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_wait);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_active);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_count);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_phb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_spurious);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_storm);
+        sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq);
+        sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_wakes);
+        sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.28 guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF-default-ON-80MiB-0x10000000 cf_enable=%d + GCE-Ring1 gce_blit=%d + SURF_PUBLISH PT-cache + zerocopy=%d + WS-priority + real syncobj, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
-              gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.29 MSI-Phb-IRQ irq_wait=%d(-lsnoirq=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF-default-ON cf_enable=%d + GCE-Ring1 gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+              gIrqWaitEnabled, gIrqBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -3679,13 +4071,23 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_banned_vms);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_banned_rejects);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_last_guilty);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_wait);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_active);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_count);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_phb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_spurious);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_storm);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_wakes);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
         gSysctlRegistered = false;
     }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
     gMajor = -1;
+    if (gFenceWaitLock) { IOLockFree(gFenceWaitLock); gFenceWaitLock = nullptr; }
     if (gMailboxLock) { IOLockFree(gMailboxLock); gMailboxLock = nullptr; }
     if (gLock) { IOLockFree(gLock); gLock = nullptr; }
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.28", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.29", lsdrm_kmod_start, lsdrm_kmod_stop) }

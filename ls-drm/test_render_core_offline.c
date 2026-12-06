@@ -2223,6 +2223,75 @@ int main(void) {
         if (!okr) fails++;
     }
 
+    /* Check S (1.3.29): MSI IRQ active mode skips pre-doorbell clear_fence_irq (0x22c044) on Ring0 & Ring1 */
+    {
+        int oks = 1;
+        ls_render_env envS = env;
+        ls_render_dev *rS = ls_render_create(&envS);
+        if (!rS || ls_render_hw_init(rS) != 0) {
+            oks = 0;
+        } else {
+            uint64_t owS = 0x55AA1329ULL;
+            ls_render_set_owner_proc(rS, owS, 1329, "IrqCheckApp");
+            ls_ctx_alloc_uapi ctxS = { .ring_buffer = 0 };
+            if (ls_render_gf_ioctl(rS, LS_GF_CTX_ALLOC, &ctxS) != 0) oks = 0;
+            ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi gm = { 0 };
+            if (ls_render_gf_ioctl(rS, LS_GF_GEM_CREATE, &gc) != 0) oks = 0;
+            gm.buffer = gc.buffer;
+            if (ls_render_gf_ioctl(rS, LS_GF_GEM_MAP_VA, &gm) != 0) oks = 0;
+            ls_dma_info_uapi dm = { .dma_gpu_va = gm.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi cs;
+            memset(&cs, 0, sizeof cs);
+            cs.context = ctxS.context; cs.dma_count = 1; cs.dma_info = (uint64_t)(uintptr_t)&dm;
+
+            int clr_off_r0 = 0, db_off_r0 = 0, clr_on_r0 = 0, db_on_r0 = 0;
+            int clr_off_r1 = 0, db_off_r1 = 0, clr_on_r1 = 0, db_on_r1 = 0;
+            uint64_t pf = 0, pfo = 0, psc = 0;
+
+            /* 1) irq_active=0 -> Ring0 & Ring1 MUST clear 0x22c044 before ringing doorbell */
+            ls_render_set_irq_active(rS, 0);
+            g_nmrec = 0;
+            if (ls_render_gf_ioctl(rS, LS_GF_CS, &cs) != 0) oks = 0;
+            for (size_t i = 0; i < g_nmrec; i++) {
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x22c044u && g_mrec[i].val == 0x10u) clr_off_r0++;
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x10008u) db_off_r0++;
+            }
+            g_nmrec = 0;
+            if (ls_render_cf_probe_read(rS, SIM_GOP_RESERVE, 256u, 0, &pf, &pfo, &psc) != 0) oks = 0;
+            for (size_t i = 0; i < g_nmrec; i++) {
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x22c044u && g_mrec[i].val == 0x10u) clr_off_r1++;
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x10018u) db_off_r1++;
+            }
+
+            /* 2) irq_active=1 -> Ring0 & Ring1 MUST ring doorbell with ZERO writes to 0x22c044 */
+            ls_render_set_irq_active(rS, 1);
+            g_nmrec = 0;
+            if (ls_render_gf_ioctl(rS, LS_GF_CS, &cs) != 0) oks = 0;
+            for (size_t i = 0; i < g_nmrec; i++) {
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x22c044u) clr_on_r0++;
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x10008u) db_on_r0++;
+            }
+            g_nmrec = 0;
+            if (ls_render_cf_probe_read(rS, SIM_GOP_RESERVE, 256u, 0, &pf, &pfo, &psc) != 0) oks = 0;
+            for (size_t i = 0; i < g_nmrec; i++) {
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x22c044u) clr_on_r1++;
+                if (g_mrec[i].is_w && g_mrec[i].off == 0x10018u) db_on_r1++;
+            }
+
+            if (clr_off_r0 != 1 || db_off_r0 != 1 || clr_off_r1 != 1 || db_off_r1 != 1 ||
+                clr_on_r0 != 0 || db_on_r0 != 1 || clr_on_r1 != 0 || db_on_r1 != 1) {
+                oks = 0;
+            }
+            ls_render_destroy(rS);
+            printf("  [CHECK S] 1.3.29 MSI irq_active doorbell clear-fence guard (off r0=%d/%d r1=%d/%d | on r0=%d/%d r1=%d/%d): %s\n",
+                   clr_off_r0, db_off_r0, clr_off_r1, db_off_r1,
+                   clr_on_r0, db_on_r0, clr_on_r1, db_on_r1,
+                   oks ? "PASS" : "FAIL");
+        }
+        if (!oks) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

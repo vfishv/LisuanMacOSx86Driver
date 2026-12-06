@@ -258,6 +258,13 @@ static void check_bytes(const char *tag, const void *a, size_t na, const void *b
 #define BEGIN_MMIO() do { g_nlog_ref = g_nlog_c = 0; g_rec_c = 0; g_fake_read_seq = 0; } while (0)
 #define SWITCH_C()   do { g_rec_c = 1; g_fake_read_seq = 0; } while (0)
 
+static int g_msi_toggles = 0;
+static void test_msi_toggle_cb(void *ctx, int enable) {
+    (void)ctx;
+    (void)enable;
+    g_msi_toggles++;
+}
+
 int main(void) {
     ls_hw_ops ops = { rec_r32, rec_w32, rec_zalloc, rec_zfree, NULL, NULL };
     ls_hw_set_ops(&ops);
@@ -642,6 +649,68 @@ int main(void) {
             g_nlog_c = 0; g_rec_c = 1;
             ls_gf_set_boost_lock(fake_mmio, 0u);
             check_mmio("ls_gf_set_boost_lock (OFF: arg0=0, LSGKMD.sys)");
+        }
+
+        /* 10. ls_gf_msi_sync_mmio bit-for-bit vs gf_msi_init (misc.dis:0x510..0x6cc) + bounded timeout */
+        {
+            void (*r_msi)(void *, void *, uint8_t *, int, uint32_t, uint32_t,
+                          uint16_t, uint16_t, uint32_t, uint32_t, uint32_t,
+                          uint32_t, uint32_t) = obj_sym(misc, "gf_msi_init");
+            /* At g_fake_read_seq=0: r32(0x22c004)=0x1234c004, r32(0x22c008)=0x1234c108 -> low16=0xc108 */
+            uint32_t hi = 0, lo = 0, dt = 0;
+            BEGIN_MMIO();
+            r_msi(NULL, NULL, fake_mmio, 0x50, 0u, 0x1234c004u, 0x0081u, 0xc108u, 1u, 1u, 0u, 0u, 0x50u);
+            SWITCH_C();
+            int rc64 = ls_gf_msi_sync_mmio(fake_mmio, 0x1234c004u, 0xc108u, 1u, 0u, 1u, 0u,
+                                           test_msi_toggle_cb, NULL, &hi, &lo, &dt);
+            check_mmio("gf_msi_init vs ls_gf_msi_sync_mmio (64b)");
+            int exp0 = 0;
+            check_bytes("ls_gf_msi_sync_mmio (64b rc==0)", &exp0, sizeof exp0, &rc64, sizeof rc64);
+
+            /* 32-bit MSI variant (skips 0x22c000 read, writes 0x22c00c = 0x01) */
+            BEGIN_MMIO();
+            r_msi(NULL, NULL, fake_mmio, 0x50, 0u, 0x1234c004u, 0x0001u, 0xc108u, 0u, 1u, 0u, 0u, 0x50u);
+            SWITCH_C();
+            int rc32 = ls_gf_msi_sync_mmio(fake_mmio, 0x1234c004u, 0xc108u, 0u, 0u, 1u, 0u,
+                                           test_msi_toggle_cb, NULL, &hi, &lo, &dt);
+            check_mmio("gf_msi_init vs ls_gf_msi_sync_mmio (32b)");
+            check_bytes("ls_gf_msi_sync_mmio (32b rc==0)", &exp0, sizeof exp0, &rc32, sizeof rc32);
+
+            /* Bounded timeout check: unlatched addr must retry 20x (40 toggles), return -1, and NEVER write 0x22c00c */
+            g_msi_toggles = 0;
+            g_nlog_c = 0; g_rec_c = 1; g_fake_read_seq = 0;
+            int rc_to = ls_gf_msi_sync_mmio(fake_mmio, 0xfee00000u, 0x0041u, 1u, 0u, 1u, 0u,
+                                            test_msi_toggle_cb, NULL, &hi, &lo, &dt);
+            int wrote_00c = 0;
+            for (size_t i = 0; i < g_nlog_c; i++) {
+                if (g_log_c[i].is_write && g_log_c[i].off == 0x22c00cu) wrote_00c = 1;
+            }
+            int exp_to[3] = { -1, 40, 0 };
+            int got_to[3] = { rc_to, g_msi_toggles, wrote_00c };
+            check_bytes("ls_gf_msi_sync_mmio (bounded timeout)", exp_to, sizeof exp_to, got_to, sizeof got_to);
+        }
+
+        /* 11. ls_gf_interrupt_enable_mask (Phb-only 0x10 mask, zero DPE/VPU/MailBox bits) */
+        {
+            g_nlog_c = 0; g_rec_c = 1; g_fake_read_seq = 0;
+            ls_gf_interrupt_enable_mask(fake_mmio, LS_GF_IRQ_BIT_PHB, 0u);
+            /* Expect exact 11 ops: 9 writes + 1 read(0x22c00c) + 1 write(0x22c00c | 1) */
+            uint32_t r00c_val = 0x12340000u ^ 0xc00cu ^ 0u;
+            mmio_ev exp_phb[11] = {
+                { 1, 0x22f348u, 0x00000003u },
+                { 1, 0x22c028u, LS_GF_IRQ_BIT_PHB },
+                { 1, 0x22c02cu, 0x00000000u },
+                { 1, 0x22c034u, 0x00000000u },
+                { 1, 0x22c038u, 0x00000000u },
+                { 1, 0x22c054u, 0x00000000u },
+                { 1, 0x22c058u, 0x00000000u },
+                { 1, 0x22c03cu, 0xffffffffu },
+                { 1, 0x22c040u, 0xffffffffu },
+                { 0, 0x22c00cu, r00c_val },
+                { 1, 0x22c00cu, r00c_val | 1u },
+            };
+            g_nlog_ref = 11; memcpy(g_log_ref, exp_phb, sizeof exp_phb);
+            check_mmio("ls_gf_interrupt_enable_mask (Phb 0x10)");
         }
 
         free(fake_mmio);

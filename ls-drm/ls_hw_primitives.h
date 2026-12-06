@@ -83,8 +83,22 @@ void ls_gf_hw_init_tlb_level1_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
                                   uint32_t page_size, uint32_t addr);
 void ls_gf_hw_init_tlb_level2_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
                                   uint32_t fb_pcie, uint32_t cpu_snoop, uint32_t addr);
+/* 7G100 IRQ Int_Reg1 bitmask (gf_hw_misc.h:74-113 struct irq_Int_Reg1) */
+#define LS_GF_IRQ_BIT_MAILBOX      0x00000001u
+#define LS_GF_IRQ_BIT_PHB          0x00000010u /* Ring0/Ring1 EFENCE completion IRQ */
+#define LS_GF_IRQ_BIT_DPE          0x00000040u
+#define LS_GF_IRQ_BIT_MHU_PAGEERR  0x00800000u
+
+typedef void (*ls_msi_toggle_fn)(void *ctx, int enable);
+
 void ls_gf_interrupt_enable(uint8_t *mmio, uint32_t is_virtfn);
+void ls_gf_interrupt_enable_mask(uint8_t *mmio, uint32_t mask1, uint32_t mask2);
 void ls_gf_interrupt_disable(uint8_t *mmio, uint32_t is_virtfn);
+int  ls_gf_msi_sync_mmio(uint8_t *mmio, uint32_t addr_lo, uint16_t data,
+                         uint32_t adr_64bit, uint32_t msi_mm_en, uint32_t msi_enable,
+                         uint32_t is_virtfn, ls_msi_toggle_fn toggle_msi_cb, void *cb_ctx,
+                         uint32_t *latched_addr_hi_out, uint32_t *latched_addr_lo_out,
+                         uint32_t *latched_data_out);
 void ls_gf_get_hw_irq(uint8_t *mmio, uint32_t *shadow_reg1, uint32_t *reg1, uint32_t *shadow_reg2);
 void ls_gf_clear_hw_irq(uint8_t *mmio, const uint32_t *shadow_reg1, const uint32_t *shadow_reg2, uint32_t is_virtfn);
 void ls_gf_clear_fence_irq(uint8_t *mmio);

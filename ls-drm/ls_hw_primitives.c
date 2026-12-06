@@ -151,12 +151,11 @@ void ls_gf_hw_init_tlb_level2_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
            ((cpu_snoop << 3) & 8u) | (addr << 4);
 }
 
-/* misc.dis:0x0440 / 0x03b0 / 0x17f0 / 0x1870 / 0x18f0 - IRQ control */
-void ls_gf_interrupt_enable(uint8_t *mmio, uint32_t is_virtfn) {
-    uint32_t vf_mask = is_virtfn ? 0x12u : 0u;
+/* misc.dis:0x0440 / 0x03b0 / 0x0510 / 0x17f0 / 0x1870 / 0x18f0 - IRQ & MSI control */
+void ls_gf_interrupt_enable_mask(uint8_t *mmio, uint32_t mask1, uint32_t mask2) {
     w32(mmio, 0x22f348u, 0x3u);
-    w32(mmio, 0x22c028u, 0x3c800051u);
-    w32(mmio, 0x22c02cu, vf_mask);
+    w32(mmio, 0x22c028u, mask1);
+    w32(mmio, 0x22c02cu, mask2);
     w32(mmio, 0x22c034u, 0u);
     w32(mmio, 0x22c038u, 0u);
     w32(mmio, 0x22c054u, 0u);
@@ -164,6 +163,11 @@ void ls_gf_interrupt_enable(uint8_t *mmio, uint32_t is_virtfn) {
     w32(mmio, 0x22c03cu, 0xffffffffu);
     w32(mmio, 0x22c040u, 0xffffffffu);
     w32(mmio, 0x22c00cu, r32(mmio, 0x22c00cu) | 1u);
+}
+
+void ls_gf_interrupt_enable(uint8_t *mmio, uint32_t is_virtfn) {
+    uint32_t vf_mask = is_virtfn ? 0x12u : 0u;
+    ls_gf_interrupt_enable_mask(mmio, 0x3c800051u, vf_mask);
 }
 
 void ls_gf_interrupt_disable(uint8_t *mmio, uint32_t is_virtfn) {
@@ -175,6 +179,57 @@ void ls_gf_interrupt_disable(uint8_t *mmio, uint32_t is_virtfn) {
     w32(mmio, 0x22c058u, 0u);
     w32(mmio, 0x22c040u, 0xffffffffu);
     w32(mmio, 0x22c00cu, r32(mmio, 0x22c00cu) & ~1u);
+}
+
+/* misc.dis:0x0510..0x06cc (gf_msi_init) - sync 7G100 internal MSI latch (0x22c000..0x22c00c)
+ * with PCI Config Space MSI Capability address/data. Unlike Linux's unbounded loop, caps
+ * PCI MSI enable-bit toggle retries at 20 (~200 ms) and returns -1 without writing 0x22c00c
+ * if hardware fails to latch the expected PCI address_lo/data. */
+int ls_gf_msi_sync_mmio(uint8_t *mmio, uint32_t addr_lo, uint16_t data,
+                        uint32_t adr_64bit, uint32_t msi_mm_en, uint32_t msi_enable,
+                        uint32_t is_virtfn, ls_msi_toggle_fn toggle_msi_cb, void *cb_ctx,
+                        uint32_t *latched_addr_hi_out, uint32_t *latched_addr_lo_out,
+                        uint32_t *latched_data_out) {
+    uint8_t ctrl_val = (uint8_t)(((adr_64bit & 1u) << 7) |
+                                 ((msi_mm_en & 7u) << 4) |
+                                 (msi_enable & 1u));
+    uint32_t hw_addr_lo = r32(mmio, 0x22c004u);
+    uint32_t hw_data    = r32(mmio, 0x22c008u);
+    uint32_t hw_addr_hi = 0u;
+
+    if (!is_virtfn && ((uint16_t)hw_data != data || hw_addr_lo != addr_lo)) {
+        bool matched = false;
+        for (uint32_t tries = 0u; tries < 20u; tries++) {
+            if (toggle_msi_cb) {
+                toggle_msi_cb(cb_ctx, 0);
+                toggle_msi_cb(cb_ctx, 1);
+            }
+            if (g_ops.msleep) g_ops.msleep(10u);
+            hw_addr_lo = r32(mmio, 0x22c004u);
+            hw_data    = r32(mmio, 0x22c008u);
+            if ((uint16_t)hw_data == data && hw_addr_lo == addr_lo) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            if (latched_addr_hi_out) *latched_addr_hi_out = 0u;
+            if (latched_addr_lo_out) *latched_addr_lo_out = hw_addr_lo;
+            if (latched_data_out)    *latched_data_out    = hw_data & 0xffffu;
+            return -1;
+        }
+    }
+
+    if (ctrl_val & 0x80u) {
+        hw_addr_hi = r32(mmio, 0x22c000u);
+    }
+    w32(mmio, 0x22c00cu, (uint32_t)ctrl_val);
+    hw_data = r32(mmio, 0x22c008u);
+
+    if (latched_addr_hi_out) *latched_addr_hi_out = hw_addr_hi;
+    if (latched_addr_lo_out) *latched_addr_lo_out = hw_addr_lo;
+    if (latched_data_out)    *latched_data_out    = hw_data & 0xffffu;
+    return 0;
 }
 
 void ls_gf_get_hw_irq(uint8_t *mmio, uint32_t *shadow_reg1, uint32_t *reg1, uint32_t *shadow_reg2) {

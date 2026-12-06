@@ -1,5 +1,5 @@
-# LsDRM 1.3.6 + LsAccel 1.1.4 single-GPU allow-list
--SecurityAgent
+# LsDRM 1.3.28 + NVMTLDriver (00CFC665+) single-GPU allow-list
+# SecurityAgent re-enabled after compute stage-in SIGFPE fix (08c8979)
 -VTDecoderXPCService
 -WallpaperVideoExtension
 *
