@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-07 06:25  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.31`** `DCA8A5CE` + **`LsAccel 1.1.13`** `14574350` + **`LsGopFB 1.2.16`** `5E0E8225` + **`LsAudio 1.0.1`** `2C304118` + **`libnvmtl_translate v3.2`** `7513AB19` + **`liblsvt_h264`** `0277EA2B` + **`NVMTLDriver`** `77C6A8A1` + **`libvulkan_lisuan.dylib`** `B119938B`：涵盖 MCU Boost Lock、Guilty VM 隔离、PCIe MSI 围栏中断、A1 硬件时钟门控默认开启、DP VRR（48–120Hz 孪生模式与固定档共存）、预留空闲 Head 1 随时热插拔 + 15s 全黑 Gamma LUT 防护、硬件光标平面、**DP HDR10 静态元数据（系统设置原生「高动态范围（HDR）」开关已点亮）**、**DP VESA Full Range（0–255 / 0–1023 根治 DELL U2725QE 画面发白）+ 恒等 Gamma LUT 10-bit 无损旁路**、**独立原生按需热插拔 DP/HDMI 硬件音频（PCI `4c54:5010`，仅显示已接显示器，零 Lilu/AppleALC，MSI 中断）**、`libSC.so` `MVT::i8` 移位死循环修复、跨进程单平面 `IOSurface` 同步顺序加固，以及 **白名单零排除（`nvmtl-allow.txt` 仅 `*`）+ 只读共享着色器缓存回退**！）  
+> **最后更新**：2026-12-07 07:03  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.32`** `5E721F97` + **`LsAccel 1.1.13`** `14574350` + **`LsGopFB 1.2.16`** `5E0E8225` + **`LsAudio 1.0.1`** `2C304118` + **`libnvmtl_translate v3.2`** `7513AB19` + **`liblsvt_h264`** `0277EA2B` + **`NVMTLDriver`** `77C6A8A1` + **`libvulkan_lisuan.dylib`** `4F6545BE`：涵盖 MCU Boost Lock、Guilty VM 隔离、**双向量 PCIe MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断）**、A1 硬件时钟门控默认开启、**`libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区修补**、DP VRR（48–120Hz 孪生模式与固定档共存）、预留空闲 Head 1 随时热插拔 + 15s 全黑 Gamma LUT 防护、硬件光标平面、**DP HDR10 静态元数据（系统设置原生「高动态范围（HDR）」开关已点亮）**、**DP VESA Full Range（0–255 / 0–1023 根治 DELL U2725QE 画面发白）+ 恒等 Gamma LUT 10-bit 无损旁路**、**独立原生按需热插拔 DP/HDMI 硬件音频（PCI `4c54:5010`，仅显示已接显示器，零 Lilu/AppleALC，MSI 中断）**、`libSC.so` `MVT::i8` 移位死循环修复、跨进程单平面 `IOSurface` 同步顺序加固，以及 **白名单零排除（`nvmtl-allow.txt` 仅 `*`）+ 只读共享着色器缓存回退**！）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -10,11 +10,11 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.31`** (`DCA8A5CE`) | **`1.3.31`** (`DCA8A5CE`) | ✅ 已冷启验通！在 `1.3.26`（硬件 DCC/CF 80 MiB 压缩池 + 64 KiB GPU 显存大页 + `hw_limit=4` + Ring1 GCE 独立拷贝环）基础上，新增：① **`1.3.28` MCU Boost Lock（`1836 → 1998 MHz`）+ Guilty VM 故障隔离**；② **`1.3.29–1.3.30` PCIe MSI Phb 围栏硬件中断唤醒默认开启**（`debug.lsdrm_irq_wait=1`，10 ms 兜底上限，145 万+ 次实机中断 0 误触发/0 风暴/0 复位）；③ **`1.3.31` A1 硬件时钟门控默认开启**（`debug.lsdrm_cg=1`，`-lscgoff` 急停） |
+| `LsDRM.kext` | **`1.3.32`** (`5E721F97`) | **`1.3.32`** (`5E721F97`) | ✅ 已冷启验通！在 `1.3.26`（硬件 DCC/CF 80 MiB 压缩池 + 64 KiB GPU 显存大页 + `hw_limit=4` + Ring1 GCE 独立拷贝环）基础上，新增：① **`1.3.28` MCU Boost Lock（`1836 → 1998 MHz`）+ Guilty VM 故障隔离**；② **`1.3.29–1.3.31` PCIe MSI 围栏中断 + A1 硬件时钟门控默认开启**；③ **`1.3.32` 双向量 MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断）**：`configureInterrupts(2,2)` 实机获连续双 MSI 向量 `0x0a/0x0b`（`debug.lsdrm_msi_vecs=2`），Vector 0 走 `ls_gf_clear_fence_irq()` 快路径（实测 `165,556+` 次 0 伪中断/0 风暴），Vector 1 接管 `Mhu_PageError`/`MailBox`/可选 `Dpe`（VPU `0x3c000000` 强制屏蔽，独立风暴熔断，`-lsnomiscirq` 急停） |
 | `LsGopFB.kext` | **`1.2.16`** (`5E0E8225`) | **`1.2.16`** (`5E0E8225`) | ✅ 已冷启验通！涵盖 4K@120Hz + 2K@60Hz 混刷双屏、`1.2.8` 原生硬件光标平面、`1.2.9–1.2.12` 息屏 HPD 唤醒 + 单屏预留空闲 Head 1 随时热插副屏 + **DP Adaptive-Sync / FreeSync VRR 孪生模式**、`1.2.13` 副屏热插拔黑屏根治、`1.2.14` **DP HDR10 静态元数据**（DELL U2725QE 开启 Smart HDR 后免重启热更新 `IOFBTimingRange` 与 53 档 HDR10 孪生模式，macOS 系统设置原生出现「高动态范围（HDR）」开关）、`1.2.15` GPU 侧 HAU/ELD DP 音频桥接 + 多屏 `debug.lsgopfb_hdr*` 聚合观测，以及 **`1.2.16` DP VESA Full Range（0–255 / 0–1023，`MSA MISC0[3]=0` 根治 DELL U2725QE 画面发白，支持 `debug.lsgopfb_dp_range=0/1` 零灭屏实时切换）+ 恒等 Gamma LUT 10-bit 无损旁路** |
 | `LsAudio.kext` | **`1.0.1`** (`2C304118`) | **`1.0.1`** (`2C304118`) | ✅ 已冷启验通！独立原生 `IOAudioFamily` 驱动（零 Lilu / 零 `AppleALC` / 零 `AppleHDA` 补丁，与板载 Realtek `AppleHDAController` 100% 共存），直驱 PCI `4c54:5010`（实测 `GCAP=0x4001` 4 路 OSS / 64OK、`STATESTS=0x2` CAD 1、Codec `0x4c545020`、4 个 DP 输出 Pin）；**`1.0.1` 升级为按需热插拔动态发布**（`published=0x9 == eld_mask=0x9`，仅显示接入的 `DELL U2725QE` 与 `HD270 DP`，未接空口彻底隐藏；稳定端口 UID `LsAudio:4c54:5010:DP_A..D`；异步 `stopAudioEngine()` + `terminate(0)` 防死锁；`-lsaudioallpins` 可强开全 4 口），支持 44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器（`fp_insns=0`、0 LSB 误差）+ 原生音量滑块与静音、纯硬件 MSI 环回中断（`msi=1`、`timer_cnt=0`），支持 `-lsaudiooff` 急停 |
 | `LsAccel.kext` | **`1.1.13`** (`14574350`) | **`1.1.13`** (`14574350`) | ✅ 已冷启验通！在 `1.1.12`（`IOSurface::getLockSeed()` ABI v2 + `start()` 预缓存 9 个高频 `OSSymbol *` + 10-bit `l10r`/`BGRA`/`RGhA` 转换）基础上，`1.1.13` 新增 200/s 内核日志限速（#382） |
-| `libvulkan_lisuan.dylib` | **`B119938B`** | **`B119938B`** | ✅ 已冷启验通！接入真实 `drmSyncobj*`、`LS_VK_INI*`、IOKit-first 零泄漏，并合入 `504982e` 修复 `libSC.so` `DAGCombiner` 在 `MVT::i8` 移位上的死循环 |
+| `libvulkan_lisuan.dylib` | **`4F6545BE`** | **`4F6545BE`** | ✅ 已冷启验通！接入真实 `drmSyncobj*`、`LS_VK_INI*`、IOKit-first 零泄漏、`libSC.so` `MVT::i8` 移位 DAGCombiner 死循环修复，以及 **`libvulkan_gf.so` `os_wait_from_cpu`（`0x1796c0`）挂死盲区修补**（虚表槽 17 hook，三阶段单调墙钟 + 升级内核 `LS_GF_SYNC_WAIT` 触发 5 s 自动软复位与 Guilty VM 隔离，`LS_NO_SYNC_WAIT_HOOK=1` 回退） |
 | `libnvmtl_translate.dylib` | **`7513AB19`** | **`7513AB19`** | ✅ NullMoth `v3.2` + `patches/translator-single-element-sampler-array.patch`（单元素采样器数组修复 + v3.2 翻译稳定性改进） |
 | `liblsvt_h264.dylib` | **`0277EA2B`** | **`0277EA2B`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
 | `NVMTLDriver.bundle` | **`77C6A8A1`** | **`77C6A8A1`** | ✅ 已冷启验通！同步 NullMoth 3.2 稳定性、`MTLSharedEvent` 委托、安全空 compute pipeline（根治 `SecurityAgent` `SIGFPE`）、跨进程单平面 `IOSurface` 延迟 scheduled & 同步发布顺序加固，以及 **只读共享系统着色器缓存回退（`/Library/GPUBundles/nvmtl/{aircache,spvcache}`）+ `prewarm_vt_cache` 预热 + 白名单零排除（`*`）**；冷启实测 `VTDecoderXPCService` 与 `WallpaperVideoExtension` 正常加载运行 0 崩溃 |
@@ -85,7 +85,7 @@
       - 反汇编 `libvulkan_gf.so` `os_wait_from_cpu`（`0x1796c0`）证实其仅用 `clock()`（CPU 时间）+ `usleep(2)` 轮询且从不调用 `LS_GF_SYNC_WAIT`，导致挂死后无法触发 `LsDRM` 的 `sync_wait_timeout` 自动软复位。
       - 15:42 对照实验 100% 排除 `NVMTLDriver` / `NVMTL_SURF_IMPORT_CACHE=1`，锁定根因在 `LsDRM 1.3.10`；头号嫌疑为 `gSurfShareEnabled=1` 开机默认开启（此前 `1.3.9` 从未在开机登录阶段启用 `surfshare=1`）。
     - **单变量二分验通（`LsDRM 1.3.11` `B7B5CF7E`，已冷启验通！）**：仅将 `lsdrm.cpp:220` `gSurfShareEnabled` 默认回调为 `0`，完整保留 `1.3.10` 的 `fastwait`（实测 `wait_us=6550` / `wait_ms=11`，99.83% 在 200 µs 亚毫秒段命中）、`umaps`/`syncs`/`shared_surfs` O(1) 哈希（实测 `umaps=34329`）与 Ring0 `stack_buf[1024]`；7G100 一次冷启正常登录进桌面（`zc_blits=6545`, `reset_count=0`），100% 实锤 `1.3.10` 登录卡死唯一触发因素为开机默认 `surfshare=1`（登录期 `ControlCenter` submit #2），同时证实其余 4 项性能优化全部健康。安装脚本：[install-lsdrm-1.3.11-surfshare-default-off.sh](ls-drm/install-lsdrm-1.3.11-surfshare-default-off.sh)。
-    - **后续专项排查（不阻塞日常使用）**：① 查明为何 `ControlCenter` 在 `surfshare=1` 下第 2 次提交会触发 3D 管线挂死（先只读检查 `ControlCenter` IOSurface 格式/尺寸/对齐，再可控复现）；② 修复 `libvulkan_gf.so` `os_wait_from_cpu` (`0x1796c0`) 改用实时超时或走 `LS_GF_SYNC_WAIT`，消除 GPU 挂死时 11,000 wakes/s 且不触发软复位的盲区。
+    - **后续专项排查（不阻塞日常使用）**：① 查明为何 `ControlCenter` 在 `surfshare=1` 下第 2 次提交会触发 3D 管线挂死（先只读检查 `ControlCenter` IOSurface 格式/尺寸/对齐，再可控复现）；② ~~修复 `libvulkan_gf.so` `os_wait_from_cpu` (`0x1796c0`)~~ **已于 2026-12-07 在 `libvulkan_lisuan.dylib`（`4F6545BE`）通过虚表槽 17 hook 完成修补**（改用 `CLOCK_MONOTONIC` 墙钟并在 ≥ 5 s / `UINT64_MAX` 时升级调用内核 `LS_GF_SYNC_WAIT`，8/8 单测 + 实机 `--ws-preflight` 9/9 PASS）。
   - **负结果记录（2026-12-02）**：尝试跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `--ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚）。证明 witness barrier 不可绕过。
 - [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
   - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
@@ -151,7 +151,9 @@
 - [x] **DP HDR10 静态元数据输出与系统设置 HDR 开关（`LsGopFB 1.2.14` → `1.2.15`，2026-12-07 实机验通！）**
   - 已实现 EDID CTA-861 Ext `0x06`（ST 2084 + 亮度码）解析、BT.2020/BT.2100 10 bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP（`0x87` v1.3）、双缓冲 SDP FIFO 零闪烁热更新、`kIOFBHDRMetaDataAttribute`、HDR 态自动旁路 Gamma LUT 与 `debug.lsgopfb_hdr*` sysctl（`-lshdroff` 开关）；
   - 实机在 DELL U2725QE OSD 开启 Smart HDR 后，显示器 EDID 动态切换为 `0x4363`（含 CTA Ext `0x05` BT.2020 + Ext `0x06` ST 2084 ~630 nits），`LsGopFB` 免重启热更新 `IOFBTimingRange` 与 53 档 HDR10 孪生模式，macOS 系统设置原生出现 **「高动态范围（HDR）」** 开关；`1.2.15` 进一步升级 `debug.lsgopfb_hdr*` 支持多屏聚合观测与目标头切换。
-- [ ] **MSI 杂项向量（Vector 1：MHB 故障 / 显示 IRQ，`LsDRM 1.3.32` 规划中）**：已完成 `IOPCIFamily` 与 `misc.dis` 离线分析（`configureInterrupts` 追加 MSI 项须取末尾 2 槽、保持 VPU VCMD 位 `0x3c000000` 屏蔽）。
+- [x] **MSI 杂项向量（Vector 1：MHB 故障 / 热告警 / 可选显示 IRQ，`LsDRM 1.3.32` `5E721F97`）+ `libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区修补（`libvulkan_lisuan.dylib` `4F6545BE`，2026-12-07 冷启验通！）**
+  - **`LsDRM 1.3.32` (`5E721F97`)**：调用 `IOPCIDevice::configureInterrupts(kIOInterruptTypePCIMessaged, 2, 2)` 取 `IOInterruptSpecifiers` 末尾 2 槽（实机 `ioreg` 确认连续双向量 `0x0a/0x0b`，`debug.lsdrm_msi_vecs=2`）；Vector 0 走 `ls_gf_clear_fence_irq()` 围栏快路径（实机 `165,556+` 次 0 伪中断/0 风暴）；Vector 1 移植并对照 `gf_hw_misc.o` 逐 MMIO 验通 `ls_gf_handle_mhb_irq()`（全故障路径 34 MMIO ops 0 差异）与 `ls_gf_clear_mail_box_irq_flag()`，默认启用 `Mhu_PageError | MailBox`、强制屏蔽 VPU VCMD `0x3c000000`、DPE `0x40` 支持 `debug.lsdrm_irq_dpe_en=0/1` 热切（W1C 清 `0xad2c`），配独立风暴熔断与 `-lsnomiscirq` 急停；`verify_hw_primitives` 55/55 PASS、`test_render_core_offline` CHECK A~T 0 failures、KPI `393/393 (MISSING=0)`、sysctl `90/90` 对称。
+  - **`libvulkan_lisuan.dylib` (`4F6545BE`)**：加载 `libvulkan_gf.so` 后自动替换 `_ZTVN3pil17device_icdlinux_cE` 槽 17（`os_wait_from_cpu` @ `0x1796c0`），采用三阶段策略（0 阶段无锁瞬时检查 → 1 阶段 ≤ 200 µs `CLOCK_MONOTONIC` 墙钟让出 → 2 阶段 ≥ 5 s / `UINT64_MAX` 升级内核 `LS_GF_SYNC_WAIT`，触发 MSI 硬件中断等待与 5 s 自动软复位/Guilty VM 隔离，`EIO`/`ETIMEDOUT` 立即返回 `4`，支持 `LS_NO_SYNC_WAIT_HOOK=1` 回退）；离线单测 `test_os_wait_hook` 8/8 PASS，实机 `LS_VK_TRACE=1 stage2_metal_test --ws-preflight` 命中 `vtable slot 17` 且 9/9 PASS（`[WS-5] 211.3 FPS`）。联合安装脚本：[install-lsdrm-1.3.32-msi-vec1-vkwait.sh](ls-drm/install-lsdrm-1.3.32-msi-vec1-vkwait.sh)。
 - [x] **硬件视频解码（VideoToolbox / 7G100 VC9000D — H.264 + HEVC 8/10-bit + AV1 8/10-bit 全线真卡 bit-exact 验通！）**：
   - `LsDRM 1.3.6` VCMD 引擎 + `ls-vpu` 统一 `liblsvt_h264.dylib`（共享 `gf_drv_video.so` + `IOAccelLsDRMClient` 单例）+ `NVMTLDriver.bundle` 自动注册；
   - 实测 H.264 1080p `149.3 FPS`、HEVC 8/10-bit `228.9/176.9 FPS`（4K Main10 `40.5 FPS`）、AV1 8/10-bit `290.7/185.9 FPS`（4K 10-bit `48.7 FPS`），全线 `max_diff=0`；
@@ -174,8 +176,10 @@ kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
        debug.lsaccel_gpu_util debug.lsaccel_proc_submitters
 
-# 查看 LsDRM 1.3.31 时钟门控、MSI 中断、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
-sysctl debug.lsdrm_cg debug.lsdrm_irq_wait \
+# 查看 LsDRM 1.3.32 时钟门控、双向量 MSI 中断、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
+sysctl debug.lsdrm_cg debug.lsdrm_msi_vecs debug.lsdrm_irq_active debug.lsdrm_irq_wait \
+       debug.lsdrm_irq_phb debug.lsdrm_irq_storm debug.lsdrm_irq_misc debug.lsdrm_irq_misc_storm \
+       debug.lsdrm_mhb_pf debug.lsdrm_mhb_cl_ill debug.lsdrm_irq_therm debug.lsdrm_irq_dpe debug.lsdrm_irq_dpe_en \
        debug.lsdrm_huge_page debug.lsdrm_pt_l2_64k debug.lsdrm_huge_bos debug.lsdrm_huge_active \
        debug.lsdrm_gce_blit debug.lsdrm_gce_blits debug.lsdrm_zerocopy debug.lsdrm_zc_blits debug.lsdrm_pub_cache_hits \
        debug.lsdrm_cf_enable debug.lsdrm_cf_allocs debug.lsdrm_cf_clears debug.lsdrm_cf_fails \

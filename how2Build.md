@@ -62,7 +62,7 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 # 3) 加速与合成代理 LsAccel.kext (1.1.13)
 (cd ls-accel && ./build.sh)
 
-# 4) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.31)
+# 4) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.32)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -147,8 +147,8 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.31（A1 硬件时钟门控默认开启 + MSI 围栏中断唤醒 + MCU Boost + 64 KiB 大页 + DCC/CF）
-sudo bash ls-drm/install-lsdrm-1.3.31-cg-default-on.sh
+# 联合安装 LsDRM 1.3.32（双向量 MSI Vector 0/1 + A1 硬件时钟门控 + MCU Boost + 64 KiB 大页 + DCC/CF）+ libvulkan_lisuan.dylib（os_wait_from_cpu 修补）
+sudo bash ls-drm/install-lsdrm-1.3.32-msi-vec1-vkwait.sh
 
 # 安装 LsAccel 1.1.13（200/s 日志限速 + 10-bit 扫描适配 + 逐进程 GPU 统计）
 sudo bash ls-accel/install-lsaccel-1.1.13-lograte.sh
@@ -205,6 +205,8 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 | 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 / HDR10 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` / `-lshdroff` |
 | 手动触发 GPU 硬件软复位（免拔电） | `sudo sysctl -w debug.lsdrm_gpu_reset=1` |
 | 开启详细内核/Metal 日志 | boot-arg 加 `-lsverbose`；用户态加 `NVMTL_VERBOSE=1` |
+| 禁用 MSI Vector 1 杂项中断 / 全关 MSI 中断 / 回退 `os_wait_from_cpu` hook | boot-arg 加 `-lsnomiscirq` / `-lsnoirq`；用户态设 `LS_NO_SYNC_WAIT_HOOK=1` |
+| 运行期热切 DPE 显示中断位（默认 `0` 关闭，开启后 `debug.lsdrm_irq_dpe` 计数） | `sudo sysctl -w debug.lsdrm_irq_dpe_en=1`（或 `=0`） |
 | 彻底禁用 `LsDRM` 应急进桌面 | OpenCore boot-arg 加 `-lsdrmoff`（或 `lsdrm_ro=1` 仅只读探针） |
 | 回退旧 AuxKC | 恢复 `/Library/KernelCollections/AuxiliaryKernelExtensions.kc.bak-*` |
 

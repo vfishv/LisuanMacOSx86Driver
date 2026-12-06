@@ -11,7 +11,7 @@
 # 目前的问题
 
 - 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
-- 高负载 3D / WebGL 游戏（如 Saltline）在 `LsDRM 1.3.31` + `LsGopFB 1.2.16` + `LsAccel 1.1.13` + `LsAudio 1.0.1` + `NVMTLDriver 77C6A8A1` 下已实现零死机/零 watchdog、硬件 DCC/CF 压缩池 + 64 KiB 大页 + MSI 围栏中断 + A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离、DP VESA Full Range 全范围显色、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
+- 高负载 3D / WebGL 游戏（如 Saltline）在 `LsDRM 1.3.32` + `LsGopFB 1.2.16` + `LsAccel 1.1.13` + `LsAudio 1.0.1` + `NVMTLDriver 77C6A8A1` + `libvulkan_lisuan 4F6545BE` 下已实现零死机/零 watchdog、硬件 DCC/CF 压缩池 + 64 KiB 大页 + 双向量 MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断）+ A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离 + `os_wait_from_cpu` 挂死盲区修补、DP VESA Full Range 全范围显色、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
 
 ---
 
@@ -35,7 +35,7 @@
 | ✅ | 显示 | 纯单卡混刷双屏（4K@120Hz + 2K@60Hz）、DP VRR（48–120Hz）、VESA Full Range 全范围、硬件光标、10-bit 与 HAU 音频桥接（`LsGopFB 1.2.16`） | 拔掉副卡独立启动，支持混刷双屏（4K@120Hz HBR3+DSC+1C4P PLL + 2K@60Hz）、**DP Adaptive-Sync / FreeSync VRR 孪生模式**（系统设置同时列出「可变 48–120 赫兹」与固定 120/60/50 Hz 且支持零闪烁快切，`-lsvrroff` 急停）、**原生硬件光标平面**（`DISP_CURSOR_PLANE`，`debug.lsgopfb_hwcursor=1`）、10-bit 硬件扫描（`DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`）、**`1.2.16` DP VESA Full Range（0–255 / 0–1023，`MSA MISC0[3]=0` 根治 DELL U2725QE 画面发白，支持 `debug.lsgopfb_dp_range=0/1` 零灭屏实时切换）+ 恒等 Gamma LUT 10-bit 无损旁路**、256×30-bit 硬件 CRTC Gamma LUT（含热插拔 15s 全黑 LUT 防护与 `debug.lsgopfb_gamma` 开关）、VSync 边沿硬 Flip、`Rback_Vcounter` 锁相 VBL，以及 GPU 侧 HAU/ELD 音频与多屏 HDR sysctl 聚合 |
 | ✅ | 显示 | DP 单屏冷启热插副屏、息屏 HPD 唤醒 & DPMS 休眠唤醒（`LsGopFB 1.2.13`） | 单屏开机预留空闲 Head 1（64 MiB）随时热插拔第二台 DP 显示器即刻点亮（`1.2.13` 修复几何同步与热插拔全黑 Gamma LUT 黑屏）；支持息屏期间热插拔经 `IODisplayWrangler` 唤醒桌面与 DPMS 休眠恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲 VSync 原子硬 Flip | 100% 硬件呈现，Blit 前确认上一帧翻页已锁存，消除拖动撕裂锯齿 |
-| ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速（`NVMTLDriver 77C6A8A1` + `libnvmtl_translate v3.2` + `libvulkan_lisuan B119938B`） | `NVMTLDriver.bundle`（同步 NullMoth 3.2 稳定性与跨进程单平面 `IOSurface` 同步加固）+ `libnvmtl_translate` v3.2 + `libvulkan_lisuan.dylib`（含 `libSC.so` `MVT::i8` 移位 DAGCombiner 死循环修复）；Geekbench 7 Metal `12010` / OpenCL 全通 |
+| ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速（`NVMTLDriver 77C6A8A1` + `libnvmtl_translate v3.2` + `libvulkan_lisuan 4F6545BE`） | `NVMTLDriver.bundle`（同步 NullMoth 3.2 稳定性与跨进程单平面 `IOSurface` 同步加固）+ `libnvmtl_translate` v3.2 + `libvulkan_lisuan.dylib`（含 `libSC.so` `MVT::i8` 移位 DAGCombiner 死循环修复与 `libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区三阶段单调墙钟 + `LS_GF_SYNC_WAIT` 升级修补）；Geekbench 7 Metal `12010` / OpenCL 全通 |
 | ✅ | 渲染 | 全应用沙箱直连与日志限速（`LsAccel 1.1.13`） | `IOAccelerator` 沙箱代理，WindowServer / Safari / Chrome / 微信 / IDE 等 0 崩溃；支持实时 `PerformanceStatistics` GPU 遥测、逐进程 `IOAccelSubmitter2`（活动监视器 `% GPU` / `GPU 时间`）、跨进程共享 VRAM 生命周期钉住、反向 DMA `pageoff`、翻页前 VSync 等待、`IOSurface::getLockSeed()` ABI v2 零拷贝一致性传递、10-bit `X2R10G10B10` 扫描适配（`l10r` 零拷贝 DMA Blit + `BGRA`/`RGhA` 8↔10-bit 无色偏转换）、`start()` 预缓存 9 个高频 `OSSymbol *`，以及 `1.1.13` 200/s 内核日志限速 |
 | ✅ | 显存 | 完整 12 GiB GDDR6 显存与零泄漏资源管理 | 128 并发 VM、每进程动态 65,536 BO 表、Free-only 区间分配器、262K O(1) Umap、退出/注销 100% 零泄漏 |
 | ✅ | 性能 | 独立硬件拷贝环 Ring1（`RB_INDEX_GCE`）+ 片上 VRAM → BAR0 零拷贝扫描输出（`LsDRM 1.3.26` + `LsAccel 1.1.12` + `NVMTLDriver F6EBF9E8`） | 启用 7G100 独立硬件拷贝环 **Ring1（`RB_INDEX_GCE`, BAR2 `0x10010..0x1001c`）** 走 `procid=0` + Bypass 窗口与 3D/Compute Ring0 硬件并行承接 4K@120Hz 零拷贝扫描输出 Blit（支持 `debug.lsdrm_gce_blit=0/1` 热切与 `-lsgceoff` 急停）；叠加 `SURF_PUBLISH` 双槽乒乓 PT 缓存、16 槽双缓冲乒乓 + 片上 GDDR6 局部脏区恢复 + `UNPUBLISH` + `IOSurface::getLockSeed()` 校验，实机 `gce_blits/zc_blits = 13,073/13,073（100%）`、`WindowServer` Ring0 GPU 占用 **`297.9 → 120.2 ms/s（-59.6%）`**、Ring0 `submits/s` **`-28.9%`**、双屏无花屏无撕裂无闪烁（开机默认 `zerocopy=1` / `gce_blit=1`） |
@@ -43,7 +43,7 @@
 | ✅ | 性能 | 7G100 硬件 DCC / CF 显存压缩池 + 64 KiB 显存大页默认启用（`LsDRM 1.3.26`） | ① **硬件 DCC/CF 压缩池**：对齐 Linux `lisuan_gem.c:1710` 将 CF 表置于 `dom_invisual_vram` 底部 `0x10000000`（`cl_base=0x00800`、`MMIO 0x18034=0x04000800`、`DMC=0x89240492`），按实测 6-MHB `22/21` 线性映射律预留完整 `80 MiB`（`[0x10000000..0x15000000)`）与顶部 `373 MiB gap_size`，开机默认 `debug.lsdrm_cf_enable=1`（`-lscfoff` 急停）；② **64 KiB 显存大页（`MEM_TYPE_64KB`）**：对齐 Linux `lisuan_drv.c:310` / `lisuan_vm_cpu.c:61,195-219`，4K/64K 虚拟地址池硬隔离（零冲突）、仅 `>= 64 KiB` VRAM BO 启用大页（`< 64 KiB` 保持 4 KiB 零 BAR0 膨胀），开机默认 `debug.lsdrm_huge_page=1`（`-lsnohugepage` 急停），4K 64 MiB RT 写带宽在 DCC 之上再提 **`+9.8% ~ +15.6%`**（未压缩 `197 → 221–228 GB/s`、DCC `377 → 414–419 GB/s`），全套回归（`test_cf_profile` 20/20、`test_cf_decode3` 7/7、`--ws-preflight` 9/9、VC9000E/D 硬编硬解 4/4）全部零错、`reset_count=0` |
 | ✅ | 性能 | `NVMTLDriver` `-O2` + 解锁异步提交 + 默认 BAR0 GDDR6 + Compute PSO 缓存 + 异步上传池 + 融合 `SurfaceOut`（`F6EBF9E8`） | 解锁 `nvmtlSubmitAheadUnlocked` 异步提交（消除 `CrGpuMain` `69.3% → 0.0%` 类锁阻塞，`sched_throttles -61.3%`，`NVMTL_AHEAD_LOCKED=1` 回退）；7G100 开箱默认启用 `<= 256 KiB` / `48 MiB` BAR0 硬件一致直通 GDDR6 VRAM（`Type 2`，索引绘制 VRAM 命中 `8.1% → 99.7%`）+ 可选 `NVMTL_SHARED_VRAM_RO=2` 大缓冲 12 GiB VRAM 加速（Saltline `32.0 → 39.5 fps` 默认 / **`44.7 fps` + `59.2 fps` 中位** `RO=2`）；叠加 SHA-256 Compute PSO LRU 缓存（**`6.9×`**）、16 槽 `HOST_CACHED` 异步上传池 + `200 ms` `LS_ZC_OP_QUERY` 缓存 + `didModifyData` 直通（2K 异步上传 **`2.71×`**、`didModifyData` **`920×`**）与融合 `SurfaceOut`（`189.9 → 272.9 FPS +43.7%`） |
 | ✅ | 稳定性 | GPU Hang 硬件软复位、Guilty VM 故障隔离 & VPU 恢复（`LsDRM 1.3.28`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD；`1.3.28` 新增 **Guilty VM 故障隔离**（失控进程断路保护桌面不连坐）与 `LsDRMGetTelemetry` 遥测接口 |
-| ✅ | 中断/节能 | PCIe MSI Phb 围栏中断唤醒 + A1 硬件时钟门控默认启用（`LsDRM 1.3.31`） | `1.3.29–1.3.30` 接入 7G100 PCIe MSI 围栏硬件中断（`debug.lsdrm_irq_wait=1` 默认开启、10 ms 兜底上限，实机 145 万+ 次中断 0 误触发/0 风暴/0 复位）；`1.3.31` 默认启用 **A1 硬件时钟门控**（`debug.lsdrm_cg=1`，`-lscgoff` 开关）降低空闲/低载功耗 |
+| ✅ | 中断/节能 | 双向量 PCIe MSI（Vector 0 围栏快路径 + Vector 1 杂项故障/热告警）+ A1 硬件时钟门控（`LsDRM 1.3.32`） | `1.3.29–1.3.31` 接入 PCIe MSI 围栏中断默认开启（`debug.lsdrm_irq_wait=1`）与 A1 硬件时钟门控（`debug.lsdrm_cg=1`，`-lscgoff`）；**`1.3.32` 启用 2-Vector MSI**（`configureInterrupts(2,2)` 取末尾 2 槽，实机 `debug.lsdrm_msi_vecs=2`）：Vector 0 走 `ls_gf_clear_fence_irq()` 围栏快路径，Vector 1 接管 MHB 页错误/`Cl_illegal`（`debug.lsdrm_mhb_{pf,cl_ill}`）、MCU 高温告警（`debug.lsdrm_irq_therm`）与可选 DPE 显示中断（`debug.lsdrm_irq_dpe_en=0/1`），VPU VCMD `0x3c000000` 强制屏蔽，双向量独立风暴熔断，`-lsnomiscirq` 急停 |
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
 | ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
 | ✅ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化（P1-A + P1-B + P3） | 已完成 Compute PSO 缓存（`6.9×`）、异步上传池与查询缓存（`2.71×`）、独立硬件拷贝环 Ring1（`RB_INDEX_GCE`，`WindowServer` Ring0 GPU **`-59.6%`**）及内核 `pa0`/`OSSymbol` 预缓存（注：`surfshare=1` 因 4K 强制 `LINEAR` 退化保持默认 `0`） |
@@ -56,7 +56,7 @@
 | ✅ | 渲染 | WebGL 单元素采样器数组兼容（`fps3ademo-saltline` 白屏修复，`libnvmtl_translate FF0EEC74`） | 补丁 [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) 修复 `metal2vulkan` 对 Three.js/ANGLE `array<sampler, 1>`（`byval([1 x ptr addrspace(2)])`）翻译拒收导致的 GPU 进程崩溃与 WebGL 白屏，已接入 CI 自动编译并实机验通 |
 | ✅ | 稳定性 | `LsDRM` Ring0 流控 / `kcmd` 防覆写 / 真 `drm_syncobj` / 高 DMA 上限与 WindowServer 40s Watchdog 根治（`LsDRM 1.3.26` + `libvulkan_lisuan 6ED78880`） | 补齐 Ring0 `mmio_head` 空间校验、64 KiB `kcmd`（2048 槽）退休保护、非强抢无锁 `procid` 驱逐、真实 `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`、WindowServer/Blit 高优直通与 `hw_limit=4`（普通应用双在途防串行限流）；`1.3.21+` 进一步将 `LS_MAX_DMA_PER_CS` 提至 `1000`、`LS_MAX_CS_SYNCOBJS` 提至 `256`（`>16` 堆路径降栈）、保护 VPU `dma_count==0` 分发不误劫持 GFX 围栏、新增 `LS_GF_CS` 错误日志与 `WAIT_SUBMIT >5s` 二进制 syncobj 排空兜底，实机 `reset_count=0`、`syncobj_timeouts=0`、`--ws-preflight 9/9 PASS` |
 | ✅ | 进阶 | 超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`） | 已接入 7G100 MCU 邮箱 Boost 锁定接口并在 `LisuanMonitor.app` 提供交互开关 |
-| ⬜ | 中断 | MSI 杂项向量（Vector 1：MHB 故障 / 显示 IRQ） | 已完成 `IOPCIFamily` 与 `misc.dis` 离线分析，待合入 `LsDRM 1.3.32` |
+| ✅ | 中断 | MSI 杂项向量（Vector 1：MHB 故障 / 热告警 / 可选显示 IRQ，`LsDRM 1.3.32`） | 已冷启实机验通（`debug.lsdrm_msi_vecs=2`，`ioreg` 连续双向量 `0x0a/0x0b`，`verify_hw_primitives` 55/55 逐 MMIO 一致，`spurious=0`/`storm=0`/`mhb_pf=0`/`reset_count=0`） |
 | ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
 
 ---
@@ -76,8 +76,8 @@
 |   LsAccel.kext (1.1.13)         |   LsAudio.kext (1.0.1)          |
 |   IOAccelerator 代理/遥测/限速  |   按需热插拔 IOAudioFamily 音频 |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.31)                      |
-| (1.2.16)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE) · MSI   |
+| LsGopFB.kext   |         LsDRM.kext (1.3.32)                      |
+| (1.2.16)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE) · MSI2  |
 | VRR/HDR/HAU/RGB|  Clock Gating · Boost · Guilty VM · VPU · 遥测  |
 +----------------+--------------------------------------------------+
 |     Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006 & 4c54:5010)   |
