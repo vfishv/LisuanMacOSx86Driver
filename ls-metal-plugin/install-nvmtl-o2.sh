@@ -5,7 +5,7 @@
 #   - 保持默认静默日志（仅记 LOG_ERR，NVMTL_VERBOSE=1 可开全日志）
 #   - 风险等级：[极低风险] 纯用户态文件替换，不碰内核/AuxKC；新开 App 立即生效，注销重登后 WindowServer 生效。
 #
-# 用法：sudo bash ~/WorkBuddy/2026-11-05-06-55-24/ls-metal-plugin/install-nvmtl-o2.sh
+# 用法：sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 set -euo pipefail
 
 if [ "$(/usr/bin/id -u)" != "0" ]; then
@@ -86,7 +86,8 @@ if [ -f "$GF_VA_SRC" ] && [ ! -f "$GF_VA_DST" ]; then
 fi
 
 # #503: 共享着色器缓存目录（aircache / spvcache），仅 _windowserver 可写（0755），防止其他账号投毒，
-# 并让 WindowServer 在重启/重登后持久化复用 AIR/SPIR-V 缓存而非冷启动从零翻译。
+# 并让 WindowServer 与所有沙箱进程（VTDecoderXPCService / WallpaperVideoExtension / Safari / Chrome）
+# 均可只读命中预热的 AIR/SPIR-V 缓存而非冷启动从零翻译。
 for c in aircache spvcache; do
     CACHE_DIR="/Library/GPUBundles/nvmtl/$c"
     if [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" \( ! -user _windowserver -o -perm -o+w -o -perm -g+w \) -print -quit 2>/dev/null)" ]; then
@@ -98,6 +99,39 @@ for c in aircache spvcache; do
     chmod 0755 "$CACHE_DIR"
 done
 
+# 同步白名单 nvmtl-allow.txt（零排除：重新启用 VTDecoderXPCService 与 WallpaperVideoExtension）
+ALLOW_SRC="$ROOT/ls-metal-plugin/nvmtl-allow.txt"
+ALLOW_DST="/Library/GPUBundles/nvmtl-allow.txt"
+if [ -f "$ALLOW_SRC" ]; then
+    if [ -f "$ALLOW_DST" ]; then
+        cp -p "$ALLOW_DST" "${ALLOW_DST}.bak-${STAMP}"
+    fi
+    cp "$ALLOW_SRC" "$ALLOW_DST"
+    chown root:wheel "$ALLOW_DST"
+    chmod 644 "$ALLOW_DST"
+fi
+
+# 预热 VideoToolbox default.metallib 常用着色器到系统共享缓存（_windowserver:wheel 0644）
+PREWARM_BIN="$ROOT/ls-metal-plugin/build/prewarm_vt_cache"
+if [ -x "$PREWARM_BIN" ]; then
+    STAGE="/tmp/nvmtl-prewarm-${STAMP}"
+    mkdir -p "$STAGE/aircache" "$STAGE/spvcache"
+    echo "=== 预热 VideoToolbox 共享着色器缓存（首次约 15-25s，后续沙箱进程 <1s 命中）==="
+    if NVMTL_AIRCACHE="$STAGE/aircache" NVMTL_CACHE_SYNC_IO=1 "$PREWARM_BIN"; then
+        for c in aircache spvcache; do
+            if [ -d "$STAGE/$c" ]; then
+                find "$STAGE/$c" -maxdepth 1 -type f -exec cp -f {} "/Library/GPUBundles/nvmtl/$c/" \;
+                chown -R _windowserver:wheel "/Library/GPUBundles/nvmtl/$c"
+                find "/Library/GPUBundles/nvmtl/$c" -type f -exec chmod 0644 {} \;
+                chmod 0755 "/Library/GPUBundles/nvmtl/$c"
+            fi
+        done
+    else
+        echo "  警告：VideoToolbox 预热未完全成功（不影响部署，运行期按需回填）" >&2
+    fi
+    rm -rf "$STAGE"
+fi
+
 rm -f /tmp/nvmtl.log /private/tmp/nvmtl.log
 
 echo "=== 优化版 Metal/Vulkan/VPU 用户态组件已部署（免重启）==="
@@ -105,6 +139,7 @@ echo "  NVMTLDriver       ：${DST} (UUID=${UUID})"
 echo "  libnvmtl_translate：${XLATE_DST} (UUID=${XLATE_UUID:-N/A})"
 echo "  libvulkan_lisuan  ：${VK_DST} (UUID=${VK_UUID:-N/A}, IOKit-first 零泄漏)"
 echo "  liblsvt_h264      ：${VPU_DST} (UUID=${VPU_UUID:-N/A}, VC9000D/E VideoToolbox)"
-echo "  shader cache      ：/Library/GPUBundles/nvmtl/{aircache,spvcache} (_windowserver:wheel 0755)"
+echo "  nvmtl-allow.txt   ：${ALLOW_DST} (零排除)"
+echo "  shader cache      ：/Library/GPUBundles/nvmtl/{aircache,spvcache} (_windowserver:wheel 0755, files 0644)"
 echo "  gf_drv_video.so   ：$([ -f "$GF_VA_DST" ] && echo "$GF_VA_DST (OK)" || echo "未找到，请手动拷贝")"
-echo "  说明              ：新启动的 App 立即生效；重启或 sudo killall WindowServer 后 WindowServer 生效。"
+echo "  说明              ：新启动的 App 立即生效；重启或 sudo killall VTDecoderXPCService WallpaperVideoExtension 后两项白名单服务即刻生效。"

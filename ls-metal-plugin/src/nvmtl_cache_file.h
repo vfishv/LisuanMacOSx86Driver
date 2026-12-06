@@ -52,9 +52,10 @@ static inline nvmtl_cf_status nvmtl_cf_check(const uint8_t *file, size_t size, s
     return NVMTL_CF_OK;
 }
 
-/* Reads and verifies `path`. Returns a malloc'd payload (caller frees) or NULL with *status set. A file that fails the
-   check is removed so the next lookup translates it again; a file that simply is not there is left alone. */
-static inline uint8_t *nvmtl_cf_read(const char *path, size_t *payload_len, nvmtl_cf_status *status)
+/* Reads and verifies `path`. Returns a malloc'd payload (caller frees) or NULL with *status set.
+   When `remove_bad` is non-zero, a file that fails the check is removed so the next lookup translates it again;
+   read-only fallback lookups pass `remove_bad=0` so sandboxed processes never issue unlink() on shared caches. */
+static inline uint8_t *nvmtl_cf_read_ex(const char *path, size_t *payload_len, nvmtl_cf_status *status, int remove_bad)
 {
     nvmtl_cf_status st = NVMTL_CF_MISSING; uint8_t *buf = NULL; size_t len = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -68,9 +69,17 @@ static inline uint8_t *nvmtl_cf_read(const char *path, size_t *payload_len, nvmt
         else st = NVMTL_CF_SHORT;
     }
     close(fd);
-    if (st != NVMTL_CF_OK) { free(buf); buf = NULL; unlink(path); }
+    if (st != NVMTL_CF_OK) { free(buf); buf = NULL; if (remove_bad) unlink(path); }
     if (status) *status = st;
     return buf;
+}
+static inline uint8_t *nvmtl_cf_read(const char *path, size_t *payload_len, nvmtl_cf_status *status)
+{
+    return nvmtl_cf_read_ex(path, payload_len, status, 1);
+}
+static inline uint8_t *nvmtl_cf_read_ro(const char *path, size_t *payload_len, nvmtl_cf_status *status)
+{
+    return nvmtl_cf_read_ex(path, payload_len, status, 0);
 }
 
 /* Writes payload+footer to a temporary file beside `path`, flushes it, renames it into place. Returns 0, or an errno. */

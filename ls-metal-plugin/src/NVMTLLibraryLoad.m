@@ -204,8 +204,28 @@ static int nvmtl_xlate_ready(void) {
 #ifndef NVMTL_AIRCACHE_DIR
 #define NVMTL_AIRCACHE_DIR "/Library/GPUBundles/nvmtl/aircache"
 #endif
+#ifndef NVMTL_SPVCACHE_RO_DIR
+#define NVMTL_SPVCACHE_RO_DIR "/Library/GPUBundles/nvmtl/spvcache"
+#endif
 
 static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
+static _Atomic unsigned long gRoAirHit, gRoSpvHit;
+
+/* Read-only fallback into the system-wide /Library/GPUBundles/nvmtl/{aircache,spvcache} (mode 0755, owned by
+ * _windowserver:wheel). Sandboxed processes (VTDecoderXPCService, WallpaperVideoExtension, Safari, Chrome) cannot
+ * write there and pick their own container cache; falling back read-only on local miss lets every sandboxed process
+ * reuse pre-warmed system shaders (e.g. VideoToolbox's 101 KB VTMTSComputeFunction) in <1 ms instead of paying 5-10 s
+ * cold translation. Set NVMTL_NO_RO_CACHE=1 to disable for A/B testing. */
+static BOOL nvmtl_ro_cache_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_NO_RO_CACHE"); on = !(e && *e && *e != '0'); }
+    return on != 0;
+}
+static NSString *nvmtl_spvcache_dir(void);
+static BOOL nvmtl_cache_is_ro_only(NSString *path) {
+    return path && !nvmtl_spvcache_dir() &&
+           [[path stringByDeletingLastPathComponent] isEqualToString:@NVMTL_SPVCACHE_RO_DIR];
+}
 
 static BOOL nvmtl_dir_writable(NSString *d);   // defined with the SPIR-V cache folder below
 
@@ -322,7 +342,9 @@ static void nvmtl_cache_io(dispatch_block_t work) {
 // The touch only keeps the trimmer's age order, so once per file per process is enough; memo hits would otherwise
 // queue a block on every lookup.
 static void nvmtl_cache_touch(NSString *path) {
-    if (!path) return;
+    if (!path || nvmtl_cache_is_ro_only(path)) return;
+    /* If the hit came from the read-only system cache fallback, `path` does not exist in our local writable dir. */
+    if (access(path.fileSystemRepresentation, F_OK) != 0) return;
     static NSMutableSet<NSString *> *touched; static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     NSString *p = [path copy];
     os_unfair_lock_lock(&lock);
@@ -530,7 +552,12 @@ static NSString *nvmtl_spvcache_path_digest(const unsigned char h[CC_SHA256_DIGE
     // No tag, no file: an entry named without its modes could be served to a process in another mode.
     if (!strcmp(gXlateTag, "untagged")) return nil;
     NSString *d = nvmtl_spvcache_dir();
-    if (!d) return nil;
+    if (!d) {
+        if (!nvmtl_ro_cache_on()) return nil;
+        char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+        for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
+        return [@NVMTL_SPVCACHE_RO_DIR stringByAppendingPathComponent:[NSString stringWithFormat:@"%s.%@.%s.c3.spv", hex, stage, gXlateTag]];
+    }
     // Sweep the folder clear of other builds' entries once, here rather than where the folder is chosen: a process
     // that picks its folder before the translator is open does not know the build yet and would skip the sweep for
     // good. The window server does exactly that, so its cache kept seven builds' entries. By the time a path is
@@ -928,6 +955,14 @@ static NSString *nvmtl_air_in_memory_unlocked(NSData *air) {
 static NSString *nvmtl_air_to_text(NSData *air) {
     NSString *cache = nvmtl_aircache_path(air);
     NSString *hit = [NSString stringWithContentsOfFile:cache encoding:NSUTF8StringEncoding error:nil];
+    if (!hit.length && nvmtl_ro_cache_on() && ![nvmtl_aircache_dir() isEqualToString:@NVMTL_AIRCACHE_DIR]) {
+        NSString *ro = [@NVMTL_AIRCACHE_DIR stringByAppendingPathComponent:cache.lastPathComponent];
+        hit = [NSString stringWithContentsOfFile:ro encoding:NSUTF8StringEncoding error:nil];
+        if (hit.length) {
+            unsigned long rh = atomic_fetch_add(&gRoAirHit, 1) + 1;
+            if (!(rh & (rh - 1))) nvlog("aircache: read-only shared hit #%lu (%s)", rh, cache.lastPathComponent.UTF8String);
+        }
+    }
     if (hit.length) { gAirHit++; return nvmtl_air_text_made(hit); }
     gAirMiss++;
     NSString *memoryIR = nvmtl_air_in_memory(air);
@@ -1157,19 +1192,34 @@ static _Atomic unsigned long gCacheRefused, gCacheSkippedLost;
 static NSData *nvmtl_cache_read(NSString *path) {
     if (!path) return nil;
     size_t n = 0; nvmtl_cf_status st = NVMTL_CF_MISSING;
-    uint8_t *b = nvmtl_cf_read(path.fileSystemRepresentation, &n, &st);
+    const BOOL roOnly = nvmtl_cache_is_ro_only(path);
+    uint8_t *b = roOnly ? nvmtl_cf_read_ro(path.fileSystemRepresentation, &n, &st)
+                        : nvmtl_cf_read(path.fileSystemRepresentation, &n, &st);
+    if (!b && st == NVMTL_CF_MISSING && !roOnly && nvmtl_ro_cache_on() &&
+        ![[path stringByDeletingLastPathComponent] isEqualToString:@NVMTL_SPVCACHE_RO_DIR]) {
+        NSString *ro = [@NVMTL_SPVCACHE_RO_DIR stringByAppendingPathComponent:path.lastPathComponent];
+        nvmtl_cf_status rst = NVMTL_CF_MISSING;
+        b = nvmtl_cf_read_ro(ro.fileSystemRepresentation, &n, &rst);
+        if (b) {
+            unsigned long rh = atomic_fetch_add(&gRoSpvHit, 1) + 1;
+            if (!(rh & (rh - 1))) nvlog("spvcache: read-only shared hit #%lu (%s)", rh, path.lastPathComponent.UTF8String);
+            return [NSData dataWithBytesNoCopy:b length:n freeWhenDone:YES];
+        }
+    }
     if (!b) {
         if (st != NVMTL_CF_MISSING) {
             unsigned long k = atomic_fetch_add(&gCacheRefused, 1) + 1;
-            if (!(k & (k - 1))) nvlog("shader cache: refused and removed %s: %s [%lu refused so far]", path.lastPathComponent.UTF8String, nvmtl_cf_why(st), k);
+            if (!(k & (k - 1))) nvlog("shader cache: refused%s %s: %s [%lu refused so far]",
+                                      roOnly ? "" : " and removed", path.lastPathComponent.UTF8String, nvmtl_cf_why(st), k);
         }
         return nil;
     }
     return [NSData dataWithBytesNoCopy:b length:n freeWhenDone:YES];
 }
-// 0 on success, else the errno (or -1 when the device was lost and nothing was written)
+// 0 on success, else the errno (or -1 when the device was lost or cache is read-only and nothing was written)
 static int nvmtl_cache_write(NSString *path, NSData *d) {
     if (!path || !d) return EINVAL;
+    if (nvmtl_cache_is_ro_only(path)) return -1;
     if (nvmtl_vk_lost()) {
         unsigned long k = atomic_fetch_add(&gCacheSkippedLost, 1) + 1;
         if (!(k & (k - 1))) nvlog("shader cache: not writing %s - the device is lost in this process [%lu skipped]", path.lastPathComponent.UTF8String, k);
@@ -1479,6 +1529,10 @@ static NSDictionary *nvmtl_index_from_record(NSData *lib, NSDictionary *rec, NSD
 static NSDictionary *nvmtl_index_metallib_disk(NSData *lib, NSData *key, NSDictionary **stageOut, NSDictionary **airOut) {
     NSString *p = getenv("NVMTL_IDXCACHE_OFF") ? nil : nvmtl_idx_path(key);
     NSData *d = p ? [NSData dataWithContentsOfFile:p] : nil;
+    if (!d && p && nvmtl_ro_cache_on() && ![nvmtl_aircache_dir() isEqualToString:@NVMTL_AIRCACHE_DIR]) {
+        NSString *ro = [@NVMTL_AIRCACHE_DIR stringByAppendingPathComponent:p.lastPathComponent];
+        d = [NSData dataWithContentsOfFile:ro];
+    }
     if (d) {
         NSDictionary *rec = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL];
         NSDictionary *st = nil, *ai = nil; NSArray *ext = nil;
@@ -1541,6 +1595,10 @@ NSData *nvmtl_libkey_for_file(NSString *path, NSData *lib, const struct stat *be
     NSString *rp = [nvmtl_aircache_dir() stringByAppendingPathComponent:@(name)];
     uint8_t edge[32]; nvmtl_lk1_edge(lib, edge);
     nvmtl_lk1_rec r; NSData *rd = [NSData dataWithContentsOfFile:rp];
+    if (rd.length != sizeof r && nvmtl_ro_cache_on() && ![nvmtl_aircache_dir() isEqualToString:@NVMTL_AIRCACHE_DIR]) {
+        NSString *ro = [@NVMTL_AIRCACHE_DIR stringByAppendingPathComponent:@(name)];
+        rd = [NSData dataWithContentsOfFile:ro];
+    }
     if (rd.length == sizeof r) {
         memcpy(&r, rd.bytes, sizeof r);
         const int stat_eq = !memcmp(r.magic, "NVLK1\0\0\0", 8) && r.dev == (uint64_t)now.st_dev && r.ino == (uint64_t)now.st_ino &&
