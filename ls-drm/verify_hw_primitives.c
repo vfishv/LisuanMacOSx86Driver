@@ -44,10 +44,11 @@ static size_t   g_nlog_ref, g_nlog_c;
 static int      g_rec_c = 0;
 static uint8_t *g_mmio_base = (uint8_t *)0x10000000ULL;
 static uint32_t g_fake_read_seq = 0;
+static uint32_t g_fake_read_or_mask = 0;
 
 static uint32_t rec_r32(const volatile uint8_t *addr) {
     uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
-    uint32_t val = (off == 0x22e004u) ? 0u : (0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8));
+    uint32_t val = (off == 0x22e004u) ? 0u : ((0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8)) | g_fake_read_or_mask);
     if (g_rec_c) {
         if (g_nlog_c < MAX_LOG) g_log_c[g_nlog_c++] = (mmio_ev){ 0, off, val };
     } else {
@@ -711,6 +712,60 @@ int main(void) {
             };
             g_nlog_ref = 11; memcpy(g_log_ref, exp_phb, sizeof exp_phb);
             check_mmio("ls_gf_interrupt_enable_mask (Phb 0x10)");
+        }
+
+        /* 12. ls_gf_clear_mail_box_irq_flag bit-for-bit vs gf_clear_mail_box_irq_flag (misc.dis:0x7a0) */
+        {
+            void (*r_clr_mbx)(uint8_t *) = obj_sym(misc, "gf_clear_mail_box_irq_flag");
+            BEGIN_MMIO();
+            r_clr_mbx(fake_mmio);
+            SWITCH_C();
+            ls_gf_clear_mail_box_irq_flag(fake_mmio);
+            check_mmio("gf_clear_mail_box_irq_flag vs ls_gf_clear_mail_box_irq_flag");
+        }
+
+        /* 13. ls_gf_handle_mhb_irq bit-for-bit vs gf_handle_mhb_irq (misc.dis:0x15b0..0x17e3) */
+        {
+            void (*r_mhb_irq)(uint8_t *, uint32_t, uint32_t, uint32_t) = obj_sym(misc, "gf_handle_mhb_irq");
+            ls_gf_mhb_fault_summary sum;
+            BEGIN_MMIO();
+            r_mhb_irq(fake_mmio, 0u, 0u, 6u);
+            SWITCH_C();
+            ls_gf_handle_mhb_irq(fake_mmio, 0u, 0u, 6u, &sum);
+            check_mmio("gf_handle_mhb_irq vs ls_gf_handle_mhb_irq (PF, mhb_num=6)");
+
+            /* Also verify mhb_num=0 edge case (PHB-only L0 PF check + 0x180b4 clear) */
+            BEGIN_MMIO();
+            r_mhb_irq(fake_mmio, 0u, 0u, 0u);
+            SWITCH_C();
+            ls_gf_handle_mhb_irq(fake_mmio, 0u, 0u, 0u, &sum);
+            check_mmio("gf_handle_mhb_irq vs ls_gf_handle_mhb_irq (PF, mhb_num=0)");
+
+            /* Active fault path: force bits 0+1 set so Cl_illegal + PF + PHB L0 PF + 0x180b4 clear ALL run */
+            g_fake_read_or_mask = 0x3u;
+            BEGIN_MMIO();
+            r_mhb_irq(fake_mmio, 0u, 0u, 6u);
+            SWITCH_C();
+            ls_gf_handle_mhb_irq(fake_mmio, 0u, 0u, 6u, &sum);
+            g_fake_read_or_mask = 0u;
+            check_mmio("gf_handle_mhb_irq vs ls_gf_handle_mhb_irq (ALL FAULTS + clear)");
+            uint32_t exp_cnts[3] = { 7u, 6u, 1u }; /* 6 MHB PF + 1 PHB L0 PF = 7, 6 Cl_ill, 1 PHB L0 */
+            uint32_t got_cnts[3] = { sum.pf_count, sum.cl_ill_count, sum.phb_l0_pf_count };
+            check_bytes("ls_gf_handle_mhb_irq fault counters", exp_cnts, sizeof exp_cnts, got_cnts, sizeof got_cnts);
+        }
+
+        /* 14. ls_gf_dpe_clear_intr_status (BAR2 0xad2c read + W1C, disp_intr.c:130,142) */
+        {
+            g_nlog_c = 0; g_rec_c = 1; g_fake_read_seq = 0;
+            uint32_t st = ls_gf_dpe_clear_intr_status(fake_mmio);
+            uint32_t exp_st = 0x12340000u ^ 0xad2cu ^ 0u;
+            mmio_ev exp_dpe[2] = {
+                { 0, 0xad2cu, exp_st },
+                { 1, 0xad2cu, exp_st },
+            };
+            g_nlog_ref = 2; memcpy(g_log_ref, exp_dpe, sizeof exp_dpe);
+            check_mmio("ls_gf_dpe_clear_intr_status (0xad2c W1C)");
+            check_bytes("ls_gf_dpe_clear_intr_status ret", &exp_st, sizeof exp_st, &st, sizeof st);
         }
 
         free(fake_mmio);

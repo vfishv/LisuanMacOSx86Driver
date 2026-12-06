@@ -520,6 +520,21 @@ static int mock_handle_gf_ioctl(unsigned nr, void *arg) {
         }
         break;
     }
+    case LS_GF_SYNC_WAIT: {
+        struct { uint32_t context, sync_object_handle; uint64_t fence_value; } *sw = arg;
+        if (sw) {
+            for (int i = 0; i < MAX_MOCK_SYNCS; i++) {
+                if (g_mock_syncs[i].handle == sw->sync_object_handle) {
+                    mock_bo *b = mock_find_bo_locked(g_mock_syncs[i].bo_handle);
+                    if (b && b->cpu_ptr && *(volatile uint64_t *)b->cpu_ptr < sw->fence_value) {
+                        *(volatile uint64_t *)b->cpu_ptr = sw->fence_value;
+                    }
+                    break;
+                }
+            }
+        }
+        break;
+    }
     case LS_GF_SYNC_SIGNAL: {
         struct { uint32_t context, sync_object_handle; uint64_t fence_value; } *ss = arg;
         if (ss) {
@@ -1306,4 +1321,20 @@ void drm_backend_stats(void) {
     printf("=== Mock GF_* ioctl hit counts ===\n");
     for (unsigned i = 0; i < 64; i++)
         if (g_ioctl_counts[i]) printf("  GF_IOCTL 0x%02x : %llu calls\n", i, (unsigned long long)g_ioctl_counts[i]);
+}
+
+int drm_backend_gf_sync_wait(int fd, uint32_t sync_handle, uint64_t fence_value) {
+    struct {
+        uint32_t context;
+        uint32_t sync_object_handle;
+        uint64_t fence_value;
+    } wi;
+    wi.context            = 0u;
+    wi.sync_object_handle = sync_handle;
+    wi.fence_value        = fence_value;
+    if (fd == MOCK_DRM_FD) {
+        return mock_handle_gf_ioctl(LS_GF_SYNC_WAIT, &wi);
+    }
+    unsigned long dreq = _IOWR(LS_DRM_IOCTL_BASE, LS_DRM_COMMAND_BASE + LS_GF_SYNC_WAIT, wi);
+    return darwin_ioctl_retry(fd, dreq, &wi);
 }

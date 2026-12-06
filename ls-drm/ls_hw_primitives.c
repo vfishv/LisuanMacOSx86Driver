@@ -254,6 +254,78 @@ void ls_gf_clear_fence_irq(uint8_t *mmio) {
     w32(mmio, 0x22c044u, 0x10u);
 }
 
+/* misc.dis:0x07a0..0x07ba (gf_clear_mail_box_irq_flag) */
+void ls_gf_clear_mail_box_irq_flag(uint8_t *mmio) {
+    w32(mmio, 0x22e084u, 0xffffffffu);
+}
+
+/* misc.dis:0x15b0..0x17e3 (gf_handle_mhb_irq) - exact MMIO read/clear sequence for
+ * 6x MHB Cl_illegal / PageFault + PHB L0 PageFault. Safe in hard-IRQ context (no logging). */
+void ls_gf_handle_mhb_irq(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id,
+                          uint32_t mhb_num, ls_gf_mhb_fault_summary *out) {
+    ls_gf_mhb_fault_summary sum;
+    memset(&sum, 0, sizeof sum);
+    int no_fault = 1;
+
+    for (uint32_t i = 0u; i < mhb_num; i++) {
+        const uint32_t base = 0x18000u + (i << 9);
+        const uint32_t st = r32(mmio, base + 0xb4u);
+        if (st & 0x2u) {
+            const uint32_t r74  = r32(mmio, base + 0x74u);
+            const uint32_t r154 = r32(mmio, base + 0x154u);
+            const uint32_t vfid = r154 & 0x3u;
+            if (!is_virtfn || virtfn_id == vfid) {
+                sum.cl_ill_count++;
+                sum.last_mhb       = i;
+                sum.last_engine_id = r74 >> 29;
+                sum.last_cl_addr   = r74 & 0x1fffffffu;
+                no_fault = 0;
+            }
+        }
+        if (st & 0x1u) {
+            const uint32_t r60  = r32(mmio, base + 0x60u);
+            const uint32_t r64  = r32(mmio, base + 0x64u);
+            const uint32_t vfid = (r60 >> 16) & 0x3u;
+            if (!is_virtfn || virtfn_id == vfid) {
+                sum.pf_count++;
+                sum.last_mhb        = i;
+                sum.last_procid     = (r60 >> 4) & 0xfu;
+                sum.last_inv_levels = r60 & 0x7u;
+                sum.last_engine_id  = (r60 >> 20) & 0xfu;
+                sum.last_gpuva      = (((uint64_t)((r60 >> 8) & 0xffu)) << 32) | (uint64_t)r64;
+                no_fault = 0;
+            }
+        }
+    }
+
+    const uint32_t phb_st = r32(mmio, 0x18cb4u);
+    if (phb_st & 0x1u) {
+        const uint32_t r60  = r32(mmio, 0x18c60u);
+        const uint32_t r64  = r32(mmio, 0x18c64u);
+        const uint32_t vfid = (r60 >> 16) & 0x3u;
+        if (!is_virtfn || virtfn_id == vfid) {
+            sum.phb_l0_pf_count++;
+            sum.pf_count++;
+            sum.last_mhb        = 6u; /* MHU_PHB_INDEX */
+            sum.last_inv_levels = 1u; /* L0 */
+            sum.last_gpuva      = (((uint64_t)((r60 >> 8) & 0xffu)) << 32) | (uint64_t)r64;
+            no_fault = 0;
+        }
+    }
+
+    if (no_fault == 0) {
+        w32(mmio, 0x180b4u, 0u);
+    }
+    if (out) *out = sum;
+}
+
+/* disp_reg.h:37 (INTR_OFFSET=0xad20) + disp_intr.c:130,142 (Register_Intr_Mmio_3 W1C at 0xad2c) */
+uint32_t ls_gf_dpe_clear_intr_status(uint8_t *mmio) {
+    uint32_t st = r32(mmio, 0xad2cu);
+    if (st) w32(mmio, 0xad2cu, st);
+    return st;
+}
+
 /* misc.dis:0x2460 - 64-bit GPU timestamp with rollover guard */
 void ls_gf_get_time_stamp(uint8_t *mmio, uint32_t *hi, uint32_t *low) {
     uint32_t h1 = r32(mmio, 0x1026cu);

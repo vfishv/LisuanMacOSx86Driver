@@ -84,10 +84,23 @@ void ls_gf_hw_init_tlb_level1_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
 void ls_gf_hw_init_tlb_level2_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
                                   uint32_t fb_pcie, uint32_t cpu_snoop, uint32_t addr);
 /* 7G100 IRQ Int_Reg1 bitmask (gf_hw_misc.h:74-113 struct irq_Int_Reg1) */
-#define LS_GF_IRQ_BIT_MAILBOX      0x00000001u
-#define LS_GF_IRQ_BIT_PHB          0x00000010u /* Ring0/Ring1 EFENCE completion IRQ */
-#define LS_GF_IRQ_BIT_DPE          0x00000040u
-#define LS_GF_IRQ_BIT_MHU_PAGEERR  0x00800000u
+#define LS_GF_IRQ_BIT_MAILBOX      0x00000001u /* MCU thermal high-temp alert */
+#define LS_GF_IRQ_BIT_PHB          0x00000010u /* Ring0/Ring1 EFENCE completion IRQ (Vector 0) */
+#define LS_GF_IRQ_BIT_DPE          0x00000040u /* Display Engine IRQ (Vector 1, opt-in) */
+#define LS_GF_IRQ_BIT_MHU_PAGEERR  0x00800000u /* 6x MHB + PHB PageFault / Cl_illegal (Vector 1) */
+#define LS_GF_IRQ_MASK_VPU         0x3c000000u /* VPU VCMD bits - MUST remain masked (userspace polled) */
+
+typedef struct ls_gf_mhb_fault_summary {
+    uint32_t pf_count;
+    uint32_t cl_ill_count;
+    uint32_t phb_l0_pf_count;
+    uint32_t last_mhb;
+    uint32_t last_procid;
+    uint32_t last_inv_levels; /* bit0=L0, bit1=L1, bit2=L2 */
+    uint32_t last_engine_id;
+    uint32_t last_cl_addr;
+    uint64_t last_gpuva;
+} ls_gf_mhb_fault_summary;
 
 typedef void (*ls_msi_toggle_fn)(void *ctx, int enable);
 
@@ -102,6 +115,10 @@ int  ls_gf_msi_sync_mmio(uint8_t *mmio, uint32_t addr_lo, uint16_t data,
 void ls_gf_get_hw_irq(uint8_t *mmio, uint32_t *shadow_reg1, uint32_t *reg1, uint32_t *shadow_reg2);
 void ls_gf_clear_hw_irq(uint8_t *mmio, const uint32_t *shadow_reg1, const uint32_t *shadow_reg2, uint32_t is_virtfn);
 void ls_gf_clear_fence_irq(uint8_t *mmio);
+void ls_gf_clear_mail_box_irq_flag(uint8_t *mmio);
+void ls_gf_handle_mhb_irq(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id,
+                          uint32_t mhb_num, ls_gf_mhb_fault_summary *out);
+uint32_t ls_gf_dpe_clear_intr_status(uint8_t *mmio);
 void ls_gf_get_time_stamp(uint8_t *mmio, uint32_t *hi, uint32_t *low);
 void ls_gf_map_cf_buffer(uint8_t *mmio);
 

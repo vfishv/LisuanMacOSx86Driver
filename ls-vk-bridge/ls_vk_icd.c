@@ -14,12 +14,15 @@
 #include <vulkan/vulkan.h>
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define VK_EXPORT __attribute__((visibility("default")))
@@ -458,6 +461,165 @@ static void patch_libsc_i8_desirable(elfhost_module *sc) {
     }
 }
 
+/*
+ * libvulkan_gf.so GPU hang blind-spot fix (pil::device_icdlinux_c::os_wait_from_cpu @ 0x1796c0):
+ *   The stock implementation polls `*(*(sync_obj + 0x30)) >= target` in a `usleep(2)` loop timed
+ *   by `clock()` (process CPU time, not monotonic wall-clock) and NEVER calls `LS_GF_SYNC_WAIT`
+ *   (ioctl 0x09). All 8 PIL internal callers (wait_last_submission_fence, gpu_memory_c::wait_on_gpu,
+ *   cmd_chunk_c::is_idle_on_gpu, cmd_queue_c::destroy, etc.) pass `timeout = UINT64_MAX`. On a GPU
+ *   hang, the thread spins at ~11,000 wakes/s forever without ever reaching LsDRM's 5s soft-reset
+ *   + guilty-VM isolation path.
+ *   Verified layout from libvulkan_gf.so disassembly:
+ *     - _ZTVN3pil17device_icdlinux_cE slot 0x6e1578 (+0x78 from vptr): sole dispatch path (0 direct calls)
+ *     - device_icdlinux_c+0x78: int drm_fd (0x17992b / 0x17a418)
+ *     - signal_wait_arg_s: +0x00 count (u32), +0x08 sync_objs (void**), +0x10 values (u64*),
+ *                          +0x18 wait_all (u8), +0x20 timeout (u64, us or UINT64_MAX)
+ *     - sync_object_icdlinux_c: +0x30 volatile uint64_t *cpu_va (0x17acd7), +0x50 u32 sync_handle (0x17ace6)
+ *     - return value (map_ntstatus_to_result / CSWTCH.11 @ 0x44e280): 0 = OK, 4 = TIMEOUT/ERROR
+ */
+typedef struct {
+    uint32_t        count;
+    uint32_t        _pad0;
+    void *const    *sync_objs;
+    const uint64_t *values;
+    uint8_t         wait_all;
+    uint8_t         _pad1[7];
+    uint64_t        timeout;
+} ls_pil_signal_wait_arg;
+
+typedef int (*pfn_os_wait_from_cpu_t)(void *dev, const ls_pil_signal_wait_arg *arg);
+typedef int (*pfn_sync_wait_io_t)(int fd, uint32_t sync_handle, uint64_t fence_value);
+static pfn_os_wait_from_cpu_t g_orig_os_wait_from_cpu = NULL;
+
+static uint64_t icd_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int pil_sync_wait_satisfied(const ls_pil_signal_wait_arg *arg) {
+    if (!arg || arg->count == 0u) return 1;
+    if (!arg->sync_objs || !arg->values) return 0;
+    if (arg->wait_all) {
+        for (uint32_t i = 0u; i < arg->count; i++) {
+            const uint8_t *so = (const uint8_t *)arg->sync_objs[i];
+            if (!so) return 0;
+            const volatile uint64_t *cpu_va = *(const volatile uint64_t *const *)(so + 0x30);
+            if (!cpu_va || *cpu_va < arg->values[i]) return 0;
+        }
+        return 1;
+    } else {
+        for (uint32_t i = 0u; i < arg->count; i++) {
+            const uint8_t *so = (const uint8_t *)arg->sync_objs[i];
+            if (!so) continue;
+            const volatile uint64_t *cpu_va = *(const volatile uint64_t *const *)(so + 0x30);
+            if (cpu_va && *cpu_va >= arg->values[i]) return 1;
+        }
+        return 0;
+    }
+}
+
+static int g100_os_wait_from_cpu_impl(void *dev, const ls_pil_signal_wait_arg *arg,
+                                      pfn_sync_wait_io_t sync_wait_fn) {
+    /* Stage 0: lockless instant check (0 syscalls on already-retired fences) */
+    if (!arg || arg->count == 0u) return 0;
+    if (pil_sync_wait_satisfied(arg)) return 0;
+    if (arg->timeout == 0ULL) return 4;
+
+    const uint64_t start_ns = icd_monotonic_ns();
+    const int finite_tmo = (arg->timeout != UINT64_MAX && arg->timeout < (UINT64_MAX / 1000ULL));
+    const uint64_t tmo_ns = finite_tmo ? (arg->timeout * 1000ULL) : 0ULL;
+    const uint64_t deadline_ns = finite_tmo ? (start_ns + tmo_ns) : (start_ns + 5000000000ULL);
+    const uint64_t stage1_ns = (finite_tmo && tmo_ns < 200000ULL) ? tmo_ns : 200000ULL;
+
+    /* Stage 1: short monotonic wall-clock spin/yield (<= 200 us) keeps fast submits zero-ioctl */
+    for (unsigned iter = 0u; ; iter++) {
+        if (iter < 8u) sched_yield();
+        else           usleep(25u);
+        if (pil_sync_wait_satisfied(arg)) return 0;
+        uint64_t elapsed = icd_monotonic_ns() - start_ns;
+        if (elapsed >= stage1_ns) {
+            if (finite_tmo && elapsed >= tmo_ns) return 4;
+            break;
+        }
+    }
+
+    /* Stage 2: for >= 5s or infinite waits (all PIL internal waits pass UINT64_MAX),
+     * escalate wait_all / single-object waits to kernel LS_GF_SYNC_WAIT (MSI IRQ + 5s auto soft-reset). */
+    const int drm_fd = dev ? *(const int *)((const uint8_t *)dev + 0x78) : -1;
+    const int allow_kernel_wait = (!finite_tmo || tmo_ns >= 5000000000ULL);
+    if (allow_kernel_wait && sync_wait_fn && drm_fd >= 0 && (arg->wait_all || arg->count == 1u) &&
+        arg->sync_objs && arg->values) {
+        int fallback_needed = 0;
+        for (uint32_t i = 0u; i < arg->count; i++) {
+            const uint8_t *so = (const uint8_t *)arg->sync_objs[i];
+            if (!so) { fallback_needed = 1; break; }
+            const volatile uint64_t *cpu_va = *(const volatile uint64_t *const *)(so + 0x30);
+            const uint64_t target = arg->values[i];
+            if (cpu_va && *cpu_va >= target) continue;
+            const uint32_t sync_handle = *(const uint32_t *)(so + 0x50);
+            if (sync_handle == 0u) { fallback_needed = 1; break; }
+
+            errno = 0;
+            int rc = sync_wait_fn(drm_fd, sync_handle, target);
+            if (rc != 0) {
+                int err = errno;
+                if (err == EIO || err == ETIMEDOUT || err == ENXIO) {
+                    return 4; /* Guilty-VM banned, timed out, or device detached: exit cleanly */
+                }
+                fallback_needed = 1;
+                break;
+            }
+        }
+        if (!fallback_needed) {
+            if (pil_sync_wait_satisfied(arg)) return 0;
+            /* Kernel returned 0 (e.g. post-reset), fall through to bounded check */
+        }
+    }
+
+    /* Bounded monotonic backoff fallback (short finite timeouts, multi-object wait_any, or untracked handle) */
+    uint32_t sleep_us = 50u;
+    for (;;) {
+        if (pil_sync_wait_satisfied(arg)) return 0;
+        uint64_t now = icd_monotonic_ns();
+        if (now >= deadline_ns) return 4;
+        uint64_t rem_us = (deadline_ns - now) / 1000ULL;
+        uint32_t dur = (rem_us < (uint64_t)sleep_us) ? (uint32_t)(rem_us ? rem_us : 1u) : sleep_us;
+        usleep(dur);
+        if (sleep_us < 1000u) sleep_us = (sleep_us < 200u) ? 200u : 1000u;
+    }
+}
+
+static int g100_os_wait_from_cpu_hook(void *dev, const ls_pil_signal_wait_arg *arg) {
+    return g100_os_wait_from_cpu_impl(dev, arg, drm_backend_gf_sync_wait);
+}
+
+static void patch_libvulkan_os_wait_from_cpu(elfhost_module *vk) {
+    if (getenv("LS_NO_SYNC_WAIT_HOOK")) return;
+    size_t vt_sz = 0;
+    void *vt   = elfhost_symtab_sym(vk, "_ZTVN3pil17device_icdlinux_cE", &vt_sz);
+    void *orig = elfhost_symtab_sym(vk, "_ZN3pil17device_icdlinux_c16os_wait_from_cpuEPNS_17signal_wait_arg_sE", NULL);
+    if (!vt || !orig || vt_sz < 24 || (vt_sz & 7u) != 0) return;
+
+    uint64_t *slots = (uint64_t *)vt;
+    size_t nslots = vt_sz / 8;
+    size_t match_idx = 0, matches = 0;
+    uint64_t want = (uint64_t)(uintptr_t)orig;
+    for (size_t i = 2; i < nslots; i++) {
+        if (slots[i] == want) {
+            match_idx = i;
+            matches++;
+        }
+    }
+    if (matches != 1) return;
+
+    __atomic_store_n(&g_orig_os_wait_from_cpu, (pfn_os_wait_from_cpu_t)orig, __ATOMIC_RELEASE);
+    __atomic_store_n(&slots[match_idx], (uint64_t)(uintptr_t)g100_os_wait_from_cpu_hook, __ATOMIC_RELEASE);
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] hooked device_icdlinux_c::os_wait_from_cpu (vtable slot %zu)\n", match_idx);
+    }
+}
+
 static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
     (void)ctx; (void)flags;
     if (!file || !g_libdir[0]) return NULL;
@@ -537,6 +699,7 @@ static void icd_init_once(void) {
         fprintf(stderr, "[ls-vk-icd] elfhost_load(%s) failed: %s\n", vkpath, err);
         return;
     }
+    patch_libvulkan_os_wait_from_cpu(g_vk_mod);
     p_gipa = (PFN_vkGetInstanceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetInstanceProcAddr");
     p_gpda = (PFN_vk_icdGetPhysicalDeviceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetPhysicalDeviceProcAddr");
     p_neg  = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)elfhost_sym(g_vk_mod, "vk_icdNegotiateLoaderICDInterfaceVersion");
