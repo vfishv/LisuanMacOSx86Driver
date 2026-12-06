@@ -11,7 +11,7 @@
 # 目前的问题
 
 - 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
-- 高负载 3D / WebGL 游戏（如 Saltline）在 `LsDRM 1.3.31` + `LsGopFB 1.2.15` + `LsAccel 1.1.13` + `LsAudio 1.0.0` + `NVMTLDriver 77C6A8A1` 下已实现零死机/零 watchdog、硬件 DCC/CF 压缩池 + 64 KiB 大页 + MSI 围栏中断 + A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离、原生 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
+- 高负载 3D / WebGL 游戏（如 Saltline）在 `LsDRM 1.3.31` + `LsGopFB 1.2.16` + `LsAccel 1.1.13` + `LsAudio 1.0.1` + `NVMTLDriver 77C6A8A1` 下已实现零死机/零 watchdog、硬件 DCC/CF 压缩池 + 64 KiB 大页 + MSI 围栏中断 + A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离、DP VESA Full Range 全范围显色、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
 
 ---
 
@@ -32,7 +32,7 @@
 
 | 状态 | 类别 | 功能项 | 说明 |
 | :---: |---|---|---|
-| ✅ | 显示 | 纯单卡混刷双屏（4K@120Hz + 2K@60Hz）、DP VRR（48–120Hz）、硬件光标、10-bit 与 HAU 音频桥接（`LsGopFB 1.2.15`） | 拔掉副卡独立启动，支持混刷双屏（4K@120Hz HBR3+DSC+1C4P PLL + 2K@60Hz）、**DP Adaptive-Sync / FreeSync VRR 孪生模式**（系统设置同时列出「可变 48–120 赫兹」与固定 120/60/50 Hz 且支持零闪烁快切，`-lsvrroff` 急停）、**原生硬件光标平面**（`DISP_CURSOR_PLANE`，`debug.lsgopfb_hwcursor=1`）、10-bit 硬件扫描（`DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`）、256×30-bit 硬件 CRTC Gamma LUT（含热插拔 15s 全黑 LUT 防护与 `debug.lsgopfb_gamma` 开关）、VSync 边沿硬 Flip、`Rback_Vcounter` 锁相 VBL，以及 `1.2.15` GPU 侧 HAU/ELD 音频与多屏 HDR sysctl 聚合 |
+| ✅ | 显示 | 纯单卡混刷双屏（4K@120Hz + 2K@60Hz）、DP VRR（48–120Hz）、VESA Full Range 全范围、硬件光标、10-bit 与 HAU 音频桥接（`LsGopFB 1.2.16`） | 拔掉副卡独立启动，支持混刷双屏（4K@120Hz HBR3+DSC+1C4P PLL + 2K@60Hz）、**DP Adaptive-Sync / FreeSync VRR 孪生模式**（系统设置同时列出「可变 48–120 赫兹」与固定 120/60/50 Hz 且支持零闪烁快切，`-lsvrroff` 急停）、**原生硬件光标平面**（`DISP_CURSOR_PLANE`，`debug.lsgopfb_hwcursor=1`）、10-bit 硬件扫描（`DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`）、**`1.2.16` DP VESA Full Range（0–255 / 0–1023，`MSA MISC0[3]=0` 根治 DELL U2725QE 画面发白，支持 `debug.lsgopfb_dp_range=0/1` 零灭屏实时切换）+ 恒等 Gamma LUT 10-bit 无损旁路**、256×30-bit 硬件 CRTC Gamma LUT（含热插拔 15s 全黑 LUT 防护与 `debug.lsgopfb_gamma` 开关）、VSync 边沿硬 Flip、`Rback_Vcounter` 锁相 VBL，以及 GPU 侧 HAU/ELD 音频与多屏 HDR sysctl 聚合 |
 | ✅ | 显示 | DP 单屏冷启热插副屏、息屏 HPD 唤醒 & DPMS 休眠唤醒（`LsGopFB 1.2.13`） | 单屏开机预留空闲 Head 1（64 MiB）随时热插拔第二台 DP 显示器即刻点亮（`1.2.13` 修复几何同步与热插拔全黑 Gamma LUT 黑屏）；支持息屏期间热插拔经 `IODisplayWrangler` 唤醒桌面与 DPMS 休眠恢复 |
 | ✅ | 显示 | 7G100 硬件 DMA Blit + 双缓冲 VSync 原子硬 Flip | 100% 硬件呈现，Blit 前确认上一帧翻页已锁存，消除拖动撕裂锯齿 |
 | ✅ | 渲染 | Metal 3 / Vulkan 1.3 / OpenCL 硬件加速（`NVMTLDriver 77C6A8A1` + `libnvmtl_translate v3.2` + `libvulkan_lisuan B119938B`） | `NVMTLDriver.bundle`（同步 NullMoth 3.2 稳定性与跨进程单平面 `IOSurface` 同步加固）+ `libnvmtl_translate` v3.2 + `libvulkan_lisuan.dylib`（含 `libSC.so` `MVT::i8` 移位 DAGCombiner 死循环修复）；Geekbench 7 Metal `12010` / OpenCL 全通 |
@@ -47,7 +47,7 @@
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
 | ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
 | ✅ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化（P1-A + P1-B + P3） | 已完成 Compute PSO 缓存（`6.9×`）、异步上传池与查询缓存（`2.71×`）、独立硬件拷贝环 Ring1（`RB_INDEX_GCE`，`WindowServer` Ring0 GPU **`-59.6%`**）及内核 `pa0`/`OSSymbol` 预缓存（注：`surfshare=1` 因 4K 强制 `LINEAR` 退化保持默认 `0`） |
-| ✅ | 音频 | DP / HDMI 原生硬件音频输出（PCI `4c54:5010`，`LsAudio 1.0.0` + `LsGopFB 1.2.15`） | 独立原生 `IOAudioFamily` 驱动（零 Lilu / 零 AppleALC / 零 AppleHDA 补丁，与板载 Realtek 声卡完全共存），直驱 7G100 HDA 控制器（`GCAP=0x4001` 4 路 OSS / 64OK、Codec `0x4c545020` @ CAD 1）与 GPU HAU ELD FIFO；实机冷启出声，自动识别显示器 ELD 名称（`DELL U2725QE (DP D)` / `HD270 DP (DP A)`），支持 44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器（0 LSB 误差）+ 原生系统音量滑块/静音、纯 MSI 硬件中断（`msi=1`、`timer_cnt=0`），支持 `-lsaudiooff` 急停 |
+| ✅ | 音频 | DP / HDMI 原生硬件音频输出与按需热插拔发布（PCI `4c54:5010`，`LsAudio 1.0.1` + `LsGopFB 1.2.16`） | 独立原生 `IOAudioFamily` 驱动（零 Lilu / 零 AppleALC / 零 AppleHDA 补丁，与板载 Realtek 声卡完全共存），直驱 7G100 HDA 控制器（`GCAP=0x4001` 4 路 OSS / 64OK、Codec `0x4c545020` @ CAD 1）与 GPU HAU ELD FIFO；`1.0.1` 支持**按需热插拔动态发布**（仅在声音设置显示已接显示器 `DELL U2725QE` / `HD270 DP`，未接空 DP 口自动隐藏，按端口分配稳定 `GlobalUniqueID`，`-lsaudioallpins` 可强制显示全 4 口），支持 44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器（0 LSB 误差）+ 原生系统音量滑块/静音、纯 MSI 硬件中断（`msi=1`、`timer_cnt=0`），支持 `-lsaudiooff` 急停 |
 | ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频解码插件（`liblsvt_h264.dylib`） | 已接入 `NVMTLDriver.bundle` 自动注册，支持 **H.264**（1080p `149.3 FPS`）、**HEVC 8/10-bit**（720p `228.9/176.9 FPS`、4K Main10 `40.5 FPS`）与 **AV1 8/10-bit**（720p `290.7/185.9 FPS`、4K 10-bit `48.7 FPS`，已修复 Chrome 多标签页暂停切换与动态切分辨率死锁），NV12/P010 输出与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
 | ✅ | 媒体 | VideoToolbox 硬件视频编码引擎（VC9000E，H.264 / HEVC） | 已打包进 `liblsvt_h264.dylib`（自动注册，支持 `LS_NO_VPU_ENC=1` 开关），`VTCompressionSession` 原生命中硬件（`UsingHardwareAcceleratedVideoEncoder=TRUE`），实测 **H.264**（1080p `127.1 FPS` / 720p BGRA 录屏全链路 `135.0 FPS`）与 **HEVC**（1080p 全链路 `92.9 FPS` / 720p BGRA `146.9 FPS`）编解码闭环零错误（注：官方 `gf_drv_video.so` 未开放 AV1 编码） |
@@ -73,12 +73,12 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.13)         |   LsAudio.kext (1.0.0)          |
-|   IOAccelerator 代理/遥测/限速  |   原生 IOAudioFamily DP 音频    |
+|   LsAccel.kext (1.1.13)         |   LsAudio.kext (1.0.1)          |
+|   IOAccelerator 代理/遥测/限速  |   按需热插拔 IOAudioFamily 音频 |
 +----------------+----------------+----------------+----------------+
 | LsGopFB.kext   |         LsDRM.kext (1.3.31)                      |
-| (1.2.15)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE) · MSI   |
-| VRR/HDR/HAU/LUT|  Clock Gating · Boost · Guilty VM · VPU · 遥测  |
+| (1.2.16)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE) · MSI   |
+| VRR/HDR/HAU/RGB|  Clock Gating · Boost · Guilty VM · VPU · 遥测  |
 +----------------+--------------------------------------------------+
 |     Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006 & 4c54:5010)   |
 +-------------------------------------------------------------------+

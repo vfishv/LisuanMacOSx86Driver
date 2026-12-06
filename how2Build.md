@@ -53,10 +53,10 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 ### 2.1 构建内核扩展（4 个 kext）
 
 ```bash
-# 1) 显示驱动 LsGopFB.kext (1.2.15)
+# 1) 显示驱动 LsGopFB.kext (1.2.16)
 (cd ls-gopfb && ./build.sh)
 
-# 2) 原生 DP / HDMI 硬件音频驱动 LsAudio.kext (1.0.0，含离线 DSP/HDA/ELD 单测)
+# 2) 原生 DP / HDMI 硬件音频驱动 LsAudio.kext (1.0.1，含离线 DSP/HDA/ELD 单测)
 (cd ls-audio && ./build.sh)
 
 # 3) 加速与合成代理 LsAccel.kext (1.1.13)
@@ -153,8 +153,8 @@ sudo bash ls-drm/install-lsdrm-1.3.31-cg-default-on.sh
 # 安装 LsAccel 1.1.13（200/s 日志限速 + 10-bit 扫描适配 + 逐进程 GPU 统计）
 sudo bash ls-accel/install-lsaccel-1.1.13-lograte.sh
 
-# 联合安装 LsAudio 1.0.0 + LsGopFB 1.2.15（原生 DP/HDMI 硬件音频 + 多屏 HDR10 静态元数据 + VRR + 硬件光标）
-sudo bash ls-audio/install-lsaudio-1.0.0-lsgopfb-1.2.15.sh
+# 联合安装 LsAudio 1.0.1 + LsGopFB 1.2.16（按需热插拔 DP/HDMI 硬件音频 + DP VESA Full Range 全范围 + 恒等 Gamma 10-bit 旁路 + HDR10 + VRR + 硬件光标）
+sudo bash ls-audio/install-lsaudio-1.0.1-lsgopfb-1.2.16.sh
 ```
 
 > 如需全栈一并更新 `LsDRM.kext` / `LsGopFB.kext` / `LsAudio.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新执行 `kmutil create`（或直接运行 Release 包中的 `sudo bash ./install.sh`）即可打包进新 AuxKC。
@@ -200,7 +200,8 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 | 运行期热开关 Ring1 GCE 拷贝环（免重启，默认 `1`，启动急停 `-lsgceoff`） | `sudo sysctl -w debug.lsdrm_gce_blit=0`（或 `=1`） |
 | 运行期热开关零拷贝扫描输出（免重启，默认 `1`，启动急停 `-lszerocopyoff`） | `sudo sysctl -w debug.lsdrm_zerocopy=0`（或 `=1`） |
 | 运行期热开关跨进程共享 VRAM（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`） |
-| 关闭 DP / HDMI 硬件音频（同时禁用 `LsAudio` 与 `LsGopFB` HAU 音频） | OpenCore boot-arg 加 `-lsaudiooff` |
+| 关闭 DP / HDMI 硬件音频 / 强制暴露全部 4 口（排障） | OpenCore boot-arg 加 `-lsaudiooff` / `-lsaudioallpins` |
+| 运行期热切 DP RGB 动态范围（免灭屏，默认 `0=VESA 0–255`） | `sudo sysctl -w debug.lsgopfb_dp_range=0`（或 `=1` 切回 CEA 16–235 对比） |
 | 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 / HDR10 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` / `-lshdroff` |
 | 手动触发 GPU 硬件软复位（免拔电） | `sudo sysctl -w debug.lsdrm_gpu_reset=1` |
 | 开启详细内核/Metal 日志 | boot-arg 加 `-lsverbose`；用户态加 `NVMTL_VERBOSE=1` |
