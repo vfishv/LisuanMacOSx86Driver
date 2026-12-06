@@ -11,7 +11,7 @@
 ## Known Issues
 
 - Changing display resolution may cause a black screen or flickering (e.g. flickering observed when switching resolutions on a Dell monitor).
-- Heavy 3D / WebGL games (e.g. Saltline) now run with zero hangs/watchdogs on `LsDRM 1.3.31` + `LsGopFB 1.2.14` + `LsAccel 1.1.13` + `NVMTLDriver 77C6A8A1`, with default-on hardware DCC/CF VRAM compression, 64 KiB huge pages, PCIe MSI fence IRQ wakeup, A1 hardware clock gating, MCU Boost Lock (`1836 → 1998 MHz`), guilty-VM isolation, zero-exclusion allowlist (`*`), and hardened cross-process single-plane `IOSurface` publish/sync ordering; remaining items are tracked below and in [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md).
+- Heavy 3D / WebGL games (e.g. Saltline) now run with zero hangs/watchdogs on `LsDRM 1.3.31` + `LsGopFB 1.2.15` + `LsAccel 1.1.13` + `LsAudio 1.0.0` + `NVMTLDriver 77C6A8A1`, with default-on hardware DCC/CF VRAM compression, 64 KiB huge pages, PCIe MSI fence IRQ wakeup, A1 hardware clock gating, MCU Boost Lock (`1836 → 1998 MHz`), guilty-VM isolation, native DP/HDMI hardware audio, zero-exclusion allowlist (`*`), and hardened cross-process single-plane `IOSurface` publish/sync ordering; remaining items are tracked below and in [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md).
 
 ---
 
@@ -32,7 +32,7 @@
 
 | Status | Category | Feature | Details |
 | :---: |---|---|---|
-| ✅ | Display | Pure Single-GPU Mixed-Refresh Dual-Display (4K@120Hz + 2K@60Hz), DP VRR (48–120Hz), HW Cursor & 10-bit Pipeline (`LsGopFB 1.2.14`) | Boots standalone without a secondary GPU; supports extended mixed-refresh dual displays (4K@120Hz HBR3+DSC+1C4P PLL + 2K@60Hz), **DP Adaptive-Sync / FreeSync VRR twin modes** (System Settings shows both "Variable 48–120 Hz" and fixed 120/60/50 Hz with zero-flicker fast switch, `-lsvrroff` override), **native hardware cursor plane** (`DISP_CURSOR_PLANE`, `debug.lsgopfb_hwcursor=1`), 10-bit scanout (`DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`), 256×30-bit hardware CRTC Gamma LUT (with 15s reconnect all-black LUT guard and live `debug.lsgopfb_gamma` toggle), VSync-edge atomic flip, and `Rback_Vcounter` phase-locked VBL |
+| ✅ | Display | Pure Single-GPU Mixed-Refresh Dual-Display (4K@120Hz + 2K@60Hz), DP VRR (48–120Hz), HW Cursor, 10-bit & HAU Audio Bridge (`LsGopFB 1.2.15`) | Boots standalone without a secondary GPU; supports extended mixed-refresh dual displays (4K@120Hz HBR3+DSC+1C4P PLL + 2K@60Hz), **DP Adaptive-Sync / FreeSync VRR twin modes** (System Settings shows both "Variable 48–120 Hz" and fixed 120/60/50 Hz with zero-flicker fast switch, `-lsvrroff` override), **native hardware cursor plane** (`DISP_CURSOR_PLANE`, `debug.lsgopfb_hwcursor=1`), 10-bit scanout (`DISP_FB_FMT_X2R10G10B10` / `kIO30BitDirectPixels` + ABI v4 `scanout_30bit`), 256×30-bit hardware CRTC Gamma LUT (with 15s reconnect all-black LUT guard and live `debug.lsgopfb_gamma` toggle), VSync-edge atomic flip, `Rback_Vcounter` phase-locked VBL, plus `1.2.15` GPU-side HAU/ELD DP audio wiring and multi-head HDR sysctl aggregation |
 | ✅ | Display | Pre-Reserved Idle Head 1 Hot-Plug, HPD Sleep Wake & DPMS (`LsGopFB 1.2.13`) | Pre-reserves an idle 64 MiB Head 1 on single-monitor cold boot for instant secondary DP hot-plug (`1.2.13` fixes geometry sync and reconnect black-LUT black screen); supports Display Sleep hot-plug wake via `IODisplayWrangler` and DPMS sleep/wake recovery |
 | ✅ | Display | 7G100 Hardware DMA Blit + Double-Buffered Atomic VSync Flip | 100% hardware presentation; waits for the previous frame's flip latch before blitting, eliminating window-drag tearing |
 | ✅ | Rendering | Metal 3 / Vulkan 1.3 / OpenCL Hardware Acceleration (`NVMTLDriver 77C6A8A1` + `libnvmtl_translate v3.2` + `libvulkan_lisuan B119938B`) | `NVMTLDriver.bundle` (NullMoth 3.2 stability fixes + hardened cross-process single-plane `IOSurface` publish/sync ordering) + `libnvmtl_translate` v3.2 + `libvulkan_lisuan.dylib` (includes `libSC.so` DAGCombiner `MVT::i8` shift infinite-loop fix); Geekbench 7 Metal `12010` / OpenCL passes |
@@ -47,12 +47,12 @@
 | ✅ | Monitoring | Activity Monitor Card + Per-Process GPU Stats & `LisuanMonitor.app` (`LsDRM 1.3.16` + `LsAccel 1.1.10`) | Native macOS Activity Monitor GPU tab / `⌘4` history graphs show live GPU utilization, temperature, fan, VRAM, and **per-process `% GPU` / `GPU Time`** (published via `LsVkProcSubmitter : IOAccelSubmitter2`, verified across 11 live processes, opt-out via `-lsprocstatsoff`); `LisuanMonitor.app` (`1.0.1`, gold 7G icon) provides 6 on-die thermal sensors, power, voltage, 7 clock domains, and 25 Hz utilization |
 | ⬜ | Power | System S3 Sleep / Wake On-Hardware Verification | `LsDRM 1.3.0` `setPowerState` framework merged; pending on-hardware `pmset sleepnow` wake verification |
 | ✅ | Performance | 4K@120Hz Desktop Submission & `WindowServer` Overhead Optimization (P1-A + P1-B + P3) | Completed Compute PSO cache (`6.9×`), async upload pool & query cache (`2.71×`), dedicated `RB_INDEX_GCE` (Ring1) hardware copy ring (`WindowServer` Ring0 GPU **`-59.6%`**), and kernel `pa0`/`OSSymbol` pre-caching (`surfshare=1` remains `0` by default due to forced `LINEAR` tiling slowdown on 4K desktop) |
-| ⬜ | Audio | DP / HDMI Hardware Audio Output (PCI `4c54:5010`) | Wire up the 7G100 onboard HDA audio controller |
+| ✅ | Audio | Native DP / HDMI Hardware Audio Output (PCI `4c54:5010`, `LsAudio 1.0.0` + `LsGopFB 1.2.15`) | Standalone native `IOAudioFamily` kext (zero Lilu / zero `AppleALC` / zero `AppleHDA` patching; coexists cleanly with onboard Realtek audio) directly driving the 7G100 HDA controller (`GCAP=0x4001` 4 OSS / 64OK, Codec `0x4c545020` @ CAD 1) and GPU HAU ELD FIFO; cold-boot verified with live audio playback, auto-discovered ELD monitor names (`DELL U2725QE (DP D)` / `HD270 DP (DP A)`), 44.1/48/96/192 kHz × 16/24-bit stereo LPCM, pure-integer zero-SSE clipper (`0 LSB` error) + native Volume slider & Mute, pure MSI interrupts (`msi=1`, `timer_cnt=0`), and `-lsaudiooff` kill switch |
 | ✅ | Media | Hardware Video Decode Engine (VC9000D VCMD + `gf_drv_video.so`) | Verified 22 hardware profiles on macOS 15 silicon; H.264 128×128 first-frame hardware NV12 output matches FFmpeg software decode with **0 error (`max_diff=0`)** |
 | ✅ | Media | VideoToolbox Hardware Video Decoder Plugin (`liblsvt_h264.dylib`) | Auto-registered via `NVMTLDriver.bundle`; supports **H.264** (1080p `149.3 FPS`), **HEVC 8/10-bit** (720p `228.9/176.9 FPS`, 4K Main10 `40.5 FPS`), and **AV1 8/10-bit** (720p `290.7/185.9 FPS`, 4K 10-bit `48.7 FPS`, Chrome multi-tab pause/switch & dynamic resolution-change deadlocks fixed); NV12/P010 output matches FFmpeg software decode with **0 error (`max_diff=0`)** |
 | ✅ | Media | VideoToolbox Hardware Video Encoder Engine (VC9000E, H.264 / HEVC) | Bundled into `liblsvt_h264.dylib` (auto-registered, opt-out via `LS_NO_VPU_ENC=1`); `VTCompressionSession` hits hardware natively (`UsingHardwareAcceleratedVideoEncoder=TRUE`); verified **H.264** (1080p `127.1 FPS` / 720p BGRA screen-record pipeline `135.0 FPS`) and **HEVC** (1080p `92.9 FPS` / 720p BGRA `146.9 FPS`) encode-decode round-trip with zero errors (note: official `gf_drv_video.so` does not expose AV1 encode) |
 | ✅ | Compatibility | Zero-Exclusion Allowlist (`nvmtl-allow.txt` = `*`, `NVMTLDriver 77C6A8A1`) | Re-enabled `SecurityAgent` via safe no-op compute pipeline for unsupported stage-in layouts (fixing `SIGFPE` logout), and cleared `-VTDecoderXPCService` / `-WallpaperVideoExtension` via read-only shared shader cache fallback (`/Library/GPUBundles/nvmtl/{aircache,spvcache}`) + `prewarm_vt_cache`; cold-boot verified with both XPC services running `NVMTLDriver` with 0 crashes |
-| 🚧 | Display | DP HDR10 Static Metadata Output (`LsGopFB 1.2.14`) | Implemented EDID CTA-861 Ext `0x06` parsing, BT.2020/BT.2100 10-bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP (`0x87` v1.3), double-buffered zero-flicker SDP FIFO live updates, `kIOFBHDRMetaDataAttribute` (`'hdrm'`), automatic CRTC Gamma LUT bypass while HDR is active, and `-lshdroff` kill switch; cold-boot verified with 0 regression; live HDR panel signal verification pending enabling Smart HDR on the Dell U2725QE OSD |
+| ✅ | Display | DP HDR10 Static Metadata Output (`LsGopFB 1.2.14` → `1.2.15`) | Implemented EDID CTA-861 Ext `0x06` (ST 2084) parsing, BT.2020/BT.2100 10-bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP (`0x87` v1.3), double-buffered zero-flicker SDP FIFO live updates, `kIOFBHDRMetaDataAttribute` (`'hdrm'`), automatic CRTC Gamma LUT bypass while HDR is active, and `-lshdroff` kill switch; enabling Smart HDR on Dell U2725QE live-refreshes `IOFBTimingRange` and 53 HDR10 twin modes without reboot and exposes the native macOS System Settings HDR switch; `1.2.15` adds multi-head `debug.lsgopfb_hdr*` sysctl visibility and control |
 | ✅ | Rendering | WebGL Single-Element Sampler Array Fix (`fps3ademo-saltline` White Screen, `libnvmtl_translate FF0EEC74`) | Patch [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) fixes `metal2vulkan` rejecting Three.js/ANGLE `array<sampler, 1>` (`byval([1 x ptr addrspace(2)])`), eliminating GPU process crashes and WebGL white screens; integrated into CI and verified on hardware |
 | ✅ | Stability | `LsDRM` Ring0 Flow Control / `kcmd` Guard / Real `drm_syncobj` / High-DMA Limits & WindowServer 40s Watchdog Fix (`LsDRM 1.3.26` + `libvulkan_lisuan 6ED78880`) | Ring0 `mmio_head` free-space checks, 64 KiB `kcmd` (2048-slot) retirement guard, lock-free non-stealing `procid` eviction, real `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`, and WindowServer/Blit high-priority gate + `hw_limit=4` (`per_owner_cap=2` matching Linux `lisuan_ring.c:110`); `1.3.21+` raises `LS_MAX_DMA_PER_CS` to `1000` and `LS_MAX_CS_SYNCOBJS` to `256` (heap path for `>16`), guards VPU `dma_count==0` dispatch from hijacking GFX fences, adds `LS_GF_CS` error logging and `WAIT_SUBMIT >5s` binary syncobj drain fallback (`reset_count=0`, `syncobj_timeouts=0`, `--ws-preflight 9/9 PASS`) |
 | ✅ | Advanced | Overclock Toggle (MCU Boost Lock: 1836 → 1998 MHz, `LsDRM 1.3.28` + `LisuanMonitor`) | Wired 7G100 MCU mailbox Boost Lock interface with interactive toggle in `LisuanMonitor.app` |
@@ -73,14 +73,14 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.13)         |                                 |
-|   IOAccelerator proxy/rate cap  |                                 |
+|   LsAccel.kext (1.1.13)         |   LsAudio.kext (1.0.0)          |
+|   IOAccelerator proxy/rate cap  |   Native IOAudioFamily DP Audio |
 +----------------+----------------+----------------+----------------+
 | LsGopFB.kext   |         LsDRM.kext (1.3.31)                      |
-| (1.2.14)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE) · MSI   |
-| VRR/HDR/Cur/LUT|  Clock Gating · Boost · Guilty VM · VPU · Stats  |
+| (1.2.15)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE) · MSI   |
+| VRR/HDR/HAU/LUT|  Clock Gating · Boost · Guilty VM · VPU · Stats  |
 +----------------+--------------------------------------------------+
-|       Lisuan LX 7G100 Founders Edition Hardware (4c54:5006)       |
+|   Lisuan LX 7G100 Founders Edition Hardware (4c54:5006 & 5010)    |
 +-------------------------------------------------------------------+
 ```
 
@@ -91,7 +91,8 @@
 | Directory / File | Description |
 |---|---|
 | `ls-drm/` | `LsDRM.kext` kernel rendering driver, hardware primitive verifier (`verify_hw_primitives.c`), and offline regression suite (`test_render_core_offline.c`) |
-| `ls-gopfb/` | `LsGopFB.kext` (includes single-GPU `LsAmdGopFB` WSAA subclass, DDM display engine, hot-plug, DPMS, hardware VSync flip, and Gamma LUT) |
+| `ls-gopfb/` | `LsGopFB.kext` (includes single-GPU `LsAmdGopFB` WSAA subclass, DDM display engine, VRR, HDR10, HAU ELD audio, hot-plug, DPMS, hardware VSync flip, and Gamma LUT) |
+| `ls-audio/` | `LsAudio.kext` (standalone native `IOAudioFamily` DP/HDMI hardware audio driver for PCI `4c54:5010`; zero Lilu/AppleALC) |
 | `ls-accel/` | `LsAccel.kext` (`IOAccelerator` sandbox proxy and hardware DMA Blit presentation pipeline) |
 | `ls-vk-bridge/` | `libvulkan_lisuan.dylib` Vulkan 1.3 bridge, ELF host loader, and IOKit DRM transport |
 | `ls-metal-plugin/` | `NVMTLDriver.bundle` Metal 3 driver plugin, `stage2_metal_test` regression tests, and deployment scripts |
@@ -150,7 +151,7 @@ sysctl debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs
 - This repository is licensed under the **[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0/)** (noncommercial use, personal study, and technical research only) to remain license-compatible with upstream reference projects:
   - `ls-metal-plugin/` and the `IOFramebuffer` / `IOAccelerator` / Metal 3 translation architecture reference [NullMoth `nvidia-macos-driver`](https://github.com/NullMoth/nvidia-macos-driver) (PolyForm Noncommercial 1.0.0);
   - Hardware register definitions and command packet primitives are ported under the MIT terms of Lisuan's official Linux driver (`lisuangpu-dkms-262.2.0.56`, Dual MIT / GPL-2.0) and verified bit-for-bit offline via `verify_hw_primitives`;
-  - Original source code in `ls-drm/`, `ls-gopfb/`, `ls-accel/`, `ls-vk-bridge/`, `ls-vpu/`, and `ls-gpu-monitor/` is likewise governed by this repository's license without conflicting with the third-party terms above.
+  - Original source code in `ls-drm/`, `ls-gopfb/`, `ls-audio/`, `ls-accel/`, `ls-vk-bridge/`, `ls-vpu/`, and `ls-gpu-monitor/` is likewise governed by this repository's license without conflicting with the third-party terms above.
 - Official closed-source Linux userspace binaries (`libvulkan_gf.so`, `libSC.so`, `gf_drv_video.so`) are **not included in this repository**. Users must download them directly from Lisuan Tech and comply with Lisuan Tech's software license agreement.
 
 ---

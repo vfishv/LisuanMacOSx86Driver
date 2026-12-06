@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-07 05:12  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.31`** `DCA8A5CE` + **`LsAccel 1.1.13`** `14574350` + **`LsGopFB 1.2.14`** `059F48E0` + **`libnvmtl_translate v3.2`** `7513AB19` + **`liblsvt_h264`** `0277EA2B` + **`NVMTLDriver`** `77C6A8A1` + **`libvulkan_lisuan.dylib`** `B119938B`：涵盖 MCU Boost Lock、Guilty VM 隔离、PCIe MSI 围栏中断、A1 硬件时钟门控默认开启、DP VRR（48–120Hz 孪生模式与固定档共存）、预留空闲 Head 1 随时热插拔 + 15s 全黑 Gamma LUT 防护、硬件光标平面、DP HDR10 静态元数据基础栈、`libSC.so` `MVT::i8` 移位死循环修复、跨进程单平面 `IOSurface` 同步顺序加固，以及 **白名单零排除（`nvmtl-allow.txt` 仅 `*`）+ 只读共享着色器缓存回退**！）  
+> **最后更新**：2026-12-07 05:50  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.31`** `DCA8A5CE` + **`LsAccel 1.1.13`** `14574350` + **`LsGopFB 1.2.15`** `9E39430C` + **`LsAudio 1.0.0`** `E916D213` + **`libnvmtl_translate v3.2`** `7513AB19` + **`liblsvt_h264`** `0277EA2B` + **`NVMTLDriver`** `77C6A8A1` + **`libvulkan_lisuan.dylib`** `B119938B`：涵盖 MCU Boost Lock、Guilty VM 隔离、PCIe MSI 围栏中断、A1 硬件时钟门控默认开启、DP VRR（48–120Hz 孪生模式与固定档共存）、预留空闲 Head 1 随时热插拔 + 15s 全黑 Gamma LUT 防护、硬件光标平面、**DP HDR10 静态元数据（系统设置原生「高动态范围（HDR）」开关已点亮）**、**独立原生 DP/HDMI 硬件音频（PCI `4c54:5010`，零 Lilu/AppleALC，MSI 中断一次出声）**、`libSC.so` `MVT::i8` 移位死循环修复、跨进程单平面 `IOSurface` 同步顺序加固，以及 **白名单零排除（`nvmtl-allow.txt` 仅 `*`）+ 只读共享着色器缓存回退**！）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -11,7 +11,8 @@
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
 | `LsDRM.kext` | **`1.3.31`** (`DCA8A5CE`) | **`1.3.31`** (`DCA8A5CE`) | ✅ 已冷启验通！在 `1.3.26`（硬件 DCC/CF 80 MiB 压缩池 + 64 KiB GPU 显存大页 + `hw_limit=4` + Ring1 GCE 独立拷贝环）基础上，新增：① **`1.3.28` MCU Boost Lock（`1836 → 1998 MHz`）+ Guilty VM 故障隔离**；② **`1.3.29–1.3.30` PCIe MSI Phb 围栏硬件中断唤醒默认开启**（`debug.lsdrm_irq_wait=1`，10 ms 兜底上限，145 万+ 次实机中断 0 误触发/0 风暴/0 复位）；③ **`1.3.31` A1 硬件时钟门控默认开启**（`debug.lsdrm_cg=1`，`-lscgoff` 急停） |
-| `LsGopFB.kext` | **`1.2.14`** (`059F48E0`) | **`1.2.14`** (`059F48E0`) | ✅ 已冷启验通（零回归）！涵盖 4K@120Hz + 2K@60Hz 混刷双屏、`1.2.8` 原生硬件光标平面（`DISP_CURSOR_PLANE`）、`1.2.9–1.2.12` 息屏 HPD 唤醒 + 单屏预留空闲 Head 1 随时热插副屏 + **DP Adaptive-Sync / FreeSync VRR 孪生模式**（48–120 Hz 与固定 120/60/50 Hz 共存，零闪烁快切）、`1.2.13` 副屏热插拔黑屏根治（几何同步 + 15s 全黑 Gamma LUT 拦截 + `Gam_Sw_Flip_Trig` 锁存 + `debug.lsgopfb_gamma` 实时开关），以及 **`1.2.14` DP HDR10 静态元数据基础栈**（CTA-861 Ext `0x06` 解析、BT.2020/BT.2100 10 bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP 0x87 v1.3、双缓冲零闪烁热更新、`kIOFBHDRMetaDataAttribute`、HDR 态自动旁路 Gamma LUT、`-lshdroff` 开关；待显示器 OSD 开启 Smart HDR 暴露 EDID Ext `0x06` 后验收实屏 HDR 输出） |
+| `LsGopFB.kext` | **`1.2.15`** (`9E39430C`) | **`1.2.15`** (`9E39430C`) | ✅ 已冷启验通！涵盖 4K@120Hz + 2K@60Hz 混刷双屏、`1.2.8` 原生硬件光标平面、`1.2.9–1.2.12` 息屏 HPD 唤醒 + 单屏预留空闲 Head 1 随时热插副屏 + **DP Adaptive-Sync / FreeSync VRR 孪生模式**、`1.2.13` 副屏热插拔黑屏根治、`1.2.14` **DP HDR10 静态元数据**（DELL U2725QE 开启 Smart HDR 后免重启热更新 `IOFBTimingRange` 与 53 档 HDR10 孪生模式，macOS 系统设置原生出现「高动态范围（HDR）」开关），以及 **`1.2.15` GPU 侧 HAU/ELD DP 音频桥接**（`disp_codec_hw_init` + `display_codec_dpms` + `HAU_REG65=0x01010101` + `Reg_Dpt_Reg0/0b/0c/0d`，实测 `debug.lsgopfb_audio_mask=0x9` 与 `DP_A`/`DP_D` 一一对应，`-lsaudiooff` 急停）+ 多屏 `debug.lsgopfb_hdr*` 聚合观测 |
+| `LsAudio.kext` | **`1.0.0`** (`E916D213`) | **`1.0.0`** (`E916D213`) | ✅ 一次冷启实机出声！独立原生 `IOAudioFamily` 驱动（零 Lilu / 零 `AppleALC` / 零 `AppleHDA` 补丁，与板载 Realtek `AppleHDAController` 100% 共存），直驱 PCI `4c54:5010`（实测 `GCAP=0x4001` 4 路 OSS / 64OK、`STATESTS=0x2` CAD 1、Codec `0x4c545020`、4 个 DP 输出 Pin、`eld_mask=0x9` 自动命名为 `DELL U2725QE (DP D)` / `HD270 DP (DP A)`）；支持 44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器（`fp_insns=0`、0 LSB 误差）+ 原生音量滑块与静音、纯硬件 MSI 环回中断（`msi=1`、`irq_cnt=719`、`timer_cnt=0`），支持 `-lsaudiooff` 急停 |
 | `LsAccel.kext` | **`1.1.13`** (`14574350`) | **`1.1.13`** (`14574350`) | ✅ 已冷启验通！在 `1.1.12`（`IOSurface::getLockSeed()` ABI v2 + `start()` 预缓存 9 个高频 `OSSymbol *` + 10-bit `l10r`/`BGRA`/`RGhA` 转换）基础上，`1.1.13` 新增 200/s 内核日志限速（#382） |
 | `libvulkan_lisuan.dylib` | **`B119938B`** | **`B119938B`** | ✅ 已冷启验通！接入真实 `drmSyncobj*`、`LS_VK_INI*`、IOKit-first 零泄漏，并合入 `504982e` 修复 `libSC.so` `DAGCombiner` 在 `MVT::i8` 移位上的死循环 |
 | `libnvmtl_translate.dylib` | **`7513AB19`** | **`7513AB19`** | ✅ NullMoth `v3.2` + `patches/translator-single-element-sampler-array.patch`（单元素采样器数组修复 + v3.2 翻译稳定性改进） |
@@ -127,8 +128,11 @@
     4. **64 KiB GPU 显存大页（`MEM_TYPE_64KB`）+ 默认 `hw_limit = 4`（已于 `LsDRM 1.3.26` `CC78F9B7` 冷启验通，2026-12-06！）**：对齐 Linux `lisuan_drv.c:310` / `lisuan_vm_cpu.c:61,195-219`，4K/64K 虚拟地址池硬隔离（零 L1 PDE 冲突）、仅 `>= 64 KiB` VRAM BO 启用大页（`< 64 KiB` 保持 4 KiB 保护 256 MiB BAR0，`vram_mb = 87 MiB` 零膨胀）、`ls_render_walk_pt_owner()` 与 `CF_TRACE` 同步适配 L1 bit 5 64K 物理地址还原，并默认 `debug.lsdrm_hw_limit = 4`（普通应用双在途）。实机冷启 `pt_l2_64k = 696`、`huge_bos = 34,359`、4K 64 MiB RT 写带宽在 DCC 之上再提 **`+9.8% ~ +15.6%`**（未压缩 `197 → 220.9–227.8 GB/s`、DCC `376.6 → 413.6–418.9 GB/s`），`test_cf_profile` 20/20 + `test_cf_decode3` 7/7 + `--ws-preflight` 9/9 + VC9000E/D 4/4 全 PASS、`reset_count = 0`。安装脚本：[install-lsdrm-1.3.26-hugepage-hwlimit4.sh](ls-drm/install-lsdrm-1.3.26-hugepage-hwlimit4.sh)。
 - [x] **为 `https://github.com/vfishv/LisuanMacOSx86Driver` 接入 GitHub Actions 自动编译产物（已完成）**
   - 已在 GitHub 仓库部署 `.github/workflows/release.yml` + `tools/ci-build-release.sh`（支持 `v*` tag 自动发布与 `workflow_dispatch` 手动触发），在 `macos-15` runner 上全栈交叉编译 9 个 `x86_64` Mach-O 产物并校验零 Homebrew 链接 / 零闭源 `.so` 泄漏（已首通 `v1.3.6`，同步升级至 `v1.3.14`）。
-- [ ] **DP / HDMI 音频输出（PCI `4c54:5010`）**
-  - 目标：让 7G100 自带的 HDMI/DP 音频控制器在 macOS 音频输出设备中可用。
+- [x] **DP / HDMI 原生硬件音频输出（PCI `4c54:5010`，`LsAudio 1.0.0` `E916D213` + `LsGopFB 1.2.15` `9E39430C`，2026-12-07 一次冷启实机出声！）**
+  - 新增独立原生 `IOAudioDevice` + `IOAudioEngine` 驱动 `ls-audio/`（仅链接 Apple 公开 `IOAudioFamily` / `IOPCIFamily`，零 Lilu、零 `AppleALC`、零 `AppleHDA` 补丁，与板载 Realtek `AppleHDAController` 完全共存）；
+  - `LsGopFB 1.2.15` 接入官方 DDM `disp_codec_hw_init()` + `display_codec_dpms()`（写 ELD FIFO `7+port`、PinSense、DIP/HAU 使能、`HAU_REG65+port*10 = 0x01010101`）与 DP 编码器音频寄存器（`Reg_Dpt_Reg0/0b/0c/0d`）；
+  - `LsAudio 1.0.0` 动态扫描 `STATESTS`（命中 CAD 1 Codec `0x4c545020`、`GCAP=0x4001` 4 路 OSS / 64OK）、枚举 4 个 DP 输出 Pin、解析显示器 ELD 自动命名（`DELL U2725QE (DP D)` / `HD270 DP (DP A)`）、写入 8 槽 2ch ASP 映射与 CEA-861 DP/HDMI Audio InfoFrame DIP，内建纯整数 IEEE-754 `float32 → S16LE / S24_in_32_MSB` 裁剪器（`-mno-sse -mno-sse2`，`fp_insns=0`，21,007 样本离线单测 0 LSB 误差）与三次方 Q16 原生音量滑块/静音控制；
+  - 实机冷启一次出声：`debug.lsaudio_msi=1`、`debug.lsaudio_irq_cnt=719`、`debug.lsaudio_timer_cnt=0`、`debug.lsaudio_eld_mask=9` 与 `debug.lsgopfb_audio_mask=9` 精确一致，`system_profiler SPAudioDataType` 显示 `DELL U2725QE (DP D)` 为默认系统输出且声音清晰正常；安装脚本：[install-lsaudio-1.0.0-lsgopfb-1.2.15.sh](ls-audio/install-lsaudio-1.0.0-lsgopfb-1.2.15.sh)（支持 `-lsaudiooff` 急停）。
 
 ### P2 — 完备性与进阶打磨
 - [x] **白名单零排除（`/Library/GPUBundles/nvmtl-allow.txt` 全部 3 个排除项已清零，`NVMTLDriver 77C6A8A1`，2026-12-07 冷启验通！）**
@@ -141,9 +145,9 @@
 - [x] **PCIe MSI Phb 围栏中断唤醒 + A1 硬件时钟门控默认启用（`LsDRM 1.3.29 → 1.3.31`，2026-12-07 冷启验通！）**
   - `1.3.29–1.3.30`（`8c57d35` / `abac798`）：接入 PCIe MSI 围栏硬件中断默认开启（`debug.lsdrm_irq_wait=1`，10 ms 兜底，145 万+ 次实机中断 0 误触发/0 风暴/0 复位）；
   - `1.3.31`（`17dce9c`）：默认开启 A1 硬件时钟门控（`debug.lsdrm_cg=1`，`-lscgoff` 急停）。
-- [ ] **DP HDR10 静态元数据输出验收（`LsGopFB 1.2.14` `059F48E0` 已冷启加载零回归，待显示器 OSD 开启 Smart HDR 后验收实屏输出）**
+- [x] **DP HDR10 静态元数据输出与系统设置 HDR 开关（`LsGopFB 1.2.14` → `1.2.15`，2026-12-07 实机验通！）**
   - 已实现 EDID CTA-861 Ext `0x06`（ST 2084 + 亮度码）解析、BT.2020/BT.2100 10 bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP（`0x87` v1.3）、双缓冲 SDP FIFO 零闪烁热更新、`kIOFBHDRMetaDataAttribute`、HDR 态自动旁路 Gamma LUT 与 `debug.lsgopfb_hdr*` sysctl（`-lshdroff` 开关）；
-  - 剩余项：待 DELL U2725QE 在 OSD 开启 Smart HDR 暴露 EDID CTA Ext `0x06` 后验收显示器 HDR10 信号与系统设置 HDR 开关，并按需补齐多头 `debug.lsgopfb_hdr` 选择（双屏开机时 Dell 可能位于 Head 1）及 `LsAccel` AGDC `0x921` HDR 字段。
+  - 实机在 DELL U2725QE OSD 开启 Smart HDR 后，显示器 EDID 动态切换为 `0x4363`（含 CTA Ext `0x05` BT.2020 + Ext `0x06` ST 2084 ~630 nits），`LsGopFB` 免重启热更新 `IOFBTimingRange` 与 53 档 HDR10 孪生模式，macOS 系统设置原生出现 **「高动态范围（HDR）」** 开关；`1.2.15` 进一步升级 `debug.lsgopfb_hdr*` 支持多屏聚合观测与目标头切换。
 - [ ] **MSI 杂项向量（Vector 1：MHB 故障 / 显示 IRQ，`LsDRM 1.3.32` 规划中）**：已完成 `IOPCIFamily` 与 `misc.dis` 离线分析（`configureInterrupts` 追加 MSI 项须取末尾 2 槽、保持 VPU VCMD 位 `0x3c000000` 屏蔽）。
 - [x] **硬件视频解码（VideoToolbox / 7G100 VC9000D — H.264 + HEVC 8/10-bit + AV1 8/10-bit 全线真卡 bit-exact 验通！）**：
   - `LsDRM 1.3.6` VCMD 引擎 + `ls-vpu` 统一 `liblsvt_h264.dylib`（共享 `gf_drv_video.so` + `IOAccelLsDRMClient` 单例）+ `NVMTLDriver.bundle` 自动注册；
@@ -161,7 +165,7 @@
 
 ```bash
 # 核对已加载 kext 版本与 UUID
-kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB'
+kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
 
 # 查看硬件呈现、逐进程统计与实时 GPU 利用率计数器
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
@@ -179,10 +183,17 @@ sysctl debug.lsdrm_cg debug.lsdrm_irq_wait \
        debug.lsdrm_vram_mb debug.lsdrm_invis_mb debug.lsdrm_invis_spans debug.lsdrm_umaps \
        debug.lsdrm_reset_count
 
-# 查看 LsGopFB 1.2.14 VRR / Gamma / HDR10 诊断状态
+# 查看 LsGopFB 1.2.15 VRR / Gamma / HDR10 / HAU 音频诊断状态
 sysctl debug.lsgopfb_vrr debug.lsgopfb_vrr_cap debug.lsgopfb_gamma \
        debug.lsgopfb_hdr debug.lsgopfb_hdr_cap debug.lsgopfb_hdr_eotf \
-       debug.lsgopfb_hdr_edid_nits debug.lsgopfb_hdr_active debug.lsgopfb_hdr_meta_cnt
+       debug.lsgopfb_hdr_edid_nits debug.lsgopfb_hdr_active debug.lsgopfb_hdr_meta_cnt \
+       debug.lsgopfb_audio_mask
+
+# 查看 LsAudio 1.0.0 DP/HDMI 硬件音频控制器、Codec、ELD 与 MSI 中断状态
+sysctl debug.lsaudio_gcap debug.lsaudio_statests debug.lsaudio_codec_id \
+       debug.lsaudio_pins debug.lsaudio_eld_mask debug.lsaudio_active \
+       debug.lsaudio_msi debug.lsaudio_irq_cnt debug.lsaudio_timer_cnt \
+       debug.lsaudio_starts debug.lsaudio_lpib
 
 # 运行 Metal 3 合成回归测试
 ./ls-metal-plugin/stage2_metal_test --ws-preflight

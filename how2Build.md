@@ -50,21 +50,25 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 
 以下所有命令默认在仓库根目录执行。
 
-### 2.1 构建内核扩展（3 个 kext）
+### 2.1 构建内核扩展（4 个 kext）
 
 ```bash
-# 1) 显示驱动 LsGopFB.kext (1.2.14)
+# 1) 显示驱动 LsGopFB.kext (1.2.15)
 (cd ls-gopfb && ./build.sh)
 
-# 2) 加速与合成代理 LsAccel.kext (1.1.13)
+# 2) 原生 DP / HDMI 硬件音频驱动 LsAudio.kext (1.0.0，含离线 DSP/HDA/ELD 单测)
+(cd ls-audio && ./build.sh)
+
+# 3) 加速与合成代理 LsAccel.kext (1.1.13)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.31)
+# 4) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.31)
 (cd ls-drm && ./build.sh)
 ```
 
 构建产物分别位于：
 - `ls-gopfb/build/LsGopFB.kext`
+- `ls-audio/build/LsAudio.kext`
 - `ls-accel/build/LsAccel.kext`
 - `ls-drm/build/LsDRM.kext`
 
@@ -149,11 +153,11 @@ sudo bash ls-drm/install-lsdrm-1.3.31-cg-default-on.sh
 # 安装 LsAccel 1.1.13（200/s 日志限速 + 10-bit 扫描适配 + 逐进程 GPU 统计）
 sudo bash ls-accel/install-lsaccel-1.1.13-lograte.sh
 
-# 安装 LsGopFB 1.2.14（DP VRR 孪生模式 + 预留 Head 1 热插拔/Gamma 防黑 + 硬件光标 + DP HDR10 静态元数据）
-sudo bash ls-gopfb/install-lsgopfb-1.2.14-hdr10.sh
+# 联合安装 LsAudio 1.0.0 + LsGopFB 1.2.15（原生 DP/HDMI 硬件音频 + 多屏 HDR10 静态元数据 + VRR + 硬件光标）
+sudo bash ls-audio/install-lsaudio-1.0.0-lsgopfb-1.2.15.sh
 ```
 
-> 如需全栈一并更新 `LsDRM.kext` / `LsGopFB.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新执行 `kmutil create`（或直接运行 Release 包中的 `sudo bash ./install.sh`）即可打包进新 AuxKC。
+> 如需全栈一并更新 `LsDRM.kext` / `LsGopFB.kext` / `LsAudio.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新执行 `kmutil create`（或直接运行 Release 包中的 `sudo bash ./install.sh`）即可打包进新 AuxKC。
 
 ---
 
@@ -162,7 +166,7 @@ sudo bash ls-gopfb/install-lsgopfb-1.2.14-hdr10.sh
 ### 4.1 核对已加载 kext 版本与 UUID
 
 ```bash
-kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB'
+kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
 ```
 
 ### 4.2 查看实时传感器与资源池水位
@@ -196,7 +200,8 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 | 运行期热开关 Ring1 GCE 拷贝环（免重启，默认 `1`，启动急停 `-lsgceoff`） | `sudo sysctl -w debug.lsdrm_gce_blit=0`（或 `=1`） |
 | 运行期热开关零拷贝扫描输出（免重启，默认 `1`，启动急停 `-lszerocopyoff`） | `sudo sysctl -w debug.lsdrm_zerocopy=0`（或 `=1`） |
 | 运行期热开关跨进程共享 VRAM（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`） |
-| 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` |
+| 关闭 DP / HDMI 硬件音频（同时禁用 `LsAudio` 与 `LsGopFB` HAU 音频） | OpenCore boot-arg 加 `-lsaudiooff` |
+| 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 / HDR10 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` / `-lshdroff` |
 | 手动触发 GPU 硬件软复位（免拔电） | `sudo sysctl -w debug.lsdrm_gpu_reset=1` |
 | 开启详细内核/Metal 日志 | boot-arg 加 `-lsverbose`；用户态加 `NVMTL_VERBOSE=1` |
 | 彻底禁用 `LsDRM` 应急进桌面 | OpenCore boot-arg 加 `-lsdrmoff`（或 `lsdrm_ro=1` 仅只读探针） |
