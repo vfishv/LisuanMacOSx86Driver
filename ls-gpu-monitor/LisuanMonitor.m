@@ -42,6 +42,8 @@ static NSColor *colorForTemp(double t) {
 typedef struct {
     BOOL hasSensors;
     ls_drm_sensors_v1 s;
+    BOOL hasBoost;
+    BOOL boostOn;
 
     /* Ring0 25 Hz busy % & submit rate */
     double gpuUtilPct;
@@ -266,6 +268,9 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     NSWindow      *_win;
     NSStatusItem  *_statusItem;
     NSMenuItem    *_floatItem;
+    NSMenuItem    *_boostItem;
+    NSButton      *_boostBtn;
+    BOOL           _boostBusy;
 
     /* Header */
     NSTextField   *_hdrSub;
@@ -335,11 +340,16 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     /* 2. IOKit PCIe */
     queryIOKitPCI(&snap);
 
-    /* 3. LsDRM 1.2.7+ MCU & Pool Sensors */
+    /* 3. LsDRM 1.2.7+ MCU & Pool Sensors + 1.3.27 Boost Lock */
     size_t sz = sizeof(snap.s);
     if (sysctlbyname("debug.lsdrm_sensors", &snap.s, &sz, NULL, 0) == 0 &&
         sz >= sizeof(snap.s) && snap.s.version == LS_DRM_SENSORS_ABI_VERSION) {
         snap.hasSensors = YES;
+    }
+    uint32_t boostVal = 0;
+    if (readSysctlU32("debug.lsdrm_boost", &boostVal)) {
+        snap.hasBoost = YES;
+        snap.boostOn  = (boostVal != 0);
     }
 
     /* 4. LsAccel live presentation counters */
@@ -390,6 +400,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LisuanMonitor"];
     [menu addItemWithTitle:@"显示监控窗口" action:@selector(showWindowAction:) keyEquivalent:@"o"];
     _floatItem = [menu addItemWithTitle:@"窗口置顶" action:@selector(toggleFloatAction:) keyEquivalent:@"t"];
+    _boostItem = [menu addItemWithTitle:@"⚡ Boost Lock (1998 MHz)" action:@selector(toggleBoostAction:) keyEquivalent:@"b"];
+    _boostItem.hidden = YES;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"退出 LisuanMonitor" action:@selector(terminate:) keyEquivalent:@"q"];
     _statusItem.menu = menu;
@@ -408,6 +420,88 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     _floatItem.state = isFloating ? NSControlStateValueOff : NSControlStateValueOn;
 }
 
+- (void)updateBoostButton:(BOOL)hasBoost on:(BOOL)on {
+    _boostBtn.hidden = !hasBoost;
+    _boostItem.hidden = !hasBoost;
+    _boostItem.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!hasBoost) return;
+    _boostBtn.enabled = !_boostBusy;
+    _boostItem.enabled = !_boostBusy;
+    NSString *title = _boostBusy ? @"切换中…" : (on ? @"⚡ Boost ON" : @"⚡ Boost OFF");
+    NSColor *fg = _boostBusy ? colMuted() : (on ? colAmber() : [NSColor colorWithWhite:0.78 alpha:1.0]);
+    NSAttributedString *at = [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: fg,
+    }];
+    _boostBtn.attributedTitle = at;
+    _boostBtn.layer.backgroundColor = on
+        ? [NSColor colorWithSRGBRed:0.30 green:0.19 blue:0.04 alpha:0.98].CGColor
+        : [NSColor colorWithSRGBRed:0.16 green:0.19 blue:0.25 alpha:0.95].CGColor;
+    _boostBtn.layer.borderColor = on
+        ? [colAmber() colorWithAlphaComponent:0.85].CGColor
+        : [NSColor colorWithWhite:0.32 alpha:0.75].CGColor;
+}
+
+- (void)toggleBoostAction:(id)sender {
+    (void)sender;
+    if (_boostBusy) return;
+    uint32_t cur = 0;
+    if (!readSysctlU32("debug.lsdrm_boost", &cur)) return;
+    int target = cur ? 0 : 1;
+    _boostBusy = YES;
+    [self updateBoostButton:YES on:(cur != 0)];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = NO;
+        BOOL cancelled = NO;
+        NSString *errMsg = nil;
+        /* Fast path if already running privileged */
+        int newVal = target;
+        if (sysctlbyname("debug.lsdrm_boost", NULL, NULL, &newVal, sizeof(newVal)) == 0) {
+            ok = YES;
+        } else {
+            NSTask *task = [[NSTask alloc] init];
+            task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+            NSString *script = [NSString stringWithFormat:
+                @"do shell script \"/usr/sbin/sysctl -w debug.lsdrm_boost=%d\" with administrator privileges",
+                target];
+            task.arguments = @[ @"-e", script ];
+            NSPipe *errPipe = [NSPipe pipe];
+            task.standardError = errPipe;
+            task.standardOutput = [NSPipe pipe];
+            NSError *launchErr = nil;
+            if ([task launchAndReturnError:&launchErr]) {
+                [task waitUntilExit];
+                if (task.terminationStatus == 0) {
+                    ok = YES;
+                } else {
+                    NSData *ed = [errPipe.fileHandleForReading readDataToEndOfFile];
+                    NSString *es = [[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] ?: @"";
+                    if ([es containsString:@"-128"] || [es containsString:@"User canceled"] || [es containsString:@"用户已取消"]) {
+                        cancelled = YES;
+                    } else {
+                        errMsg = [es stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    }
+                }
+            } else {
+                errMsg = launchErr.localizedDescription;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_boostBusy = NO;
+            [self refreshUI];
+            if (!ok && !cancelled && errMsg.length > 0) {
+                NSAlert *al = [[NSAlert alloc] init];
+                al.messageText = @"切换 Boost Lock 失败";
+                al.informativeText = errMsg;
+                al.alertStyle = NSAlertStyleWarning;
+                if (self->_win.isVisible) [al beginSheetModalForWindow:self->_win completionHandler:nil];
+                else [al runModal];
+            }
+        });
+    });
+}
+
 - (void)buildUI {
     const CGFloat W = 680.0, H = 696.0;
     NSRect frame = NSMakeRect(0, 0, W, H);
@@ -416,6 +510,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
                                          backing:NSBackingStoreBuffered
                                            defer:NO];
     _win.title = @"Lisuan LX 7G100 — GPU 实时监控";
+    _win.releasedWhenClosed = NO;
     _win.backgroundColor = colBG();
     _win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     _win.titlebarAppearsTransparent = YES;
@@ -430,10 +525,22 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
     /* ---- Header ---- */
     [root addSubview:makeLabel(NSMakeRect(20, y + 18, 340, 24), @"Lisuan LX 7G100", 19, NSFontWeightBold, colText(), NSTextAlignmentLeft, NO)];
-    _hdrSub = makeLabel(NSMakeRect(20, y - 2, 430, 18), @"48 CU (3072 FP32) · 12 GiB GDDR6 · 1 MiB L2 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
+    _hdrSub = makeLabel(NSMakeRect(20, y - 2, 420, 18), @"48 CU (3072 FP32) · 12 GiB GDDR6 · 1 MiB L2 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
     [root addSubview:_hdrSub];
 
-    _hdrBadge = makeLabel(NSMakeRect(W - 220, y + 12, 200, 20), @"FW: --", 11.5, NSFontWeightMedium, colCyan(), NSTextAlignmentRight, YES);
+    _boostBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 130, y + 19, 110, 22)];
+    _boostBtn.bordered = NO;
+    _boostBtn.bezelStyle = NSBezelStyleInline;
+    _boostBtn.wantsLayer = YES;
+    _boostBtn.layer.cornerRadius = 11.0;
+    _boostBtn.layer.borderWidth = 1.0;
+    _boostBtn.target = self;
+    _boostBtn.action = @selector(toggleBoostAction:);
+    _boostBtn.toolTip = @"切换 7G100 MCU Boost Lock（普通 1836 MHz ↔ Boost 1998 MHz / GL2 864 MHz）";
+    _boostBtn.hidden = YES;
+    [root addSubview:_boostBtn];
+
+    _hdrBadge = makeLabel(NSMakeRect(W - 220, y - 2, 200, 18), @"FW: --", 11.5, NSFontWeightMedium, colCyan(), NSTextAlignmentRight, YES);
     [root addSubview:_hdrBadge];
 
     /* ---- Notice Banner (visible only when LsDRM < 1.2.7) ---- */
@@ -555,6 +662,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     _bannerBox.hidden = snap.hasSensors;
 
     /* Header */
+    [self updateBoostButton:snap.hasBoost on:snap.boostOn];
     NSString *pciStr = snap.hasSensors && snap.s.pci_unique[0]
                      ? [NSString stringWithUTF8String:snap.s.pci_unique]
                      : [NSString stringWithUTF8String:snap.pciPath];
@@ -698,10 +806,11 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
     /* 7. LsDRM Pool Bar */
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
+        NSString *boostTag = snap.hasBoost ? (snap.boostOn ? @"  ·  Boost: ON" : @"  ·  Boost: OFF") : @"";
         _poolLbl.stringValue = [NSString stringWithFormat:
-            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu",
+            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu%@",
             snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
-            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits];
+            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, boostTag];
     } else {
         _poolLbl.stringValue = [NSString stringWithFormat:
             @"Metal: %s  ·  总显存: %.1f GiB  ·  安装 LsDRM 1.2.7 后显示内核池水位",
@@ -710,7 +819,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
     /* 8. Menu Bar Title */
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
-        _statusItem.button.title = [NSString stringWithFormat:@"7G100 %.0f°C · %.0f%% · %.1fG",
+        _statusItem.button.title = [NSString stringWithFormat:@"7G100%s %.0f°C · %.0f%% · %.1fG",
+                                    (snap.hasBoost && snap.boostOn) ? "⚡" : "",
                                     avgTemp, snap.gpuUtilPct, usedGiB];
     } else if (snap.hasAccel) {
         _statusItem.button.title = [NSString stringWithFormat:@"7G100 · %.0ffps", snap.blitFps];
@@ -796,9 +906,10 @@ static int runCliOnce(void) {
                    snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w);
             printf("Voltage      : Engine %u mV, SoC %u mV\n",
                    snap.s.engine_voltage_mv, snap.s.soc_voltage_mv);
-            printf("Clocks (MHz) : GPC=%u CGM=%u GL2=%u MHB=%u VEM=%u VDD0=%u VDD1=%u\n",
+            printf("Clocks (MHz) : GPC=%u CGM=%u GL2=%u MHB=%u VEM=%u VDD0=%u VDD1=%u%s\n",
                    snap.s.gpc_clk_mhz, snap.s.cgm_clk_mhz, snap.s.gl2_clk_mhz,
-                   snap.s.mhb_clk_mhz, snap.s.vem_clk_mhz, snap.s.vdd0_clk_mhz, snap.s.vdd1_clk_mhz);
+                   snap.s.mhb_clk_mhz, snap.s.vem_clk_mhz, snap.s.vdd0_clk_mhz, snap.s.vdd1_clk_mhz,
+                   snap.hasBoost ? (snap.boostOn ? " [Boost=ON]" : " [Boost=OFF]") : "");
             printf("VRAM         : Vis %.1f MiB + High %.1f MiB / %.2f GiB\n",
                    (double)snap.s.vram_used_vis_bytes / (1024.0*1024.0),
                    (double)snap.s.vram_used_invis_bytes / (1024.0*1024.0),

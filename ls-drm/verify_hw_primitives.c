@@ -619,6 +619,31 @@ int main(void) {
                         acb, (size_t)((uint8_t *)acp - (uint8_t *)acb));
         }
 
+        /* 9. ls_gf_set_boost_lock (LSGKMD.sys 0x14000faec / 0x140027081..0x1400270cb / 0x140014e52..0x140014ee8) */
+        {
+            static const mmio_ev exp_on[4] = {
+                { 1, 0x22e000u, 0x000c0100u },
+                { 1, 0x22e004u, 0x000000ffu },
+                { 1, 0x22e008u, 0x00000003u },
+                { 1, 0x22e080u, 0x00000001u },
+            };
+            static const mmio_ev exp_off[4] = {
+                { 1, 0x22e000u, 0x000c0100u },
+                { 1, 0x22e004u, 0x000000ffu },
+                { 1, 0x22e008u, 0x00000000u },
+                { 1, 0x22e080u, 0x00000001u },
+            };
+            g_nlog_ref = 4; memcpy(g_log_ref, exp_on, sizeof exp_on);
+            g_nlog_c = 0; g_rec_c = 1;
+            ls_gf_set_boost_lock(fake_mmio, 1u);
+            check_mmio("ls_gf_set_boost_lock (ON: arg0=3, LSGKMD.sys)");
+
+            g_nlog_ref = 4; memcpy(g_log_ref, exp_off, sizeof exp_off);
+            g_nlog_c = 0; g_rec_c = 1;
+            ls_gf_set_boost_lock(fake_mmio, 0u);
+            check_mmio("ls_gf_set_boost_lock (OFF: arg0=0, LSGKMD.sys)");
+        }
+
         free(fake_mmio);
         g_mmio_base = saved_base;
     }

@@ -291,11 +291,31 @@ typedef struct ls_render_diag {
     uint32_t cf_get_cell_cnt, cf_alloc_cell_cnt, cf_kmdfmt_cnt, cf_last_cell_idx, cf_last_alloc_fmt, cf_pad2;
     uint64_t cf_cells_used, cf_slot_num, cf_vram_off, cf_gap_size;
     uint32_t huge_page_enabled, pt_l2_64k_count, huge_bos, huge_active;
+    uint32_t ban_enabled, ban_threshold, banned_vms_total, banned_cs_rejects;
 } ls_render_diag;
+
+/* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */
+typedef struct ls_guilty_info {
+    uint64_t owner_id;
+    uint64_t fence;
+    int32_t  bsd_pid;
+    uint32_t hang_count;
+    uint8_t  found;
+    uint8_t  banned;
+    uint8_t  exempt_ws;
+    uint8_t  pad;
+    char     proc_name[32];
+} ls_guilty_info;
+
+void ls_render_set_ban_config(ls_render_dev *dev, int enabled, uint32_t threshold);
+int  ls_render_is_owner_banned(const ls_render_dev *dev, uint64_t owner_id);
+void ls_render_note_banned_reject(ls_render_dev *dev);
+void ls_render_get_last_guilty(const ls_render_dev *dev, ls_guilty_info *out);
 
 void ls_render_get_diag(const ls_render_dev *dev, ls_render_diag *out);
 uint32_t ls_render_is_busy(const ls_render_dev *dev);
 void ls_render_drain_idle(ls_render_dev *dev, uint32_t max_ms);
+int  ls_render_recover_gpu_ex(ls_render_dev *dev, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out);
 int  ls_render_recover_gpu(ls_render_dev *dev, int do_hw_reset);
 
 /* Offline helper: read back a 4KB GPUVA's translated L0->L1->L2 VRAM physical offset */

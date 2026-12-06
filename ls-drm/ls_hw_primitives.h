@@ -98,6 +98,7 @@ void ls_gf_get_hw_clk(uint8_t *mmio, ls_gf_module_clk *out);
 void ls_gf_get_hw_voltage(uint8_t *mmio, ls_gf_voltage *out);
 void ls_gf_get_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out);
 void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out);
+void ls_gf_set_boost_lock(uint8_t *mmio, uint32_t enable);
 void ls_gf_reset_hw(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id, uint8_t crtc_index);
 
 /* ---- From gf_hw_cmds.o (RingBuffer command packet emitters) ---- */

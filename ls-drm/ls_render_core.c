@@ -242,6 +242,8 @@ typedef struct ls_vm {
     uint32_t   bo_count;
     uint32_t   bo_alloc_cursor;
     uint64_t   va_unmap_gen;    /* incremented on any VA unmap / VM reset (invalidates SURF_PUBLISH PT cache) */
+    uint32_t   hang_count;      /* 1.3.28 GPU hangs attributed to this VM */
+    uint8_t    banned;          /* 1.3.28 1 = quarantined after hang_count >= ban_threshold */
     uint8_t    dirty_l0, dirty_l1, dirty_l2, dirty_bypass;
 } ls_vm;
 
@@ -432,6 +434,13 @@ struct ls_render_dev {
     int32_t       cur_bsd_pid;
     char          cur_proc_name[32];
     uint64_t      ws_owner_id;
+
+    /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */
+    int           ban_enabled;
+    uint32_t      ban_threshold;
+    uint32_t      banned_vms_total;
+    uint32_t      banned_cs_rejects;
+    ls_guilty_info last_guilty;
 };
 
 static void copy_proc_name(char dst[32], const char *src) {
@@ -2174,6 +2183,8 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->gce_blit_enabled   = 1;
     d->cf_enabled         = 1; /* 1.3.25: hardware DCC/CF ON by default (-lscfoff & live RW sysctl override) */
     d->huge_page_enabled  = 1; /* 1.3.26: 64 KiB VRAM huge pages ON by default (-lsnohugepage & live RW sysctl override) */
+    d->ban_enabled        = 1; /* 1.3.28: guilty VM isolation ON by default (-lsnoban & live RW sysctl override) */
+    d->ban_threshold      = 1u;
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
         d->hw_pid_vm[pid]    = -1;
         d->hw_pid_fence[pid] = 0;
@@ -2590,6 +2601,10 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
 
     case LS_GF_SYNC_SIGNAL: {
         ls_sync_signal_uapi *si = (ls_sync_signal_uapi *)data;
+        if (ls_render_is_owner_banned(d, d->cur_owner_id)) {
+            d->banned_cs_rejects++;
+            return -EIO;
+        }
         int16_t slot = sync_find_slot(d, si->sync_object_handle);
         if (slot < 0) return -ENOENT;
         ls_sync *sy = &d->syncs[slot];
@@ -2657,6 +2672,10 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         uint32_t sig_cnt = cs->signal_objects.syncobj_count;
         if (cs->dma_count > LS_MAX_DMA_PER_CS) return -EINVAL;
         if (sig_cnt > LS_MAX_CS_SYNCOBJS) return -EINVAL;
+        if (ls_render_is_owner_banned(d, d->cur_owner_id)) {
+            d->banned_cs_rejects++;
+            return -EIO;
+        }
         if (cs->dma_count == 0u && sig_cnt == 0u) return 0;
 
         uint32_t sig_h_stack[16];
@@ -3075,9 +3094,11 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
             d->hw_pid_vm[vm->procid]    = -1;
             d->hw_pid_fence[vm->procid] = 0;
         }
-        vm->procid   = 0;
-        vm->used     = 0;
-        vm->owner_id = 0;
+        vm->procid     = 0;
+        vm->hang_count = 0;
+        vm->banned     = 0;
+        vm->used       = 0;
+        vm->owner_id   = 0;
         break;
     }
 }
@@ -3153,6 +3174,35 @@ void ls_render_set_cf_enable(ls_render_dev *d, int enabled) {
 void ls_render_set_huge_page(ls_render_dev *d, int enabled) {
     if (!d) return;
     d->huge_page_enabled = enabled ? 1 : 0;
+}
+
+void ls_render_set_ban_config(ls_render_dev *d, int enabled, uint32_t threshold) {
+    if (!d) return;
+    d->ban_enabled = enabled ? 1 : 0;
+    if (threshold == 0u) threshold = 1u;
+    if (threshold > 16u) threshold = 16u;
+    d->ban_threshold = threshold;
+}
+
+int ls_render_is_owner_banned(const ls_render_dev *d, uint64_t owner_id) {
+    if (!d || !d->ban_enabled || owner_id == 0ULL || owner_id == LS_BLIT_OWNER_ID) return 0;
+    if (d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) return 0;
+    const ls_vm *vm = vm_find_const(d, owner_id, NULL);
+    if (!vm || !vm->banned) return 0;
+    if (is_windowserver_name(vm->proc_name)) return 0;
+    return 1;
+}
+
+void ls_render_note_banned_reject(ls_render_dev *d) {
+    if (!d) return;
+    d->banned_cs_rejects++;
+}
+
+void ls_render_get_last_guilty(const ls_render_dev *d, ls_guilty_info *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (!d) return;
+    *out = d->last_guilty;
 }
 
 int ls_render_take_pending_cf_fence(ls_render_dev *d, uint64_t *fence_out, uint64_t *fence_vram_off_out) {
@@ -3363,6 +3413,10 @@ int ls_render_syncobj_eval_wait(ls_render_dev *d, const uint32_t *handles,
     if (first_signaled_out) *first_signaled_out = 0u;
     if (count == 0u) return LS_SYNCOBJ_EVAL_READY;
     if (!handles) return -EINVAL;
+    if (ls_render_is_owner_banned(d, d->cur_owner_id)) {
+        d->banned_cs_rejects++;
+        return -EIO;
+    }
 
     uint64_t hw_f = ls_hw_fence_now(d);
     int wait_all        = (flags & LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL)        ? 1 : 0;
@@ -3536,6 +3590,10 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->huge_page_enabled = (uint32_t)(d->huge_page_enabled ? 1u : 0u);
     out->huge_bos          = d->huge_bos;
     out->huge_active       = d->huge_active;
+    out->ban_enabled       = (uint32_t)(d->ban_enabled ? 1u : 0u);
+    out->ban_threshold     = d->ban_threshold;
+    out->banned_vms_total  = d->banned_vms_total;
+    out->banned_cs_rejects = d->banned_cs_rejects;
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
@@ -3573,8 +3631,89 @@ void ls_render_drain_idle(ls_render_dev *d, uint32_t max_ms) {
  *   - lisuan_ring.c:209-264 (lisuan_sched_recover_gpu: gf_reset_hw -> mhb -> bypass -> ring -> init_state)
  *   - lisuan_drv.c:1086-1145 (lisuan_pm_resume: mhb -> cf -> pci_mem_config -> bypass -> ring -> init_state -> dirty VMs)
  */
-int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
+/* Identify & optionally ban the non-WindowServer VM owning the oldest uncompleted Ring0 job.
+ * Must run BEFORE ls_render_drain_idle / ls_gf_reset_hw / clearing job_q & gfx_flight. */
+static void ls_render_blame_guilty_locked(ls_render_dev *d, ls_guilty_info *guilty_out) {
+    ls_guilty_info info;
+    memset(&info, 0, sizeof info);
+    if (!d || !d->hw_inited || !d->env.vram_cpu_base) {
+        if (guilty_out) *guilty_out = info;
+        return;
+    }
+
+    uint64_t hw_f = ls_hw_fence_now(d);
+    if (hw_f >= d->last_fence) {
+        if (guilty_out) *guilty_out = info;
+        return;
+    }
+
+    uint64_t guilty_owner = 0ULL;
+    uint64_t guilty_fence = 0ULL;
+
+    /* Pass 1: strictly FIFO oldest uncompleted Ring0 job in job_q[] (the exact head stalling Ring0) */
+    for (uint32_t i = 0u; i < d->job_q_count; i++) {
+        const ls_gpu_job *j = &d->job_q[(d->job_q_head + i) % LS_GPU_JOB_Q_CAP];
+        if (j->fence > hw_f && j->owner_id != 0ULL) {
+            guilty_owner = j->owner_id;
+            guilty_fence = j->fence;
+            break;
+        }
+    }
+    /* Pass 2: fallback to gfx_flight[] (covers harnesses without now_ns_fn or >64 queued jobs) */
+    if (guilty_owner == 0ULL) {
+        uint64_t best_f = ~0ULL;
+        for (uint32_t i = 0u; i < LS_GFX_FLIGHT_CAP; i++) {
+            uint64_t f = d->gfx_flight[i].fence;
+            uint64_t o = d->gfx_flight[i].owner_id;
+            if (f > hw_f && o != 0ULL && f < best_f) {
+                best_f       = f;
+                guilty_owner = o;
+                guilty_fence = f;
+            }
+        }
+    }
+
+    if (guilty_owner != 0ULL) {
+        int exempt = (guilty_owner == LS_BLIT_OWNER_ID ||
+                      (d->ws_owner_id != 0ULL && guilty_owner == d->ws_owner_id)) ? 1 : 0;
+        ls_vm *vm = find_vm_by_owner(d, guilty_owner);
+        if (vm && is_windowserver_name(vm->proc_name)) exempt = 1;
+
+        info.found     = 1u;
+        info.owner_id  = guilty_owner;
+        info.fence     = guilty_fence;
+        info.exempt_ws = (uint8_t)exempt;
+        if (vm) {
+            info.bsd_pid = vm->bsd_pid;
+            copy_proc_name(info.proc_name, vm->proc_name);
+        } else if (guilty_owner == LS_BLIT_OWNER_ID) {
+            copy_proc_name(info.proc_name, "kernel_blit");
+        }
+        if (!exempt && vm) {
+            vm->hang_count++;
+            info.hang_count = vm->hang_count;
+            if (d->ban_enabled && d->ban_threshold > 0u && vm->hang_count >= d->ban_threshold) {
+                if (!vm->banned) {
+                    vm->banned = 1u;
+                    d->banned_vms_total++;
+                }
+                info.banned = 1u;
+            }
+            d->last_guilty = info;
+        } else if (exempt) {
+            d->last_guilty = info;
+        }
+    }
+    if (guilty_out) *guilty_out = info;
+}
+
+int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out) {
+    if (guilty_out) memset(guilty_out, 0, sizeof *guilty_out);
     if (!d || !d->hw_inited || !d->env.mmio_base || !d->env.vram_cpu_base) return 0;
+
+    if (do_hw_reset && ban_guilty) {
+        ls_render_blame_guilty_locked(d, guilty_out);
+    }
 
     /* 0. Drain any in-flight Ring0 jobs cleanly before resetting (avoids stranding live fences) */
     ls_render_drain_idle(d, 200u);
@@ -3680,6 +3819,10 @@ int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
     }
     __sync_synchronize();
     return 0;
+}
+
+int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
+    return ls_render_recover_gpu_ex(d, do_hw_reset, 0, NULL);
 }
 
 /* ---- Stage 5 Hardware DMA Blit Engine (IOSurface host RAM -> BAR0 GOP scanout) ---- */

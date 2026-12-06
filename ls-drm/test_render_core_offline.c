@@ -141,7 +141,18 @@ static int h_drmSyncobjDestroy(int fd, uint32_t h) { (void)fd; (void)h; return 0
 static int h_drmSyncobjReset(int fd, const uint32_t *h, uint32_t c) { (void)fd; (void)h; (void)c; return 0; }
 static int h_drmSyncobjSignal(int fd, const uint32_t *h, uint32_t c) { (void)fd; (void)h; (void)c; return 0; }
 static int h_drmSyncobjTimelineSignal(int fd, const uint32_t *h, uint64_t *p, uint32_t c) { (void)fd; (void)h; (void)p; (void)c; return 0; }
-static int h_drmSyncobjWait(int fd, uint32_t *h, unsigned n, int64_t t, unsigned f, uint32_t *fi) { (void)fd; (void)h; (void)n; (void)t; (void)f; if (fi) *fi = 0; return 0; }
+static int h_drmSyncobjWait(int fd, uint32_t *h, unsigned n, int64_t t, unsigned f, uint32_t *fi) {
+    (void)fd; (void)t;
+    if (g_rdev && h && n > 0u) {
+        uint64_t wf = 0; uint32_t first = 0;
+        pthread_mutex_lock(&g_lock);
+        int ev = ls_render_syncobj_eval_wait(g_rdev, h, NULL, n, f, &wf, &first);
+        pthread_mutex_unlock(&g_lock);
+        if (ev < 0 && ev != -ENOENT) { errno = -ev; return ev; }
+    }
+    if (fi) *fi = 0;
+    return 0;
+}
 static int h_drmSyncobjTimelineWait(int fd, uint32_t *h, uint64_t *p, unsigned n, int64_t t, unsigned f, uint32_t *fi) { (void)fd; (void)h; (void)p; (void)n; (void)t; (void)f; if (fi) *fi = 0; return 0; }
 static int h_drmSyncobjQuery(int fd, uint32_t *h, uint64_t *p, uint32_t c) { (void)fd; (void)h; for (uint32_t i = 0; i < c; i++) p[i] = 1; return 0; }
 static int h_drmSyncobjQuery2(int fd, uint32_t *h, uint64_t *p, uint32_t c, uint32_t f) { (void)f; return h_drmSyncobjQuery(fd, h, p, c); }
@@ -500,6 +511,7 @@ int main(void) {
     g_rdev = ls_render_create(&env);
     if (!g_rdev) { fprintf(stderr, "ls_render_create failed\n"); return 1; }
     if (ls_render_hw_init(g_rdev) != 0) { fprintf(stderr, "ls_render_hw_init failed\n"); return 1; }
+    ls_render_set_owner_proc(g_rdev, 0x1001ULL, 1001, "TestVkApp");
 
     ls_render_diag d0;
     ls_render_get_diag(g_rdev, &d0);
@@ -2022,6 +2034,193 @@ int main(void) {
                (paMid == pa0 + midOff && paEnd == pa0 + endOff) ? 1 : 0,
                def_hw4_ok ? "OK" : "FAIL", okq ? "PASS" : "FAIL");
         if (!okq) fails++;
+    }
+
+    /* CHECK R: 1.3.28 Guilty VM fault isolation on GPU hang soft-reset (+ real libvulkan_gf.so ban test) */
+    {
+        int okr = 1;
+        ls_render_env envR = env;
+        ls_render_dev *rR = ls_render_create(&envR);
+        ls_guilty_info gi_bad = {0}, gi_ws = {0}, gi_s3 = {0}, gi_man = {0}, gi_t1 = {0}, gi_t2 = {0};
+        ls_render_diag dr_end = {0};
+        int vk_ban_sr = 0;
+        if (!rR || ls_render_hw_init(rR) != 0) {
+            okr = 0;
+        } else {
+            volatile uint64_t *fvR = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(rR));
+            const uint64_t wsR = 0x88001ULL, badR = 0x88002ULL, goodR = 0x88003ULL;
+            ls_dma_info_uapi d0 = { .dma_gpu_va = 0x1000000000ULL, .dma_size_in_byte = 64, .idb1_index = (uint32_t)-1 };
+
+            ls_render_set_owner_proc(rR, wsR, 101, "WindowServer");
+            ls_ctx_alloc_uapi cws = { .ring_buffer = 0 };
+            ls_render_gf_ioctl(rR, LS_GF_CTX_ALLOC, &cws);
+
+            ls_render_set_owner_proc(rR, badR, 202, "Blender");
+            ls_ctx_alloc_uapi cbad = { .ring_buffer = 0 };
+            ls_render_gf_ioctl(rR, LS_GF_CTX_ALLOC, &cbad);
+            ls_sync_create_uapi sb;
+            memset(&sb, 0, sizeof sb);
+            ls_render_gf_ioctl(rR, LS_GF_SYNC_CREATE, &sb);
+            ls_gem_create_uapi gb = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_render_gf_ioctl(rR, LS_GF_GEM_CREATE, &gb);
+
+            ls_render_set_owner_proc(rR, goodR, 303, "Safari");
+            ls_ctx_alloc_uapi cgood = { .ring_buffer = 0 };
+            ls_render_gf_ioctl(rR, LS_GF_CTX_ALLOC, &cgood);
+
+            ls_submit_cmd_uapi cs = { .context = cbad.context, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&d0 };
+
+            /* 1. S3 resume (do_hw_reset=0) and manual reset (ban_guilty=0) must NEVER blame or ban */
+            ls_render_set_owner_proc(rR, badR, 202, "Blender");
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            ls_render_recover_gpu_ex(rR, 0, 1, &gi_s3);
+            if (gi_s3.found != 0 || ls_render_is_owner_banned(rR, badR) != 0) okr = 0;
+
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            ls_render_recover_gpu_ex(rR, 1, 0, &gi_man);
+            if (gi_man.found != 0 || ls_render_is_owner_banned(rR, badR) != 0) okr = 0;
+
+            /* 2. Exact FIFO blame: completed WS job -> stalled Blender job -> queued WS & Safari victims */
+            ls_render_set_owner_proc(rR, wsR, 101, "WindowServer");
+            cs.context = cws.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            *fvR = ls_render_get_last_fence(rR); /* WS job finished cleanly */
+
+            ls_render_set_owner_proc(rR, badR, 202, "Blender");
+            cs.context = cbad.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            uint64_t badFence = ls_render_get_last_fence(rR); /* stalls here: *fvR < badFence */
+
+            ls_render_set_owner_proc(rR, wsR, 101, "WindowServer");
+            cs.context = cws.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+
+            ls_render_set_owner_proc(rR, goodR, 303, "Safari");
+            cs.context = cgood.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+
+            if (ls_render_recover_gpu_ex(rR, 1, 1, &gi_bad) != 0) okr = 0;
+            if (!gi_bad.found || gi_bad.owner_id != badR || gi_bad.bsd_pid != 202 ||
+                strcmp(gi_bad.proc_name, "Blender") != 0 || gi_bad.fence != badFence ||
+                gi_bad.hang_count != 1u || gi_bad.banned != 1u || gi_bad.exempt_ws != 0u) {
+                okr = 0;
+            }
+            if (!ls_render_is_owner_banned(rR, badR) ||
+                ls_render_is_owner_banned(rR, wsR) ||
+                ls_render_is_owner_banned(rR, goodR)) {
+                okr = 0;
+            }
+
+            /* 3. Banned VM CS & SYNC_SIGNAL rejected with -EIO without advancing Ring0; WS/Safari/cleanup work */
+            uint64_t fenceBeforeReject = ls_render_get_last_fence(rR);
+            ls_render_set_owner_proc(rR, badR, 202, "Blender");
+            cs.context = cbad.context;
+            int rcBadCs = ls_render_gf_ioctl(rR, LS_GF_CS, &cs);
+            ls_sync_signal_uapi ssig = { .sync_object_handle = sb.sync_object_handle, .fence_value = 1 };
+            int rcBadSig = ls_render_gf_ioctl(rR, LS_GF_SYNC_SIGNAL, &ssig);
+            if (rcBadCs != -EIO || rcBadSig != -EIO ||
+                ls_render_get_last_fence(rR) != fenceBeforeReject) {
+                okr = 0;
+            }
+
+            ls_render_set_owner_proc(rR, wsR, 101, "WindowServer");
+            cs.context = cws.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            *fvR = ls_render_get_last_fence(rR);
+
+            ls_render_set_owner_proc(rR, goodR, 303, "Safari");
+            cs.context = cgood.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            *fvR = ls_render_get_last_fence(rR);
+
+            /* Cleanup & respawn of banned owner yields fresh clean VM */
+            ls_render_set_owner_proc(rR, badR, 202, "Blender");
+            if (ls_render_gem_close(rR, gb.buffer) != 0) okr = 0;
+            ls_render_release_owner(rR, badR);
+            if (ls_render_is_owner_banned(rR, badR) != 0) okr = 0;
+
+            /* 4. WindowServer hard exemption: even if WS owns the stalled head job, NEVER ban WS */
+            ls_render_set_owner_proc(rR, wsR, 101, "WindowServer");
+            cs.context = cws.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0; /* *fvR < last_fence */
+            if (ls_render_recover_gpu_ex(rR, 1, 1, &gi_ws) != 0) okr = 0;
+            if (!gi_ws.found || !gi_ws.exempt_ws || gi_ws.banned != 0u ||
+                ls_render_is_owner_banned(rR, wsR) != 0) {
+                okr = 0;
+            }
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            *fvR = ls_render_get_last_fence(rR);
+
+            /* 5. Threshold=2 + live hot-disable escape hatch (ban_enabled=0 unblocks immediately) */
+            ls_render_set_ban_config(rR, 1, 2u);
+            ls_render_set_owner_proc(rR, goodR, 303, "Safari");
+            cs.context = cgood.context;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            ls_render_recover_gpu_ex(rR, 1, 1, &gi_t1);
+            if (!gi_t1.found || gi_t1.hang_count != 1u || gi_t1.banned != 0u ||
+                ls_render_is_owner_banned(rR, goodR) != 0) okr = 0;
+            if (ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            ls_render_recover_gpu_ex(rR, 1, 1, &gi_t2);
+            if (!gi_t2.found || gi_t2.hang_count != 2u || gi_t2.banned != 1u ||
+                ls_render_is_owner_banned(rR, goodR) != 1 ||
+                ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != -EIO) okr = 0;
+
+            ls_render_set_ban_config(rR, 0, 2u);
+            if (ls_render_is_owner_banned(rR, goodR) != 0 ||
+                ls_render_gf_ioctl(rR, LS_GF_CS, &cs) != 0) okr = 0;
+            *fvR = ls_render_get_last_fence(rR);
+
+            ls_render_get_diag(rR, &dr_end);
+            if (dr_end.banned_vms_total != 2u || dr_end.banned_cs_rejects != 3u) okr = 0;
+            ls_render_destroy(rR);
+        }
+
+        /* 6. End-to-end REAL libvulkan_gf.so check:
+         *    - Ban TestVkApp VM -> next pSubmit must NOT touch Ring0 (LS_GF_CS rejected with -EIO);
+         *    - Real vkWaitForFences -> drmSyncobjWait returns -EIO -> libvulkan_gf.so returns VK_ERROR_UNKNOWN (-13),
+         *      which immediately trips nvmtl_vk_submit_finish() g_state = -1! */
+        {
+            typedef int (*PFN_CreateFence)(VkDevice, const void *, const void *, VkFence *);
+            typedef int (*PFN_WaitFences)(VkDevice, uint32_t, const VkFence *, uint32_t, uint64_t);
+            typedef void (*PFN_DestroyFence)(VkDevice, VkFence, const void *);
+            PFN_CreateFence  pCreateFence  = (PFN_CreateFence)gdpa(dev, "vkCreateFence");
+            PFN_WaitFences   pWaitFences   = (PFN_WaitFences)gdpa(dev, "vkWaitForFences");
+            PFN_DestroyFence pDestroyFence = (PFN_DestroyFence)gdpa(dev, "vkDestroyFence");
+            VkFence vkFence = NULL;
+            struct { int sType; const void *pNext; uint32_t flags; } fci = { 8 /* VK_STRUCTURE_TYPE_FENCE_CREATE_INFO */, NULL, 0 };
+            if (!pCreateFence || !pWaitFences || !pDestroyFence || pCreateFence(dev, &fci, NULL, &vkFence) != 0) {
+                okr = 0;
+            } else {
+                ls_render_set_owner_proc(g_rdev, 0x1001ULL, 1001, "TestVkApp");
+                volatile uint64_t *fvG = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(g_rdev));
+                *fvG = ls_render_get_last_fence(g_rdev);
+                int sr_ok = pSubmit(q, 1, &si, vkFence); /* puts real TestVkApp GFX job in job_q/gfx_flight */
+                ls_guilty_info gi_vk = {0};
+                /* Leave *fvG behind the new fence to simulate hang -> recover & ban TestVkApp */
+                ls_render_recover_gpu_ex(g_rdev, 1, 1, &gi_vk);
+                uint64_t fBefore = ls_render_get_last_fence(g_rdev);
+                ls_render_diag dgBefore, dgAfter;
+                ls_render_get_diag(g_rdev, &dgBefore);
+                (void)pSubmit(q, 1, &si, vkFence); /* libvulkan_gf ignores LS_GF_CS errno, but Ring0 MUST NOT advance! */
+                ls_render_get_diag(g_rdev, &dgAfter);
+                vk_ban_sr = pWaitFences(dev, 1, &vkFence, 1, 1000000000ULL); /* MUST return VK_ERROR_UNKNOWN (-13)! */
+                pDestroyFence(dev, vkFence, NULL);
+                if (sr_ok != 0 || !gi_vk.found || gi_vk.banned != 1u ||
+                    !ls_render_is_owner_banned(g_rdev, 0x1001ULL) ||
+                    ls_render_get_last_fence(g_rdev) != fBefore ||
+                    dgAfter.banned_cs_rejects <= dgBefore.banned_cs_rejects ||
+                    vk_ban_sr != -13) {
+                    okr = 0;
+                }
+            }
+        }
+
+        printf("  [CHECK R] 1.3.28 guilty-VM-ban (guilty=%s/%d f=%llu ban=%u ws_exempt=%u s3/man=0 thr2=%u->%u rej=%u vk_wait_err=%d): %s\n",
+               gi_bad.proc_name, gi_bad.bsd_pid, (unsigned long long)gi_bad.fence,
+               (unsigned)gi_bad.banned, (unsigned)gi_ws.exempt_ws,
+               gi_t1.banned, gi_t2.banned, dr_end.banned_cs_rejects, vk_ban_sr,
+               okr ? "PASS" : "FAIL");
+        if (!okr) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

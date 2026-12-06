@@ -337,6 +337,23 @@ void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
     if (out) memcpy(out, &tmp, sizeof(tmp));
 }
 
+/* LSGKMD.sys 30.0.2260.896:
+ *   fsgk_send_mail_box_req @ 0x14000faec..0x14000fc1a
+ *   escape cmd 0x300 sub=1 @ 0x140027081..0x1400270cb
+ *   init/resume reapply    @ 0x140014e52..0x140014ee8
+ * Header: byte0=cmd(0x00), byte1=sub(0x01), byte2=len((1+2)*4=0x0C) -> 0x000C0100.
+ * Payload arg0: 3 = Boost Lock ON (CGM 1836->1998 MHz, GL2 738->864 MHz, GPC 1809->1998 MHz),
+ *               0 = Normal OFF.
+ * wait_flag = 0 (fire-and-forget, same as MCU reset notify 0x81300/0x81400); caller holds
+ * gMailboxLock and sleeps briefly before subsequent mailbox queries. */
+void ls_gf_set_boost_lock(uint8_t *mmio, uint32_t enable) {
+    if (!mmio) return;
+    w32(mmio, 0x22e000u, 0x000c0100u);
+    w32(mmio, 0x22e004u, 0x000000ffu);
+    w32(mmio, 0x22e008u, enable ? 3u : 0u);
+    w32(mmio, 0x22e080u, 0x1u);
+}
+
 /* misc.dis:0x1240..0x15ab - GPU hardware soft reset (preserving display CRTC via crtc_index=0xff or vblank sync) */
 void ls_gf_reset_hw(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id, uint8_t crtc_index) {
     if (!mmio) return;
