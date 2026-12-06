@@ -460,21 +460,21 @@ cp "$MANIFEST" "$DIST_DIR/BUILD_MANIFEST.txt"
 cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 ## Lisuan LX 7G100 macOS 15 (x86_64) Driver — \`${RELEASE_VERSION}\`
 
-> **基于稳定基线提交** \`${SHORT_SHA}\`（2026-12-04 稳定代码，全组件经真机冷启动验证）自动交叉编译打包。
+> **基于稳定基线提交** \`${SHORT_SHA}\`（2026-12-07 稳定代码，全组件经真机冷启动验证）自动交叉编译打包。
 
 ### 包含组件（全部为 \`x86_64\`）
 
 | 组件 | 版本 | 说明 |
 |---|---|---|
-| \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、Ring0 \`mmio_head\` 防套圈 + 64 KiB \`kcmd\` + 非强抢 LRU \`procid\`、真实 DRM \`syncobj\`、WindowServer 高优门禁 + \`hw_limit=2\`、16 槽 \`LS_BLIT_SLOTS\`、开机默认 \`zerocopy=1\`（带 \`UNPUBLISH\` + seed 校验与 \`-lszerocopyoff\` 急停）、逐进程 GPU 时间统计、三段亚毫秒 \`fastwait\`、GPU 软复位、MCU 传感器、VC9000D/E VPU VCMD |
+| \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、**64 KiB GPU 显存大页（默认开启）**、**硬件 DCC/CF 80 MiB 压缩池（默认开启）**、独立硬件拷贝环 **Ring1（\`RB_INDEX_GCE\`）**、**PCIe MSI 围栏硬件中断唤醒（默认开启）**、**A1 硬件时钟门控（默认开启）**、**MCU Boost Lock（1836 → 1998 MHz）**、**Guilty VM 故障隔离**、Ring0 \`mmio_head\` 防套圈 + 64 KiB \`kcmd\` + 非强抢 LRU \`procid\` + \`hw_limit=4\`、真实 DRM \`syncobj\`、开机默认 \`zerocopy=1\`、逐进程 GPU 时间统计、GPU 软复位、MCU 传感器、VC9000D/E VPU VCMD |
 | \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、4K@120Hz + 2K@60Hz 混刷双屏、DP VRR（48–120Hz 孪生模式）、DP HDR10 静态元数据（BT.2020/BT.2100 10-bpc VSC+DRM SDP）、原生硬件光标、GPU 侧 HAU/ELD DP 音频桥接、单屏热插副屏、DPMS、硬件 VSync Flip 与 Gamma LUT |
 | \`LsAudio.kext\` | **\`${AUD_VER}\`** | 独立原生 \`IOAudioFamily\` DP / HDMI 硬件音频驱动（PCI \`4c54:5010\`、Codec \`0x4c545020\`、零 Lilu / 零 \`AppleALC\`、44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器 + 原生音量/静音滑块、MSI 硬件中断、\`-lsaudiooff\` 急停） |
-| \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、活动监视器整卡遥测 + **逐进程 \`IOAccelSubmitter2\`（\`% GPU\` / \`GPU 时间\`，支持 \`-lsprocstatsoff\`）**、\`IOSurface::getLockSeed()\` ABI v2 零拷贝一致性传递、10-bit \`l10r\` 零拷贝 DMA Blit / \`BGRA\`/\`RGhA\` 转换、跨进程共享显存钉住与硬件 DMA Blit 呈现管线 |
-| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（16 槽双缓冲乒乓零拷贝 + 片上 GDDR6 局部脏区恢复 + \`UNPUBLISH\`、Compute PSO SHA-256 内存缓存 + 16 槽可复用异步上传池 + \`200 ms\` 扫描查询缓存 + 融合 \`SurfaceOut\` + \`HOST_CACHED\` 读回池、\`Lisuan 7G100 Series\`、含 \`nvmtl-air-dis\`） |
-| \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器（含单元素 \`array<sampler, 1>\` 兼容补丁） |
-| \`libvulkan_lisuan.dylib\` | IOKit-first | Vulkan 1.3 桥接与 ELF 宿主加载器（真实 \`drmSyncobjWait\` / 时间线同步，退出 0 泄漏） |
+| \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、200/s 内核日志限速、活动监视器整卡遥测 + **逐进程 \`IOAccelSubmitter2\`（\`% GPU\` / \`GPU 时间\`，支持 \`-lsprocstatsoff\`）**、\`IOSurface::getLockSeed()\` ABI v2 零拷贝一致性传递、10-bit \`l10r\` 零拷贝 DMA Blit / \`BGRA\`/\`RGhA\` 转换、跨进程共享显存钉住与硬件 DMA Blit 呈现管线 |
+| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（解锁 \`ahead\` 异步提交 + 7G100 默认 BAR0 GDDR6 + 16 槽双缓冲乒乓零拷贝 + Compute PSO SHA-256 缓存 + 16 槽异步上传池 + 融合 \`SurfaceOut\` + 跨进程单平面 \`IOSurface\` 同步顺序加固 + **只读共享着色器缓存回退与白名单零排除 \`*\`**，含 \`nvmtl-air-dis\`） |
+| \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器（含单元素 \`array<sampler, 1>\` 兼容补丁与 v3.2 稳定性改进） |
+| \`libvulkan_lisuan.dylib\` | IOKit-first | Vulkan 1.3 桥接与 ELF 宿主加载器（真实 \`drmSyncobjWait\` / 时间线同步、\`libSC.so\` \`MVT::i8\` 移位 DAGCombiner 死循环修复，退出 0 泄漏） |
 | \`liblsvt_h264.dylib\` | VC9000D + VC9000E | VideoToolbox 硬件解码（H.264 / HEVC / AV1 8/10-bit）+ 硬件编码（H.264 / HEVC） |
-| \`LisuanMonitor.app\` | **\`${MON_VER}\`** | 原生菜单栏 + 仪表盘 + \`--once\` CLI 硬件监控应用（金色 7G 图标） |
+| \`LisuanMonitor.app\` | **\`${MON_VER}\`** | 原生菜单栏 + 仪表盘 + \`--once\` CLI 硬件监控应用（金色 7G 图标 + MCU Boost 开关） |
 
 > ⚠️ **合规说明**：依据 [LICENSE](https://github.com/vfishv/LisuanMacOSx86Driver/blob/main/LICENSE)，本 Release **不包含** 砺算官方闭源 Linux 用户态库（\`libvulkan_gf.so\`、\`libSC.so\`、\`gf_drv_video.so\`）。请从 [砺算科技驱动下载中心（Linux / Ubuntu）](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) 自行下载官方 Ubuntu 驱动压缩包。
 
