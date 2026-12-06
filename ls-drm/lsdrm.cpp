@@ -70,7 +70,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.30)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.31)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -287,8 +287,8 @@ static volatile SInt32 gFenceWaiters = 0; /* live count of threads sleeping/ente
 static uint32_t  gWaitIrqHits        = 0; /* RO sysctl debug.lsdrm_wait_irq (fence waits satisfied in IRQ loop) */
 static uint32_t  gWaitIrqWakes       = 0; /* RO sysctl debug.lsdrm_wait_irq_wakes (THREAD_AWAKENED by MSI) */
 static uint32_t  gWaitIrqTimeouts    = 0; /* RO sysctl debug.lsdrm_wait_irq_tmo (10 ms safety-cap wakeups) */
-/* 1.3.30 Hardware Clock Gating (A1: 0x10768=0x01561021, 0x1076c=0x00461021; misc.dis:0x0000, lisuan_drv.c:84) */
-static int       gCgEnabled          = 0; /* RW sysctl debug.lsdrm_cg (default 0 at boot; lscg=1 / -lscgoff) */
+/* 1.3.31 Hardware Clock Gating (A1: 0x10768=0x01561021, 0x1076c=0x00461021; misc.dis:0x0000, lisuan_drv.c:84) */
+static int       gCgEnabled          = 1; /* RW sysctl debug.lsdrm_cg (1.3.31 default 1 matching Linux; lscg=0 / -lscgoff) */
 static int       gCgBootOff          = 0; /* set by boot-arg -lscgoff */
 static int       gSyncobjWaitEnabled = 1; /* RW sysctl debug.lsdrm_syncobj_wait (1=real fence wait, 0=immediate-return fallback) */
 static uint32_t  gSyncobjWaits       = 0; /* RO sysctl debug.lsdrm_syncobj_waits */
@@ -2721,10 +2721,10 @@ bool LsDRMDevice::start(IOService *provider) {
         gCgEnabled = 0;
         LSDRM_LOG("Hardware clock gating locked OFF by -lscgoff boot-arg");
     } else {
-        int cgFlag = 0;
-        if (PE_parse_boot_argn("lscg", &cgFlag, sizeof cgFlag) && cgFlag != 0) {
-            gCgEnabled = 1;
-            LSDRM_LOG("Hardware clock gating auto-enabled by lscg=%d boot-arg", cgFlag);
+        int cgFlag = 1;
+        if (PE_parse_boot_argn("lscg", &cgFlag, sizeof cgFlag)) {
+            gCgEnabled = (cgFlag != 0) ? 1 : 0;
+            LSDRM_LOG("Hardware clock gating set to %d by lscg=%d boot-arg", gCgEnabled, cgFlag);
         }
     }
     int roFlag = 0, noMhbFlag = 0;
@@ -3956,7 +3956,7 @@ SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_storm,     CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqHits,      0, "LsDRM fence waits satisfied via MSI IRQ sleep loop");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_wakes,CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqWakes,     0, "LsDRM fence wait sleeps woken by MSI THREAD_AWAKENED");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 10 ms safety cap");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg,            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg, "I", "Enable 7G100 hardware clock gating 0x10768/0x1076c (0=off default, 1=Linux default; -lscgoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg,            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg, "I", "Enable 7G100 hardware clock gating 0x10768/0x1076c (1=Linux default ON, 0=off; lscg=0 / -lscgoff)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg_regs,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg_regs, "A", "LsDRM live BAR2 clock gating register readback (0x10768/0x1076c)");
 
 static bool gSysctlRegistered = false;
@@ -4066,7 +4066,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.30 MSI-Phb-IRQ irq_wait=%d(-lsnoirq=%d,cap=10ms) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.31 MSI-Phb-IRQ irq_wait=%d(-lsnoirq=%d,cap=10ms) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, surfshare=%d, cdev major=%d)",
               gIrqWaitEnabled, gIrqBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gSurfShareEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -4168,4 +4168,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.30", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.31", lsdrm_kmod_start, lsdrm_kmod_stop) }
