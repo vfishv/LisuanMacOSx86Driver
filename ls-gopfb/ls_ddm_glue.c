@@ -618,6 +618,15 @@ int ls_ddm_set_gamma(LsDdmCtx *ctx, uint32_t port,
     }
 
     DISP_STATUS st = display_set_gamma(dd, &gi);
+    if (!enable && st == DISP_OK) {
+        /* disp_pipe.c:702-708 clears Gam_En without pulsing Gam_Sw_Flip_Trig;
+         * since SR_30.Gam_Vsync_On_Flip=1 (disp_pipe.c:91), pulse bit23|bit7
+         * (Gam_Sw_Flip_En | Gam_Sw_Flip_Trig, PLNS_register.h:743,755) so
+         * bypass latches cleanly on the next VSync. */
+        disp_u32_t plns_off = dd->reg_off.plns[port];
+        disp_u32_t r1 = cb_read_u32(&ctx->adapter, plns_off + 0x04u);
+        cb_write_u32(&ctx->adapter, plns_off + 0x04u, r1 | (1u << 23) | (1u << 7));
+    }
     IOLockUnlock(ctx->lock);
     return (st == DISP_OK) ? 0 : -(int)st;
 }
