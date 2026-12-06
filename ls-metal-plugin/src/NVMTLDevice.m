@@ -2860,7 +2860,34 @@ static NSUInteger nvmtl_pso_cache_cap(void) {
     MTLStageInputOutputDescriptor *stageIn = NVMTL_SINCE(10.12, MTLStageInputOutputDescriptor *, d.stageInputDescriptor, nil);
     if (stageIn && [(id)kfn isKindOfClass:[NVMTLFunction class]]) {
         NSError *se = nil; NVMTLFunction *sf = nvmtl_kernel_with_stage_in((NVMTLFunction *)kfn, stageIn, &se);
-        if (!sf) { if (err) *err = se; if (r) *r = nil; return nil; }
+        if (!sf) {
+            if (getenv("NVMTL_STRICT_KERNEL_STAGE_IN")) {
+                if (err) *err = se;
+                if (r) *r = nil;
+                return nil;
+            }
+            // Apple system frameworks (notably SceneKit's SCNMTLMorphDeformer in loginwindow's Memoji lock screen)
+            // do not handle a nil compute pipeline here and immediately divide by [nil threadExecutionWidth] == 0
+            // (SIGFPE, logging out the user session). Return a valid no-op compute pipeline whose dispatches skip
+            // safely without reading out-of-bounds GPU memory under mismatched buffer strides.
+            const NSUInteger askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);
+            const BOOL icb = NVMTL_SINCE(11.0, BOOL, d.supportIndirectCommandBuffers, NO);
+            const MTLSize reqTG = nvmtl_desc_size(d, @selector(requiredThreadsPerThreadgroup));
+            NVMTLComputePipelineState *noop = [NVMTLComputePipelineState new];
+            noop->_function = (NVMTLFunction *)kfn;
+            noop->_attrT    = nvmtl_air_max_tg((NVMTLFunction *)kfn);
+            noop->_askT     = askT;
+            noop->_icb      = icb;
+            noop->_reqTG    = reqTG;
+            noop->_label    = [d.label copy];
+            noop->_noop     = YES;
+            nvlog("compute stage-in: returning safe no-op pipeline %p for \"%s\" (reason: %s)",
+                  (__bridge void *)noop, ((NVMTLFunction *)kfn)->_fname.UTF8String ?: "?",
+                  se.localizedDescription.UTF8String ?: "unsupported layout");
+            if (err) *err = nil;
+            if (r) *r = (MTLComputePipelineReflection *)nvmtl_compute_reflection(kfn);
+            return noop;
+        }
         kfn = sf;
     }
     const NSUInteger askT = NVMTL_SINCE(10.14, NSUInteger, d.maxTotalThreadsPerThreadgroup, 0);

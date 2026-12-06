@@ -2829,7 +2829,26 @@ NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutput
     @synchronized (memo) { spirv = memo[key]; }
     if (!spirv) {
         if (!xlate_stagein(words.bytes, (uint32_t)(words.length / 4))) {
-            if (err) *err = nvmtl_stagein_err(@"compute stage-in: the translator refused the stage-input layout (a format, step function or count it does not carry)");
+            const uint32_t *w = (const uint32_t *)words.bytes;
+            const uint32_t nw = (uint32_t)(words.length / 4);
+            NSMutableString *desc = [NSMutableString string];
+            uint32_t pos = 0;
+            if (pos < nw) {
+                uint32_t na = w[pos++];
+                [desc appendFormat:@"attrs=%u[", na];
+                for (uint32_t i = 0; i < na && pos + 4 <= nw; i++, pos += 4)
+                    [desc appendFormat:@"%s(a=%u,b=%u,off=%u,fmt=%u)", i ? "," : "", w[pos], w[pos+1], w[pos+2], w[pos+3]];
+                [desc appendString:@"]"];
+            }
+            if (pos < nw) {
+                uint32_t nl = w[pos++];
+                [desc appendFormat:@" layouts=%u[", nl];
+                for (uint32_t i = 0; i < nl && pos + 4 <= nw; i++, pos += 4)
+                    [desc appendFormat:@"%s(b=%u,stride=%u,step=%u,rate=%u)", i ? "," : "", w[pos], w[pos+1], w[pos+2], w[pos+3]];
+                [desc appendString:@"]"];
+            }
+            if (err) *err = nvmtl_stagein_err([NSString stringWithFormat:
+                @"compute stage-in: the translator refused layout for \"%@\" (%@)", fn->_fname, desc]);
             return nil;
         }
         NSString *why = nil;

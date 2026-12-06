@@ -312,7 +312,9 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLComputePipelineState () { @public NSString *_label; } @end
 @interface NVMTLComputePipelineState () { @public uint64_t _resid; NSUInteger _attrT, _askT; } @end
 // _sassKernel: machine code that runs before the Vulkan pipeline; _sassOnly: there is no Vulkan pipeline
-@interface NVMTLComputePipelineState () { @public id _sassKernel; BOOL _sassOnly; } @end
+// _noop: valid non-nil compute pipeline for unsupported stage-in layouts (e.g. SceneKit morphSparse in loginwindow)
+// whose dispatches are safely skipped instead of returning nil and crashing SceneKit with SIGFPE divide-by-zero.
+@interface NVMTLComputePipelineState () { @public id _sassKernel; BOOL _sassOnly; BOOL _noop; } @end
 @interface NVMTLRenderPipelineState () { @public uint64_t _resid; } @end
 // macOS 26 required threadgroup sizes, as the pipeline descriptor gave them (0x0x0 = not set). Apps read them back from
 // the pipeline; without the getters the read is an unrecognized selector and the app stops.
