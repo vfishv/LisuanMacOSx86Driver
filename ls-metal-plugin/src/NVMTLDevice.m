@@ -226,6 +226,7 @@ static void nvmtl_alloc_failed(const char *what) {
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port;
 - (id<MTLSharedEvent>)newSharedEvent;
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle;
+- (uint64_t)maxTransferRate;
 @end
 @protocol MTLDeviceSPI <NSObject> @end
 @interface NVMTLDevice : MTLIOAccelDevice <MTLDevice, MTLDeviceSPI>
@@ -895,8 +896,35 @@ static uint64_t nvmtl_rt_gate_working_set(uint64_t ws)
     if (!said++) nvlog("working set: answered %lld MB instead of %llu MB while ray tracing is available (NVMTL_WS_RT_GATE_MB)", floor_mb, (unsigned long long)(ws >> 20));
     return (uint64_t)floor_mb << 20;
 }
+/* Fallback PCIe link bandwidth when IOPCIDevice has no AAPL,slot-name (MTLIOAccelDevice
+ * classifies it as BuiltIn and leaves _maxTransferRate == 0). Mirrors Apple's Metal.framework
+ * -[MTLIOAccelDevice getSlottedGPUProperties:transferRate:] Gen 1..5 per-lane byte-rate table. */
+static uint64_t g_pcie_max_transfer_rate = 0;
+static uint64_t nvmtl_pcie_max_transfer_rate(io_service_t port)
+{
+    static const uint64_t kPerLaneBytesPerSec[5] = {
+        250000000ull,   /* PCIe Gen 1 (2.5 GT/s, 8b/10b) */
+        500000000ull,   /* PCIe Gen 2 (5.0 GT/s, 8b/10b) */
+        984615384ull,   /* PCIe Gen 3 (8.0 GT/s, 128b/130b) */
+        1969230769ull,  /* PCIe Gen 4 (16.0 GT/s, 128b/130b) */
+        3938461538ull,  /* PCIe Gen 5 (32.0 GT/s, 128b/130b) */
+    };
+    if (!port) return 0;
+    CFTypeRef ref = IORegistryEntrySearchCFProperty(
+        port, kIOServicePlane, CFSTR("IOPCIExpressLinkStatus"),
+        kCFAllocatorDefault, kIORegistryIterateRecursively | kIORegistryIterateParents);
+    if (!ref) return 0;
+    uint32_t link_status = 0;
+    if (CFGetTypeID(ref) == CFNumberGetTypeID())
+        CFNumberGetValue((CFNumberRef)ref, kCFNumberSInt32Type, &link_status);
+    CFRelease(ref);
+    uint32_t speed = link_status & 0xfu;
+    uint32_t width = (link_status >> 4) & 0x3fu;
+    if (speed < 1u || speed > 5u || width == 0u) return 0;
+    return (uint64_t)width * kPerLaneBytesPerSec[speed - 1u];
+}
 @implementation NVMTLDevice
-@dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, maxTransferRate, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes;
+@dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes;
 #if defined(MAC_OS_VERSION_26_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
 @dynamic supportsPlacementSparse;
 #endif
@@ -1065,6 +1093,7 @@ static id nvmtl_refuse_before_init(id obj)
     if (!nvmtl_process_is_allowed()) { nvlog("  not allow-listed: no device for %s", getprogname()); return nil; }
     nvlog("MTLIOAccelDevice's initWithAcceleratorPort: -> %p", (__bridge void *)self);
     gNVMTLMainDevice = self;
+    g_pcie_max_transfer_rate = nvmtl_pcie_max_transfer_rate(port);
     nvmtl_install_hw_resource_pools(self);
     [self nvmtlProbeGPUPass];
     if (nvmtl_vk_init()) {
@@ -1112,6 +1141,10 @@ static id nvmtl_refuse_before_init(id obj)
               fname.UTF8String, rc ? "*** vkCreateGraphicsPipelines FAILED ***" : "*** PIPELINE BUILT ***",
               (unsigned long)v.length, (unsigned long)f.length);
     }
+}
+- (uint64_t)maxTransferRate {
+    uint64_t r = [super maxTransferRate];
+    return r ? r : g_pcie_max_transfer_rate;
 }
 - (NSString *)vendorName {
     static NSMutableSet *seen; static dispatch_once_t once; dispatch_once(&once, ^{ seen = [NSMutableSet new]; });
