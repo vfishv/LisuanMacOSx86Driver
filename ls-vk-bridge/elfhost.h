@@ -21,5 +21,6 @@ typedef struct {
 elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, void *ctx, char *err, size_t errn);
 void *elfhost_sym(elfhost_module *m, const char *name);
 void *elfhost_sym_any(elfhost_module *m, const char *name);
+void *elfhost_symtab_sym(const elfhost_module *m, const char *name, size_t *size_out);
 int elfhost_unresolved(const elfhost_module *m);
 const char *elfhost_find_addr(const void *addr, size_t *off_out);

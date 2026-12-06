@@ -44,7 +44,7 @@ typedef struct { uint32_t name; unsigned char info, other; uint16_t shndx; uint6
 typedef struct { uint64_t offset, info; int64_t addend; } Rela;
 typedef struct { int64_t tag; uint64_t val; } Dyn;
 
-enum { PT_LOAD = 1, PT_DYNAMIC = 2, PT_TLS = 7, PF_X = 1, PF_W = 2, PF_R = 4, SHT_DYNSYM = 11 };
+enum { PT_LOAD = 1, PT_DYNAMIC = 2, PT_TLS = 7, PF_X = 1, PF_W = 2, PF_R = 4, SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_DYNSYM = 11 };
 enum { DT_NULL = 0, DT_STRTAB = 5, DT_SYMTAB = 6, DT_RELA = 7, DT_RELASZ = 8, DT_INIT = 12, DT_FINI = 13,
        DT_JMPREL = 23, DT_PLTRELSZ = 2, DT_INIT_ARRAY = 25, DT_INIT_ARRAYSZ = 27 };
 enum { R_64 = 1, R_GLOB_DAT = 6, R_JUMP_SLOT = 7, R_RELATIVE = 8, R_DTPMOD64 = 16, R_DTPOFF64 = 17, R_TLSDESC = 36 };
@@ -557,6 +557,45 @@ void *elfhost_sym(elfhost_module *m, const char *name) {
 }
 void *elfhost_sym_any(elfhost_module *m, const char *name) {
     return module_export(m, name);
+}
+void *elfhost_symtab_sym(const elfhost_module *m, const char *name, size_t *size_out) {
+    if (!m || !name || !m->path[0]) return NULL;
+    int fd = open(m->path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Ehdr)) { close(fd); return NULL; }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *buf = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (buf == MAP_FAILED) return NULL;
+    void *found = NULL;
+    const Ehdr *eh = (const Ehdr *)buf;
+    if (eh->shoff && eh->shnum && eh->shentsize == sizeof(Shdr) &&
+        eh->shoff + (uint64_t)eh->shnum * sizeof(Shdr) <= fsz) {
+        const Shdr *sh = (const Shdr *)(buf + eh->shoff);
+        for (uint16_t i = 0; i < eh->shnum && !found; i++) {
+            if (sh[i].type != SHT_SYMTAB || sh[i].entsize != sizeof(Sym) || sh[i].link >= eh->shnum) continue;
+            const Shdr *str_sh = &sh[sh[i].link];
+            if (str_sh->type != SHT_STRTAB) continue;
+            if (sh[i].offset + sh[i].size > fsz || str_sh->offset + str_sh->size > fsz) continue;
+            const Sym *syms = (const Sym *)(buf + sh[i].offset);
+            size_t n = (size_t)(sh[i].size / sizeof(Sym));
+            const char *strtab = (const char *)(buf + str_sh->offset);
+            size_t strsz = (size_t)str_sh->size;
+            for (size_t j = 1; j < n; j++) {
+                if (!syms[j].shndx || syms[j].name >= strsz) continue;
+                if (!strcmp(strtab + syms[j].name, name)) {
+                    if (syms[j].value < m->span) {
+                        found = m->base + syms[j].value;
+                        if (size_out) *size_out = (size_t)syms[j].size;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    munmap(buf, fsz);
+    return found;
 }
 int elfhost_unresolved(const elfhost_module *m) { return m->unresolved; }
 const char *elfhost_find_addr(const void *addr, size_t *off_out) {

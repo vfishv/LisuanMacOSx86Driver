@@ -396,6 +396,68 @@ static void pick_libdir(void) {
     }
 }
 
+/*
+ * libSC.so LLVM SelectionDAG infinite-loop fix (G100TargetLowering::isTypeDesirableForOp):
+ *   G100TargetLowering puts MVT::i8 (3) in I32CrfRegClass (so isTypeLegal(i8) == true),
+ *   sets SHL(0xa9)/SRA(0xaa)/SRL(0xab) on i8 to Custom (LowerShl/Sra/Srl widen to i32 and
+ *   truncate back to i8), and sets ADD(0x3a)/SUB(0x3b)/MUL(0x3d)/AND(0xa5)/OR(0xa6)/XOR(0xa7)
+ *   on i8 to Promote to i32 — without overriding TargetLowering::isTypeDesirableForOp().
+ *   Because the inherited default returns isTypeLegal(VT) == true for MVT::i8, LLVM's
+ *   TargetLowering::SimplifyDemandedBits (case ISD::TRUNCATE) narrows truncate(srl(zext(i8), c))
+ *   back into i8 srl after LegalizeDAG, causing an infinite loop with G100TargetLowering::LowerSrl
+ *   (100% reproduced on iTerm2's iTermBlockVertexShader: `(u8 >> 1) & 1`, spinning CPU at 100%).
+ *   Replacing the inherited slot in G100TargetLowering's vtable with this hook returns false for
+ *   non-legal MVT::i8 ALU/shift ops while forwarding everything else to the original method.
+ */
+typedef uint8_t (*pfn_is_type_desirable_t)(const void *tli, uint32_t op, uint32_t vt_lo, const void *vt_hi);
+static pfn_is_type_desirable_t g_orig_is_type_desirable = NULL;
+
+static uint8_t g100_is_type_desirable_for_op(const void *tli, uint32_t op,
+                                             uint32_t vt_lo, const void *vt_hi) {
+    if ((vt_lo & 0xffu) == 3u && vt_hi == NULL) { /* MVT::i8 simple value type */
+        switch (op) {
+        case 0x3au: /* ISD::ADD */
+        case 0x3bu: /* ISD::SUB */
+        case 0x3du: /* ISD::MUL */
+        case 0xa5u: /* ISD::AND */
+        case 0xa6u: /* ISD::OR  */
+        case 0xa7u: /* ISD::XOR */
+        case 0xa9u: /* ISD::SHL */
+        case 0xaau: /* ISD::SRA */
+        case 0xabu: /* ISD::SRL */
+            return 0;
+        default:
+            break;
+        }
+    }
+    return g_orig_is_type_desirable(tli, op, vt_lo, vt_hi);
+}
+
+static void patch_libsc_i8_desirable(elfhost_module *sc) {
+    size_t vt_sz = 0;
+    void *vt = elfhost_symtab_sym(sc, "_ZTVN4llvm18G100TargetLoweringE", &vt_sz);
+    void *orig = elfhost_symtab_sym(sc, "_ZNK4llvm14TargetLowering20isTypeDesirableForOpEjNS_3EVTE", NULL);
+    if (!vt || !orig || vt_sz < 24 || (vt_sz & 7u) != 0) return;
+
+    uint64_t *slots = (uint64_t *)vt;
+    size_t nslots = vt_sz / 8;
+    size_t match_idx = 0, matches = 0;
+    uint64_t want = (uint64_t)(uintptr_t)orig;
+    for (size_t i = 2; i < nslots; i++) {
+        if (slots[i] == want) {
+            match_idx = i;
+            matches++;
+        }
+    }
+    if (matches != 1) return;
+
+    __atomic_store_n(&g_orig_is_type_desirable, (pfn_is_type_desirable_t)orig, __ATOMIC_RELEASE);
+    __atomic_store_n(&slots[match_idx], (uint64_t)(uintptr_t)g100_is_type_desirable_for_op, __ATOMIC_RELEASE);
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] hooked G100TargetLowering::isTypeDesirableForOp (vtable slot %zu)\n", match_idx);
+    }
+}
+
 static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
     (void)ctx; (void)flags;
     if (!file || !g_libdir[0]) return NULL;
@@ -406,6 +468,7 @@ static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
         snprintf(path, sizeof path, "%s/libSC.so", g_libdir);
         elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
         if (!sc) fprintf(stderr, "[ls-vk-icd] FAILED loading %s: %s\n", path, err);
+        else patch_libsc_i8_desirable(sc);
         return sc;
     }
     return NULL;
