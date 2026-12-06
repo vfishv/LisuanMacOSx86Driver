@@ -1,5 +1,5 @@
 /*
- * LsAudio v1.0.0 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
+ * LsAudio v1.0.1 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
  *
  * Architecture:
  *   - Pure standalone IOAudioDevice + IOAudioEngine kext linking ONLY Apple public KPIs
@@ -8,6 +8,9 @@
  *     codec 0x4c545020), leaving onboard Intel/Realtek AppleHDAController untouched.
  *   - Discovers AFG, digital output converters, digital DP/HDMI pins, connection lists & ELD
  *     dynamically via CORB/RIRB (with ICW/IRR/ICS immediate-command fallback).
+ *   - Dynamically activates/terminates per-port IOAudioEngine instances matching live DP/HDMI
+ *     monitor presence (PD && ELDV) so macOS Sound Settings lists ONLY connected displays
+ *     (named cleanly from monitor ELD, e.g. "DELL U2725QE", with live hotplug support).
  *   - Implements 7G100 silicon audio requirements:
  *       * 8-slot 2ch ASP channel map (0x01010101 via SET_ASP_CHAN_MAP verbs; disp_codec.c:242-249)
  *       * DisplayPort / HDMI CEA-861 Audio InfoFrame DIP programming (verbs 0x730/0x731/0x732)
@@ -17,9 +20,10 @@
  *     timestamps, plus a self-disarming backup poll watchdog if IRQ count stays 0.
  *
  * Safety boot-args:
- *   -lsaudiooff : decline probe() completely (also disables GPU HAU programming in LsGopFB 1.2.15)
- *   lsaudio=0   : decline probe() completely
- *   -lsverbose  : enable verbose IOLog diagnostics
+ *   -lsaudiooff     : decline probe() completely (also disables GPU HAU programming in LsGopFB)
+ *   lsaudio=0       : decline probe() completely
+ *   -lsaudioallpins : statically publish all 4 DP output pins regardless of monitor presence
+ *   -lsverbose      : enable verbose IOLog diagnostics
  *
  * SPDX-License-Identifier: Dual MIT/GPLv2
  */
@@ -54,7 +58,7 @@
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.0", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.1", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -62,9 +66,10 @@ static int    gLsAudioVerbose  = 0;
 static int    gLsAudioGcap     = 0;
 static int    gLsAudioStatests = 0;
 static int    gLsAudioCodecId  = 0;
-static int    gLsAudioPins     = 0;
-static int    gLsAudioEldMask  = 0;
-static int    gLsAudioActive   = 0;
+static int    gLsAudioPins      = 0;
+static int    gLsAudioEldMask   = 0;
+static int    gLsAudioPublished = 0;
+static int    gLsAudioActive    = 0;
 static int    gLsAudioMsi      = -1;
 static int    gLsAudioLpib     = 0;
 static SInt64 gLsAudioIrqCnt   = 0;
@@ -81,6 +86,8 @@ SYSCTL_INT(_debug, OID_AUTO, lsaudio_pins, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG
            &gLsAudioPins, 0, "Number of discovered Lisuan 7G100 DP/HDMI audio output pins");
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_eld_mask, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAudioEldMask, 0, "Bitmask of DP/HDMI pins with Presence Detect + Valid ELD");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_published, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioPublished, 0, "Bitmask of DP/HDMI pins currently published as macOS audio outputs");
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_active, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAudioActive, 0, "Bitmask of actively streaming LsAudioEngine instances");
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_msi, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -121,6 +128,7 @@ struct LsPinRoute {
     uint8_t  streamTag;  /* 1..15 */
     uint8_t  isDp;       /* 1 = DP, 0 = HDMI */
     uint8_t  eldPresent; /* 1 if PD & ELDV */
+    char     eldName[24];
     char     label[48];
 };
 
@@ -172,6 +180,11 @@ public:
     IOReturn performAudioEngineStart() override;
     IOReturn performAudioEngineStop() override;
     UInt32   getCurrentSampleFrame() override;
+    OSString *getGlobalUniqueID() override {
+        char uid[48];
+        snprintf(uid, sizeof(uid), "LsAudio:4c54:5010:DP_%c", 'A' + (int)fRoute.pinIdx);
+        return OSString::withCString(uid);
+    }
 
     IOReturn performFormatChange(IOAudioStream *audioStream,
                                  const IOAudioStreamFormat *newFormat,
@@ -291,7 +304,9 @@ class LsAudioDevice : public IOAudioDevice {
 
     LsPinRoute                    fRoutes[kMaxPins]     = {};
     LsAudioEngine                *fEngines[kMaxPins]    = {};
-    uint32_t                      fEngineCount          = 0;
+    uint32_t                      fRouteCount           = 0;
+    uint32_t                      fBootPollTicks        = 0;
+    bool                          fExposeAllPins        = false;
     volatile uint32_t             fPendingIrqMask       = 0;
     AbsoluteTime                  fPendingIrqTs[kMaxPins] = {};
 
@@ -420,6 +435,27 @@ public:
             buf[off] = (uint8_t)(v & 0xFFu);
         }
         return (eldOut && lsaudio_parse_eld(buf, eldSz, eldOut) == 0);
+    }
+
+    void formatRouteLabel(uint32_t idx) {
+        LsPinRoute &r = fRoutes[idx];
+        if (!r.eldName[0]) {
+            snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
+            return;
+        }
+        bool dup = false;
+        for (uint32_t j = 0u; j < fRouteCount; j++) {
+            if (j != idx && fRoutes[j].eldPresent && fRoutes[j].eldName[0] &&
+                strcmp(fRoutes[j].eldName, r.eldName) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            snprintf(r.label, sizeof(r.label), "%s (DP %c)", r.eldName, 'A' + (int)r.pinIdx);
+        } else {
+            strlcpy(r.label, r.eldName, sizeof(r.label));
+        }
     }
 
 private:
@@ -665,12 +701,11 @@ private:
         if (fOss > 0u && fOss < maxRoutes) maxRoutes = fOss;
         if (maxRoutes > kMaxPins) maxRoutes = kMaxPins;
 
-        LSAUD_LOG("codec 0x%08x (cad=%u afg=0x%02x widgets=0x%02x..0x%02x): found %u digital cvt, %u digital pin -> creating %u routes",
+        LSAUD_LOG("codec 0x%08x (cad=%u afg=0x%02x widgets=0x%02x..0x%02x): found %u digital cvt, %u digital pin -> %u routes (dynamic=%d)",
                   vid, (unsigned)foundCad, (unsigned)afgNid, (unsigned)wStart, (unsigned)(wStart + wCount - 1u),
-                  nCvts, nPins, maxRoutes);
+                  nCvts, nPins, maxRoutes, fExposeAllPins ? 0 : 1);
 
-        fEngineCount = 0u;
-        int eldMask = 0;
+        fRouteCount = 0u;
         for (uint32_t i = 0u; i < maxRoutes; i++) {
             /* Pick an unused converter from this pin's connection list, else fallback to cvts[i] */
             int chosenCvt = -1;
@@ -692,9 +727,9 @@ private:
             if (chosenCvt < 0) break;
             cvts[chosenCvt].used = true;
 
-            LsPinRoute &r = fRoutes[fEngineCount];
+            LsPinRoute &r = fRoutes[fRouteCount];
             memset(&r, 0, sizeof(r));
-            r.pinIdx      = (uint8_t)fEngineCount;
+            r.pinIdx      = (uint8_t)fRouteCount;
             r.cad         = foundCad;
             r.afgNid      = afgNid;
             r.pinNid      = pins[i].nid;
@@ -705,35 +740,139 @@ private:
             r.cvtHasAmp   = cvts[chosenCvt].hasAmp;
             r.pinHasPower = pins[i].hasPow;
             r.cvtHasPower = cvts[chosenCvt].hasPow;
-            r.sdIdx       = (uint8_t)(fIss + fEngineCount);
-            r.streamTag   = (uint8_t)(fEngineCount + 1u);
+            r.sdIdx       = (uint8_t)(fIss + fRouteCount);
+            r.streamTag   = (uint8_t)(fRouteCount + 1u);
             r.isDp        = pins[i].isDp;
+            snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
+
+            LSAUD_LOG("  route[%u]: pin=0x%02x <- cvt=0x%02x (sel=%u/%u) OSD=%u tag=%u",
+                      fRouteCount, (unsigned)r.pinNid, (unsigned)r.cvtNid,
+                      (unsigned)r.connSelIdx, (unsigned)r.connLen,
+                      (unsigned)r.sdIdx, (unsigned)r.streamTag);
+            fRouteCount++;
+        }
+        gLsAudioPins = (int)fRouteCount;
+        return (fRouteCount > 0u);
+    }
+
+    bool activateEngineAt(uint32_t i) {
+        if (i >= fRouteCount || fEngines[i] != nullptr) return false;
+        LsAudioEngine *eng = OSTypeAlloc(LsAudioEngine);
+        if (!eng || !eng->initWithRoute(this, fRoutes[i])) {
+            OSSafeReleaseNULL(eng);
+            return false;
+        }
+        /* IOAudioDevice::activateAudioEngine(eng, true) attaches, starts, adds to audioEngines,
+         * calls setIndex() (which invokes getGlobalUniqueID()), and calls registerService(0). */
+        IOReturn rc = activateAudioEngine(eng);
+        if (rc == kIOReturnSuccess) {
+            fEngines[i] = eng;
+            eng->retain();
+            gLsAudioPublished |= (1 << i);
+            LSAUD_LOG("PUBLISH route[%u] pin=0x%02x -> \"%s\" (published=0x%x)",
+                      i, (unsigned)fRoutes[i].pinNid, fRoutes[i].label, (unsigned)gLsAudioPublished);
+        }
+        eng->release();
+        return (rc == kIOReturnSuccess);
+    }
+
+    void removeEngineAt(uint32_t i) {
+        if (i >= kMaxPins || fEngines[i] == nullptr) return;
+        LsAudioEngine *eng = fEngines[i];
+        fEngines[i] = nullptr;
+        gLsAudioPublished &= ~(1 << i);
+        __atomic_fetch_and(&fPendingIrqMask, ~(1u << i), __ATOMIC_ACQ_REL);
+
+        LSAUD_LOG("UNPUBLISH route[%u] pin=0x%02x \"%s\" (published=0x%x)",
+                  i, (unsigned)fRoutes[i].pinNid, fRoutes[i].label, (unsigned)gLsAudioPublished);
+
+        /* Mirror IOAudioDevice::deactivateAllAudioEngines (0x148cd268-0x148cd283):
+         * stopAudioEngine() first, then ASYNC terminate(0) (never kIOServiceSynchronous while on workLoop). */
+        eng->stopAudioEngine();
+        if (!isInactive()) {
+            eng->terminate(0);
+        }
+        if (audioEngines) {
+            unsigned int idx = audioEngines->getNextIndexOfObject(eng, 0u);
+            if (idx != (unsigned int)-1) {
+                audioEngines->removeObject(idx);
+            }
+        }
+        eng->release();
+    }
+
+    /* Poll GET_PIN_SENSE + ELD across all pins and publish ONLY connected DP/HDMI monitors
+     * (matching AppleGFXHDA behavior; -lsaudioallpins forces all 4 pins permanently published).
+     * Returns true if a monitor name changed and needs a fast 500ms re-publish after async terminate. */
+    bool syncHotplugEngines() {
+        if (fStopping) return false;
+
+        bool newPresent[kMaxPins] = {};
+        uint8_t newIsDp[kMaxPins] = {};
+        char newEldName[kMaxPins][24] = {};
+        int eldMask = 0;
+
+        for (uint32_t i = 0u; i < fRouteCount; i++) {
+            LsPinRoute &r = fRoutes[i];
+            uint32_t sense = 0u;
+            if (!sendVerb12(r.cad, r.pinNid, HDA_VERB_GET_PIN_SENSE, 0u, &sense)) continue;
+            const bool pd   = ((sense & (1u << 31)) != 0u);
+            const bool eldv = ((sense & (1u << 30)) != 0u);
+            if (!pd || !eldv) continue;
+
+            newPresent[i] = true;
+            newIsDp[i]    = r.isDp;
+            eldMask |= (1 << i);
 
             LsEldInfo eld {};
-            uint32_t sense = 0u;
-            if (readPinEld(foundCad, r.pinNid, &eld, &sense) && eld.valid) {
-                r.eldPresent = 1u;
-                r.isDp = (eld.conn_type == 1u) ? 1u : 0u;
-                eldMask |= (1 << r.pinIdx);
-                if (eld.monitor_name[0]) {
-                    snprintf(r.label, sizeof(r.label), "%s (DP %c)", eld.monitor_name, 'A' + (int)r.pinIdx);
-                } else {
-                    snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
-                }
-            } else {
-                snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
+            if (readPinEld(r.cad, r.pinNid, &eld) && eld.valid) {
+                newIsDp[i] = (eld.conn_type == 1u) ? 1u : 0u;
+                strlcpy(newEldName[i], eld.monitor_name, sizeof(newEldName[i]));
             }
-
-            LSAUD_LOG("  route[%u]: pin=0x%02x <- cvt=0x%02x (sel=%u/%u) OSD=%u tag=%u sense=0x%08x eld=%u label=\"%s\"",
-                      fEngineCount, (unsigned)r.pinNid, (unsigned)r.cvtNid,
-                      (unsigned)r.connSelIdx, (unsigned)r.connLen,
-                      (unsigned)r.sdIdx, (unsigned)r.streamTag,
-                      sense, (unsigned)r.eldPresent, r.label);
-            fEngineCount++;
         }
-        gLsAudioPins    = (int)fEngineCount;
         gLsAudioEldMask = eldMask;
-        return (fEngineCount > 0u);
+
+        /* Update route metadata first so duplicate-name disambiguation sees all connected monitors */
+        for (uint32_t i = 0u; i < fRouteCount; i++) {
+            fRoutes[i].eldPresent = newPresent[i] ? 1u : 0u;
+            if (newPresent[i]) {
+                fRoutes[i].isDp = newIsDp[i];
+                strlcpy(fRoutes[i].eldName, newEldName[i], sizeof(fRoutes[i].eldName));
+            } else {
+                fRoutes[i].eldName[0] = '\0';
+            }
+        }
+
+        bool needFastRepublish = false;
+        for (uint32_t i = 0u; i < fRouteCount; i++) {
+            char prevLabel[48];
+            strlcpy(prevLabel, fRoutes[i].label, sizeof(prevLabel));
+            formatRouteLabel(i);
+
+            const bool wantPublished = fExposeAllPins || newPresent[i];
+            if (wantPublished) {
+                if (fEngines[i] == nullptr) {
+                    activateEngineAt(i);
+                } else if (strcmp(prevLabel, fRoutes[i].label) != 0) {
+                    /* Monitor swapped or ELD monitor name arrived after initial publish:
+                     * unpublish asynchronously now and re-publish on next 500ms tick once terminate completes. */
+                    if (!fEngines[i]->fRunning) {
+                        removeEngineAt(i);
+                        needFastRepublish = true;
+                    } else {
+                        fEngines[i]->fRoute.isDp       = fRoutes[i].isDp;
+                        fEngines[i]->fRoute.eldPresent = fRoutes[i].eldPresent;
+                        fEngines[i]->updateLabelFromEld(fRoutes[i].label);
+                    }
+                } else {
+                    fEngines[i]->fRoute.isDp       = fRoutes[i].isDp;
+                    fEngines[i]->fRoute.eldPresent = fRoutes[i].eldPresent;
+                }
+            } else if (fEngines[i] != nullptr) {
+                removeEngineAt(i);
+            }
+        }
+        return needFastRepublish;
     }
 
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *src) {
@@ -755,7 +894,7 @@ private:
         }
 
         bool wakeWorkLoop = false;
-        for (uint32_t i = 0u; i < me->fEngineCount; i++) {
+        for (uint32_t i = 0u; i < me->fRouteCount; i++) {
             const uint8_t sdIdx = me->fRoutes[i].sdIdx;
             if ((intsts & (1u << sdIdx)) == 0u) continue;
             const uint32_t base = HDA_SD_BASE(sdIdx);
@@ -781,45 +920,26 @@ private:
         if (!me || me->fStopping) return;
 
         uint32_t mask = __atomic_exchange_n(&me->fPendingIrqMask, 0u, __ATOMIC_ACQ_REL);
-        for (uint32_t i = 0u; i < me->fEngineCount; i++) {
+        for (uint32_t i = 0u; i < me->fRouteCount; i++) {
             if ((mask & (1u << i)) && me->fEngines[i]) {
                 me->fEngines[i]->onHardwareWrapIrq(me->fPendingIrqTs[i]);
             }
         }
     }
 
-    /* Post-boot 4-second ELD refresh: picks up monitor names populated by LsGopFB if LsAudio started first */
+    /* Periodic hotplug poller: 1 Hz during first 10s after boot/wake (fast catch-up with LsGopFB),
+     * then 2s steady-state to publish newly plugged monitors and unpublish unplugged ones. */
     static void eldRefreshFired(OSObject *owner, IOTimerEventSource *sender) {
-        (void)sender;
         LsAudioDevice *me = OSDynamicCast(LsAudioDevice, owner);
         if (!me || me->fStopping) return;
 
-        int eldMask = 0;
-        for (uint32_t i = 0u; i < me->fEngineCount; i++) {
-            LsPinRoute &r = me->fRoutes[i];
-            LsEldInfo eld {};
-            uint32_t sense = 0u;
-            if (me->readPinEld(r.cad, r.pinNid, &eld, &sense) && eld.valid) {
-                r.eldPresent = 1u;
-                r.isDp = (eld.conn_type == 1u) ? 1u : 0u;
-                eldMask |= (1 << i);
-                if (eld.monitor_name[0] && me->fEngines[i]) {
-                    char lbl[48];
-                    snprintf(lbl, sizeof(lbl), "%s (DP %c)", eld.monitor_name, 'A' + (int)i);
-                    if (strcmp(lbl, r.label) != 0) {
-                        strlcpy(r.label, lbl, sizeof(r.label));
-                        me->fEngines[i]->fRoute.isDp       = r.isDp;
-                        me->fEngines[i]->fRoute.eldPresent = 1u;
-                        me->fEngines[i]->updateLabelFromEld(lbl);
-                        LSAUD_LOG("ELD refresh: route[%u] pin=0x%02x sense=0x%08x -> \"%s\" (sad=%u lpcm=%uch rates=0x%02x bits=0x%02x)",
-                                  i, (unsigned)r.pinNid, sense, lbl,
-                                  (unsigned)eld.sad_count, (unsigned)eld.lpcm_max_ch,
-                                  (unsigned)eld.lpcm_rates_mask, (unsigned)eld.lpcm_bits_mask);
-                    }
-                }
-            }
+        const bool fast = me->syncHotplugEngines();
+
+        if (!me->fStopping && sender) {
+            me->fBootPollTicks++;
+            const uint32_t nextMs = fast ? 500u : ((me->fBootPollTicks < 10u) ? 1000u : 2000u);
+            sender->setTimeoutMS(nextMs);
         }
-        gLsAudioEldMask = eldMask;
     }
 
     void setupInterrupt() {
@@ -860,6 +980,7 @@ private:
         sysctl_register_oid(&sysctl__debug_lsaudio_codec_id);
         sysctl_register_oid(&sysctl__debug_lsaudio_pins);
         sysctl_register_oid(&sysctl__debug_lsaudio_eld_mask);
+        sysctl_register_oid(&sysctl__debug_lsaudio_published);
         sysctl_register_oid(&sysctl__debug_lsaudio_active);
         sysctl_register_oid(&sysctl__debug_lsaudio_msi);
         sysctl_register_oid(&sysctl__debug_lsaudio_lpib);
@@ -876,6 +997,7 @@ private:
         sysctl_unregister_oid(&sysctl__debug_lsaudio_codec_id);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_pins);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_eld_mask);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_published);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_active);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_msi);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_lpib);
@@ -902,6 +1024,7 @@ public:
 
     bool initHardware(IOService *provider) override {
         if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsAudioVerbose = 1;
+        fExposeAllPins = PE_parse_boot_argn("-lsaudioallpins", nullptr, 0);
         if (!IOAudioDevice::initHardware(provider)) return false;
 
         fPci = OSDynamicCast(IOPCIDevice, provider);
@@ -951,38 +1074,24 @@ public:
 
         setupInterrupt();
 
-        uint32_t activated = 0u;
-        for (uint32_t i = 0u; i < fEngineCount; i++) {
-            LsAudioEngine *eng = OSTypeAlloc(LsAudioEngine);
-            if (!eng || !eng->initWithRoute(this, fRoutes[i])) {
-                OSSafeReleaseNULL(eng);
-                continue;
-            }
-            if (activateAudioEngine(eng) == kIOReturnSuccess) {
-                fEngines[i] = eng; /* retained by IOAudioDevice::audioEngines; keep ref until stop */
-                eng->retain();
-                activated++;
-            }
-            eng->release();
-        }
-        if (activated == 0u) {
-            LSAUD_LOG("ERROR: failed to activate any LsAudioEngine");
-            return false;
-        }
+        /* Publish only currently connected DP/HDMI monitors (or all 4 if -lsaudioallpins) */
+        syncHotplugEngines();
 
-        /* Schedule one-shot 4s ELD refresh so monitor names appear even if LsGopFB loaded after LsAudio */
+        /* Arm continuous hotplug poller (1s for first 10s to catch LsGopFB boot ELD writes, then 2s) */
+        fBootPollTicks = 0u;
         if (IOWorkLoop *wl = getWorkLoop()) {
             fEldTimer = IOTimerEventSource::timerEventSource(this, &LsAudioDevice::eldRefreshFired);
             if (fEldTimer && wl->addEventSource(fEldTimer) == kIOReturnSuccess) {
-                fEldTimer->setTimeoutMS(4000u);
+                fEldTimer->setTimeoutMS(1000u);
             } else {
                 OSSafeReleaseNULL(fEldTimer);
             }
         }
 
         registerSysctls();
-        LSAUD_LOG("v1.0.0 ready: %u DisplayPort/HDMI audio engine(s) published (codec=0x%08x msi=%d)",
-                  activated, fCodecVendorId, gLsAudioMsi);
+        LSAUD_LOG("v1.0.1 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
+                  fRouteCount, (unsigned)gLsAudioPublished, (unsigned)gLsAudioEldMask,
+                  fCodecVendorId, gLsAudioMsi, fExposeAllPins ? 1 : 0);
         return true;
     }
 
@@ -991,6 +1100,7 @@ public:
                                      UInt32 *microsecondsUntilComplete) override {
         (void)microsecondsUntilComplete;
         if (newPowerState == kIOAudioDeviceSleep && oldPowerState != kIOAudioDeviceSleep) {
+            if (fEldTimer) fEldTimer->cancelTimeout();
             if (fMmio) {
                 mmioW32(HDA_REG_INTCTL, 0u);
                 mmioW8(HDA_REG_CORBCTL, 0u);
@@ -1002,7 +1112,8 @@ public:
                 fPci->setBusMasterEnable(true);
             }
             resetController();
-            if (fEldTimer) fEldTimer->setTimeoutMS(1500u);
+            fBootPollTicks = 0u;
+            if (fEldTimer) fEldTimer->setTimeoutMS(1000u);
         }
         return kIOReturnSuccess;
     }

@@ -153,6 +153,12 @@ int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
  * Grounded in disp_codec.c:242-292, disp_dp_encoder.c:1016-1058,1771, gf_kms_dm.c:87,218-245. */
 int ls_ddm_set_audio(LsDdmCtx *ctx, uint32_t port, int enable);
 
+/* 1.2.16 Live DP MSA MISC0[3] dynamic range control (zero blanking / zero link retrain).
+ * cea_limited=0: DISP_RANGE_TYPE_VESA (RGB Full Range 0..255 / 0..1023, MISC0[3]=0, default).
+ * cea_limited=1: DISP_RANGE_TYPE_CEA  (RGB Limited Range 16..235 / 64..940, MISC0[3]=1).
+ * Grounded in disp_dp_encoder.c:95,310,2090, disp_pipe.c:751-795, DP_register.h:1143-1148. */
+int ls_ddm_set_dp_range(LsDdmCtx *ctx, uint32_t port, int cea_limited);
+
 #ifdef __cplusplus
 }
 #endif

@@ -314,6 +314,11 @@ LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
         cb_free(ctx);
         return NULL;
     }
+    /* 1.2.16: Override disp_dp_encoder.c:2090 DISP_RANGE_TYPE_CEA default to VESA Full Range (0..255/0..1023)
+     * to match disp_pipe.c:751-795 RGB_FULL pixel output and prevent washed-out blacks on DP monitors. */
+    for (uint32_t i = 0; i < DISP_ENCODER_NUM; i++) {
+        dd->disp_encoder[i].policy.custom.dp.range_type = DISP_RANGE_TYPE_VESA;
+    }
     ctx->dd = dd;
     return ctx;
 }
@@ -532,7 +537,9 @@ int ls_ddm_set_mode_hdr(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
                               (1u << DISP_EOTF_SMPTE_ST2084)) ? 1u : 0u;
     const uint8_t was_hdr  = enc->policy.flag.bits.hdr_on ? 1u : 0u;
     enc->policy.flag.bits.hdr_metadata = (hdr_enable || edid_hdr || was_hdr) ? 1u : 0u;
-    enc->policy.custom.dp.range_type   = hdr_enable ? DISP_RANGE_TYPE_VESA : DISP_RANGE_TYPE_CEA;
+    if (hdr_enable) {
+        enc->policy.custom.dp.range_type = DISP_RANGE_TYPE_VESA;
+    }
 
     /* 1. Blank ONLY this port before reprogramming PLL/PIPE/DP */
     disp_encoder_dpms_t enc_dpms = { (disp_u8_t)port, DISP_POWER_OFF };
@@ -972,6 +979,38 @@ int ls_ddm_set_audio(LsDdmCtx *ctx, uint32_t port, int enable) {
           'A' + (int)port, on ? "ON" : "OFF",
           (unsigned)connected, eld_len,
           (unsigned)((conn->audio_info.eld[5] >> 4) & 0x0Fu));
+
+    IOLockUnlock(ctx->lock);
+    return 0;
+}
+
+/* 1.2.16 Live DP MSA MISC0[3] dynamic range update (disp_dp_encoder.c:95,310,2090; DP_register.h:1143-1148).
+ * cea_limited=0 -> DISP_RANGE_TYPE_VESA (MISC0[3]=0, Full Range 0..255/0..1023)
+ * cea_limited=1 -> DISP_RANGE_TYPE_CEA  (MISC0[3]=1, Limited Range 16..235/64..940) */
+int ls_ddm_set_dp_range(LsDdmCtx *ctx, uint32_t port, int cea_limited) {
+    if (!ctx || !ctx->dd || port >= LS_DDM_MAX_PORTS) return -1;
+
+    IOLockLock(ctx->lock);
+    pdisp_device_t pdd  = ctx->dd;
+    pdisp_encoder_t enc = &pdd->disp_encoder[port];
+
+    if (!ctx->unlocked) {
+        disp_register_unlock(pdd, 1);
+        ctx->unlocked = 1;
+    }
+
+    enc->policy.custom.dp.range_type = cea_limited ? DISP_RANGE_TYPE_CEA : DISP_RANGE_TYPE_VESA;
+
+    disp_u32_t old_misc0 = 0;
+    dp_read_field(port, Reg_Dpt_Reg21, Register_Dpt_Reg21_Start, 1, Misc0, &old_misc0);
+    disp_u32_t new_misc0 = cea_limited ? (old_misc0 | (1u << 3)) : (old_misc0 & ~(1u << 3));
+    if (new_misc0 != old_misc0) {
+        dp_write_field(port, Reg_Dpt_Reg21, Register_Dpt_Reg21_Start, 1, Misc0, new_misc0);
+    }
+
+    IOLog("LsGopFB/DDM: DP_%c MSA dynamic range -> %s (MISC0 0x%02x -> 0x%02x)\n",
+          'A' + (int)port, cea_limited ? "CEA-Limited(16-235)" : "VESA-Full(0-255)",
+          (unsigned)(old_misc0 & 0xFFu), (unsigned)(new_misc0 & 0xFFu));
 
     IOLockUnlock(ctx->lock);
     return 0;

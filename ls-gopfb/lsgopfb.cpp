@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.15 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.16 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -79,10 +79,12 @@ static int    gLsGopHdrCll          = 0;  /* RO sysctl debug.lsgopfb_hdr_cll (ac
 static int    gLsGopHdrFall         = 0;  /* RO sysctl debug.lsgopfb_hdr_fall (active MaxFALL cd/m^2) */
 static SInt64 gCntHdrMetaUpdates    = 0;  /* RO sysctl debug.lsgopfb_hdr_meta_cnt */
 static int    gLsGopAudioMask       = 0;  /* RO sysctl debug.lsgopfb_audio_mask (bit 0..3 = DP_A..DP_D HAU audio enabled) */
+static int    gLsGopDpRange         = 0;  /* RW sysctl debug.lsgopfb_dp_range (0 = VESA Full 0-255 default, 1 = CEA Limited 16-235) */
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_dp_range SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
@@ -144,6 +146,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_hdr_meta_cnt, CTLFLAG_RD | CTLFLAG_LOCKED 
             &gCntHdrMetaUpdates, "Number of kIOFBHDRMetaDataAttribute updates received from WindowServer");
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_audio_mask, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopAudioMask, 0, "Bitmask of DP ports (bit 0..3 = DP_A..DP_D) with GPU HAU ELD audio enabled");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_dp_range, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_dp_range, "I", "DP MSA dynamic range across heads (0=VESA Full 0-255 default, 1=CEA Limited 16-235)");
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -193,7 +197,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.15", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.16", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -287,6 +291,7 @@ class LsGopFB : public IOFramebuffer {
     bool              fDpmsEnabled = true;
     bool              fGammaEnabled = true;
     bool              fGammaCached = false;
+    bool              fGammaIdentity = false;
     uint64_t          fBlackLutDeadlineNs = 0;
     static constexpr uint64_t kBlackLutGraceNs = 15000000000ULL; /* 15s post-hotplug guard against macOS all-black reconnect LUT (nvrm-fb.cpp:2096) */
     uint16_t          fGammaR[256] = {};
@@ -1105,6 +1110,7 @@ private:
         fHeadFBs[headIdx]    = fb;
         fPortToHead[portIdx] = fb;
         fb->syncAudioPort(true);
+        if (fDdm) ls_ddm_set_dp_range(fDdm, portIdx, gLsGopDpRange != 0 ? 1 : 0);
         syncHdrHead0Sysctls();
         LSFB_LOG("head %u: PUBLISHED on DP_%c/PLNS_%c (0x%x) slot=0x%llx (%llu MiB) %ux%u (edid=%u blk, modes=%u, double=%d, uefi=%d)",
                  headIdx, 'A' + (int)portIdx, 'A' + (int)portIdx, fb->fPlnsOff,
@@ -1195,7 +1201,7 @@ private:
         nub->registerService();
         fHeadNubs[headIdx] = nub;
         fHeadFBs[headIdx]  = fb;
-        IOLog("LsGopFB: v1.2.15 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
+        IOLog("LsGopFB: v1.2.16 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
               headIdx, (unsigned long long)slotBaseOff, (unsigned long long)(slotBytes >> 20));
         return true;
     }
@@ -1207,6 +1213,7 @@ private:
         fConnected          = false;
         fEdidBlocks         = 0;
         fGammaCached        = false;
+        fGammaIdentity      = false;
         fBlackLutDeadlineNs = 0;
         fVrrOn              = false;
         fVrrCap     = false;
@@ -1290,6 +1297,7 @@ private:
         fConnected          = true;
         fHwModeApplied      = false; /* force re-apply on next setDisplayMode or wake */
         fGammaCached        = false; /* drop stale/idle LUT; stay Gam_En=0 until valid non-black table arrives */
+        fGammaIdentity      = false;
         fBlackLutDeadlineNs = nowUptimeNs() + kBlackLutGraceNs;
         fGopWidth           = prefW;
         fGopHeight          = prefH;
@@ -1615,7 +1623,7 @@ public:
             }
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.15 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.16 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -1704,7 +1712,7 @@ public:
         if (fMmio && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            IOLog("LsGopFB: v1.2.15 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d\n",
+            IOLog("LsGopFB: v1.2.16 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA\n",
                   'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
@@ -1759,12 +1767,16 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_fall);
             sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
             sysctl_register_oid(&sysctl__debug_lsgopfb_audio_mask);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_dp_range);
             fSysctlInstalled = true;
         }
         armVbl();
         registerPowerDriver(this, kPowerStates, 2);
         syncAudioPort(true);
-        LSFB_LOG("v1.2.15 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
+            ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
+        }
+        LSFB_LOG("v1.2.16 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                  vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0,
@@ -1863,6 +1875,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_fall);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_audio_mask);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_dp_range);
             fSysctlInstalled = false;
         }
         hwCursorDisableSafe(true);
@@ -2127,8 +2140,17 @@ public:
     IOReturn unregisterInterrupt(void *) override { return kIOReturnSuccess; }
     IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
     void reapplyCachedGamma() {
-        if (fHdrActive || !fGammaEnabled || gLsGopGamma == 0 || !fGammaCached || !fDdm || !fConnected || !fPoweredOn || fPortIdx >= LS_DDM_MAX_PORTS) return;
+        if (fHdrActive || fGammaIdentity || !fGammaEnabled || gLsGopGamma == 0 || !fGammaCached || !fDdm || !fConnected || !fPoweredOn || fPortIdx >= LS_DDM_MAX_PORTS) return;
         ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
+    }
+
+    void setGlobalDpRange(bool ceaLimited) {
+        gLsGopDpRange = ceaLimited ? 1 : 0;
+        for (uint32_t h = 0; h < kMaxHeads; h++) {
+            LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
+            if (!fb || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
+            ls_ddm_set_dp_range(fb->fDdm, fb->fPortIdx, ceaLimited ? 1 : 0);
+        }
     }
 
     void setGlobalGammaEnabled(bool on) {
@@ -2136,13 +2158,14 @@ public:
         for (uint32_t h = 0; h < kMaxHeads; h++) {
             LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
             if (!fb || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
-            if (on && !fb->fHdrActive && fb->fGammaEnabled && fb->fGammaCached) {
+            if (on && !fb->fHdrActive && !fb->fGammaIdentity && fb->fGammaEnabled && fb->fGammaCached) {
                 ls_ddm_set_gamma(fb->fDdm, fb->fPortIdx, fb->fGammaR, fb->fGammaG, fb->fGammaB, 1);
             } else {
                 ls_ddm_set_gamma(fb->fDdm, fb->fPortIdx, nullptr, nullptr, nullptr, 0);
             }
-            IOLog("LsGopFB: head %u (DP_%c): debug.lsgopfb_gamma -> %d (cached=%d hdr=%d)\n",
-                  fb->fHeadIndex, portChar(fb->fPortIdx), on ? 1 : 0, fb->fGammaCached ? 1 : 0, fb->fHdrActive ? 1 : 0);
+            IOLog("LsGopFB: head %u (DP_%c): debug.lsgopfb_gamma -> %d (cached=%d id=%d hdr=%d)\n",
+                  fb->fHeadIndex, portChar(fb->fPortIdx), on ? 1 : 0,
+                  fb->fGammaCached ? 1 : 0, fb->fGammaIdentity ? 1 : 0, fb->fHdrActive ? 1 : 0);
         }
     }
 
@@ -2211,23 +2234,39 @@ public:
         const void *chG = (channelCount == 3u) ? (base + (size_t)dataCount * elemBytes) : chR;
         const void *chB = (channelCount == 3u) ? (base + (size_t)dataCount * elemBytes * 2u) : chR;
 
+        bool isIdent = true;
         for (uint32_t i = 0; i < 256u; i++) {
             fGammaR[i] = sampleGamma10(chR, dataCount, dataWidth, i);
             fGammaG[i] = sampleGamma10(chG, dataCount, dataWidth, i);
             fGammaB[i] = sampleGamma10(chB, dataCount, dataWidth, i);
+            const uint32_t exp = (i * 1023u + 127u) / 255u;
+            if ((fGammaR[i] > exp + 1u) || (fGammaR[i] + 1u < exp) ||
+                (fGammaG[i] > exp + 1u) || (fGammaG[i] + 1u < exp) ||
+                (fGammaB[i] > exp + 1u) || (fGammaB[i] + 1u < exp)) {
+                isIdent = false;
+            }
         }
-        fGammaCached = true;
+        fGammaCached   = true;
+        fGammaIdentity = isIdent;
 
+        const bool wantHwGam = !fHdrActive && !fGammaIdentity && fGammaEnabled && gLsGopGamma != 0 &&
+                               fDdm && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS;
         static SInt32 sGammaLogs = 0;
         if (OSIncrementAtomic(&sGammaLogs) < 12) {
-            IOLog("LsGopFB: head %u (DP_%c): setGammaTable(ch=%u n=%u w=%u) -> r[0,128,255]=(%u,%u,%u) hw=%d\n",
+            IOLog("LsGopFB: head %u (DP_%c): setGammaTable(ch=%u n=%u w=%u) -> r[0,128,255]=(%u,%u,%u) ident=%d hw=%d\n",
                   fHeadIndex, portChar(fPortIdx), (unsigned)channelCount, (unsigned)dataCount, (unsigned)dataWidth,
                   (unsigned)fGammaR[0], (unsigned)fGammaR[128], (unsigned)fGammaR[255],
-                  (fGammaEnabled && gLsGopGamma != 0 && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS) ? 1 : 0);
+                  fGammaIdentity ? 1 : 0, wantHwGam ? 1 : 0);
         }
 
-        if (!fHdrActive && fGammaEnabled && gLsGopGamma != 0 && fDdm && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS) {
-            ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
+        if (fDdm && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS) {
+            if (wantHwGam) {
+                ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
+            } else if (fGammaIdentity) {
+                /* 1.2.16: Bypass 8-bit-indexed CRTC Gamma FIFO (disp_pipe.c:734 Gam_Interp=DISABLE)
+                 * on linear identity LUTs to preserve full lossless 10-bit (X2R10G10B10) gradation. */
+                ls_ddm_set_gamma(fDdm, fPortIdx, nullptr, nullptr, nullptr, 0);
+            }
         }
         return kIOReturnSuccess;
     }
@@ -2565,4 +2604,15 @@ static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS {
     if (r == kIOReturnUnsupported || r == kIOReturnUnsupportedMode) return ENOTSUP;
     if (r == kIOReturnNotReady) return EAGAIN;
     return EIO;
+}
+
+static int lsgopfb_sysctl_dp_range SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = gLsGopDpRange;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    LsGopFB *root = gHead0Fb;
+    if (!root) return ENODEV;
+    root->setGlobalDpRange(val != 0);
+    return 0;
 }
