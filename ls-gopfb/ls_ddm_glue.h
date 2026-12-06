@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define LS_DDM_MAX_PORTS 4
-#define LS_DDM_MAX_MODES 64
+#define LS_DDM_MAX_MODES 96
 
 typedef struct LsDdmMode {
     uint32_t clock_khz;
@@ -38,6 +38,7 @@ typedef struct LsDdmMode {
     uint8_t  hsync_pos;   /* 1 if +hsync */
     uint8_t  vsync_pos;   /* 1 if +vsync */
     uint8_t  bpc10;       /* 1 if mode supports RGB444 10-bpc (DISP_COLOR_DEPTH_10) */
+    uint8_t  is_vrr;      /* 1.2.12: 1 for dedicated VRR twin mode (vbe > 0), 0 for fixed refresh mode */
     uint16_t ddm_idx;     /* index in conn->mode_list.modes, or 0xFFFF for synthesized GOP mode */
 } LsDdmMode;
 
@@ -53,6 +54,10 @@ typedef struct LsDdmPortInfo {
     uint16_t  edid_prod;
     uint8_t   width_cm;
     uint8_t   height_cm;
+    uint8_t   vrr_dpcd_support;  /* 1 if DPCD[0x0007] bit 6 (DP_MSA_TIMING_PAR_IGNORED) */
+    uint8_t   vrr_supported;     /* 1 if vrr_dpcd_support && vrr_min_hz > 0 && vrr_max_hz > vrr_min_hz */
+    uint16_t  vrr_min_hz;        /* EDID monitor_range.min_vfreq */
+    uint16_t  vrr_max_hz;        /* EDID monitor_range.max_vfreq */
     uint8_t   edid[512];
 } LsDdmPortInfo;
 
@@ -99,6 +104,14 @@ int ls_ddm_irq_hpd(LsDdmCtx *ctx, uint32_t port);
 int ls_ddm_set_gamma(LsDdmCtx *ctx, uint32_t port,
                      const uint16_t *r10, const uint16_t *g10, const uint16_t *b10,
                      int enable);
+
+/* 1.2.10 Enable or disable DP Adaptive-Sync / FreeSync (VRR) on a port.
+ * Grounded in disp_dp_encoder.c:846-881, disp_encoder.c:188-206, disp_dp_connector.c:990-1012:
+ *   enable=1: writes DPCD 0x107 bit 7 (DP_MSA_TIMING_PAR_IGNORE_EN), SR_2A/2B (Max_Linsert + Dynfr_En=1),
+ *             DPT_REG0 (Adaptive_En=1, Spec_Version=0, Pos=0); returns programmed Max_Linsert in *linsert_out.
+ *   enable=0: clears Dynfr_En=0, Adaptive_En=0, and DPCD 0x107 bit 7. */
+int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
+                        int enable, uint32_t *linsert_out);
 
 #ifdef __cplusplus
 }

@@ -27,6 +27,11 @@
 #include "disp_dhi.h"
 #include "disp_mode.h"
 #include "disp_reg.h"
+#include "SR_register.h"
+#include "DP_register.h"
+
+/* Official DDM symbol in disp_dp_connector.c:990 (compiled into liblsdisp.a) */
+extern disp_void_t dp_free_sync_set_sink(pdisp_connector_t pdisp_connector, disp_u8_t enable);
 
 typedef struct LsDdmAdapter {
     volatile uint8_t *mmio;
@@ -199,10 +204,22 @@ static void fill_port_info(pdisp_connector_t conn, uint32_t idx, LsDdmPortInfo *
         pi->native_hz        = (uint16_t)disp_mode_vrefresh(nm);
     }
 
-    IOLog("LsGopFB/DDM: DP_%c CONNECTED edid=%u blk (%u B) mfg=0x%04x prod=0x%04x (%ux%u cm) modes=%u native=%ux%u@%uHz (pclk=%u kHz)\n",
+    /* 1.2.10 Adaptive-Sync / FreeSync read-only capability (display.c:748-753, disp_dp_connector.c:1037) */
+    if (conn->disp_device && idx < DISP_ENCODER_NUM) {
+        pdisp_device_t cdd = (pdisp_device_t)conn->disp_device;
+        pdisp_encoder_t enc = &cdd->disp_encoder[idx];
+        pi->vrr_dpcd_support = enc->policy.flag.bits.free_sync_sink_support ? 1u : 0u;
+    }
+    pi->vrr_min_hz    = (uint16_t)conn->disp_info.monitor_range.min_vfreq;
+    pi->vrr_max_hz    = (uint16_t)conn->disp_info.monitor_range.max_vfreq;
+    pi->vrr_supported = (pi->vrr_dpcd_support && pi->vrr_min_hz > 0u && pi->vrr_max_hz > pi->vrr_min_hz) ? 1u : 0u;
+
+    IOLog("LsGopFB/DDM: DP_%c CONNECTED edid=%u blk (%u B) mfg=0x%04x prod=0x%04x (%ux%u cm) modes=%u native=%ux%u@%uHz (pclk=%u kHz) vrr=%u(dpcd=%u %u..%uHz)\n",
           'A' + (int)idx, pi->edid_blocks, (unsigned)pi->edid_blocks * 128u,
           pi->edid_mfg, pi->edid_prod, pi->width_cm, pi->height_cm,
-          pi->mode_count, pi->native_w, pi->native_h, pi->native_hz, pi->native_clock_khz);
+          pi->mode_count, pi->native_w, pi->native_h, pi->native_hz, pi->native_clock_khz,
+          (unsigned)pi->vrr_supported, (unsigned)pi->vrr_dpcd_support,
+          (unsigned)pi->vrr_min_hz, (unsigned)pi->vrr_max_hz);
 }
 
 LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
@@ -396,9 +413,12 @@ static void ensure_port_hw_inited_locked(LsDdmCtx *ctx, uint32_t port) {
         ctx->unlocked = 1;
     }
     if (!ctx->port_hw_inited[port]) {
-        /* Per-port CRTC & DP PHY init ONLY — never touches other ports! */
+        /* Per-port CRTC & DP PHY init ONLY — never touches other ports!
+         * Preserve any pre-set free_sync_prefer across disp_encoder_hw_init (disp_encoder.c:41). */
+        uint8_t saved_fs_prefer = ctx->dd->disp_encoder[port].policy.flag.bits.free_sync_prefer ? 1u : 0u;
         disp_crtc_hw_init(&ctx->dd->disp_crtc[port]);
         disp_encoder_hw_init(&ctx->dd->disp_encoder[port]);
+        ctx->dd->disp_encoder[port].policy.flag.bits.free_sync_prefer = saved_fs_prefer;
         ctx->port_hw_inited[port] = 1;
     }
 }
@@ -600,4 +620,86 @@ int ls_ddm_set_gamma(LsDdmCtx *ctx, uint32_t port,
     DISP_STATUS st = display_set_gamma(dd, &gi);
     IOLockUnlock(ctx->lock);
     return (st == DISP_OK) ? 0 : -(int)st;
+}
+
+int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
+                        int enable, uint32_t *linsert_out) {
+    if (linsert_out) *linsert_out = 0u;
+    if (!ctx || !ctx->dd || port >= LS_DDM_MAX_PORTS) return -1;
+
+    IOLockLock(ctx->lock);
+    pdisp_device_t pdd = ctx->dd;
+    if (!ctx->unlocked) {
+        disp_register_unlock(pdd, 1);
+        ctx->unlocked = 1;
+    }
+
+    pdisp_encoder_t enc    = &pdd->disp_encoder[port];
+    pdisp_connector_t conn = &pdd->disp_connector[port];
+
+    if (enable) {
+        uint32_t min_vf = conn->disp_info.monitor_range.min_vfreq;
+        uint32_t max_vf = conn->disp_info.monitor_range.max_vfreq;
+        if (!enc->policy.flag.bits.free_sync_sink_support ||
+            min_vf == 0u || max_vf <= min_vf ||
+            !mode || mode->clock_khz == 0u ||
+            mode->htotal <= mode->hdisplay || mode->vtotal <= mode->vdisplay) {
+            IOLockUnlock(ctx->lock);
+            return -2;
+        }
+        uint64_t frame_px = (uint64_t)mode->htotal * (uint64_t)mode->vtotal;
+        uint32_t cur_vf   = (uint32_t)(((uint64_t)mode->clock_khz * 1000ULL + frame_px / 2ULL) / frame_px);
+        if (cur_vf < min_vf + 1u || cur_vf > max_vf) {
+            IOLockUnlock(ctx->lock);
+            return -3;
+        }
+        /* Exact formula from disp_encoder.c:194-195, clamped to 13-bit SR_2A/2B Max_Linsert (SR_register.h:572,588) */
+        uint64_t stretched = ((uint64_t)mode->clock_khz * 1000ULL) /
+                             ((uint64_t)mode->htotal * (uint64_t)min_vf);
+        uint32_t linsert = (stretched > (uint64_t)mode->vtotal)
+                         ? (uint32_t)(stretched - (uint64_t)mode->vtotal) : 0u;
+        if (linsert > 0x1fffu) linsert = 0x1fffu;
+
+        enc->policy.flag.bits.free_sync_prefer       = 1;
+        enc->policy.flag.bits.free_sync_enable       = 1;
+        enc->policy.flag.bits.free_sync_sdp_version  = 0; /* HB2 = 01h */
+        enc->policy.flag.bits.free_sync_sdp_position = 0; /* VSync rising edge */
+        enc->policy.free_sync_insert_line            = linsert;
+        enc->state.flag.bits.free_sync_on            = 1;
+
+        /* Exact hardware programming order from disp_dp_encoder.c:858-869 */
+        dp_free_sync_set_sink(conn, DISP_TRUE);
+        sr_write_field(port, Reg_Sr_2a, Register_Sr_2a_Start, 1,
+            Max_Linsert_0, (disp_u8_t)(linsert & 0xffu));
+        sr_write_field(port, Reg_Sr_2b, Register_Sr_2b_Start, 3,
+            Max_Linsert_1, (disp_u8_t)((linsert >> 8) & 0x1fu),
+            Sldfr_En, 0,
+            Dynfr_En, 1);
+        dp_write_field(port, Reg_Dpt_Reg0, Register_Dpt_Reg0_Start, 3,
+            Adaptive_Sync_Spec_Version, 0,
+            Adaptive_Sync_Pos, 0,
+            Adaptive_En, 1);
+
+        if (linsert_out) *linsert_out = linsert;
+        IOLog("LsGopFB/DDM: DP_%c FreeSync ON (range=%u..%uHz mode=%uHz vtotal=%u Max_Linsert=%u)\n",
+              'A' + (int)port, min_vf, max_vf, cur_vf, (unsigned)mode->vtotal, linsert);
+    } else {
+        enc->policy.flag.bits.free_sync_prefer = 0;
+        enc->policy.flag.bits.free_sync_enable = 0;
+        enc->policy.free_sync_insert_line      = 0;
+
+        /* Exact teardown order from disp_dp_encoder.c:873-879 */
+        sr_write_field(port, Reg_Sr_2b, Register_Sr_2b_Start, 1,
+            Dynfr_En, 0);
+        dp_write_field(port, Reg_Dpt_Reg0, Register_Dpt_Reg0_Start, 1,
+            Adaptive_En, 0);
+        if (enc->state.flag.bits.free_sync_on) {
+            dp_free_sync_set_sink(conn, DISP_FALSE);
+        }
+        enc->state.flag.bits.free_sync_on = 0;
+        IOLog("LsGopFB/DDM: DP_%c FreeSync OFF\n", 'A' + (int)port);
+    }
+
+    IOLockUnlock(ctx->lock);
+    return 0;
 }
