@@ -53,13 +53,13 @@ amfi=0x80 amfi_get_out_of_my_way=0x1
 ### 2.1 构建内核扩展（3 个 kext）
 
 ```bash
-# 1) 显示驱动 LsGopFB.kext (1.2.6)
+# 1) 显示驱动 LsGopFB.kext (1.2.14)
 (cd ls-gopfb && ./build.sh)
 
-# 2) 加速与合成代理 LsAccel.kext (1.1.12)
+# 2) 加速与合成代理 LsAccel.kext (1.1.13)
 (cd ls-accel && ./build.sh)
 
-# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.26)
+# 3) DRM 渲染与硬件控制驱动 LsDRM.kext (1.3.31)
 (cd ls-drm && ./build.sh)
 ```
 
@@ -143,12 +143,14 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 安装 LsDRM 1.3.26（64 KiB GPU 显存大页默认启用 + hw_limit=4 + 硬件 DCC/CF 80 MiB 压缩池默认开启 + 只读探针）
-sudo bash ls-drm/install-lsdrm-1.3.26-hugepage-hwlimit4.sh
+# 安装 LsDRM 1.3.31（A1 硬件时钟门控默认开启 + MSI 围栏中断唤醒 + MCU Boost + 64 KiB 大页 + DCC/CF）
+sudo bash ls-drm/install-lsdrm-1.3.31-cg-default-on.sh
 
-# 如需一并更新 LsAccel 1.1.12（与 LsDRM 1.3.19+ 配套）或 LsGopFB 1.2.6（4K@120Hz + 10-bit 扫描输出）：
-# sudo bash ls-drm/install-lsdrm-1.3.19-lsaccel-1.1.12-gce-ring1.sh
-sudo bash ls-gopfb/install-lsgopfb-1.2.6-lsaccel-1.1.10-10bit.sh
+# 安装 LsAccel 1.1.13（200/s 日志限速 + 10-bit 扫描适配 + 逐进程 GPU 统计）
+sudo bash ls-accel/install-lsaccel-1.1.13-lograte.sh
+
+# 安装 LsGopFB 1.2.14（DP VRR 孪生模式 + 预留 Head 1 热插拔/Gamma 防黑 + 硬件光标 + DP HDR10 静态元数据）
+sudo bash ls-gopfb/install-lsgopfb-1.2.14-hdr10.sh
 ```
 
 > 如需全栈一并更新 `LsDRM.kext` / `LsGopFB.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新执行 `kmutil create`（或直接运行 Release 包中的 `sudo bash ./install.sh`）即可打包进新 AuxKC。

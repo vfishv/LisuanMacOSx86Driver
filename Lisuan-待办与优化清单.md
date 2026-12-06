@@ -1,8 +1,8 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-06 04:45  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.26`** `CC78F9B7` + **`LsAccel 1.1.12`** `FB2E2133` + **`LsGopFB 1.2.9`** `48D42CD3` + **`libnvmtl_translate FF0EEC74`** + **`liblsvt_h264 A6000B43`** + **`NVMTLDriver F6EBF9E8`** + **`libvulkan_lisuan.dylib 6ED78880`**：`LsDRM 1.3.26` 在 `1.3.25` 硬件 DCC/CF 默认启用基础上，新增 **64 KiB GPU 显存大页（`MEM_TYPE_64KB`，`debug.lsdrm_huge_page=1` / `-lsnohugepage`）** 与 **调度并发上限 `debug.lsdrm_hw_limit` 默认 `2 → 4`**；4K/64K 每进程 VA 池硬隔离零冲突、`< 64 KiB` 小 BO 保持 4 KiB 零 BAR0 膨胀（`vram_mb=87 MiB` 持平）、`SURF_PUBLISH` 与 `CF_TRACE` 同步适配 L1 bit 5 64K 页表还原；实机冷启 `pt_l2_64k=696`、`huge_bos=34,359`、`cf_fails=0`、`reset_count=0`，4K 64 MiB RT 写带宽在 DCC 之上再提 **`+9.8% ~ +15.6%`**（未压缩 `197 → 221–228 GB/s`、DCC `377 → 414–419 GB/s`），`test_cf_profile` 20/20 + `test_cf_decode3` 7/7 + `--ws-preflight` 9/9 + VC9000E/D 4/4 全 PASS！）  
-> **关联文档**：[Lisuan-路线图与进度总览.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-路线图与进度总览.md) · [Lisuan-新路线-实测与审批索引.md](~/WorkBuddy/2026-11-05-06-55-24/Lisuan-新路线-实测与审批索引.md)
+> **最后更新**：2026-12-07 05:12  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.31`** `DCA8A5CE` + **`LsAccel 1.1.13`** `14574350` + **`LsGopFB 1.2.14`** `059F48E0` + **`libnvmtl_translate v3.2`** `7513AB19` + **`liblsvt_h264`** `0277EA2B` + **`NVMTLDriver`** `77C6A8A1` + **`libvulkan_lisuan.dylib`** `B119938B`：涵盖 MCU Boost Lock、Guilty VM 隔离、PCIe MSI 围栏中断、A1 硬件时钟门控默认开启、DP VRR（48–120Hz 孪生模式与固定档共存）、预留空闲 Head 1 随时热插拔 + 15s 全黑 Gamma LUT 防护、硬件光标平面、DP HDR10 静态元数据基础栈、`libSC.so` `MVT::i8` 移位死循环修复、跨进程单平面 `IOSurface` 同步顺序加固，以及 **白名单零排除（`nvmtl-allow.txt` 仅 `*`）+ 只读共享着色器缓存回退**！）  
+> **关联文档**：[Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
 
@@ -10,14 +10,14 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.26`** (`CC78F9B7`) | **`1.3.26`** (`CC78F9B7`) | ✅ 已冷启验通！在 `1.3.25`（硬件 DCC/CF 80 MiB 底部压缩池默认启用 + Ring1 GCE 独立拷贝环 + `WindowServer` 40s watchdog 根治 + 6-MHB `373 MiB gap_size` 预留）基础上，新增：① **64 KiB GPU 显存大页（`MEM_TYPE_64KB`）默认启用**（对齐 Linux `lisuan_drv.c:310` / `lisuan_vm_cpu.c:61,195-219`，4K/64K 虚拟地址池硬隔离零冲突、仅 `>= 64 KiB` VRAM BO 启用大页零 BAR0 膨胀、`SURF_PUBLISH` 与 `CF_TRACE` 同步适配 64K 还原，保留 `-lsnohugepage` 与实时 `debug.lsdrm_huge_page` 热开关及 `lsdrm_pt_l2_64k` / `lsdrm_huge_bos` / `lsdrm_huge_active` 遥测）；② **调度并发上限 `debug.lsdrm_hw_limit` 默认 `2 → 4`**（`per_owner_cap=2` 对齐 `lisuan_ring.c:110`）。实机冷启 `pt_l2_64k=696`、`huge_bos=34,359`、`vram_mb=87 MiB`（零膨胀）、`cf_fails=0`、`reset_count=0`，4K 64 MiB RT 写带宽在 DCC 之上再提 **`+9.8% ~ +15.6%`**（`HASH W 197 → 221–228 GB/s`、`GRAD W 377 → 414–419 GB/s`），`test_cf_profile` 20/20 + `test_cf_decode3` 7/7 + `--ws-preflight` 9/9 + VC9000E/D 4/4 全 PASS |
-| `LsGopFB.kext` | **`1.2.6`** (`369EA144`) | **`1.2.6`** (`369EA144`) | ✅ 已冷启验通！4K@120Hz（HBR3+DSC+1C4P PLL）+ 2K@60Hz 混刷双屏、10-bit `X2R10G10B10` 硬件扫描（`kIO30BitDirectPixels` + ABI v4 `scanout_30bit`，支持 `-lsno10bit`）、modeset 静音 Flip/VBL、256×30-bit 硬件 Gamma LUT、`Reg_Sr_2f` VSync 边沿翻页、`LsGopFBWaitFlip`（`181` 次命中 `0` 超时）与 `Rback_Vcounter` 锁相 VBL |
-| `LsAccel.kext` | **`1.1.12`** (`FB2E2133`) | **`1.1.12`** (`FB2E2133`) | ✅ 已冷启验通！在 `1.1.11`（`IOSurface::getLockSeed()` ABI v2）基础上于 `start()` 一次性预缓存 9 个跨 kext 平台函数 `const OSSymbol *` 并在 `stop()` 释放，消除双屏 120Hz+60Hz+25Hz 遥测下 ~750 次/秒符号池查表与引用计数开销，实机 `12,090/12,090` 帧 HW-BLIT + Flip 零错误 |
-| `libvulkan_lisuan.dylib` | **`6ED78880`** | **`6ED78880`** | ✅ 已加载，接入真实 `drmSyncobjWait`/`TimelineWait`/`Reset`/`Signal`/`Query`/`TimelineSignal`（相对 `CLOCK_MONOTONIC` 超时 + Darwin `ETIMEDOUT/ETIME` → Linux `ETIME=62` 转换 + 旧内核 `ENOTSUP` 优雅降级），新增可选诊断钩子 `LS_VK_INI` / `LS_VK_INI_STR`（`fmemopen` 沙箱内注入 `arch_cmodel.ini`，默认未设零开销），保留 `ls_nvk_stage_import` / `ls_nvk_surface_dirty` 与 `b_drmPrimeFDToHandle` |
-| `libnvmtl_translate.dylib` | **`FF0EEC74`** | **`FF0EEC74`** | ✅ NullMoth `v3.1` + `patches/translator-single-element-sampler-array.patch`（修复 `array<sampler, 1>` byval 采样器数组翻译失败导致的 WebGL 白屏，64/64 单测 + `spirv-val` + Chrome 实机验通） |
-| `liblsvt_h264.dylib` | **`A6000B43`** | **`A6000B43`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1，已根治 Chrome 多标签页 AV1 暂停切页死锁 & 动态分辨率输出）+ VC9000E 硬编（H.264 / HEVC，`ffmpeg` 1080p H.264 `4.73x` / HEVC `2.37x`）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
-| `NVMTLDriver.bundle` | **`F6EBF9E8`** | **`F6EBF9E8`** | ✅ 已装机验通！在 `C3F0CB5F`（Compute PSO SHA-256 LRU 缓存 `6.9×` + 16 槽异步上传池 `2.71×` + `200 ms` `LS_ZC_OP_QUERY` 缓存 + `didModifyData` `920×` + 融合 `SurfaceOut`）基础上，新增：① **解锁 `nvmtlSubmitAheadUnlocked` 异步提交**（释放 `@synchronized([NVMTLCommandBuffer class])` 跨 `vkQueueSubmit`，`NVMTL_AHEAD_LOCKED=1` 可回退，消除 `CrGpuMain` `69.3% → 0.0%` 锁等待）；② **7G100 (`0x4c54`) 默认开启 `<= 256 KiB` / `48 MiB` BAR0 硬件一致直通 GDDR6 VRAM**（`2 MiB` pool block、`Type 2` 100% 硬件一致、支持 `NVMTL_BAR1_BUDGET_MB=0` 回退，索引绘制 VRAM 命中率 `8.1% → 99.7%`）；③ **可选 `NVMTL_SHARED_VRAM_RO=1/2` 只读大缓冲 12 GiB VRAM 加速**（跟踪 Compute/Blit 写脏与 `contents` 代次跳过无效回拷与重复哈希，Saltline 达 `44.7 fps` / 中位 `59.2 fps`）；④ 可选 X-Ray 剖析开关 `NVMTL_SYSLOG_PROFILE=1` / `NVMTL_NO_CB_TIMING=1`（默认全关零开销）；`--ws-preflight` `9/9 PASS` |
-| `LisuanMonitor.app` | **`1.0.1`** | **`1.0.1`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标（`CFBundleVersion=2` + 启动显式设置图标） |
+| `LsDRM.kext` | **`1.3.31`** (`DCA8A5CE`) | **`1.3.31`** (`DCA8A5CE`) | ✅ 已冷启验通！在 `1.3.26`（硬件 DCC/CF 80 MiB 压缩池 + 64 KiB GPU 显存大页 + `hw_limit=4` + Ring1 GCE 独立拷贝环）基础上，新增：① **`1.3.28` MCU Boost Lock（`1836 → 1998 MHz`）+ Guilty VM 故障隔离**；② **`1.3.29–1.3.30` PCIe MSI Phb 围栏硬件中断唤醒默认开启**（`debug.lsdrm_irq_wait=1`，10 ms 兜底上限，145 万+ 次实机中断 0 误触发/0 风暴/0 复位）；③ **`1.3.31` A1 硬件时钟门控默认开启**（`debug.lsdrm_cg=1`，`-lscgoff` 急停） |
+| `LsGopFB.kext` | **`1.2.14`** (`059F48E0`) | **`1.2.14`** (`059F48E0`) | ✅ 已冷启验通（零回归）！涵盖 4K@120Hz + 2K@60Hz 混刷双屏、`1.2.8` 原生硬件光标平面（`DISP_CURSOR_PLANE`）、`1.2.9–1.2.12` 息屏 HPD 唤醒 + 单屏预留空闲 Head 1 随时热插副屏 + **DP Adaptive-Sync / FreeSync VRR 孪生模式**（48–120 Hz 与固定 120/60/50 Hz 共存，零闪烁快切）、`1.2.13` 副屏热插拔黑屏根治（几何同步 + 15s 全黑 Gamma LUT 拦截 + `Gam_Sw_Flip_Trig` 锁存 + `debug.lsgopfb_gamma` 实时开关），以及 **`1.2.14` DP HDR10 静态元数据基础栈**（CTA-861 Ext `0x06` 解析、BT.2020/BT.2100 10 bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP 0x87 v1.3、双缓冲零闪烁热更新、`kIOFBHDRMetaDataAttribute`、HDR 态自动旁路 Gamma LUT、`-lshdroff` 开关；待显示器 OSD 开启 Smart HDR 暴露 EDID Ext `0x06` 后验收实屏 HDR 输出） |
+| `LsAccel.kext` | **`1.1.13`** (`14574350`) | **`1.1.13`** (`14574350`) | ✅ 已冷启验通！在 `1.1.12`（`IOSurface::getLockSeed()` ABI v2 + `start()` 预缓存 9 个高频 `OSSymbol *` + 10-bit `l10r`/`BGRA`/`RGhA` 转换）基础上，`1.1.13` 新增 200/s 内核日志限速（#382） |
+| `libvulkan_lisuan.dylib` | **`B119938B`** | **`B119938B`** | ✅ 已冷启验通！接入真实 `drmSyncobj*`、`LS_VK_INI*`、IOKit-first 零泄漏，并合入 `504982e` 修复 `libSC.so` `DAGCombiner` 在 `MVT::i8` 移位上的死循环 |
+| `libnvmtl_translate.dylib` | **`7513AB19`** | **`7513AB19`** | ✅ NullMoth `v3.2` + `patches/translator-single-element-sampler-array.patch`（单元素采样器数组修复 + v3.2 翻译稳定性改进） |
+| `liblsvt_h264.dylib` | **`0277EA2B`** | **`0277EA2B`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC）统一 VideoToolbox 插件，带 `LS_NO_VPU_ENC=1` 开关 |
+| `NVMTLDriver.bundle` | **`77C6A8A1`** | **`77C6A8A1`** | ✅ 已冷启验通！同步 NullMoth 3.2 稳定性、`MTLSharedEvent` 委托、安全空 compute pipeline（根治 `SecurityAgent` `SIGFPE`）、跨进程单平面 `IOSurface` 延迟 scheduled & 同步发布顺序加固，以及 **只读共享系统着色器缓存回退（`/Library/GPUBundles/nvmtl/{aircache,spvcache}`）+ `prewarm_vt_cache` 预热 + 白名单零排除（`*`）**；冷启实测 `VTDecoderXPCService` 与 `WallpaperVideoExtension` 正常加载运行 0 崩溃 |
+| `LisuanMonitor.app` | **`1.0.2`** | **`1.0.2`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标 + MCU Boost 交互开关 |
 
 ---
 
@@ -131,10 +131,20 @@
   - 目标：让 7G100 自带的 HDMI/DP 音频控制器在 macOS 音频输出设备中可用。
 
 ### P2 — 完备性与进阶打磨
-- [ ] **白名单零排除（清理 `/Library/GPUBundles/nvmtl-allow.txt` 剩余 3 个排除项）**
-  - `-SecurityAgent`：修复 `libnvmtl_translate.dylib` 对 SceneKit `SCNMTLMorphDeformer` compute stage-in 的翻译 `SIGFPE`；
-  - `-VTDecoderXPCService` / `-WallpaperVideoExtension`：优化 101 KB `VTMTSComputeFunction` 首次 SPIR-V 编译耗时（当前 6.2s）及磁盘缓存复用。
-- [ ] **HDR10 元数据输出（`disp_hdr.c`）与 4K@120Hz / 10-bit 长期验收**（10-bit `X2R10G10B10` 硬件扫描与 4K@120Hz+2K@60Hz 混刷双屏已在 `LsGopFB 1.2.6` + `LsAccel 1.1.10` 打通，待接入 HDR10 开关与静态元数据下发）
+- [x] **白名单零排除（`/Library/GPUBundles/nvmtl-allow.txt` 全部 3 个排除项已清零，`NVMTLDriver 77C6A8A1`，2026-12-07 冷启验通！）**
+  - `-SecurityAgent`（`08c8979` + `8c57d35`）：不支持 stage-in 布局返回安全空 compute pipeline，根治 `loginwindow` `SIGFPE` 注销并恢复启用；
+  - `-VTDecoderXPCService` / `-WallpaperVideoExtension`（`77C6A8A1`）：新增只读共享系统着色器缓存回退（`nvmtl_cf_read_ro` → `/Library/GPUBundles/nvmtl/{aircache,spvcache}`，支持 `NVMTL_NO_RO_CACHE=1` 开关）与 `prewarm_vt_cache` 预热工具，实机冷启 `VTDecoderXPCService` 与 `WallpaperVideoExtension` 正常加载 `NVMTLDriver` 运行 0 崩溃。
+- [x] **DP VRR（48–120 Hz 孪生模式）+ 原生硬件光标 + 单屏冷启热插副屏 + 副屏黑屏根治（`LsGopFB 1.2.8 → 1.2.13`，2026-12-06/07 冷启验通！）**
+  - `1.2.8`（`fa6ddd4`）：7G100 原生硬件光标平面（`DISP_CURSOR_PLANE`，`debug.lsgopfb_hwcursor=1`）；
+  - `1.2.9–1.2.12`（`d5cb043`）：息屏 HPD 唤醒、单屏预留空闲 Head 1 随时热插第二屏、DP Adaptive-Sync / FreeSync VRR 孪生模式（系统设置同时呈现「可变 48–120 赫兹」与固定 120/60/50 Hz 且零闪烁快切）；
+  - `1.2.13`（`764f566`）：修复单屏冷启热插副屏有信号全黑（预留 Head 1 几何同步 + 15s 全黑重连 Gamma LUT 拦截 + `Gam_Sw_Flip_Trig` 锁存 + `debug.lsgopfb_gamma` 实时开关）。
+- [x] **PCIe MSI Phb 围栏中断唤醒 + A1 硬件时钟门控默认启用（`LsDRM 1.3.29 → 1.3.31`，2026-12-07 冷启验通！）**
+  - `1.3.29–1.3.30`（`8c57d35` / `abac798`）：接入 PCIe MSI 围栏硬件中断默认开启（`debug.lsdrm_irq_wait=1`，10 ms 兜底，145 万+ 次实机中断 0 误触发/0 风暴/0 复位）；
+  - `1.3.31`（`17dce9c`）：默认开启 A1 硬件时钟门控（`debug.lsdrm_cg=1`，`-lscgoff` 急停）。
+- [ ] **DP HDR10 静态元数据输出验收（`LsGopFB 1.2.14` `059F48E0` 已冷启加载零回归，待显示器 OSD 开启 Smart HDR 后验收实屏输出）**
+  - 已实现 EDID CTA-861 Ext `0x06`（ST 2084 + 亮度码）解析、BT.2020/BT.2100 10 bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP（`0x87` v1.3）、双缓冲 SDP FIFO 零闪烁热更新、`kIOFBHDRMetaDataAttribute`、HDR 态自动旁路 Gamma LUT 与 `debug.lsgopfb_hdr*` sysctl（`-lshdroff` 开关）；
+  - 剩余项：待 DELL U2725QE 在 OSD 开启 Smart HDR 暴露 EDID CTA Ext `0x06` 后验收显示器 HDR10 信号与系统设置 HDR 开关，并按需补齐多头 `debug.lsgopfb_hdr` 选择（双屏开机时 Dell 可能位于 Head 1）及 `LsAccel` AGDC `0x921` HDR 字段。
+- [ ] **MSI 杂项向量（Vector 1：MHB 故障 / 显示 IRQ，`LsDRM 1.3.32` 规划中）**：已完成 `IOPCIFamily` 与 `misc.dis` 离线分析（`configureInterrupts` 追加 MSI 项须取末尾 2 槽、保持 VPU VCMD 位 `0x3c000000` 屏蔽）。
 - [x] **硬件视频解码（VideoToolbox / 7G100 VC9000D — H.264 + HEVC 8/10-bit + AV1 8/10-bit 全线真卡 bit-exact 验通！）**：
   - `LsDRM 1.3.6` VCMD 引擎 + `ls-vpu` 统一 `liblsvt_h264.dylib`（共享 `gf_drv_video.so` + `IOAccelLsDRMClient` 单例）+ `NVMTLDriver.bundle` 自动注册；
   - 实测 H.264 1080p `149.3 FPS`、HEVC 8/10-bit `228.9/176.9 FPS`（4K Main10 `40.5 FPS`）、AV1 8/10-bit `290.7/185.9 FPS`（4K 10-bit `48.7 FPS`），全线 `max_diff=0`；
@@ -143,7 +153,7 @@
   - **Phase 1–3**：纯用户态镜像 `reg_virt_addr + 0x800` + 拦截 `open("/dev/dri/*")` 解锁 VC9000E VA-API；实现 `ls-vpu/ls_va_enc.{h,c}` + `ls_vt_enc.{h,c}` + `cm_spi.h` `VTVideoEncoder` SPI，支持 H.264 (`avc1`) 与 HEVC (`hvc1`) 硬件编码（NV12 & BGRA 录屏输入）；实测 `UsingHardwareAcceleratedVideoEncoder=TRUE`，H.264 720p BGRA `135.0 FPS`、HEVC 1080p NV12 `92.9 FPS`、HEVC 720p BGRA `146.9 FPS` 全链路编解码闭环零错误（官方 `gf_drv_video.so` AV1 编码为 5–7B 空 stub）。
   - **Phase 4**：已打包进 `ls-vpu/liblsvt_h264.dylib`（UUID `D86FB498`），`LsVTH264_Register()` 自动经 `dlsym(RTLD_SELF)` 注册 H.264 + HEVC 编码器（带 `LS_NO_VPU_ENC=1` 一键回退开关，不改 `NVMTLDriver.bundle`、不碰 `WindowServer`）。
 - [ ] **全栈内核日志静默**：为 `LsAccel` 与 `LsDRM` 补齐 `-lsverbose` 启动开关，日常运行零多余内核日志。
-- [ ] **超频模式开关（Boost Mode：1836 → 1998 MHz，+10.8% 算力）**：待从 Windows 拷取砺算内核驱动 `.sys`（`DriverStore\FileRepository\ls_universial64.inf_*\*.sys`）反汇编提取 `util_set_boost_status` / `util_get_boost_status` 对应的 MCU 邮箱命令号后，接入 `LsDRM` 与 `LisuanMonitor.app`（并在 boost 态自动标注功耗字段异常防误读；参考 [砺算G100-超频模式实测.md](~/Downloads/Lisuan/LisuanBench/砺算G100-超频模式实测.md)）。
+- [x] **超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`，2026-12-06 已验通！）**：已接入 7G100 MCU 邮箱 Boost Lock 与 Guilty VM 故障隔离（`64e0688`），并在 `LisuanMonitor.app` 集成交互开关。
 
 ---
 
@@ -157,8 +167,9 @@ kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB'
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
        debug.lsaccel_gpu_util debug.lsaccel_proc_submitters
 
-# 查看 LsDRM 1.3.26 64K 大页、Ring1 GCE、CF/DCC（默认开启）、PT 缓存、调度、syncobj 与资源池实时水位
-sysctl debug.lsdrm_huge_page debug.lsdrm_pt_l2_64k debug.lsdrm_huge_bos debug.lsdrm_huge_active \
+# 查看 LsDRM 1.3.31 时钟门控、MSI 中断、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
+sysctl debug.lsdrm_cg debug.lsdrm_irq_wait \
+       debug.lsdrm_huge_page debug.lsdrm_pt_l2_64k debug.lsdrm_huge_bos debug.lsdrm_huge_active \
        debug.lsdrm_gce_blit debug.lsdrm_gce_blits debug.lsdrm_zerocopy debug.lsdrm_zc_blits debug.lsdrm_pub_cache_hits \
        debug.lsdrm_cf_enable debug.lsdrm_cf_allocs debug.lsdrm_cf_clears debug.lsdrm_cf_fails \
        debug.lsdrm_sched_prio debug.lsdrm_hw_limit debug.lsdrm_sched_throttles debug.lsdrm_sched_ws_yields \
@@ -168,6 +179,11 @@ sysctl debug.lsdrm_huge_page debug.lsdrm_pt_l2_64k debug.lsdrm_huge_bos debug.ls
        debug.lsdrm_vram_mb debug.lsdrm_invis_mb debug.lsdrm_invis_spans debug.lsdrm_umaps \
        debug.lsdrm_reset_count
 
+# 查看 LsGopFB 1.2.14 VRR / Gamma / HDR10 诊断状态
+sysctl debug.lsgopfb_vrr debug.lsgopfb_vrr_cap debug.lsgopfb_gamma \
+       debug.lsgopfb_hdr debug.lsgopfb_hdr_cap debug.lsgopfb_hdr_eotf \
+       debug.lsgopfb_hdr_edid_nits debug.lsgopfb_hdr_active debug.lsgopfb_hdr_meta_cnt
+
 # 运行 Metal 3 合成回归测试
-~/WorkBuddy/2026-11-05-06-55-24/ls-metal-plugin/stage2_metal_test --ws-preflight
+./ls-metal-plugin/stage2_metal_test --ws-preflight
 ```
