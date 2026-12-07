@@ -339,37 +339,42 @@ static OSStatus hevc_finish_delayed(VTVideoDecoderRef dec) {
     return noErr;
 }
 
-static const CMBaseClass g_hevc_base_class = {
-    .version              = kCMBaseObject_ClassVersion_1,
-    .derivedStorageSize   = sizeof(LsVTHevcState),
-    .equal                = NULL,
-    .invalidate           = hevc_invalidate,
-    .finalize             = hevc_finalize,
-    .copyDebugDescription = hevc_copy_debug_desc,
-    .copyProperty         = hevc_copy_property,
-    .setProperty          = hevc_set_property,
-    .notificationBarrier  = NULL,
-    .protocolTable        = NULL,
+/* Aligned wrappers keep function pointers 8-byte aligned inside packed CoreMedia vtables */
+static const struct { uint32_t pad; CMBaseClass c; } __attribute__((aligned(8))) g_hevc_base_held = {
+    0, {
+        .version              = kCMBaseObject_ClassVersion_1,
+        .derivedStorageSize   = sizeof(LsVTHevcState),
+        .equal                = NULL,
+        .invalidate           = hevc_invalidate,
+        .finalize             = hevc_finalize,
+        .copyDebugDescription = hevc_copy_debug_desc,
+        .copyProperty         = hevc_copy_property,
+        .setProperty          = hevc_set_property,
+        .notificationBarrier  = NULL,
+        .protocolTable        = NULL,
+    }
 };
 
-static const LsVTDecoderClass g_hevc_dec_class = {
-    .version                         = 1,
-    .startSession                    = hevc_start_session,
-    .decodeFrame                     = hevc_decode_frame,
-    .copySupportedPropertyDictionary = hevc_copy_supported_props,
-    .setProperties                   = hevc_set_properties,
-    .copySerializableProperties      = hevc_copy_serializable_props,
-    .canAcceptFormatDescription      = hevc_can_accept_fmt,
-    .finishDelayedFrames             = hevc_finish_delayed,
-    .reserved                        = { NULL, NULL, NULL },
+static const struct { uint32_t pad; LsVTDecoderClass c; } __attribute__((aligned(8))) g_hevc_dec_held = {
+    0, {
+        .version                         = 1,
+        .startSession                    = hevc_start_session,
+        .decodeFrame                     = hevc_decode_frame,
+        .copySupportedPropertyDictionary = hevc_copy_supported_props,
+        .setProperties                   = hevc_set_properties,
+        .copySerializableProperties      = hevc_copy_serializable_props,
+        .canAcceptFormatDescription      = hevc_can_accept_fmt,
+        .finishDelayedFrames             = hevc_finish_delayed,
+        .reserved                        = { NULL, NULL, NULL },
+    }
 };
 
 static const LsVTDecoderVTable g_hevc_vtable = {
     .base = {
         .reserved  = NULL,
-        .baseClass = &g_hevc_base_class,
+        .baseClass = &g_hevc_base_held.c,
     },
-    .decoderClass = &g_hevc_dec_class,
+    .decoderClass = &g_hevc_dec_held.c,
 };
 
 OSStatus LsVTHEVC_CreateInstance(

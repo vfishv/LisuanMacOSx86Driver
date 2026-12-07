@@ -370,38 +370,42 @@ static OSStatus vt_finish_delayed(VTVideoDecoderRef dec) {
     return noErr;
 }
 
-/* ---- CoreMedia / VideoToolbox vtables ---- */
-static const CMBaseClass g_vt_base_class = {
-    .version              = kCMBaseObject_ClassVersion_1,
-    .derivedStorageSize   = sizeof(LsVTDecState),
-    .equal                = NULL,
-    .invalidate           = vt_invalidate,
-    .finalize             = vt_finalize,
-    .copyDebugDescription = vt_copy_debug_desc,
-    .copyProperty         = vt_copy_property,
-    .setProperty          = vt_set_property,
-    .notificationBarrier  = NULL,
-    .protocolTable        = NULL,
+/* ---- CoreMedia / VideoToolbox vtables (4B pad keeps packed pointers 8B-aligned for chained fixups) ---- */
+static const struct { uint32_t pad; CMBaseClass c; } __attribute__((aligned(8))) g_vt_base_held = {
+    0, {
+        .version              = kCMBaseObject_ClassVersion_1,
+        .derivedStorageSize   = sizeof(LsVTDecState),
+        .equal                = NULL,
+        .invalidate           = vt_invalidate,
+        .finalize             = vt_finalize,
+        .copyDebugDescription = vt_copy_debug_desc,
+        .copyProperty         = vt_copy_property,
+        .setProperty          = vt_set_property,
+        .notificationBarrier  = NULL,
+        .protocolTable        = NULL,
+    }
 };
 
-static const LsVTDecoderClass g_vt_dec_class = {
-    .version                         = 1,
-    .startSession                    = vt_start_session,
-    .decodeFrame                     = vt_decode_frame,
-    .copySupportedPropertyDictionary = vt_copy_supported_props,
-    .setProperties                   = vt_set_properties,
-    .copySerializableProperties      = vt_copy_serializable_props,
-    .canAcceptFormatDescription      = vt_can_accept_fmt,
-    .finishDelayedFrames             = vt_finish_delayed,
-    .reserved                        = { NULL, NULL, NULL },
+static const struct { uint32_t pad; LsVTDecoderClass c; } __attribute__((aligned(8))) g_vt_dec_held = {
+    0, {
+        .version                         = 1,
+        .startSession                    = vt_start_session,
+        .decodeFrame                     = vt_decode_frame,
+        .copySupportedPropertyDictionary = vt_copy_supported_props,
+        .setProperties                   = vt_set_properties,
+        .copySerializableProperties      = vt_copy_serializable_props,
+        .canAcceptFormatDescription      = vt_can_accept_fmt,
+        .finishDelayedFrames             = vt_finish_delayed,
+        .reserved                        = { NULL, NULL, NULL },
+    }
 };
 
 static const LsVTDecoderVTable g_vt_vtable = {
     .base = {
         .reserved  = NULL,
-        .baseClass = &g_vt_base_class,
+        .baseClass = &g_vt_base_held.c,
     },
-    .decoderClass = &g_vt_dec_class,
+    .decoderClass = &g_vt_dec_held.c,
 };
 
 OSStatus LsVTH264_CreateInstance(

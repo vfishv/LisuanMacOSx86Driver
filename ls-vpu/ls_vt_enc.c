@@ -6,6 +6,7 @@
  */
 #include "ls_vt_enc.h"
 #include "ls_va_enc.h"
+#include "ls_vpu_simd.h"
 
 #include <dlfcn.h>
 #include <pthread.h>
@@ -92,37 +93,11 @@ static CFDictionaryRef supported_properties(void) {
     return dict;
 }
 
-/* ---- BGRA -> NV12 (BT.709 video range) ---- */
-static inline uint8_t clamp_u8(int v) {
-    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
-}
-
+/* ---- BGRA -> NV12 (BT.709 video range, SIMD-accelerated in ls_vpu_simd.c) ---- */
 static void convert_bgra_to_nv12(const uint8_t *bgra, size_t b_stride,
                                  uint8_t *dst_y, uint8_t *dst_uv,
                                  int w, int h) {
-    for (int r = 0; r < h; r++) {
-        const uint8_t *row = bgra + (size_t)r * b_stride;
-        uint8_t *yrow = dst_y + (size_t)r * (size_t)w;
-        for (int c = 0; c < w; c++) {
-            int B = row[c * 4 + 0];
-            int G = row[c * 4 + 1];
-            int R = row[c * 4 + 2];
-            yrow[c] = clamp_u8(((47 * R + 157 * G + 16 * B + 128) >> 8) + 16);
-        }
-    }
-    for (int r = 0; r < h; r += 2) {
-        const uint8_t *r0 = bgra + (size_t)r * b_stride;
-        const uint8_t *r1 = bgra + (size_t)(r + 1 < h ? r + 1 : r) * b_stride;
-        uint8_t *uvrow = dst_uv + (size_t)(r / 2) * (size_t)w;
-        for (int c = 0; c < w; c += 2) {
-            int c1 = (c + 1 < w) ? c + 1 : c;
-            int B = (r0[c * 4 + 0] + r0[c1 * 4 + 0] + r1[c * 4 + 0] + r1[c1 * 4 + 0] + 2) >> 2;
-            int G = (r0[c * 4 + 1] + r0[c1 * 4 + 1] + r1[c * 4 + 1] + r1[c1 * 4 + 1] + 2) >> 2;
-            int R = (r0[c * 4 + 2] + r0[c1 * 4 + 2] + r1[c * 4 + 2] + r1[c1 * 4 + 2] + 2) >> 2;
-            uvrow[c]     = clamp_u8(((-26 * R - 87 * G + 112 * B + 128) >> 8) + 128);
-            uvrow[c + 1] = clamp_u8(((112 * R - 102 * G - 10 * B + 128) >> 8) + 128);
-        }
-    }
+    ls_vpu_bgra_to_nv12(bgra, b_stride, dst_y, dst_uv, w, h);
 }
 
 /* ---- Annex-B -> AVCC/HVCC + H.264/HEVC FormatDescription builder ---- */

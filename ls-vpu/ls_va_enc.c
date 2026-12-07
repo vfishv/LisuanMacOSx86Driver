@@ -5,6 +5,7 @@
  * by ls_va_h264.c.
  */
 #include "ls_va_enc.h"
+#include "ls_vpu_simd.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include <time.h>
 
 extern int ls_va_shared_init(void **out_ctx, void **out_vt, pthread_mutex_t **out_lock);
+extern void ls_va_set_prefer_vram(int enable);
 
 /* ---- libva 1.14 ABI types (va/va.h + va/va_enc_h264.h) ---- */
 typedef int VAStatus;
@@ -565,23 +567,31 @@ static int upload_nv12(void *ctx, enc_va_vtable *vt, VASurfaceID surf,
     uint32_t dp_y   = img.pitches[0];
     uint32_t dp_uv  = img.pitches[1];
 
-    for (uint32_t r = 0; r < h; r++) {
-        memcpy(dst_y + (size_t)r * dp_y, src_y + (size_t)r * y_stride, w);
-        if (dp_y > w && w > 0) {
+    /* Stream NV12 planes into WC BAR0 VRAM with 4-way non-temporal AVX2/SSE2 stores;
+     * pad edge rows directly from cached src_y/src_uv (never read back from WC BAR0!). */
+    ls_vpu_copy_plane_nt(dst_y, dp_y, src_y, y_stride, w, h);
+    if (dp_y > w && w > 0) {
+        for (uint32_t r = 0; r < h; r++) {
             memset(dst_y + (size_t)r * dp_y + w, src_y[(size_t)r * y_stride + w - 1], dp_y - w);
         }
     }
-    for (uint32_t r = h; r < img.height; r++) {
-        memcpy(dst_y + (size_t)r * dp_y, dst_y + (size_t)(h - 1) * dp_y, dp_y);
+    if (h > 0 && img.height > h) {
+        const uint8_t *last_y = src_y + (size_t)(h - 1u) * y_stride;
+        uint8_t last_px = (w > 0) ? last_y[w - 1u] : 0;
+        for (uint32_t r = h; r < img.height; r++) {
+            memcpy(dst_y + (size_t)r * dp_y, last_y, w);
+            if (dp_y > w && w > 0) memset(dst_y + (size_t)r * dp_y + w, last_px, dp_y - w);
+        }
     }
 
     uint32_t uv_h = (h + 1u) / 2u;
     uint32_t img_uv_h = (img.height + 1u) / 2u;
-    for (uint32_t r = 0; r < uv_h; r++) {
-        memcpy(dst_uv + (size_t)r * dp_uv, src_uv + (size_t)r * uv_stride, w);
-    }
-    for (uint32_t r = uv_h; r < img_uv_h; r++) {
-        memcpy(dst_uv + (size_t)r * dp_uv, dst_uv + (size_t)(uv_h - 1) * dp_uv, dp_uv);
+    ls_vpu_copy_plane_nt(dst_uv, dp_uv, src_uv, uv_stride, w, uv_h);
+    if (uv_h > 0 && img_uv_h > uv_h) {
+        const uint8_t *last_uv = src_uv + (size_t)(uv_h - 1u) * uv_stride;
+        for (uint32_t r = uv_h; r < img_uv_h; r++) {
+            memcpy(dst_uv + (size_t)r * dp_uv, last_uv, w);
+        }
     }
 
     vt->vaUnmapBuffer(ctx, img.buf);
@@ -632,9 +642,9 @@ int ls_va_enc_open(LsVaEnc *e, const LsVaEncConfig *cfg) {
     uint32_t rc_mode = (e->cfg.bitrate > 0) ? VA_RC_CBR : VA_RC_CQP;
 
     pthread_mutex_lock(lock);
+    ls_va_set_prefer_vram(1);
 
     VAConfigAttrib attribs[2] = {
-        { VAConfigAttribRTFormat,    VA_RT_FORMAT_YUV420 },
         { VAConfigAttribRateControl, rc_mode },
     };
     VAStatus st = vt->vaCreateConfig(ctx, prof, VAEntrypointEncSlice, attribs, 2, &e->cfg_id);
@@ -709,10 +719,12 @@ typedef VAStatus (*vaCreateSurfaces2_fn)(void *ctx, uint32_t fmt, uint32_t w, ui
                 e->cfg.fps_num, e->cfg.fps_den, e->cfg.bitrate, e->cfg.init_qp, e->cfg.gop_size);
     }
 
+    ls_va_set_prefer_vram(0);
     pthread_mutex_unlock(lock);
     return 0;
 
 fail:
+    ls_va_set_prefer_vram(0);
     pthread_mutex_unlock(lock);
     ls_va_enc_close(e);
     return -1;
@@ -782,11 +794,13 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
     e->recon_idx++;
 
     pthread_mutex_lock(lock);
+    ls_va_set_prefer_vram(1);
     double t0 = now_ms();
 
     /* 1. Upload NV12 pixels to input surface */
     if (upload_nv12(ctx, vt, e->in_surf, e->cfg.width, e->cfg.height, e->coded_w, e->coded_h,
                     src_y, y_stride, src_uv, uv_stride) != 0) {
+        ls_va_set_prefer_vram(0);
         pthread_mutex_unlock(lock);
         return -1;
     }
@@ -1084,7 +1098,7 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
     size_t off = 0;
     for (VACodedBufferSegment *s = seg; s; s = (VACodedBufferSegment *)s->next) {
         if (s->size > 0 && s->buf) {
-            memcpy(out + off, s->buf, s->size);
+            ls_vpu_read_wc(out + off, (const uint8_t *)s->buf, s->size);
             off += s->size;
         }
     }
@@ -1108,11 +1122,13 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
                 e->frame_num - 1, is_idr ? "IDR" : "P", total, e->last_hw_ms);
     }
 
+    ls_va_set_prefer_vram(0);
     pthread_mutex_unlock(lock);
     return 0;
 
 fail_unlock:
     for (int i = 0; i < nbufs; i++) vt->vaDestroyBuffer(ctx, bufs[i]);
+    ls_va_set_prefer_vram(0);
     pthread_mutex_unlock(lock);
     return -1;
 }

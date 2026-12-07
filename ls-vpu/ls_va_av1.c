@@ -5,6 +5,7 @@
  * by ls_va_h264.c. Supports VAProfileAV1Profile0 (8-bit NV12 & 10-bit P010).
  */
 #include "ls_va_av1.h"
+#include "ls_vpu_simd.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -806,13 +807,16 @@ int ls_va_av1_copy_frame(LsVaAv1Dec *d, int surf,
     size_t row_bytes = (size_t)copy_w * bpp;
 
     const uint8_t *src_y = ptr + img.offsets[0];
-    for (unsigned y = 0; y < copy_h; y++)
-        memcpy(dst_y + (size_t)y * dst_y_stride, src_y + (size_t)y * img.pitches[0], row_bytes);
-
     unsigned uv_h = copy_h / 2;
     const uint8_t *src_uv = ptr + img.offsets[1];
-    for (unsigned y = 0; y < uv_h; y++)
-        memcpy(dst_uv + (size_t)y * dst_uv_stride, src_uv + (size_t)y * img.pitches[1], row_bytes);
+    uint32_t src_y_pitch  = img.pitches[0];
+    uint32_t src_uv_pitch = img.pitches[1];
+
+    /* Release global VA-API lock during pure CPU pixel transfer */
+    pthread_mutex_unlock(g_lock);
+    ls_vpu_copy_plane_nt(dst_y, dst_y_stride, src_y, src_y_pitch, row_bytes, copy_h);
+    ls_vpu_copy_plane_nt(dst_uv, dst_uv_stride, src_uv, src_uv_pitch, row_bytes, uv_h);
+    pthread_mutex_lock(g_lock);
 
     g_vt->vaUnmapBuffer(g_ctx, img.buf);
     g_vt->vaDestroyImage(g_ctx, img.image_id);

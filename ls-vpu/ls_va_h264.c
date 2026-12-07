@@ -6,6 +6,7 @@
  * IOAccelLsDRMClient (LsVkAccel 0x4C530001 -> LsDRMDevice -> /dev/dri/renderD128).
  */
 #include "ls_va_h264.h"
+#include "ls_vpu_simd.h"
 #include "elfhost.h"
 #include "ls_drm_uapi.h"
 
@@ -425,6 +426,26 @@ static int my_drmOpen(const char *n, const char *b) { (void)n; (void)b; return g
 static int my_drmOpenWithType(const char *n, const char *b, int t) { (void)n; (void)b; (void)t; return g_drm_fd; }
 static int my_drmUnmap(void *a, size_t s) { (void)a; (void)s; return 0; }
 
+/* Thread-local domain hint: encoder sets prefer_vram=1 around VA-API allocations
+ * so VC9000E surfaces stay in BAR0 VRAM (dom=1), while decoder BOs route dom=2 -> dom=3
+ * (cached SysMem) to avoid WC PCIe readback stalls and save ~96-256 MiB BAR0 VRAM. */
+static _Thread_local int g_vpu_prefer_vram = 0;
+static int g_vpu_dec_dom_cached = -1;
+
+void ls_va_set_prefer_vram(int enable) {
+    g_vpu_prefer_vram = enable ? 1 : 0;
+}
+
+static uint32_t vpu_dec_dom2_target(void) {
+    int v = __atomic_load_n(&g_vpu_dec_dom_cached, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        const char *env = getenv("LS_VPU_DEC_DOM");
+        v = (env && env[0] == '1') ? 1 : 3;
+        __atomic_store_n(&g_vpu_dec_dom_cached, v, __ATOMIC_RELEASE);
+    }
+    return (uint32_t)v;
+}
+
 static int my_drmIoctl(int fd, unsigned long req, void *arg) {
     (void)fd;
     unsigned int nr  = (unsigned int)(req & 0xffu);
@@ -439,9 +460,15 @@ static int my_drmIoctl(int fd, unsigned long req, void *arg) {
     unsigned long mac_req = mac_dir | ((unsigned long)sz << 16) | ((unsigned long)'d' << 8) | nr;
 
     if (nr == 0x40 && sz == 48 && arg) {
-        /* Force dom_visual_vram (1) so CPU can mmap BAR0 VRAM BOs for NV12 readback */
+        /* dom_invisual_vram (2) cannot be CPU-mmapped on macOS without ReBAR:
+         * - Encoder (g_vpu_prefer_vram=1): keep dom_visual_vram (1, BAR0) for VC9000E speed.
+         * - Decoder (default): route to dom_system (3, cached SysMem) for faster CPU readback
+         *   and to avoid stealing 256 MiB BAR0 VRAM from WindowServer/Metal. */
         uint32_t *ci = (uint32_t *)arg;
-        if ((ci[10] & 0x1fu) == 2u) ci[10] = (ci[10] & ~0x1fu) | 1u;
+        if ((ci[10] & 0x1fu) == 2u) {
+            uint32_t target = g_vpu_prefer_vram ? 1u : vpu_dec_dom2_target();
+            ci[10] = (ci[10] & ~0x1fu) | target;
+        }
     }
     if (nr == 0x46 && sz == 144 && arg) {
         /* GF_CS (0x06): redirect VCMD decode/encode submissions directly to VCMD LINK_RUN_CMDBUF */
@@ -1342,16 +1369,18 @@ int ls_va_h264_copy_nv12(LsVaH264Dec *d, int surf,
     if (x0 + copy_w > img.width)  copy_w = img.width > x0 ? img.width - x0 : 0;
     if (y0 + copy_h > img.height) copy_h = img.height > y0 ? img.height - y0 : 0;
 
-    const uint8_t *src_y = ptr + img.offsets[0] + y0 * img.pitches[0] + x0;
-    for (unsigned y = 0; y < copy_h; y++) {
-        memcpy(dst_y + y * dst_y_stride, src_y + y * img.pitches[0], copy_w);
-    }
-
+    const uint8_t *src_y = ptr + img.offsets[0] + (size_t)y0 * img.pitches[0] + x0;
     unsigned uv_h = copy_h / 2;
-    const uint8_t *src_uv = ptr + img.offsets[1] + (y0 / 2) * img.pitches[1] + (x0 & ~1u);
-    for (unsigned y = 0; y < uv_h; y++) {
-        memcpy(dst_uv + y * dst_uv_stride, src_uv + y * img.pitches[1], copy_w);
-    }
+    const uint8_t *src_uv = ptr + img.offsets[1] + (size_t)(y0 / 2) * img.pitches[1] + (x0 & ~1u);
+    uint32_t src_y_pitch  = img.pitches[0];
+    uint32_t src_uv_pitch = img.pitches[1];
+
+    /* Release global VA-API lock during pure CPU pixel transfer so concurrent
+     * decode/encode sessions are never blocked by frame readback. */
+    pthread_mutex_unlock(&g_va_lock);
+    ls_vpu_copy_plane_nt(dst_y, dst_y_stride, src_y, src_y_pitch, copy_w, copy_h);
+    ls_vpu_copy_plane_nt(dst_uv, dst_uv_stride, src_uv, src_uv_pitch, copy_w, uv_h);
+    pthread_mutex_lock(&g_va_lock);
 
     g_va_vt.vaUnmapBuffer(&g_va_ctx, img.buf);
     g_va_vt.vaDestroyImage(&g_va_ctx, img.image_id);
