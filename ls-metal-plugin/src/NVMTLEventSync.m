@@ -150,42 +150,35 @@ static int nvmtl_gsub_finish(NVMTLSubmissionPart *part) {
 // Queue keys and command-buffer references are weak. An abandoned recording is
 // never registered; completion removes committed entries without retaining VRAM.
 static NSMapTable *nvmtl_surface_writers;
+static _Atomic uint32_t nvmtl_surface_writers_active;
 // surface id and plane in one tagged NSNumber: no allocation on the per-bind path (it was a formatted string)
 static id nvmtl_surface_writer_key(NVMTLTexture *t) {
     return @(((unsigned long long)IOSurfaceGetID(t->_surf) << 8) | ((unsigned long long)t->_plane & 0xff));
 }
-static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+static BOOL nvmtl_surface_check_writers(NVMTLCommandBuffer *cb, NVMTLTexture *t, NVMTLCommandBuffer *__autoreleasing *foreignOut) {
+    if (foreignOut) *foreignOut = nil;
     if (!cb || !t || !t->_surf) return NO;
+    if (atomic_load_explicit(&nvmtl_surface_writers_active, memory_order_acquire) == 0) return NO;
     @synchronized ([NVMTLCommandBuffer class]) {
+        if (!nvmtl_surface_writers || !nvmtl_surface_writers.count) return NO;
         id key = nvmtl_surface_writer_key(t);
+        const uint32_t curSeed = IOSurfaceGetSeed(t->_surf);
+        NVMTLCommandBuffer *firstForeign = nil;
         for (id queue in nvmtl_surface_writers.keyEnumerator) {
             NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
             NVMTLPendingSurfaceWrite *write = writes[key];
             NVMTLCommandBuffer *writer = write ? write->buffer : nil;
             NVMTLTexture *backing = write ? write->texture : nil;
-            const BOOL sameBacking = backing && (backing == t || (backing->_vramOn && t->_vramOn));
-            if (writer && writer != cb && sameBacking && write->seed == IOSurfaceGetSeed(t->_surf)) return YES;
+            if (!writer || writer == cb || !backing || write->seed != curSeed) continue;
+            if (backing == t || (backing->_vramOn && t->_vramOn)) return YES;
+            if (!t->_vramOn && !firstForeign) firstForeign = writer;
         }
+        if (foreignOut) *foreignOut = firstForeign;
         return NO;
     }
 }
-static NVMTLCommandBuffer *nvmtl_surface_foreign_writer(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
-    if (!cb || !t || !t->_surf || t->_vramOn) return nil;
-    @synchronized ([NVMTLCommandBuffer class]) {
-        id key = nvmtl_surface_writer_key(t);
-        for (id queue in nvmtl_surface_writers.keyEnumerator) {
-            NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
-            NVMTLPendingSurfaceWrite *write = writes[key];
-            NVMTLCommandBuffer *writer = write ? write->buffer : nil;
-            NVMTLTexture *backing = write ? write->texture : nil;
-            if (writer && writer != cb && backing && backing != t && write->seed == IOSurfaceGetSeed(t->_surf))
-                return writer;
-        }
-        return nil;
-    }
-}
 static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
-    // The same lock as pending_write and finish_writes, taken here too: the map is shared with the completion thread, and
+    // The same lock as check_writers and finish_writes, taken here too: the map is shared with the completion thread, and
     // its one caller holding this (recursive) lock today must not be what keeps WindowServer's heap intact.
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_surface_writers) nvmtl_surface_writers = [NSMapTable weakToStrongObjectsMapTable];
@@ -197,6 +190,7 @@ static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
             write->buffer = cb; write->texture = t; write->seed = IOSurfaceGetSeed(t->_surf);
             writes[nvmtl_surface_writer_key(t)] = write;
         }
+        atomic_store_explicit(&nvmtl_surface_writers_active, (uint32_t)nvmtl_surface_writers.count, memory_order_release);
     }
 }
 // WindowServer frame completion, with NVAccel's nvSurfGpuEscape: each surface a WindowServer command buffer renders is
@@ -398,6 +392,7 @@ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
             if (!write->buffer || write->buffer == cb) [writes removeObjectForKey:key];
         }
         if (!writes.count) [nvmtl_surface_writers removeObjectForKey:cb->_queue];
+        atomic_store_explicit(&nvmtl_surface_writers_active, (uint32_t)nvmtl_surface_writers.count, memory_order_release);
     }
 }
 

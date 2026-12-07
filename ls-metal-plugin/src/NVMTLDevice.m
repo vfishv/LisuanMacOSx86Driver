@@ -1578,10 +1578,24 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
 #define NVMTL_VRAM_MAGIC 0x564d5634u
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
-static CFStringRef nvmtl_vram_tag_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane); }
+/* Static constant keys for planes 0..3 avoid CFStringCreateWithFormat (~515 ns/op,
+ * ~88% of total IOSurfaceCopyValue cost) on every SurfaceIn / SurfaceOut / Busy check. */
+static inline CFStringRef nvmtl_vram_tag_key_get(NSUInteger plane, BOOL *ownedOut)
+{
+    static const CFStringRef kStatic[4] = {
+        CFSTR("NVMTLVramAt:p0"), CFSTR("NVMTLVramAt:p1"),
+        CFSTR("NVMTLVramAt:p2"), CFSTR("NVMTLVramAt:p3"),
+    };
+    if (__builtin_expect(plane < 4, 1)) { *ownedOut = NO; return kStatic[plane]; }
+    *ownedOut = YES;
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLVramAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
-    CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    BOOL owned = NO;
+    CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    if (__builtin_expect(owned, 0)) CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
     if (ok) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
@@ -1591,7 +1605,10 @@ static int nvmtl_vram_tag_current(IOSurfaceRef surf, NSUInteger plane, uint32_t 
 static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
 {
     if (!nvmtl_vk_surface_share_on()) return 0;
-    CFStringRef k = nvmtl_vram_tag_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    BOOL owned = NO;
+    CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    if (__builtin_expect(owned, 0)) CFRelease(k);
     nvmtl_vram_tag t = { 0, 0, 0 };
     if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
     if (v) CFRelease(v);
@@ -1600,8 +1617,12 @@ static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
 static void nvmtl_vram_tag_write(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, uint32_t gen)
 {
     nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, gen };
-    CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
-    IOSurfaceSetValue(surf, k, dd); CFRelease(k); CFRelease(dd);
+    CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t);
+    BOOL owned = NO;
+    CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    IOSurfaceSetValue(surf, k, dd);
+    if (__builtin_expect(owned, 0)) CFRelease(k);
+    CFRelease(dd);
 }
 static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
@@ -1609,19 +1630,29 @@ static uint32_t nvmtl_vram_tag_bump(IOSurfaceRef surf, NSUInteger plane, uint32_
 }
 static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t seed)
 {
-    nvmtl_vram_tag t = { NVMTL_VRAM_MAGIC, seed, nvmtl_vram_gen(surf, plane) };
-    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
-    IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
+    nvmtl_vram_tag_write(surf, plane, seed, nvmtl_vram_gen(surf, plane));
 }
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
 #define NVMTL_BUSY_WAIT_NS  (50ull * 1000 * 1000)
 #define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
 #define NVMTL_BUSY_POLL_US 100
-static CFStringRef nvmtl_busy_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane); }
+static inline CFStringRef nvmtl_busy_key_get(NSUInteger plane, BOOL *ownedOut)
+{
+    static const CFStringRef kStatic[4] = {
+        CFSTR("NVMTLBusyAt:p0"), CFSTR("NVMTLBusyAt:p1"),
+        CFSTR("NVMTLBusyAt:p2"), CFSTR("NVMTLBusyAt:p3"),
+    };
+    if (__builtin_expect(plane < 4, 1)) { *ownedOut = NO; return kStatic[plane]; }
+    *ownedOut = YES;
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane);
+}
 static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *out)
 {
-    CFStringRef k = nvmtl_busy_key(plane); CFTypeRef v = IOSurfaceCopyValue(surf, k); CFRelease(k);
+    BOOL owned = NO;
+    CFStringRef k = nvmtl_busy_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    if (__builtin_expect(owned, 0)) CFRelease(k);
     nvmtl_busy_tag t = { 0, 0, 0, 0, 0, 0 };
     int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
     if (ok) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
@@ -1633,26 +1664,37 @@ static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *
 static void nvmtl_busy_write(IOSurfaceRef surf, NSUInteger plane, uint64_t seq, int done)
 {
     nvmtl_busy_tag t = { NVMTL_BUSY_MAGIC, (uint32_t)done, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), seq, getpid(), 0 };
-    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_busy_key(plane);
-    IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t);
+    BOOL owned = NO;
+    CFStringRef k = nvmtl_busy_key_get(plane, &owned);
+    IOSurfaceSetValue(surf, k, d);
+    if (__builtin_expect(owned, 0)) CFRelease(k);
+    CFRelease(d);
 }
 static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
 {
     nvmtl_busy_tag t;
     return nvmtl_busy_read(surf, plane, &t) && t.pid != getpid();
 }
-static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
+static void nvmtl_busy_wait_ex(IOSurfaceRef surf, NSUInteger plane, BOOL *clientWrittenOut)
 {
     nvmtl_busy_tag t;
-    if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+    const pid_t me = getpid();
+    if (!nvmtl_busy_read(surf, plane, &t) || t.pid == me) return;
+    if (clientWrittenOut) *clientWrittenOut = YES;
+    if (t.done) return;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return;
     for (;;) {
         usleep(NVMTL_BUSY_POLL_US);
-        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == me) return;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
     }
+}
+static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
+{
+    nvmtl_busy_wait_ex(surf, plane, NULL);
 }
 // Shared family-VRAM imports (nvmtl_import_cache.h). OFF unless NVMTL_SURF_IMPORT_CACHE=1: it is proven by
 // tools/test_import_cache.c, but its effect on screen capture has to be measured on a card before it is the default.
@@ -1894,6 +1936,21 @@ static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) 
     return usage;
 }
 
+/* Per-(IOSurfaceID, plane) monitor table using tagged NSNumber keys (no NSArray alloc).
+ * Stored on t->_surfMonitor at texture creation so nvmtl_surface_sync() avoids the global
+ * @synchronized([NVMTLTexture class]) lock and objc_getAssociatedObject spinlock. */
+static id nvmtl_surface_sync_for_surface(IOSurfaceRef surf, NSUInteger plane) {
+    if (!surf) return nil;
+    static NSMapTable *monitors;
+    NSNumber *key = @(((unsigned long long)IOSurfaceGetID(surf) << 8) | ((unsigned long long)plane & 0xff));
+    @synchronized ([NVMTLTexture class]) {
+        if (!monitors) monitors = [NSMapTable strongToWeakObjectsMapTable];
+        id monitor = [monitors objectForKey:key];
+        if (!monitor) { monitor = [NSObject new]; [monitors setObject:monitor forKey:key]; }
+        return monitor;
+    }
+}
+
 static char nvmtl_surface_cache_key;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
@@ -1940,7 +1997,7 @@ static char nvmtl_surface_cache_key;
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
-    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
+    t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_surfMonitor = nvmtl_surface_sync_for_surface(surf, plane); t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }
     t->_plane = plane;
     t->_fmt = d.pixelFormat;
     t->_stex = t->_i.storage == 1;

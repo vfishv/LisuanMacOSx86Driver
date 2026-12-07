@@ -1354,20 +1354,18 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     if (!cb->_surfOverwrites) cb->_surfOverwrites = [NSMutableSet new];
     [cb->_surfOverwrites addObject:r];
 }
-static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
-static NVMTLCommandBuffer *nvmtl_surface_foreign_writer(NVMTLCommandBuffer *cb, NVMTLTexture *t);
+static BOOL nvmtl_surface_check_writers(NVMTLCommandBuffer *cb, NVMTLTexture *t, NVMTLCommandBuffer *__autoreleasing *foreignOut);
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
+    if (__builtin_expect(!r->_surf && !t->_y422Surf, 1)) return;
     if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
-    if (nvmtl_surface_pending_write(cb, r)) return;
-    if (r->_surf && !r->_vramOn) {
-        NVMTLCommandBuffer *other = nvmtl_surface_foreign_writer(cb, r);
-        if (other) [other waitUntilCompleted];
-    }
+    NVMTLCommandBuffer *other = nil;
+    if (nvmtl_surface_check_writers(cb, r, &other)) return;
+    if (other) [other waitUntilCompleted];
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -1388,10 +1386,11 @@ static void nvmtl_census(const char *what, uint32_t w, uint32_t h, int surf) {
 }
 static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint32_t w, uint32_t h);
 static void nvmtl_surface_cpu_dump(NVMTLTexture *rt) {
+    if (__builtin_expect(!rt || !rt->_surf, 1)) return;
     static uint64_t next; static int on;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (now >= next) { next = now + 250000000ull; on = access("/tmp/nvmtl-dump-request", F_OK) == 0; }
-    if (!on || !rt || !rt->_surf || IOSurfaceGetBytesPerElement(rt->_surf) != 4 || IOSurfaceGetPlaneCount(rt->_surf) > 1) return;
+    if (!on || IOSurfaceGetBytesPerElement(rt->_surf) != 4 || IOSurfaceGetPlaneCount(rt->_surf) > 1) return;
     if (IOSurfaceLock(rt->_surf, kIOSurfaceLockReadOnly, NULL) != kIOReturnSuccess) { static int said; if (!said++) nvlog("G16 cpu dump: IOSurfaceLock failed"); return; }
     char tag[24]; snprintf(tag, sizeof tag, "cpu%u-", (unsigned)IOSurfaceGetID(rt->_surf));
     nvmtl_frame_dump(tag, IOSurfaceGetBaseAddress(rt->_surf), IOSurfaceGetBytesPerRow(rt->_surf), (uint32_t)IOSurfaceGetWidth(rt->_surf), (uint32_t)IOSurfaceGetHeight(rt->_surf));
@@ -1598,19 +1597,13 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
 // IOSurface locking wires memory and updates its seed; it does not serialize
 // this process's GPU readback and CPU import. Every wrapper of one plane must
 // use the same monitor, including wrappers of shared family VRAM.
-static id nvmtl_surface_sync(NVMTLTexture *t) {
-    static char key;
-    static NSMapTable *monitors;
+static inline id nvmtl_surface_sync(NVMTLTexture *t) {
+    id monitor = t->_surfMonitor;
+    if (__builtin_expect(monitor != nil, 1)) return monitor;
+    monitor = nvmtl_surface_sync_for_surface(t->_surf, t->_plane);
     @synchronized ([NVMTLTexture class]) {
-        id monitor = objc_getAssociatedObject(t, &key);
-        if (!monitor) {
-            if (!monitors) monitors = [NSMapTable strongToWeakObjectsMapTable];
-            NSArray *surface = @[@(IOSurfaceGetID(t->_surf)), @(t->_plane)];
-            monitor = [monitors objectForKey:surface];
-            if (!monitor) { monitor = [NSObject new]; [monitors setObject:monitor forKey:surface]; }
-            objc_setAssociatedObject(t, &key, monitor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return monitor;
+        if (!t->_surfMonitor) t->_surfMonitor = monitor;
+        return t->_surfMonitor;
     }
 }
 // NVMTL_SURFIN_UPLOAD=cpu: surface-in copies with the CPU (nvmtl_vk_image_write) instead of importing the pages
@@ -1686,12 +1679,8 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     const uint64_t curZcGen = (r->_plane == 0 && !r->_vramOn)
                             ? nvmtl_ls_scanout_current_gen((uint32_t)IOSurfaceGetID(r->_surf), curSeed)
                             : 0;
-    if (r->_clientWritten) {
-        nvmtl_busy_wait(r->_surf, r->_plane);
-        curSeed = IOSurfaceGetSeed(r->_surf);
-    } else if (curZcGen == 0 && nvmtl_busy_foreign(r->_surf, r->_plane)) {
-        r->_clientWritten = YES;
-        nvmtl_busy_wait(r->_surf, r->_plane);
+    if (r->_clientWritten || curZcGen == 0) {
+        nvmtl_busy_wait_ex(r->_surf, r->_plane, &r->_clientWritten);
         curSeed = IOSurfaceGetSeed(r->_surf);
     }
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
@@ -2147,7 +2136,7 @@ static NVMTLTexture *nvmtl_texbuf_view(NVMTLTexture *t, MTLPixelFormat f) {
     if ([self nvi]->mtl_type == 9) return nvmtl_texbuf_view(self, f);
     NVMTLTexture *v = [NVMTLTexture new];
     { NVMTLTexture *vp_ = _parent ? _parent : self; __atomic_fetch_add(&vp_->_nviews, 1, __ATOMIC_ACQ_REL); }  v->_parent = _parent ? _parent : self; v->_usage = [self usage];
-    v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane;
+    v->_q = _q; v->_fmt = f; v->_surf = _surf; v->_plane = _plane; v->_surfMonitor = (_parent ? _parent : self)->_surfMonitor;
     v->_mips = (uint32_t)levels.length;
     v->_viewParent = self; v->_relativeLevel = (uint32_t)levels.location;
     v->_viewType = (uint32_t)self.textureType;
