@@ -33,6 +33,20 @@ void ls_vpu_bgra_to_nv12(const uint8_t *bgra, size_t b_stride,
                          uint8_t *dst_y, uint8_t *dst_uv,
                          int w, int h);
 
+/* Convert 32BGRA (8-bit RGB) to P010 (10-bit MSB-aligned BT.709 video range)
+ * with 4-way GCD striping for >= 512x512 frames.
+ * dst_y has w uint16_t/row; dst_uv has ((w + 1) / 2) * 2 uint16_t/row. */
+void ls_vpu_bgra_to_p010(const uint8_t *bgra, size_t b_stride,
+                         uint16_t *dst_y, uint16_t *dst_uv,
+                         int w, int h);
+
+/* Convert ARGB2101010LEPacked ('l10r', 10-bit RGB) to P010 (10-bit MSB-aligned
+ * BT.709 video range) with 4-way GCD striping for >= 512x512 frames.
+ * dst_y has w uint16_t/row; dst_uv has ((w + 1) / 2) * 2 uint16_t/row. */
+void ls_vpu_l10r_to_p010(const uint8_t *l10r, size_t stride,
+                         uint16_t *dst_y, uint16_t *dst_uv,
+                         int w, int h);
+
 #ifdef __cplusplus
 }
 #endif

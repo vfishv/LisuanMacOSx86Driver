@@ -29,6 +29,9 @@ typedef uint32_t VAImageID;
 #define VA_INVALID_ID                    0xffffffffu
 #define VA_INVALID_SURFACE               0xffffffffu
 #define VA_RT_FORMAT_YUV420              0x00000001u
+#define VA_RT_FORMAT_YUV420_10           0x00000100u
+#define VA_FOURCC_NV12                   0x3231564eu
+#define VA_FOURCC_P010                   0x30313050u
 #define VA_PROGRESSIVE                   0x00000001u
 
 #define VAProfileH264Main                6
@@ -325,6 +328,7 @@ typedef struct {
     uint32_t va_reserved[4];
 } VAEncSequenceParameterBufferHEVC;
 
+_Static_assert(offsetof(VAEncSequenceParameterBufferHEVC, seq_fields) == 0x18, "hevc seq_fields ABI");
 _Static_assert(offsetof(VAEncSequenceParameterBufferHEVC, vui_num_units_in_tick) == 0x48, "hevc seq tick ABI");
 _Static_assert(offsetof(VAEncSequenceParameterBufferHEVC, vui_time_scale) == 0x4c, "hevc seq scale ABI");
 
@@ -607,6 +611,125 @@ static int upload_nv12(void *ctx, enc_va_vtable *vt, VASurfaceID surf,
     return 0;
 }
 
+static int upload_p010(void *ctx, enc_va_vtable *vt, VASurfaceID surf,
+                       uint32_t w, uint32_t h, uint32_t coded_w, uint32_t coded_h,
+                       const uint16_t *src_y, size_t y_stride,
+                       const uint16_t *src_uv, size_t uv_stride) {
+    VAImage img;
+    memset(&img, 0, sizeof(img));
+    bool derived = false;
+
+    VAStatus st = vt->vaDeriveImage(ctx, surf, &img);
+    if (st == 0) {
+        derived = true;
+    } else {
+        VAImageFormat fmts[32];
+        int nfmt = 0;
+        if (!vt->vaQueryImageFormats || vt->vaQueryImageFormats(ctx, fmts, &nfmt) != 0 || nfmt <= 0) {
+            fprintf(stderr, "[ls-va-enc] vaQueryImageFormats(P010) failed\n");
+            return -1;
+        }
+        int p010_idx = -1;
+        for (int i = 0; i < nfmt && i < 32; i++) {
+            if (fmts[i].fourcc == VA_FOURCC_P010) {
+                p010_idx = i;
+                break;
+            }
+        }
+        if (p010_idx < 0) {
+            fprintf(stderr, "[ls-va-enc] P010 VAImageFormat not found\n");
+            return -1;
+        }
+        st = vt->vaCreateImage(ctx, &fmts[p010_idx], (int)coded_w, (int)coded_h, &img);
+        if (st != 0) {
+            fprintf(stderr, "[ls-va-enc] vaCreateImage(P010 %ux%u) failed st=%d\n", coded_w, coded_h, st);
+            return -1;
+        }
+    }
+
+    void *ptr = NULL;
+    st = vt->vaMapBuffer(ctx, img.buf, &ptr);
+    if (st != 0 || !ptr) {
+        fprintf(stderr, "[ls-va-enc] vaMapBuffer(input P010) failed st=%d\n", st);
+        vt->vaDestroyImage(ctx, img.image_id);
+        return -1;
+    }
+
+    uint8_t *dst_y  = (uint8_t *)ptr + img.offsets[0];
+    uint8_t *dst_uv = (uint8_t *)ptr + img.offsets[1];
+    uint32_t dp_y   = img.pitches[0];
+    uint32_t dp_uv  = img.pitches[1];
+
+    const uint8_t *sy_bytes  = (const uint8_t *)src_y;
+    const uint8_t *suv_bytes = (const uint8_t *)src_uv;
+    size_t row_bytes_y  = (size_t)w * 2u;
+    size_t row_bytes_uv = ((size_t)(w + 1u) / 2u) * 4u;
+    if (row_bytes_y > dp_y) row_bytes_y = dp_y;
+    if (row_bytes_uv > dp_uv) row_bytes_uv = dp_uv;
+
+    /* Stream P010 Y plane (2 bytes/pixel, MSB-aligned 10-bit) into WC BAR0 VRAM;
+     * pad right/bottom edges strictly from cached host memory (never read WC BAR0). */
+    ls_vpu_copy_plane_nt(dst_y, dp_y, sy_bytes, y_stride, row_bytes_y, h);
+    if (dp_y > row_bytes_y && w > 0) {
+        size_t pad_px = (dp_y - row_bytes_y) / 2u;
+        for (uint32_t r = 0; r < h; r++) {
+            const uint16_t *srow = (const uint16_t *)(sy_bytes + (size_t)r * y_stride);
+            uint16_t last_px = srow[w - 1u];
+            uint16_t *dpad = (uint16_t *)(dst_y + (size_t)r * dp_y + row_bytes_y);
+            for (size_t p = 0; p < pad_px; p++) dpad[p] = last_px;
+        }
+    }
+    if (h > 0 && img.height > h) {
+        const uint8_t *last_y_row = sy_bytes + (size_t)(h - 1u) * y_stride;
+        uint16_t last_px = (w > 0) ? ((const uint16_t *)last_y_row)[w - 1u] : 0;
+        size_t pad_px = (dp_y > row_bytes_y) ? ((dp_y - row_bytes_y) / 2u) : 0;
+        for (uint32_t r = h; r < img.height; r++) {
+            uint8_t *drow = dst_y + (size_t)r * dp_y;
+            memcpy(drow, last_y_row, row_bytes_y);
+            uint16_t *dpad = (uint16_t *)(drow + row_bytes_y);
+            for (size_t p = 0; p < pad_px; p++) dpad[p] = last_px;
+        }
+    }
+
+    uint32_t uv_h = (h + 1u) / 2u;
+    uint32_t img_uv_h = (img.height + 1u) / 2u;
+    ls_vpu_copy_plane_nt(dst_uv, dp_uv, suv_bytes, uv_stride, row_bytes_uv, uv_h);
+    if (dp_uv > row_bytes_uv && row_bytes_uv >= 4u) {
+        size_t pad_pairs = (dp_uv - row_bytes_uv) / 4u;
+        for (uint32_t r = 0; r < uv_h; r++) {
+            const uint8_t *srow = suv_bytes + (size_t)r * uv_stride;
+            uint32_t last_uv;
+            memcpy(&last_uv, srow + row_bytes_uv - 4u, 4u);
+            uint32_t *dpad = (uint32_t *)(dst_uv + (size_t)r * dp_uv + row_bytes_uv);
+            for (size_t p = 0; p < pad_pairs; p++) dpad[p] = last_uv;
+        }
+    }
+    if (uv_h > 0 && img_uv_h > uv_h) {
+        const uint8_t *last_uv_row = suv_bytes + (size_t)(uv_h - 1u) * uv_stride;
+        uint32_t last_uv = 0;
+        if (row_bytes_uv >= 4u) memcpy(&last_uv, last_uv_row + row_bytes_uv - 4u, 4u);
+        size_t pad_pairs = (dp_uv > row_bytes_uv) ? ((dp_uv - row_bytes_uv) / 4u) : 0;
+        for (uint32_t r = uv_h; r < img_uv_h; r++) {
+            uint8_t *drow = dst_uv + (size_t)r * dp_uv;
+            memcpy(drow, last_uv_row, row_bytes_uv);
+            uint32_t *dpad = (uint32_t *)(drow + row_bytes_uv);
+            for (size_t p = 0; p < pad_pairs; p++) dpad[p] = last_uv;
+        }
+    }
+
+    vt->vaUnmapBuffer(ctx, img.buf);
+    if (!derived) {
+        st = vt->vaPutImage(ctx, surf, img.image_id, 0, 0, coded_w, coded_h, 0, 0, coded_w, coded_h);
+        if (st != 0) {
+            fprintf(stderr, "[ls-va-enc] vaPutImage(P010) failed st=%d\n", st);
+            vt->vaDestroyImage(ctx, img.image_id);
+            return -1;
+        }
+    }
+    vt->vaDestroyImage(ctx, img.image_id);
+    return 0;
+}
+
 int ls_va_enc_open(LsVaEnc *e, const LsVaEncConfig *cfg) {
     if (!e || !cfg || cfg->width < 64 || cfg->height < 64) return -1;
     memset(e, 0, sizeof(*e));
@@ -626,6 +749,14 @@ int ls_va_enc_open(LsVaEnc *e, const LsVaEncConfig *cfg) {
         fprintf(stderr, "[ls-va-enc] unsupported codec=%d (VC9000E supports H.264 / HEVC)\n", e->cfg.codec);
         return -1;
     }
+    if (e->cfg.bit_depth > 8 && e->cfg.codec != LSVA_ENC_HEVC) {
+        fprintf(stderr, "[ls-va-enc] 10-bit encoding is only supported for HEVC Main10\n");
+        return -1;
+    }
+
+    bool is_10bit = (e->cfg.codec == LSVA_ENC_HEVC) &&
+                    (e->cfg.bit_depth > 8 || e->cfg.profile == VAProfileHEVCMain10);
+    e->bit_depth = is_10bit ? 10 : 8;
 
     void *ctx = NULL, *vtp = NULL;
     pthread_mutex_t *lock = NULL;
@@ -638,18 +769,23 @@ int ls_va_enc_open(LsVaEnc *e, const LsVaEncConfig *cfg) {
     e->coded_h = (e->cfg.height + align - 1u) & ~(align - 1u);
 
     VAProfile prof = e->cfg.profile;
-    if (!prof) prof = (e->cfg.codec == LSVA_ENC_HEVC) ? VAProfileHEVCMain : VAProfileH264Main;
+    if (is_10bit) prof = VAProfileHEVCMain10;
+    else if (!prof) prof = (e->cfg.codec == LSVA_ENC_HEVC) ? VAProfileHEVCMain : VAProfileH264Main;
     uint32_t rc_mode = (e->cfg.bitrate > 0) ? VA_RC_CBR : VA_RC_CQP;
+    uint32_t rt_fmt  = is_10bit ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
+    uint32_t fourcc  = is_10bit ? VA_FOURCC_P010 : VA_FOURCC_NV12;
 
     pthread_mutex_lock(lock);
     ls_va_set_prefer_vram(1);
 
     VAConfigAttrib attribs[2] = {
         { VAConfigAttribRateControl, rc_mode },
+        { VAConfigAttribRTFormat,    rt_fmt  },
     };
     VAStatus st = vt->vaCreateConfig(ctx, prof, VAEntrypointEncSlice, attribs, 2, &e->cfg_id);
     if (st != 0) {
-        fprintf(stderr, "[ls-va-enc] vaCreateConfig(prof=%d, rc=0x%x) failed st=%d\n", prof, rc_mode, st);
+        fprintf(stderr, "[ls-va-enc] vaCreateConfig(prof=%d, rt=0x%x, rc=0x%x) failed st=%d\n",
+                prof, rt_fmt, rc_mode, st);
         goto fail;
     }
 
@@ -673,7 +809,7 @@ typedef VAStatus (*vaCreateSurfaces2_fn)(void *ctx, uint32_t fmt, uint32_t w, ui
                                          VASurfaceID *surfs, uint32_t nsurfs,
                                          VASurfaceAttrib *attribs, uint32_t nattribs);
 
-    /* Create 1 input surface + 2 recon surfaces with explicit NV12 pixel format */
+    /* Create 1 input surface + 2 recon surfaces with explicit NV12 or P010 pixel format */
     VASurfaceID all_surfs[3] = { VA_INVALID_SURFACE, VA_INVALID_SURFACE, VA_INVALID_SURFACE };
     vaCreateSurfaces2_fn create_surfs2 = (vaCreateSurfaces2_fn)(((void **)vt)[0x168 / 8]);
     if (create_surfs2) {
@@ -682,13 +818,14 @@ typedef VAStatus (*vaCreateSurfaces2_fn)(void *ctx, uint32_t fmt, uint32_t w, ui
         sattr.type = 1;           /* VASurfaceAttribPixelFormat */
         sattr.flags = 2;          /* VA_SURFACE_ATTRIB_SETTABLE */
         sattr.value.type = 1;     /* VAGenericValueTypeInteger */
-        sattr.value.value.i = (int32_t)0x3231564eu; /* VA_FOURCC_NV12 */
-        st = create_surfs2(ctx, VA_RT_FORMAT_YUV420, e->coded_w, e->coded_h, all_surfs, 3, &sattr, 1);
+        sattr.value.value.i = (int32_t)fourcc;
+        st = create_surfs2(ctx, rt_fmt, e->coded_w, e->coded_h, all_surfs, 3, &sattr, 1);
     } else {
-        st = vt->vaCreateSurfaces(ctx, (int)e->coded_w, (int)e->coded_h, VA_RT_FORMAT_YUV420, 3, all_surfs);
+        st = vt->vaCreateSurfaces(ctx, (int)e->coded_w, (int)e->coded_h, (int)rt_fmt, 3, all_surfs);
     }
     if (st != 0) {
-        fprintf(stderr, "[ls-va-enc] vaCreateSurfaces2(NV12 %ux%u) failed st=%d\n", e->coded_w, e->coded_h, st);
+        fprintf(stderr, "[ls-va-enc] vaCreateSurfaces2(%s %ux%u) failed st=%d\n",
+                is_10bit ? "P010" : "NV12", e->coded_w, e->coded_h, st);
         goto fail;
     }
     e->in_surf = all_surfs[0];
@@ -703,8 +840,10 @@ typedef VAStatus (*vaCreateSurfaces2_fn)(void *ctx, uint32_t fmt, uint32_t w, ui
         goto fail;
     }
 
-    e->coded_buf_size = e->coded_w * e->coded_h * 3u / 2u;
-    if (e->coded_buf_size < 256u * 1024u) e->coded_buf_size = 256u * 1024u;
+    e->coded_buf_size = is_10bit ? (e->coded_w * e->coded_h * 2u)
+                                 : (e->coded_w * e->coded_h * 3u / 2u);
+    uint32_t min_coded = is_10bit ? (512u * 1024u) : (256u * 1024u);
+    if (e->coded_buf_size < min_coded) e->coded_buf_size = min_coded;
     st = vt->vaCreateBuffer(ctx, e->ctx_id, VAEncCodedBufferType,
                             e->coded_buf_size, 1, NULL, &e->coded_buf);
     if (st != 0) {
@@ -713,8 +852,9 @@ typedef VAStatus (*vaCreateSurfaces2_fn)(void *ctx, uint32_t fmt, uint32_t w, ui
     }
 
     if (e->cfg.verbose) {
-        fprintf(stderr, "[ls-va-enc] opened %s %ux%u (coded %ux%u) fps=%u/%u bitrate=%u qp=%u gop=%u\n",
-                e->cfg.codec == LSVA_ENC_HEVC ? "HEVC" : "H.264",
+        fprintf(stderr, "[ls-va-enc] opened %s %s %ux%u (coded %ux%u) fps=%u/%u bitrate=%u qp=%u gop=%u\n",
+                e->cfg.codec == LSVA_ENC_HEVC ? (is_10bit ? "HEVC-Main10" : "HEVC-Main") : "H.264",
+                is_10bit ? "P010" : "NV12",
                 e->cfg.width, e->cfg.height, e->coded_w, e->coded_h,
                 e->cfg.fps_num, e->cfg.fps_den, e->cfg.bitrate, e->cfg.init_qp, e->cfg.gop_size);
     }
@@ -766,13 +906,19 @@ void ls_va_enc_close(LsVaEnc *e) {
     pthread_mutex_unlock(lock);
 }
 
-int ls_va_enc_encode_nv12(LsVaEnc *e,
-                          const uint8_t *src_y, size_t y_stride,
-                          const uint8_t *src_uv, size_t uv_stride,
-                          bool force_idr,
-                          uint8_t **out_data, size_t *out_size,
-                          bool *out_is_keyframe) {
+static int encode_frame_common(LsVaEnc *e,
+                               bool is_p010,
+                               const void *src_y, size_t y_stride,
+                               const void *src_uv, size_t uv_stride,
+                               bool force_idr,
+                               uint8_t **out_data, size_t *out_size,
+                               bool *out_is_keyframe) {
     if (!e || e->ctx_id == VA_INVALID_ID || !src_y || !src_uv || !out_data || !out_size) return -1;
+    if (is_p010 != (e->bit_depth > 8)) {
+        fprintf(stderr, "[ls-va-enc] format mismatch: session is %u-bit, input is %s\n",
+                e->bit_depth, is_p010 ? "P010" : "NV12");
+        return -1;
+    }
     *out_data = NULL;
     *out_size = 0;
 
@@ -797,9 +943,13 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
     ls_va_set_prefer_vram(1);
     double t0 = now_ms();
 
-    /* 1. Upload NV12 pixels to input surface */
-    if (upload_nv12(ctx, vt, e->in_surf, e->cfg.width, e->cfg.height, e->coded_w, e->coded_h,
-                    src_y, y_stride, src_uv, uv_stride) != 0) {
+    /* 1. Upload NV12 or P010 pixels to input surface */
+    int up_rc = is_p010
+        ? upload_p010(ctx, vt, e->in_surf, e->cfg.width, e->cfg.height, e->coded_w, e->coded_h,
+                      (const uint16_t *)src_y, y_stride, (const uint16_t *)src_uv, uv_stride)
+        : upload_nv12(ctx, vt, e->in_surf, e->cfg.width, e->cfg.height, e->coded_w, e->coded_h,
+                      (const uint8_t *)src_y, y_stride, (const uint8_t *)src_uv, uv_stride);
+    if (up_rc != 0) {
         ls_va_set_prefer_vram(0);
         pthread_mutex_unlock(lock);
         return -1;
@@ -815,7 +965,7 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
         if (e->cfg.codec == LSVA_ENC_HEVC) {
             VAEncSequenceParameterBufferHEVC hseq;
             memset(&hseq, 0, sizeof(hseq));
-            hseq.general_profile_idc = 1; /* Main */
+            hseq.general_profile_idc = (e->bit_depth > 8) ? 2 : 1; /* Main10 / Main */
             hseq.general_level_idc = (e->coded_w > 1920 || e->coded_h > 1088) ? 153 : 123; /* 5.1 / 4.1 */
             hseq.general_tier_flag = 0;
             hseq.intra_period = e->cfg.gop_size;
@@ -825,6 +975,8 @@ int ls_va_enc_encode_nv12(LsVaEnc *e,
             hseq.pic_width_in_luma_samples = (uint16_t)e->coded_w;
             hseq.pic_height_in_luma_samples = (uint16_t)e->coded_h;
             hseq.seq_fields.bits.chroma_format_idc = 1;
+            hseq.seq_fields.bits.bit_depth_luma_minus8 = (e->bit_depth > 8) ? 2u : 0u;
+            hseq.seq_fields.bits.bit_depth_chroma_minus8 = (e->bit_depth > 8) ? 2u : 0u;
             hseq.seq_fields.bits.strong_intra_smoothing_enable_flag = 1;
             hseq.seq_fields.bits.sample_adaptive_offset_enabled_flag = 1;
             hseq.seq_fields.bits.low_delay_seq = 1;
@@ -1131,4 +1283,24 @@ fail_unlock:
     ls_va_set_prefer_vram(0);
     pthread_mutex_unlock(lock);
     return -1;
+}
+
+int ls_va_enc_encode_nv12(LsVaEnc *e,
+                          const uint8_t *src_y, size_t y_stride,
+                          const uint8_t *src_uv, size_t uv_stride,
+                          bool force_idr,
+                          uint8_t **out_data, size_t *out_size,
+                          bool *out_is_keyframe) {
+    return encode_frame_common(e, false, src_y, y_stride, src_uv, uv_stride,
+                               force_idr, out_data, out_size, out_is_keyframe);
+}
+
+int ls_va_enc_encode_p010(LsVaEnc *e,
+                          const uint16_t *src_y, size_t y_stride,
+                          const uint16_t *src_uv, size_t uv_stride,
+                          bool force_idr,
+                          uint8_t **out_data, size_t *out_size,
+                          bool *out_is_keyframe) {
+    return encode_frame_common(e, true, src_y, y_stride, src_uv, uv_stride,
+                               force_idr, out_data, out_size, out_is_keyframe);
 }

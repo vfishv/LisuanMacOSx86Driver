@@ -456,3 +456,141 @@ void ls_vpu_bgra_to_nv12(const uint8_t *bgra, size_t b_stride,
         bgra_to_nv12_scalar_rows(bgra, b_stride, dst_y, dst_uv, w, h, 0, h);
     }
 }
+
+/* ---- 10-bit P010 (MSB-aligned [15:6]) BT.709 video-range converters ---- */
+static inline uint16_t clamp_p010(int v) {
+    if (v < 0) v = 0;
+    else if (v > 1023) v = 1023;
+    return (uint16_t)(v << 6);
+}
+
+static inline uint16_t rgb10_to_y_p010(int r, int g, int b) {
+    /* BT.709 video range: Y in [64..940], exact 16-bit fixed-point scaling */
+    return clamp_p010(((11931 * r + 40136 * g + 4052 * b + 32768) >> 16) + 64);
+}
+
+static inline uint16_t rgb10_to_u_p010(int r, int g, int b) {
+    /* BT.709 video range: Cb in [64..960], neutral gray = 512 */
+    return clamp_p010(((-6577 * r - 22126 * g + 28703 * b + 32768) >> 16) + 512);
+}
+
+static inline uint16_t rgb10_to_v_p010(int r, int g, int b) {
+    /* BT.709 video range: Cr in [64..960], neutral gray = 512 */
+    return clamp_p010(((28703 * r - 26071 * g - 2632 * b + 32768) >> 16) + 512);
+}
+
+static void bgra_to_p010_rows(const uint8_t *bgra, size_t b_stride,
+                              uint16_t *dst_y, uint16_t *dst_uv,
+                              int w, int h, int r_start, int r_end) {
+    size_t uv_w = (size_t)((w + 1) / 2) * 2u;
+    for (int r = r_start; r < r_end; r += 2) {
+        int r1_idx = (r + 1 < h) ? (r + 1) : r;
+        const uint8_t *r0 = bgra + (size_t)r * b_stride;
+        const uint8_t *r1 = bgra + (size_t)r1_idx * b_stride;
+        uint16_t *y0 = dst_y + (size_t)r * (size_t)w;
+        uint16_t *y1 = (r + 1 < h) ? (dst_y + (size_t)(r + 1) * (size_t)w) : NULL;
+        uint16_t *uv = dst_uv + (size_t)(r / 2) * uv_w;
+
+        for (int c = 0; c < w; c += 2) {
+            int c1 = (c + 1 < w) ? (c + 1) : c;
+            int b00 = (r0[c  * 4 + 0] << 2) | (r0[c  * 4 + 0] >> 6);
+            int g00 = (r0[c  * 4 + 1] << 2) | (r0[c  * 4 + 1] >> 6);
+            int r00 = (r0[c  * 4 + 2] << 2) | (r0[c  * 4 + 2] >> 6);
+            int b01 = (r0[c1 * 4 + 0] << 2) | (r0[c1 * 4 + 0] >> 6);
+            int g01 = (r0[c1 * 4 + 1] << 2) | (r0[c1 * 4 + 1] >> 6);
+            int r01 = (r0[c1 * 4 + 2] << 2) | (r0[c1 * 4 + 2] >> 6);
+            int b10 = (r1[c  * 4 + 0] << 2) | (r1[c  * 4 + 0] >> 6);
+            int g10 = (r1[c  * 4 + 1] << 2) | (r1[c  * 4 + 1] >> 6);
+            int r10 = (r1[c  * 4 + 2] << 2) | (r1[c  * 4 + 2] >> 6);
+            int b11 = (r1[c1 * 4 + 0] << 2) | (r1[c1 * 4 + 0] >> 6);
+            int g11 = (r1[c1 * 4 + 1] << 2) | (r1[c1 * 4 + 1] >> 6);
+            int r11 = (r1[c1 * 4 + 2] << 2) | (r1[c1 * 4 + 2] >> 6);
+
+            y0[c] = rgb10_to_y_p010(r00, g00, b00);
+            if (c1 != c) y0[c1] = rgb10_to_y_p010(r01, g01, b01);
+            if (y1) {
+                y1[c] = rgb10_to_y_p010(r10, g10, b10);
+                if (c1 != c) y1[c1] = rgb10_to_y_p010(r11, g11, b11);
+            }
+
+            int B = (b00 + b01 + b10 + b11 + 2) >> 2;
+            int G = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int R = (r00 + r01 + r10 + r11 + 2) >> 2;
+            uv[c]     = rgb10_to_u_p010(R, G, B);
+            uv[c + 1] = rgb10_to_v_p010(R, G, B);
+        }
+    }
+}
+
+static void l10r_to_p010_rows(const uint8_t *l10r, size_t stride,
+                              uint16_t *dst_y, uint16_t *dst_uv,
+                              int w, int h, int r_start, int r_end) {
+    size_t uv_w = (size_t)((w + 1) / 2) * 2u;
+    for (int r = r_start; r < r_end; r += 2) {
+        int r1_idx = (r + 1 < h) ? (r + 1) : r;
+        const uint32_t *r0 = (const uint32_t *)(l10r + (size_t)r * stride);
+        const uint32_t *r1 = (const uint32_t *)(l10r + (size_t)r1_idx * stride);
+        uint16_t *y0 = dst_y + (size_t)r * (size_t)w;
+        uint16_t *y1 = (r + 1 < h) ? (dst_y + (size_t)(r + 1) * (size_t)w) : NULL;
+        uint16_t *uv = dst_uv + (size_t)(r / 2) * uv_w;
+
+        for (int c = 0; c < w; c += 2) {
+            int c1 = (c + 1 < w) ? (c + 1) : c;
+            uint32_t p00 = r0[c],  p01 = r0[c1];
+            uint32_t p10 = r1[c],  p11 = r1[c1];
+            int b00 = (int)(p00 & 0x3ffu), g00 = (int)((p00 >> 10) & 0x3ffu), r00 = (int)((p00 >> 20) & 0x3ffu);
+            int b01 = (int)(p01 & 0x3ffu), g01 = (int)((p01 >> 10) & 0x3ffu), r01 = (int)((p01 >> 20) & 0x3ffu);
+            int b10 = (int)(p10 & 0x3ffu), g10 = (int)((p10 >> 10) & 0x3ffu), r10 = (int)((p10 >> 20) & 0x3ffu);
+            int b11 = (int)(p11 & 0x3ffu), g11 = (int)((p11 >> 10) & 0x3ffu), r11 = (int)((p11 >> 20) & 0x3ffu);
+
+            y0[c] = rgb10_to_y_p010(r00, g00, b00);
+            if (c1 != c) y0[c1] = rgb10_to_y_p010(r01, g01, b01);
+            if (y1) {
+                y1[c] = rgb10_to_y_p010(r10, g10, b10);
+                if (c1 != c) y1[c1] = rgb10_to_y_p010(r11, g11, b11);
+            }
+
+            int B = (b00 + b01 + b10 + b11 + 2) >> 2;
+            int G = (g00 + g01 + g10 + g11 + 2) >> 2;
+            int R = (r00 + r01 + r10 + r11 + 2) >> 2;
+            uv[c]     = rgb10_to_u_p010(R, G, B);
+            uv[c + 1] = rgb10_to_v_p010(R, G, B);
+        }
+    }
+}
+
+void ls_vpu_bgra_to_p010(const uint8_t *bgra, size_t b_stride,
+                         uint16_t *dst_y, uint16_t *dst_uv,
+                         int w, int h) {
+    if (!bgra || !dst_y || !dst_uv || w <= 0 || h <= 0) return;
+    int pairs = (h + 1) / 2;
+    if ((size_t)w * (size_t)h >= 512u * 512u && pairs >= 8 && detect_simd_level() != LS_SIMD_NONE) {
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_apply(4, q, ^(size_t i) {
+            int r0 = (int)((uint64_t)pairs * i / 4u) * 2;
+            int r1 = (int)((uint64_t)pairs * (i + 1u) / 4u) * 2;
+            if (r1 > h) r1 = h;
+            bgra_to_p010_rows(bgra, b_stride, dst_y, dst_uv, w, h, r0, r1);
+        });
+    } else {
+        bgra_to_p010_rows(bgra, b_stride, dst_y, dst_uv, w, h, 0, h);
+    }
+}
+
+void ls_vpu_l10r_to_p010(const uint8_t *l10r, size_t stride,
+                         uint16_t *dst_y, uint16_t *dst_uv,
+                         int w, int h) {
+    if (!l10r || !dst_y || !dst_uv || w <= 0 || h <= 0) return;
+    int pairs = (h + 1) / 2;
+    if ((size_t)w * (size_t)h >= 512u * 512u && pairs >= 8 && detect_simd_level() != LS_SIMD_NONE) {
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_apply(4, q, ^(size_t i) {
+            int r0 = (int)((uint64_t)pairs * i / 4u) * 2;
+            int r1 = (int)((uint64_t)pairs * (i + 1u) / 4u) * 2;
+            if (r1 > h) r1 = h;
+            l10r_to_p010_rows(l10r, stride, dst_y, dst_uv, w, h, r0, r1);
+        });
+    } else {
+        l10r_to_p010_rows(l10r, stride, dst_y, dst_uv, w, h, 0, h);
+    }
+}
