@@ -3262,7 +3262,8 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
-                 uint32_t lastgl[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+                 uint32_t lastgl[2]; uint8_t lasttier[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2];
+                 uint32_t tex_used_hi[2]; /* high-water mark of bound texture slots + 1 per stage (nvmtl_address_snapshot) */
                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
                  uint32_t park_mask[2]; uint8_t park_kind[2][NVMTL_NSAMP], park_saved_kind[2][NVMTL_NSAMP];
                  void *park_h[2][NVMTL_NSAMP], *park_saved[2][NVMTL_NSAMP];
@@ -3279,6 +3280,7 @@ static inline VkImageLayout nvmtl_image_access_layout(VkImageLayout optimized) {
 
 static VkDescriptorSetLayout g_setLayout;
 static VkDescriptorSetLayout g_glUniformLayout;
+static VkDescriptorSetLayout g_tierLayouts[NVMTL_DESC_TIER_COUNT];
 #define NVMTL_MAX_POOLS 64
 static VkDescriptorPool      g_descPools[NVMTL_MAX_POOLS];
 static unsigned              g_ndescPools;
@@ -3463,6 +3465,47 @@ static int nvmtl_table_ubo(void)
     }
     return v;
 }
+static int nvmtl_compact_desc_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_COMPACT_DESC_LAYOUT");
+        on = !(e && e[0] == '0') && nvmtl_table_ubo() && nvmtl_enc78_on(NVMTL_E78_H3);
+        nvlog("vk: compact tiered descriptor layouts %s (NVMTL_COMPACT_DESC_LAYOUT=%s)",
+              on ? "ON (UBO_ONLY=1 / TEX16=33 / FULL=321)" : "OFF (FULL=321 only)", e ? e : "unset");
+    }
+    return on;
+}
+static int nvmtl_incr_bind_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_INCR_BIND");
+        on = !(e && e[0] == '1');
+    }
+    return on;
+}
+static uint8_t nvmtl_pick_desc_tier(const uint64_t pm[4], uint32_t stex_hi, int mask_ok, int gl_uniform)
+{
+    const uint8_t full = gl_uniform ? NVMTL_DESC_TIER_FULL_GL : NVMTL_DESC_TIER_FULL;
+    if (!nvmtl_compact_desc_on() || !mask_ok || !pm || stex_hi != 0) return full;
+    /* Any SSBO (bindings 0..31) or unexpected high bit above binding 192 -> FULL */
+    if ((pm[0] & 0xffffffffull) != 0 || (pm[3] & ~1ull) != 0) return full;
+    /* No textures (32..159) and no samplers (160..191) -> UBO_ONLY (binding 640 [+ 641]) */
+    const int any_tex_or_samp = ((pm[0] >> 32) != 0) || (pm[1] != 0) || (pm[2] != 0);
+    if (!any_tex_or_samp) {
+        const uint8_t ubo = gl_uniform ? NVMTL_DESC_TIER_UBO_GL : NVMTL_DESC_TIER_UBO;
+        return g_tierLayouts[ubo] ? ubo : full;
+    }
+    /* Textures within 0..15 (bits 32..47 -> pm[0] bits 32..47) and samplers within 0..15 (bits 160..175 -> pm[2] bits 32..47) */
+    const int tex_over16 = ((pm[0] >> 48) != 0) || (pm[1] != 0) || ((pm[2] & 0xffffffffull) != 0);
+    const int samp_over16 = ((pm[2] >> 48) != 0);
+    if (!tex_over16 && !samp_over16) {
+        const uint8_t tex16 = gl_uniform ? NVMTL_DESC_TIER_TEX16_GL : NVMTL_DESC_TIER_TEX16;
+        return g_tierLayouts[tex16] ? tex16 : full;
+    }
+    return full;
+}
 static int nvmtl_uniform_cbuf_on(void)
 {
     const char *e = getenv("NVMTL_UNIFORM_CBUF");
@@ -3594,6 +3637,7 @@ static int ensure_descriptors_locked(void)
         lci.pNext = &mci;
     }
     VKCK(pvkCreateDescriptorSetLayout(g_dev, &lci, NULL, &g_setLayout), "vkCreateDescriptorSetLayout");
+    g_tierLayouts[NVMTL_DESC_TIER_FULL] = g_setLayout;
     if (nvmtl_uniform_cbuf_on()) {
         b[NVMTL_NBIND] = (VkDescriptorSetLayoutBinding){ NVMTL_GL_UNIFORM_BINDING,
             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL };
@@ -3601,6 +3645,43 @@ static int ensure_descriptors_locked(void)
         // Separate layout: ordinary Metal/MoltenVK sets and dynamic-offset counts are unchanged.
         if (pvkCreateDescriptorSetLayout(g_dev, &lci, NULL, &g_glUniformLayout) != VK_SUCCESS)
             g_glUniformLayout = VK_NULL_HANDLE;
+    }
+    g_tierLayouts[NVMTL_DESC_TIER_FULL_GL] = g_glUniformLayout;
+    if (nvmtl_compact_desc_on()) {
+        VkDescriptorSetLayoutBinding ub[2] = {
+            { NVMTL_ADDRESS_BINDING_NUMBER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL },
+            { NVMTL_GL_UNIFORM_BINDING,     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL }
+        };
+        VkDescriptorSetLayoutCreateInfo ulci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, ub };
+        if (pvkCreateDescriptorSetLayout(g_dev, &ulci, NULL, &g_tierLayouts[NVMTL_DESC_TIER_UBO]) != VK_SUCCESS)
+            g_tierLayouts[NVMTL_DESC_TIER_UBO] = VK_NULL_HANDLE;
+        if (g_glUniformLayout) {
+            ulci.bindingCount = 2;
+            if (pvkCreateDescriptorSetLayout(g_dev, &ulci, NULL, &g_tierLayouts[NVMTL_DESC_TIER_UBO_GL]) != VK_SUCCESS)
+                g_tierLayouts[NVMTL_DESC_TIER_UBO_GL] = VK_NULL_HANDLE;
+        }
+        VkDescriptorSetLayoutBinding tb16[34];
+        static VkMutableDescriptorTypeListEXT t16mlists[34];
+        VkMutableDescriptorTypeCreateInfoEXT t16mci = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 33, t16mlists };
+        for (uint32_t k = 0; k < 16; k++) {
+            tb16[k] = (VkDescriptorSetLayoutBinding){ NVMTL_NBUF + k,
+                g_mutable_layout ? VK_DESCRIPTOR_TYPE_MUTABLE_EXT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_ALL, NULL };
+            t16mlists[k] = g_mutable_layout ? (VkMutableDescriptorTypeListEXT){ 2, texTypes } : (VkMutableDescriptorTypeListEXT){ 0, NULL };
+            tb16[16 + k] = (VkDescriptorSetLayoutBinding){ NVMTL_NBUF + NVMTL_NTEX + k,
+                VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL };
+            t16mlists[16 + k] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
+        }
+        tb16[32] = ub[0]; t16mlists[32] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
+        tb16[33] = ub[1]; t16mlists[33] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
+        VkDescriptorSetLayoutCreateInfo tlci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            g_mutable_layout ? &t16mci : NULL, 0, 33, tb16 };
+        if (pvkCreateDescriptorSetLayout(g_dev, &tlci, NULL, &g_tierLayouts[NVMTL_DESC_TIER_TEX16]) != VK_SUCCESS)
+            g_tierLayouts[NVMTL_DESC_TIER_TEX16] = VK_NULL_HANDLE;
+        if (g_glUniformLayout) {
+            tlci.bindingCount = 34; t16mci.mutableDescriptorTypeListCount = 34;
+            if (pvkCreateDescriptorSetLayout(g_dev, &tlci, NULL, &g_tierLayouts[NVMTL_DESC_TIER_TEX16_GL]) != VK_SUCCESS)
+                g_tierLayouts[NVMTL_DESC_TIER_TEX16_GL] = VK_NULL_HANDLE;
+        }
     }
     if (nvmtl_desc_pool_open()) return -1;
     if (nvmtl_vk_buffer_create(256, 1, &g_dummyBuf)) return -1;
@@ -4008,6 +4089,10 @@ static int nvmtl_bind_slot(nvk_cmdbuf *c, uint32_t set, uint32_t binding, uint8_
     }
     if (sl->kind != kind || sl->h != h) nvmtl_hz_slot_bound(c, t, set, binding, kind, h);   // hazard keys change only with the handle
     sl->kind = kind; sl->h = h; sl->off = off;
+    if (kind == NVMTL_SLOT_TEX && binding >= NVMTL_NBUF && binding < NVMTL_NBUF + NVMTL_NTEX) {
+        const uint32_t hi = (binding - NVMTL_NBUF) + 1u;
+        if (hi > t->tex_used_hi[set]) t->tex_used_hi[set] = hi;
+    }
     return 0;
 }
 
@@ -4369,18 +4454,22 @@ static int nvmtl_address_snapshot(nvk_cmdbuf *c, uint32_t which, VkDescriptorBuf
     }
     uint64_t *addresses = (uint64_t *)((uint8_t *)page->buffer.map + slot * NVMTL_TABLE_BYTES);
     nvmtl_bindtable *t = c->table;
+    const uint64_t dummyAddr = nvmtl_vk_buffer_address(&g_dummyBuf);
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) {
         nvmtl_slot *s = t ? &t->s[which][i] : NULL;
-        addresses[i] = s && s->kind == NVMTL_SLOT_BUF ? s->address + s->off : nvmtl_vk_buffer_address(&g_dummyBuf);
+        addresses[i] = (s && s->kind == NVMTL_SLOT_BUF) ? (s->address + s->off) : dummyAddr;
     }
     uint64_t self = nvmtl_vk_buffer_address(&page->buffer);
     if (!self) nvlog("address table: page has no device address - array_ref<void> arguments will read 0");
     else self += slot * NVMTL_TABLE_BYTES;
     for (unsigned i = 0; i < NVMTL_NBUF; ++i) addresses[NVMTL_NBUF + i] = self ? self + i * sizeof(uint64_t) : 0;
-    for (unsigned i = 0; i < NVMTL_NTEX; ++i) {
-        const nvmtl_slot *s = t ? &t->s[which][NVMTL_NBUF + i] : NULL;
-        addresses[2 * NVMTL_NBUF + i] = (s && s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
+    const uint32_t tex_hi = t ? t->tex_used_hi[which] : 0u;
+    for (unsigned i = 0; i < tex_hi; ++i) {
+        const nvmtl_slot *s = &t->s[which][NVMTL_NBUF + i];
+        addresses[2 * NVMTL_NBUF + i] = (s->kind == NVMTL_SLOT_TEX && s->h) ? (uint64_t)s->size : 0;
     }
+    if (tex_hi < NVMTL_NTEX)
+        memset(addresses + 2 * NVMTL_NBUF + tex_hi, 0, (NVMTL_NTEX - tex_hi) * sizeof(uint64_t));
     *out = (VkDescriptorBufferInfo){ page->buffer.buf, slot * NVMTL_TABLE_BYTES, NVMTL_TABLE_BYTES };
     c->address_count++;
     return 0;
@@ -4446,41 +4535,38 @@ static VkDescriptorSet nvmtl_snapshot_set_t(nvk_cmdbuf *c, uint32_t which, uint3
 }
 #define NVMTL_E78_HAS(m, i) (!(m) || (((m)[(i) >> 6] >> ((i) & 63)) & 1))
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform);
+                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, uint8_t tier);
 static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb)
-{ return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL); }
+{ return nvmtl_snapshot_set_md(c, which, stex_hi, mask, tb, VK_NULL_HANDLE, NULL, NULL, NVMTL_DESC_TIER_FULL); }
 #define NVMTL_COPY_HAS(m, i) ((m) && (((m)[(i) >> 6] >> ((i) & 63)) & 1))
 static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb,
-                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform)
+                                             VkDescriptorSet from, const uint64_t *copym, const VkDescriptorBufferInfo *uniform, uint8_t tier)
 {
     VkDescriptorSet set = VK_NULL_HANDLE; VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult r = VK_ERROR_OUT_OF_POOL_MEMORY;
     const unsigned gl = uniform != NULL;
-    if (c->ndcache && c->dcache_gl_uniform != gl) {
-        VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
-        for (unsigned k = 0; k < c->ndcache; k++) back[k] = (VkDescriptorSet)c->dcache[k];
-        pthread_mutex_lock(&g_desc_lock);
-        pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcachepool, c->ndcache, back);
-        pthread_mutex_unlock(&g_desc_lock);
-        c->ndcache = 0; c->dcachepool = NULL;
-    }
-    if (c->ndcache) {
-        set = (VkDescriptorSet)c->dcache[--c->ndcache];
-        pool = (VkDescriptorPool)c->dcachepool;
+    if (tier >= NVMTL_DESC_TIER_COUNT || !g_tierLayouts[tier])
+        tier = gl ? NVMTL_DESC_TIER_FULL_GL : NVMTL_DESC_TIER_FULL;
+    if (c->ndcache[tier]) {
+        set = (VkDescriptorSet)c->dcache[tier][--c->ndcache[tier]];
+        pool = (VkDescriptorPool)c->dcachepool[tier];
         r = VK_SUCCESS;
         if (c->nsets == c->capsets) {
             unsigned cap = c->capsets ? c->capsets * 2 : 64;
             nvk_setref *grown = (nvk_setref *)realloc(c->sets, cap * sizeof *grown);
             if (grown) { c->sets = grown; c->capsets = cap; }
-            else { c->dcache[c->ndcache++] = (void *)set; c->skipped++; return VK_NULL_HANDLE; }
+            else { c->dcache[tier][c->ndcache[tier]++] = (void *)set; c->skipped++; return VK_NULL_HANDLE; }
         }
     } else {
         pthread_mutex_lock(&g_desc_lock);
         if (ensure_descriptors_locked()) { pthread_mutex_unlock(&g_desc_lock); c->skipped++; return VK_NULL_HANDLE; }
+        if (tier >= NVMTL_DESC_TIER_COUNT || !g_tierLayouts[tier])
+            tier = gl ? NVMTL_DESC_TIER_FULL_GL : NVMTL_DESC_TIER_FULL;
+        VkDescriptorSetLayout wantLayout = g_tierLayouts[tier] ? g_tierLayouts[tier] : (gl ? g_glUniformLayout : g_setLayout);
         unsigned n = nvmtl_desc_batch();
         VkDescriptorSetLayout ls[NVMTL_DESC_BATCH_MAX];
         VkDescriptorSet got[NVMTL_DESC_BATCH_MAX];
-        for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = gl ? g_glUniformLayout : g_setLayout;
+        for (unsigned k = 0; k < NVMTL_DESC_BATCH_MAX; k++) ls[k] = wantLayout;
         for (;;) {
             r = VK_ERROR_OUT_OF_POOL_MEMORY;
             for (unsigned k = g_ndescPools; k-- > 0 && r != VK_SUCCESS;) {
@@ -4496,8 +4582,8 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         }
         if (r == VK_SUCCESS) {
             set = got[0];
-            c->dcachepool = (void *)pool; c->dcache_gl_uniform = gl;
-            for (unsigned k = 1; k < n; k++) c->dcache[c->ndcache++] = (void *)got[k];
+            c->dcachepool[tier] = (void *)pool;
+            for (unsigned k = 1; k < n; k++) c->dcache[tier][c->ndcache[tier]++] = (void *)got[k];
         }
         if (r == VK_SUCCESS && c->nsets == c->capsets) {
             unsigned cap = c->capsets ? c->capsets * 2 : 64;
@@ -4505,11 +4591,11 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
             if (grown) { c->sets = grown; c->capsets = cap; }
             else {
                 pvkFreeDescriptorSets(g_dev, pool, 1, &set);
-                if (c->ndcache) {
+                if (c->ndcache[tier]) {
                     VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
-                    for (unsigned k = 0; k < c->ndcache; k++) back[k] = (VkDescriptorSet)c->dcache[k];
-                    pvkFreeDescriptorSets(g_dev, pool, c->ndcache, back);
-                    c->ndcache = 0; c->dcachepool = NULL;
+                    for (unsigned k = 0; k < c->ndcache[tier]; k++) back[k] = (VkDescriptorSet)c->dcache[tier][k];
+                    pvkFreeDescriptorSets(g_dev, pool, c->ndcache[tier], back);
+                    c->ndcache[tier] = 0; c->dcachepool[tier] = NULL;
                 }
                 r = VK_ERROR_OUT_OF_HOST_MEMORY;
             }
@@ -4632,14 +4718,17 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         uniform = &uniformInfo;
     }
-    if (!t || !nvmtl_enc78_on(NVMTL_E78_H3))
-        return nvmtl_snapshot_set_md(c, which, p->stex_hi[which], p->gmask_ok ? p->gmask[which] : NULL,
-            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform);
+    const uint8_t want_tier = p->set_tier[which];
+    const int m2 = nvmtl_desc_mask_on();
+    if (!t || !nvmtl_enc78_on(NVMTL_E78_H3)) {
+        const uint64_t *pm_fb = (m2 && p->gmask2_ok) ? p->gmask2[which] : (p->gmask_ok ? p->gmask[which] : NULL);
+        return nvmtl_snapshot_set_md(c, which, p->stex_hi[which], pm_fb,
+            p->tbany ? p->tbm[which] : NULL, VK_NULL_HANDLE, NULL, uniform, want_tier);
+    }
     const uint64_t all[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
     // The masks without the framebuffer-fetch set when they exist; otherwise the masks that count it, which are a
     // superset and so always safe. Falling straight to "all" would write every descriptor on every draw of a pipeline
     // that has only the older mask, the per-draw cost these masks exist to remove.
-    const int m2 = nvmtl_desc_mask_on();
     const uint64_t *pm = (m2 && p->bmask2_ok) ? p->bmask2 : (m2 && p->gmask2_ok && which < 2) ? p->gmask2[which]
                        : p->bmask_ok ? p->bmask : (p->gmask_ok && which < 2) ? p->gmask[which] : all;
     uint32_t hi = p->stex_hi[which];
@@ -4651,6 +4740,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     const uint64_t *tb = p->tbany ? p->tbm[which] : notb;
     const int sametb = !memcmp(t->lasttb[which], tb, sizeof notb)
         && t->lastgl[which] == p->gl_uniform_layout
+        && t->lasttier[which] == want_tier
         && (!uniform || (t->lastubuf[which] == uniform->buffer && t->lasturange[which] == uniform->range));
     int live = sametb && t->last[which] && !t->dirty[which] && t->last_idx[which] < c->nsets
                && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
@@ -4697,11 +4787,12 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         }
         for (int k = 0; k < 4; k++) cm[k] &= ~t->chg[which][k];
     }
-    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform);
+    VkDescriptorSet s = nvmtl_snapshot_set_md(c, which, hi, m, p->tbany ? tb : NULL, from, from ? cm : NULL, uniform, want_tier);
     if (!s) return s;
     t->last[which] = s; t->last_idx[which] = c->nsets - 1; t->last_hi[which] = hi; t->dirty[which] = 0;
     memcpy(t->lasttb[which], tb, sizeof notb);
     t->lastgl[which] = p->gl_uniform_layout;
+    t->lasttier[which] = want_tier;
     t->lastubuf[which] = uniform ? uniform->buffer : VK_NULL_HANDLE;
     t->lasturange[which] = uniform ? uniform->range : 0;
     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];
@@ -5157,8 +5248,37 @@ static VkDescriptorSet nvmtl_fetch_zero_set(void)
 static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uint32_t count,
                                     const VkDescriptorSet *sets, uint32_t offset_count, const uint32_t *offsets)
 {
-    int same = c->graphics_layout == (void *)layout && c->graphics_set_count == count
+    const int same_hdr = c->graphics_layout == (void *)layout && c->graphics_set_count == count
         && c->graphics_offset_count == offset_count;
+    if (same_hdr && nvmtl_incr_bind_on() && count <= 3 && (offset_count == 0 || offset_count == 2 || offset_count == 4)) {
+        const uint32_t per_set = offset_count >> 1;
+        int chg[3] = { 0, 0, 0 };
+        for (uint32_t i = 0; i < count; i++) {
+            if (c->graphics_sets[i] != (void *)sets[i]) { chg[i] = 1; continue; }
+            if (i < 2 && per_set) {
+                for (uint32_t d = 0; d < per_set; d++) {
+                    if (c->graphics_offsets[i * per_set + d] != offsets[i * per_set + d]) { chg[i] = 1; break; }
+                }
+            }
+        }
+        if (!chg[0] && !chg[1] && !chg[2]) return;
+        if (chg[0] && chg[1] && !chg[2]) {
+            pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, offset_count, offsets);
+        } else if (chg[0] && chg[1] && chg[2]) {
+            pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, count, sets, offset_count, offsets);
+        } else {
+            for (uint32_t i = 0; i < count; i++) {
+                if (!chg[i]) continue;
+                const uint32_t dn = (i < 2) ? per_set : 0u;
+                pvkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, i, 1, &sets[i],
+                                         dn, dn ? &offsets[i * per_set] : NULL);
+            }
+        }
+        for (uint32_t i = 0; i < count; i++) c->graphics_sets[i] = (void *)sets[i];
+        for (uint32_t i = 0; i < offset_count; i++) c->graphics_offsets[i] = offsets[i];
+        return;
+    }
+    int same = same_hdr;
     for (uint32_t i = 0; same && i < count; i++) same = c->graphics_sets[i] == (void *)sets[i];
     for (uint32_t i = 0; same && i < offset_count; i++) same = c->graphics_offsets[i] == offsets[i];
     if (same) return;
@@ -6118,7 +6238,18 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
 
     if (ensure_descriptors()) goto pipeline_failed;
     VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
-    VkDescriptorSetLayout sl2[4] = { resourceLayout, resourceLayout, g_heapLayout, VK_NULL_HANDLE };
+    {
+        const int m2 = nvmtl_desc_mask_on();
+        const int mask_ok = !td && ((m2 && out->gmask2_ok) || out->gmask_ok);
+        const uint64_t *pm0 = (m2 && out->gmask2_ok) ? out->gmask2[0] : out->gmask[0];
+        const uint64_t *pm1 = (m2 && out->gmask2_ok) ? out->gmask2[1] : out->gmask[1];
+        out->set_tier[0] = nvmtl_pick_desc_tier(pm0, out->stex_hi[0], mask_ok, uniform_layout);
+        out->set_tier[1] = nvmtl_pick_desc_tier(pm1, out->stex_hi[1], mask_ok, uniform_layout);
+    }
+    VkDescriptorSetLayout sl2[4] = {
+        g_tierLayouts[out->set_tier[0]] ? g_tierLayouts[out->set_tier[0]] : resourceLayout,
+        g_tierLayouts[out->set_tier[1]] ? g_tierLayouts[out->set_tier[1]] : resourceLayout,
+        g_heapLayout, VK_NULL_HANDLE };
     uint32_t nsl = g_heapSet ? 3 : 2;
     out->fetch_mask = nvmtl_fbfetch_on() ? nvmtl_spirv_fetch_mask(fs, fn) : 0;
     out->fetch_zero = nvmtl_fbfetch_on() ? 0 : nvmtl_spirv_fetch_mask(fs, fn);
@@ -8488,13 +8619,15 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
     free(c->fbs); c->fbs = NULL; c->nfb = c->capfb = 0; c->fb = NULL;
     for (unsigned i = 0; i < c->nrv; i++) pvkDestroyImageView(g_dev, (VkImageView)c->rvs[i], NULL);
     free(c->rvs); c->rvs = NULL; c->nrv = c->caprv = 0;
-    if (c->ndcache) {
-        pthread_mutex_lock(&g_desc_lock);
-        VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
-        for (unsigned i = 0; i < c->ndcache && i < NVMTL_DESC_BATCH_MAX; i++) back[i] = (VkDescriptorSet)c->dcache[i];
-        pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcachepool, c->ndcache, back);
-        pthread_mutex_unlock(&g_desc_lock);
-        c->ndcache = 0; c->dcachepool = NULL;
+    for (unsigned ti = 0; ti < NVMTL_DESC_TIER_COUNT; ti++) {
+        if (c->ndcache[ti]) {
+            pthread_mutex_lock(&g_desc_lock);
+            VkDescriptorSet back[NVMTL_DESC_BATCH_MAX];
+            for (unsigned i = 0; i < c->ndcache[ti] && i < NVMTL_DESC_BATCH_MAX; i++) back[i] = (VkDescriptorSet)c->dcache[ti][i];
+            pvkFreeDescriptorSets(g_dev, (VkDescriptorPool)c->dcachepool[ti], c->ndcache[ti], back);
+            pthread_mutex_unlock(&g_desc_lock);
+            c->ndcache[ti] = 0; c->dcachepool[ti] = NULL;
+        }
     }
     if (c->nsets) {
         pthread_mutex_lock(&g_desc_lock);
@@ -12038,8 +12171,11 @@ int nvmtl_vk_gpu_timestamp(uint64_t *cpu_ns, uint64_t *gpu)
 uint64_t nvmtl_vk_buffer_address(nvk_buffer *b)
 {
     if (!b || !b->buf || !pvkGetBufferDeviceAddress) return 0;
+    if (b->bda) return b->bda;
     VkBufferDeviceAddressInfo i = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, (VkBuffer)b->buf };
-    return pvkGetBufferDeviceAddress(g_dev, &i);
+    uint64_t a = pvkGetBufferDeviceAddress(g_dev, &i);
+    if (a && !b->sparse) b->bda = a;
+    return a;
 }
 
 int nvmtl_vk_cmd_fill_buffer(nvk_cmdbuf *c, nvk_buffer *b, size_t offset, size_t size, uint8_t value)

@@ -23,7 +23,8 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
-                 uint8_t tiled; /* 1 when imported IOSurface VRAM uses 2D Tiled uncompressed layout (LsDRM >= 1.3.33) */ } nvk_buffer;
+                 uint8_t tiled; /* 1 when imported IOSurface VRAM uses 2D Tiled uncompressed layout (LsDRM >= 1.3.33) */
+                 uint64_t bda;  /* cached VkBufferDeviceAddress for non-sparse buffers (0 = unresolved) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
 #include "nvmtl_page_life.h"
@@ -69,7 +70,17 @@ typedef struct { void *rp; void *pipe; void *layout; int has_depth; uint32_t dfm
     uint32_t gl_uniform_layout, gl_uniform_slot[2], gl_uniform_range[2], gl_uniform_tracked;
     uint32_t db_dyn;   /* the depth bounds test and its range are dynamic state of this pipeline (depth attachment + depthBounds feature) */
     uint32_t view_mask;   /* multiview: the views this pipeline's render pass runs (vertex amplification), 0 for an ordinary pass */
+    uint8_t set_tier[2];  /* descriptor set layout tier per graphics stage (NVMTL_DESC_TIER_*) */
 } nvk_pipeline;
+
+/* Tiered per-stage descriptor set layouts (NVMTL_COMPACT_DESC_LAYOUT=0 forces FULL/FULL_GL) */
+#define NVMTL_DESC_TIER_FULL      0u  /* full 321-binding layout (SSBO + 128 tex + 32 samp + 128 stex + addr) */
+#define NVMTL_DESC_TIER_FULL_GL   1u  /* full + binding 641 (GL uniform) */
+#define NVMTL_DESC_TIER_UBO       2u  /* binding 640 (UBO_DYNAMIC) only (1 binding, 0 SSBO / 0 STEX) */
+#define NVMTL_DESC_TIER_UBO_GL    3u  /* binding 640 + 641 (2 bindings) */
+#define NVMTL_DESC_TIER_TEX16     4u  /* 16 SAMPLED_IMAGE (32..47) + 16 SAMPLER (160..175) + 640 (33 bindings, 0 SSBO / 0 STEX) */
+#define NVMTL_DESC_TIER_TEX16_GL  5u  /* TEX16 + binding 641 (34 bindings) */
+#define NVMTL_DESC_TIER_COUNT     6u
 void nvmtl_vk_pipeline_destroy(nvk_pipeline *p);
 typedef struct { void *pool; nvk_buffer stage; } nvk_queue;
 #include "nvmtl_sampler_desc.h"
@@ -95,7 +106,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  void *address_pages; unsigned address_count;
                  uint64_t *icb_tabs[2]; unsigned icb_ntabs, icb_slot;   /* GPU-encoded ICB replay: per-slot address table copies (vertex, fragment) and the one in use, 1-based, 0 = none */
                  unsigned nobind, skipped;
-                 void *dcache[32]; void *dcachepool; unsigned ndcache, dcache_gl_uniform;
+                 void *dcache[NVMTL_DESC_TIER_COUNT][32]; void *dcachepool[NVMTL_DESC_TIER_COUNT]; unsigned ndcache[NVMTL_DESC_TIER_COUNT];
                  unsigned in_rp, occlusion_reset; uint32_t wseq;
                  void *fetchview[NVMTL_NCOL];   /* the open pass's colour views, read by [[color(n)]] framebuffer fetch */
                  void *fcopyview[NVMTL_NCOL];   /* copies of the colour attachments, for fetch_copy pipelines */
