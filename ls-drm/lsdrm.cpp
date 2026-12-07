@@ -270,7 +270,7 @@ static int64_t   gMmioDumpAddr        = 0x18000; /* RW sysctl debug.lsdrm_mmio_a
 static uint32_t  gPubCacheHits        = 0; /* RO sysctl debug.lsdrm_pub_cache_hits (SURF_PUBLISH ping-pong PT cache hits) */
 static uint32_t  gPubCacheMisses      = 0; /* RO sysctl debug.lsdrm_pub_cache_misses (SURF_PUBLISH PT cache misses -> PT walk) */
 static uint32_t  gPubCacheInvs        = 0; /* RO sysctl debug.lsdrm_pub_cache_invs (exact VA-range overlap PT cache invalidations) */
-static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0: live RW 0/1 A/B) */
+static int       gSurfShareEnabled = 1; /* RW sysctl debug.lsdrm_surfshare (1.3.36 default 1; -lssurfshareoff locks OFF, live RW 0/1) */
 static int       gSurfShareTiledEnabled = 1; /* RW sysctl debug.lsdrm_surfshare_tiled (1=2D Tiled + Ring1 GCE detile, 0=Linear) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
 static uint32_t  gPageoffBlits     = 0; /* RO sysctl debug.lsdrm_pageoffs */
@@ -4453,8 +4453,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.35 SurfShare-32B+Exact-VA-PubCache surfshare=%d(tiled=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gSurfShareEnabled, gSurfShareTiledEnabled, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.36 SurfShare-Default-ON+32B+Exact-VA-PubCache surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 

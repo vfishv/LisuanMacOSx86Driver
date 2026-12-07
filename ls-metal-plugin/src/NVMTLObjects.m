@@ -4603,14 +4603,22 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     }
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
-    NVMTLBuffer *nb = (NVMTLBuffer *)b;
-    if (!nb) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
-    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { if (_vbufAt[i] != nb) _vbufAt[i] = nb; _vbufOff[i] = off; }
+    __unsafe_unretained NVMTLBuffer *nb = (__bridge NVMTLBuffer *)(__bridge void *)b;
+    if (__builtin_expect(!nb, 0)) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
+    if (i < NVMTL_NBUFAT) {
+        if (_vbufAt[i] != nb || !_cb->_resources) {
+            if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+            [_cb->_resources addObject:nb];
+            _vbufAt[i] = nb;
+        }
+        _vbufOff[i] = off;
+    } else {
+        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+        [_cb->_resources addObject:nb];
+    }
     if (__builtin_expect(nvmtl_trace_on(), 0))
         nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
-    if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
+    if (__builtin_expect(nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off) != 0, 0)) nvlog("setVertexBuffer: bind FAILED");
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i { [self setVertexBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
@@ -4619,14 +4627,22 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     NVMTLAccelerationStructure *a = (NVMTLAccelerationStructure *)as;
     if (a && [(id)a isKindOfClass:[NVMTLAccelerationStructure class]] && a->_uid.buf && _cb) nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_FRAGMENT, 31, &a->_uid, 0); }
 - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off atIndex:(NSUInteger)i {
-    NVMTLBuffer *nb = (NVMTLBuffer *)b;
-    if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
-    if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { if (_fbufAt[i] != nb) _fbufAt[i] = nb; _fbufOff[i] = off; }
+    __unsafe_unretained NVMTLBuffer *nb = (__bridge NVMTLBuffer *)(__bridge void *)b;
+    if (__builtin_expect(!nb, 0)) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
+    if (i < NVMTL_NBUFAT) {
+        if (_fbufAt[i] != nb || !_cb->_resources) {
+            if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+            [_cb->_resources addObject:nb];
+            _fbufAt[i] = nb;
+        }
+        _fbufOff[i] = off;
+    } else {
+        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
+        [_cb->_resources addObject:nb];
+    }
     if (__builtin_expect(nvmtl_trace_on(), 0))
         nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
-    if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
+    if (__builtin_expect(nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off) != 0, 0)) nvlog("setFragmentBuffer: bind FAILED");
 }
 static void *nvmtl_bytes_ring_ptr(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
 static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
@@ -4654,8 +4670,8 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
 - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    NVMTLTexture *nt = (NVMTLTexture *)t;
-    if (!nt) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
+    __unsafe_unretained NVMTLTexture *nt = (__bridge NVMTLTexture *)(__bridge void *)t;
+    if (__builtin_expect(!nt, 0)) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_in_for_cb(_cb, nt);
     if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_VERTEX, (uint32_t)i, nt->_tbView, nt->_tbStorage);
@@ -4665,7 +4681,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
     }
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
-    NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
+    __unsafe_unretained NVMTLSamplerState *ns = (__bridge NVMTLSamplerState *)(__bridge void *)s;
     if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, ns ? &ns->_s : NULL)) {
         nvlog("setFragmentSamplerState: invalid index or bind failure"); return;
     }
@@ -4678,7 +4694,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {
-    NVMTLSamplerState *ns = (NVMTLSamplerState *)s;
+    __unsafe_unretained NVMTLSamplerState *ns = (__bridge NVMTLSamplerState *)(__bridge void *)s;
     if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, ns ? &ns->_s : NULL)) {
         nvlog("setVertexSamplerState: invalid index or bind failure"); return;
     }
@@ -4691,13 +4707,16 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
 }
 - (void)setFragmentTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
-    NVMTLTexture *nt = (NVMTLTexture *)t;
-    if (!nt) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
+    __unsafe_unretained NVMTLTexture *nt = (__bridge NVMTLTexture *)(__bridge void *)t;
+    if (__builtin_expect(!nt, 0)) { nvlog("setFragmentTexture: nil at index %lu", (unsigned long)i); return; }
     nvmtl_retain_resource(_cb, nt);
     nvmtl_surface_cpu_dump(nt->_parent ? nt->_parent : nt);
     nvmtl_surface_in_for_cb(_cb, nt);
-    { NVMTLTexture *rt = nt->_parent ? nt->_parent : nt; nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
-        rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil); }
+    if (__builtin_expect(nvmtl_trace_on(), 0)) {
+        __unsafe_unretained NVMTLTexture *rt = nt->_parent ? nt->_parent : nt;
+        nvtrace("FTEX[%lu] %ux%u surf %u view %d", (unsigned long)i, [nt nvi]->w, [nt nvi]->h,
+                rt->_surf ? (unsigned)IOSurfaceGetID(rt->_surf) : 0u, nt->_parent != nil);
+    }
     if (nt->_tbView) nvmtl_hz_bind_texel(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, nt->_tbView, nt->_tbStorage);
     else {
     if (nvmtl_hz_bind_texture(&_cb->_c, [nt nvi], nvmtl_hz_untracked_tex(nt), NVMTL_SET_FRAGMENT, (uint32_t)i, [nt nvsampleview])) nvlog("setFragmentTexture: bind FAILED");
@@ -4720,12 +4739,17 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
-    if (!_begun) { nvlog("encoder: draw with no pipeline set"); return; }
-    if (![self nvmtlBindSamplerPipeline]) return;
-    nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
-    if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
-    if ([self nvmtlVertexInputs]) return;
+    if (__builtin_expect(!_begun, 0)) { nvlog("encoder: draw with no pipeline set"); return; }
+    if (__builtin_expect(![self nvmtlBindSamplerPipeline], 0)) return;
+    if (__builtin_expect(nvmtl_trace_on(), 0)) {
+        nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
+        char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
+    }
+    if (__builtin_expect(nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type) != 0, 0)) return;
+    if (_ps && (__builtin_expect(_ps->_p.tess != 0, 0) || _ps->_p.vin_mask)) {
+        if (__builtin_expect(_ps->_p.tess != 0, 0)) { if ([self nvmtlVertexInputs]) return; }
+        else if (__builtin_expect(nvmtl_vk_cmd_vertex_inputs(&_cb->_c, &_ps->_p, _vstride, _vstrideSet) != 0, 0)) return;
+    }
     nvtrace("  direct start %lu count %lu instances %lu", (unsigned long)start, (unsigned long)count, (unsigned long)instances);
     nvmtl_vk_cmd_draw(&_cb->_c, (uint32_t)start, (uint32_t)count, (uint32_t)instances, (uint32_t)baseInstance);
 }
@@ -5128,19 +5152,24 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
-    if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
-    NVMTLBuffer *b = (NVMTLBuffer *)ib;
-    if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
-    if (b != _lastRetainedIb) {
+    if (__builtin_expect(!_begun, 0)) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
+    __unsafe_unretained NVMTLBuffer *b = (__bridge NVMTLBuffer *)(__bridge void *)ib;
+    if (__builtin_expect(!b, 0)) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
+    if (__builtin_expect(b != _lastRetainedIb, 0)) {
         nvmtl_retain_resource(_cb, b);
         _lastRetainedIb = b;
     }
-    if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
-    if (![self nvmtlBindSamplerPipeline]) return;
-    nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
-    if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
-    if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
-    if ([self nvmtlVertexInputs]) return;
+    if (__builtin_expect(nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b), 0)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
+    if (__builtin_expect(![self nvmtlBindSamplerPipeline], 0)) return;
+    if (__builtin_expect(nvmtl_trace_on(), 0)) {
+        nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
+        char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
+    }
+    if (__builtin_expect(nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type) != 0, 0)) return;
+    if (_ps && (__builtin_expect(_ps->_p.tess != 0, 0) || _ps->_p.vin_mask)) {
+        if (__builtin_expect(_ps->_p.tess != 0, 0)) { if ([self nvmtlVertexInputs]) return; }
+        else if (__builtin_expect(nvmtl_vk_cmd_vertex_inputs(&_cb->_c, &_ps->_p, _vstride, _vstrideSet) != 0, 0)) return;
+    }
     nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
     nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
                               (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);

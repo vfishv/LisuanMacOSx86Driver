@@ -3356,22 +3356,35 @@ static NSInteger nvmtl_apple_family_max(void)
 static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
 {
     static _Atomic uint32_t seen; const uint32_t bit = 1u << ((f % 1000) & 15);
-    if (!(atomic_fetch_or(&seen, bit) & bit))
-        nvlog("QUERY supportsFamily %ld -> %s (%s; claim up to Apple%ld)", (long)f, yes ? "YES" : "NO", why, (long)nvmtl_apple_family_max());
+    /* Wave 4: relaxed load skips LOCK-prefixed atomic_fetch_or after first log per family */
+    if (__builtin_expect(!(atomic_load_explicit(&seen, memory_order_relaxed) & bit), 0)) {
+        if (!(atomic_fetch_or(&seen, bit) & bit))
+            nvlog("QUERY supportsFamily %ld -> %s (%s; claim up to Apple%ld)", (long)f, yes ? "YES" : "NO", why, (long)nvmtl_apple_family_max());
+    }
     return yes;
 }
 - (BOOL)supportsFamily:(MTLGPUFamily)f {
-    if (nvmtl_mfx_profile_depth && (NSInteger)f >= 1001 && (NSInteger)f <= 1009) return NO;
-    switch ((NSInteger)f) {
+    static NSInteger cachedAppleMax;
+    static BOOL cachedMetal3, cachedMetal4;
+    static dispatch_once_t famOnce;
+    dispatch_once(&famOnce, ^{
+        cachedAppleMax = nvmtl_apple_family_max();
+        struct nvmtl_caps c = { 0, 0 };
+        cachedMetal3 = nvmtl_claim_metal3(&c) ? YES : NO;
+        cachedMetal4 = (cachedMetal3 && nvmtl_m4_enabled()) ? YES : NO;
+    });
+    const NSInteger fi = (NSInteger)f;
+    if (fi >= 1001 && fi <= 1009) {
+        if (nvmtl_mfx_profile_depth) return NO;
+        return nvmtl_family_answer(fi, fi <= 1000 + cachedAppleMax, "Apple family");
+    }
+    switch (fi) {
         case MTLGPUFamilyMac2: case MTLGPUFamilyCommon1: case MTLGPUFamilyCommon2: case MTLGPUFamilyCommon3: return YES;
         case 2001 : return YES;
-        case 5001 : { struct nvmtl_caps c = { 0, 0 }; return nvmtl_claim_metal3(&c) ? YES : NO; }   // MTLGPUFamilyMetal3
-        case 5002 : { struct nvmtl_caps c = { 0, 0 }; return nvmtl_claim_metal3(&c) && nvmtl_m4_enabled() ? YES : NO; }   // MTLGPUFamilyMetal4: the Metal 4 command model in NVMTLMetal4.m, on top of Metal 3
-        default: break;
+        case 5001 : return cachedMetal3;   // MTLGPUFamilyMetal3
+        case 5002 : return cachedMetal4;   // MTLGPUFamilyMetal4: the Metal 4 command model in NVMTLMetal4.m, on top of Metal 3
+        default: return NO;
     }
-    if ((NSInteger)f >= 1001 && (NSInteger)f <= 1009) return nvmtl_family_answer(f, (NSInteger)f <= 1000 + nvmtl_apple_family_max(), "Apple family");
-    if ((NSInteger)f >= 1001 && (NSInteger)f <= 1000 + nvmtl_apple_family_max()) return YES;
-    return NO;
 }
 - (BOOL)supportsFeatureSet:(MTLFeatureSet)fs API_DEPRECATED("Use supportsFamily instead", macos(10.11, 13.0), ios(8.0, 16.0), tvos(9.0, 16.0)) { return fs >= 10000 && fs <= 10005; }
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)hd {
