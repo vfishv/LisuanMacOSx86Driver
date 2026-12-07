@@ -147,20 +147,14 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 联合安装 LsDRM 1.3.33 + libvulkan_lisuan.dylib + NVMTLDriver（阶段 1 智能门控 + 阶段 2A 2D Tiled 跨进程共享显存与 Ring1 GCE 2D 解块）
-sudo bash ls-drm/install-lsdrm-1.3.33-surfshare-2d-tiled.sh
+# 一键安装全部 4 份 kext（LsDRM + LsAccel + LsGopFB + LsAudio），自动校验版本号与 UUID 并原子替换 AuxKC
+sudo bash ls-drm/install-kexts.sh
 
-# 升级 LsDRM 1.3.34（修复小尺寸方形子块如 2560x38 菜单栏的 Ring1 GCE 2D 解块对齐，已含完整 1.3.32/1.3.33 全部特性）
-sudo bash ls-drm/install-lsdrm-1.3.34-gce-subtile.sh
-
-# 安装 LsAccel 1.1.13（200/s 日志限速 + 10-bit 扫描适配 + 逐进程 GPU 统计）
-sudo bash ls-accel/install-lsaccel-1.1.13-lograte.sh
-
-# 联合安装 LsAudio 1.0.1 + LsGopFB 1.2.16（按需热插拔 DP/HDMI 硬件音频 + DP VESA Full Range 全范围 + 恒等 Gamma 10-bit 旁路 + HDR10 + VRR + 硬件光标）
-sudo bash ls-audio/install-lsaudio-1.0.1-lsgopfb-1.2.16.sh
+# 如仅需更新其中部分 kext（其余沿用 /Library/Extensions 中现有版本），可直接按模块名指定：
+sudo bash ls-drm/install-kexts.sh LsDRM LsGopFB
 ```
 
-> 如需全栈一并更新 `LsDRM.kext` / `LsGopFB.kext` / `LsAudio.kext` / `LsAccel.kext`，将 `build/*.kext` 拷贝至 `/Library/Extensions/`、`chown -R root:wheel` 后重新执行 `kmutil create`（或直接运行 Release 包中的 `sudo bash ./install.sh`）即可打包进新 AuxKC。
+> 如直接使用 GitHub Release 压缩包部署全套内核与用户态组件，可运行包内 `sudo bash ./install.sh`。
 
 ---
 
