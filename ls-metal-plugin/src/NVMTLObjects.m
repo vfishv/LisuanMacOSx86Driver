@@ -4249,10 +4249,12 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
       const int hzr = nvmtl_hz_draw(&_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
       if (hzr == 1) [self nvmtlHzRestart:NO]; else if (hzr == 2) [self nvmtlHzRestart:YES];
       if (hzr && !_begun) return NO; }
-    NVMTLRenderPipelineState *selected=_ps;
-    if (_vertexSamplers.count || _fragmentSamplers.count) {
-        selected=[self nvmtlSamplerPipeline];
-        if (!selected) return NO;
+    __unsafe_unretained NVMTLRenderPipelineState *selected = _ps;
+    NVMTLRenderPipelineState *selectedKeep = nil;
+    if ((_vertexSamplers && _vertexSamplers.count) || (_fragmentSamplers && _fragmentSamplers.count)) {
+        selectedKeep = [self nvmtlSamplerPipeline];
+        if (!selectedKeep) return NO;
+        selected = selectedKeep;
     }
     if (selected != _lastRetainedPs) {
         if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -4260,10 +4262,24 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         _lastRetainedPs = selected;
     }
     if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
-    nvmtl_vk_cmd_bind_pipeline(&_cb->_c,&selected->_p);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX,   _ps->_vertFn, _vbufAt, _vbufOff);
-    nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, _ps->_fragFn, _fbufAt, _fbufOff);
-    nvmtl_vk_cmd_bind_set(&_cb->_c,&selected->_p);
+    nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &selected->_p);
+    {
+        __unsafe_unretained NVMTLFunction *vf = _ps->_vertFn;
+        if (vf) {
+            if (__builtin_expect(__atomic_load_n(&vf->_embState, __ATOMIC_ACQUIRE) == 1u, 1))
+                nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_VERTEX, 0);
+            else
+                nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, vf, _vbufAt, _vbufOff);
+        }
+        __unsafe_unretained NVMTLFunction *ff = _ps->_fragFn;
+        if (ff) {
+            if (__builtin_expect(__atomic_load_n(&ff->_embState, __ATOMIC_ACQUIRE) == 1u, 1))
+                nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_FRAGMENT, 0);
+            else
+                nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, ff, _fbufAt, _fbufOff);
+        }
+    }
+    nvmtl_vk_cmd_bind_set(&_cb->_c, &selected->_p);
     return YES;
 }
 - (BOOL)nvmtlSamplePositionError:(NSString *)message {
@@ -4591,8 +4607,9 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     if (!nb) { nvlog("setVertexBuffer: nil at index %lu", (unsigned long)i); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { _vbufAt[i] = nb; _vbufOff[i] = off; }
-    nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
+    if (i < NVMTL_NBUFAT) { if (_vbufAt[i] != nb) _vbufAt[i] = nb; _vbufOff[i] = off; }
+    if (__builtin_expect(nvmtl_trace_on(), 0))
+        nvtrace_floats("VB", (unsigned long)i, (unsigned long)off, nb->_b.map, 24);
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_VERTEX, (uint32_t)i, &nb->_b, off)) nvlog("setVertexBuffer: bind FAILED");
 }
 - (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)as atBufferIndex:(NSUInteger)i { [self setVertexBuffer:(id<MTLBuffer>)as offset:0 atIndex:i];
@@ -4606,18 +4623,22 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
     if (!nb) { nvlog("setFragmentBuffer: nil at index %lu", (unsigned long)i); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:nb];
-    if (i < NVMTL_NBUFAT) { _fbufAt[i] = nb; _fbufOff[i] = off; }
-    nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
+    if (i < NVMTL_NBUFAT) { if (_fbufAt[i] != nb) _fbufAt[i] = nb; _fbufOff[i] = off; }
+    if (__builtin_expect(nvmtl_trace_on(), 0))
+        nvtrace_floats("FB", (unsigned long)i, (unsigned long)off, nb->_b.map, 16);
     if (nvmtl_hz_bind_buffer(&_cb->_c, nvmtl_hz_untracked_buf(nb), NVMTL_SET_FRAGMENT, (uint32_t)i, &nb->_b, off)) nvlog("setFragmentBuffer: bind FAILED");
 }
-static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
+static void *nvmtl_bytes_ring_ptr(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
+static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
 - (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
     size_t roff = 0;
-    NVMTLBuffer *nb = nvmtl_bytes_ring(_cb, len, &roff);
+    __unsafe_unretained NVMTLBuffer *nb = (__bridge NVMTLBuffer *)nvmtl_bytes_ring_ptr(_cb, len, &roff);
+    NVMTLBuffer *nbAlloc = nil;
     const BOOL ring = nb != nil;
     if (!ring) {
-        nb = [NVMTLBuffer new];
-        if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nb->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
+        nbAlloc = [NVMTLBuffer new];
+        if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nbAlloc->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
+        nb = nbAlloc;
     }
     if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
     if (nvmtl_hz_bind_buffer(&_cb->_c, 1, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
@@ -4648,9 +4669,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_FRAGMENT, (uint32_t)i, ns ? &ns->_s : NULL)) {
         nvlog("setFragmentSamplerState: invalid index or bind failure"); return;
     }
-    if (!_fragmentSamplers) _fragmentSamplers=[NSMutableDictionary new];
-    NSString *key=nvmtl_sampler_slot_key(i);
-    if (nvmtl_pixel_sampler_update(_fragmentSamplers,key,ns ? ns->_pixelState : nil)) _pixelSamplerKey=nil;
+    if ((ns && ns->_pixelState) || _fragmentSamplers) {
+        if (!_fragmentSamplers) _fragmentSamplers=[NSMutableDictionary new];
+        NSString *key=nvmtl_sampler_slot_key(i);
+        if (nvmtl_pixel_sampler_update(_fragmentSamplers,key,ns ? ns->_pixelState : nil)) _pixelSamplerKey=nil;
+    }
     nvtrace("FRAGMENT SAMPLER[%lu] pixel=%d bound=%d",(unsigned long)i,ns && ns->_pixelState!=nil,ns!=nil);
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
 }
@@ -4659,9 +4682,11 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (i >= 16 || nvmtl_vk_bind_sampler(&_cb->_c, NVMTL_SET_VERTEX, (uint32_t)i, ns ? &ns->_s : NULL)) {
         nvlog("setVertexSamplerState: invalid index or bind failure"); return;
     }
-    if (!_vertexSamplers) _vertexSamplers=[NSMutableDictionary new];
-    NSString *key=nvmtl_sampler_slot_key(i);
-    if (nvmtl_pixel_sampler_update(_vertexSamplers,key,ns ? ns->_pixelState : nil)) _pixelSamplerKey=nil;
+    if ((ns && ns->_pixelState) || _vertexSamplers) {
+        if (!_vertexSamplers) _vertexSamplers=[NSMutableDictionary new];
+        NSString *key=nvmtl_sampler_slot_key(i);
+        if (nvmtl_pixel_sampler_update(_vertexSamplers,key,ns ? ns->_pixelState : nil)) _pixelSamplerKey=nil;
+    }
     nvtrace("VERTEX SAMPLER[%lu] pixel=%d bound=%d",(unsigned long)i,ns && ns->_pixelState!=nil,ns!=nil);
     if(ns) { if (!_cb->_resources) _cb->_resources=[NVMTLResSet new];[_cb->_resources addObject:ns]; }
 }
@@ -6296,9 +6321,9 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
 }
 @end
 enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
-static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
+static void *nvmtl_bytes_ring_ptr(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
     size_t need = len < 16 ? 16 : len;
-    if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return nil;
+    if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return NULL;
     size_t at = (cb->_e78RingOff + NVMTL_E78_RING_ALIGN - 1) & ~(size_t)(NVMTL_E78_RING_ALIGN - 1);
     if (!cb->_e78Ring || at + need > cb->_e78Ring->_b.size) {
         /* First chunk stays 64 KiB (small CBs like WindowServer); overflow chunks step up to 256 KiB (4x fewer BO allocs in high-draw WebGL). */
@@ -6306,7 +6331,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         NVMTLBuffer *r = [NVMTLBuffer new];
         if (nvmtl_vk_buffer_create(chunkSize, 1, &r->_b) || !r->_b.map) {
             static int said; if (!said++) nvlog("denc: setBytes ring chunk create failed - per-call buffers instead");
-            return nil;
+            return NULL;
         }
         if (!cb->_scratch) cb->_scratch = [NSMutableArray new];
         [cb->_scratch addObject:r];
@@ -6314,7 +6339,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
         nvmtl_enc78_count(E78C_RINGCHUNK, 1);
     }
     cb->_e78RingOff = at + need; *off = at;
-    return cb->_e78Ring;
+    return (__bridge void *)cb->_e78Ring;
+}
+static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
+    return (__bridge NVMTLBuffer *)nvmtl_bytes_ring_ptr(cb, len, off);
 }
 
 #include "nvconv_lib.h"
