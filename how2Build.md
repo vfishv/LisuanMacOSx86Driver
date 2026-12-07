@@ -203,6 +203,7 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 | 运行期热开关 Ring1 GCE 拷贝环（免重启，默认 `1`，启动急停 `-lsgceoff`） | `sudo sysctl -w debug.lsdrm_gce_blit=0`（或 `=1`） |
 | 运行期热开关零拷贝扫描输出（免重启，默认 `1`，启动急停 `-lszerocopyoff`） | `sudo sysctl -w debug.lsdrm_zerocopy=0`（或 `=1`） |
 | 运行期热开关 2D Tiled 跨进程共享 VRAM（免重启，默认 `0`，`surfshare_tiled` 默认 `1`，启动急停 `-lssurfshareoff`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`；退回线性共享：`debug.lsdrm_surfshare_tiled=0` / `NVMTL_NO_TILED_SURFSHARE=1`） |
+| 临时关闭分级精简描述符布局 / 分 Set 增量绑定（用户态排障或 A/B 对比，免重启） | 环境变量设 `NVMTL_COMPACT_DESC_LAYOUT=0` / `NVMTL_NO_INCR_BIND=1` |
 | 关闭 DP / HDMI 硬件音频 / 强制暴露全部 4 口（排障） | OpenCore boot-arg 加 `-lsaudiooff` / `-lsaudioallpins` |
 | 运行期热切 DP RGB 动态范围（免灭屏，默认 `0=VESA 0–255`） | `sudo sysctl -w debug.lsgopfb_dp_range=0`（或 `=1` 切回 CEA 16–235 对比） |
 | 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 / HDR10 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` / `-lshdroff` |
