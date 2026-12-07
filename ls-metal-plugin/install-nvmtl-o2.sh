@@ -54,7 +54,11 @@ fi
 VK_SRC="$ROOT/ls-vk-bridge/libvulkan_lisuan.dylib"
 VK_DST="/Library/GPUBundles/nvmtl/libvulkan_lisuan.dylib"
 if [ -f "$VK_SRC" ]; then
-    cp -f "$VK_SRC" "$VK_DST"
+    if [ -f "$VK_DST" ]; then
+        cp -p "$VK_DST" "${VK_DST}.bak-${STAMP}"
+    fi
+    rm -f "$VK_DST"
+    cp "$VK_SRC" "$VK_DST"
     install_name_tool -id "$VK_DST" "$VK_DST" 2>/dev/null || true
     chown root:wheel "$VK_DST"
     chmod 755 "$VK_DST"

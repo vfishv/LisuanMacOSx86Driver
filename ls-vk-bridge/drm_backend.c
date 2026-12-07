@@ -1058,6 +1058,43 @@ uint32_t ls_nvk_surface_dirty(void *dev, uint32_t surfaceID, uint32_t plane_and_
     return req.status;
 }
 
+/*
+ * Probe live LsDRM surfshare flags via the sandbox-safe IOAccelLsDRMClient / DRM fd,
+ * avoiding sysctlbyname("debug.*") which Chrome / Electron / Safari GPU sandboxes reject (EPERM).
+ * Grounding: lsdrm.cpp:1460-1469,1561-1597 & ls_render_core.c:4162:
+ *   LS_DRM_IOCTL_SURF_OPEN_V2 (0x3a) with surface_id=0 + EXISTING_ONLY skips surf_pin and returns
+ *   ENOTSUP when gSurfShareEnabled/gSurfShareTiledEnabled is off, or EINVAL immediately when on.
+ * Return bitmask: bit 0 = surfshare, bit 1 = surfshare_tiled, bit 2 = probe valid.
+ */
+__attribute__((visibility("default")))
+uint32_t ls_nvk_surfshare_caps(void) {
+    if (drm_backend_is_mock()) return 0u;
+    int fd = find_active_drm_fd();
+    if (fd < 0) return 0u;
+
+    struct ls_drm_surf_open_v2 req;
+    memset(&req, 0, sizeof req);
+    req.surface_id = 0u;
+    req.flags      = LS_SURF_OPEN_IN_EXISTING_ONLY | LS_SURF_OPEN_IN_TILED;
+    int r = darwin_ioctl_retry(fd, LS_DRM_IOCTL_SURF_OPEN_V2, &req);
+    if (r == -1 && errno == EINVAL) {
+        return 0x7u; /* valid | share=1 | tiled=1 */
+    }
+    if (r == -1 && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
+        memset(&req, 0, sizeof req);
+        req.surface_id = 0u;
+        req.flags      = LS_SURF_OPEN_IN_EXISTING_ONLY;
+        r = darwin_ioctl_retry(fd, LS_DRM_IOCTL_SURF_OPEN_V2, &req);
+        if (r == -1 && errno == EINVAL) {
+            return 0x5u; /* valid | share=1 | tiled=0 */
+        }
+        if (r == -1 && (errno == ENOTSUP || errno == EOPNOTSUPP)) {
+            return 0x4u; /* valid | share=0 | tiled=0 */
+        }
+    }
+    return 0u; /* ENOTTY (older LsDRM < 1.3.33), ENXIO, etc. -> fall back to sysctl */
+}
+
 static int b_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
     if (!handle) { errno = EINVAL; return -1; }
     if (fd == MOCK_DRM_FD || !g_staged_imp.valid) {

@@ -808,6 +808,7 @@ typedef struct {
 } nvmtl_vram_rec_v4;
 static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
 static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
+static uint32_t (*pnvk_surfshare_caps)(void);
 static int (*pnvk_sparse)(void);
 
 // Game Mode, live: NVK's nvmtl_nvk_tsg_reprioritise_v1(level, timeslice_us) re-applies the interleave level and timeslice on
@@ -1156,6 +1157,7 @@ static int nvmtl_vk_initialize(void)
             if (!pnvk_stage_import) pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "ls_nvk_stage_import");
             pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
             if (!pnvk_surface_dirty) pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "ls_nvk_surface_dirty");
+            pnvk_surfshare_caps = (uint32_t (*)(void))dlsym(g_lib, "ls_nvk_surfshare_caps");
             pnvk_sample_depth_contract = (VkResult (*)(VkDevice, uint32_t *, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_contract_v1");
             pnvk_sample_depth_image = (VkResult (*)(VkDevice, VkImage, uint32_t *))dlsym(g_lib, "nvmtl_nvk_sample_depth_image_v1");
             pnvk_sparse = (int (*)(void))dlsym(g_lib, "nvmtl_nvk_sparse_bind_v1");
@@ -2921,6 +2923,46 @@ static int nvmtl_gpu_headless(void)
                  if (h) nvlog("headless GPU: the display belongs to another GPU - IOSurfaces are copied out to system memory"); }
     return h;
 }
+static void nvmtl_ls_surfshare_poll(int *out_share, int *out_tiled)
+{
+    static _Atomic uint64_t next_check_ns = 0;
+    static _Atomic int kern_share = 0;
+    static _Atomic int kern_tiled = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check_ns, memory_order_relaxed)) {
+        int share = 0, tiled = 0, valid = 0;
+        int v = 0; size_t n = sizeof v;
+        if (sysctlbyname("debug.lsdrm_surfshare", &v, &n, NULL, 0) == 0) {
+            share = (v != 0) ? 1 : 0;
+            if (share) {
+                int tv = 0; size_t tn = sizeof tv;
+                tiled = (sysctlbyname("debug.lsdrm_surfshare_tiled", &tv, &tn, NULL, 0) == 0 && tv != 0) ? 1 : 0;
+            }
+            valid = 1;
+        } else if (pnvk_surfshare_caps) {
+            /* Sandboxed GPU processes (Chrome, Electron, Safari) deny sysctl-read debug.* (EPERM).
+             * Fall back to sandbox-safe IOAccelLsDRMClient SURF_OPEN_V2 probe (0x4=valid, 0x1=share, 0x2=tiled). */
+            const uint32_t caps = pnvk_surfshare_caps();
+            if (caps & 4u) {
+                share = (caps & 1u) ? 1 : 0;
+                tiled = (caps & 2u) ? 1 : 0;
+                valid = 1;
+            }
+        }
+        if (valid) {
+            const int prev_s = atomic_exchange_explicit(&kern_share, share, memory_order_relaxed);
+            const int prev_t = atomic_exchange_explicit(&kern_tiled, tiled, memory_order_relaxed);
+            atomic_store_explicit(&next_check_ns, now + 1000000000ULL, memory_order_relaxed);
+            if (prev_s != share || prev_t != tiled)
+                nvlog("item 7 (0x4c54): surfshare -> %d, tiled -> %d", share, tiled);
+        }
+        *out_share = share;
+        *out_tiled = tiled;
+        return;
+    }
+    *out_share = atomic_load_explicit(&kern_share, memory_order_relaxed);
+    *out_tiled = atomic_load_explicit(&kern_tiled, memory_order_relaxed);
+}
 int nvmtl_vk_surface_share_on(void)
 {
     static int base_on = -1;
@@ -2935,18 +2977,9 @@ int nvmtl_vk_surface_share_on(void)
     }
     if (!base_on) return 0;
     if (nvmtl_vk_vendor() == 0x4c54) {
-        static _Atomic uint64_t next_check_ns = 0;
-        static _Atomic int kern_on = 0;
-        const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (now >= atomic_load_explicit(&next_check_ns, memory_order_relaxed)) {
-            int v = 0; size_t n = sizeof v;
-            const int ok = (sysctlbyname("debug.lsdrm_surfshare", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
-            const int prev = atomic_exchange_explicit(&kern_on, ok, memory_order_relaxed);
-            atomic_store_explicit(&next_check_ns, now + 1000000000ULL, memory_order_relaxed);
-            if (prev != ok) nvlog("item 7 (0x4c54): debug.lsdrm_surfshare -> %d", ok);
-            return ok;
-        }
-        return atomic_load_explicit(&kern_on, memory_order_relaxed);
+        int share = 0, tiled = 0;
+        nvmtl_ls_surfshare_poll(&share, &tiled);
+        return share;
     }
     return 1;
 }
@@ -2959,18 +2992,9 @@ int nvmtl_vk_surface_share_tiled_on(void)
         env_off = (e && e[0] == '1') ? 1 : 0;
     }
     if (env_off) return 0;
-    static _Atomic uint64_t next_check_ns = 0;
-    static _Atomic int kern_tiled = 0;
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (now >= atomic_load_explicit(&next_check_ns, memory_order_relaxed)) {
-        int v = 0; size_t n = sizeof v;
-        const int ok = (sysctlbyname("debug.lsdrm_surfshare_tiled", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
-        const int prev = atomic_exchange_explicit(&kern_tiled, ok, memory_order_relaxed);
-        atomic_store_explicit(&next_check_ns, now + 1000000000ULL, memory_order_relaxed);
-        if (prev != ok) nvlog("item 7 (0x4c54): debug.lsdrm_surfshare_tiled -> %d", ok);
-        return ok;
-    }
-    return atomic_load_explicit(&kern_tiled, memory_order_relaxed);
+    int share = 0, tiled = 0;
+    nvmtl_ls_surfshare_poll(&share, &tiled);
+    return share && tiled;
 }
 /* Canonical non-sRGB pru_gce_fmt for Ring1 GCE 2D hardware detile pageoff (libvulkan_gf.so:0x1a9ff0).
  * Always returns non-sRGB bit-copy codes so sRGB and UNORM views of the same IOSurface share one
@@ -3044,8 +3068,18 @@ int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, ui
     uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
     int mt = memtype(all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) return -1;
+    int dummy_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (dummy_fd < 0) {
+        /* Strict sandboxes (e.g. com.apple.WebKit.GPUProcess.sb) omit /dev/null; pipe() needs no filesystem access. */
+        int pfd[2] = { -1, -1 };
+        if (pipe(pfd) == 0) {
+            close(pfd[1]);
+            (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+            dummy_fd = pfd[0];
+        }
+    }
     VkImportMemoryFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
-                                    open("/dev/null", O_RDONLY | O_CLOEXEC) };
+                                    dummy_fd };
     if (imp.fd < 0) return -1;
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, need, (uint32_t)mt };
     VkDeviceMemory m = VK_NULL_HANDLE;
