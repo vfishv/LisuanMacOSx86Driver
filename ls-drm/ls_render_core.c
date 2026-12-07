@@ -3017,6 +3017,68 @@ void ls_render_poll_gpu_time(ls_render_dev *d) {
     ls_gpu_time_retire(d);
 }
 
+uint64_t ls_render_get_total_gpu_ns(const ls_render_dev *d) {
+    return d ? d->total_gpu_ns : 0ULL;
+}
+
+void ls_auto_boost_reset(ls_auto_boost_state *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+int ls_auto_boost_step(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t wall_ns, uint32_t ring_busy) {
+    if (!st) return 0;
+    if (!st->inited || wall_ns <= st->prev_wall_ns || total_gpu_ns < st->prev_gpu_ns) {
+        st->prev_gpu_ns  = total_gpu_ns;
+        st->prev_wall_ns = wall_ns;
+        st->busy_ticks   = 0u;
+        st->idle_ticks   = 0u;
+        st->inited       = 1u;
+        return 0;
+    }
+    uint64_t dt_wall = wall_ns - st->prev_wall_ns;
+    uint64_t dt_gpu  = total_gpu_ns - st->prev_gpu_ns;
+    st->prev_gpu_ns  = total_gpu_ns;
+    st->prev_wall_ns = wall_ns;
+
+    /* Ignore huge wall-clock jumps (e.g. timer restart or S3 resume) */
+    if (dt_wall > 2000000000ULL) {
+        st->busy_ticks = 0u;
+        st->idle_ticks = 0u;
+        return 0;
+    }
+
+    uint32_t util_pct = (dt_wall > 0ULL) ? (uint32_t)((dt_gpu * 100ULL) / dt_wall) : 0u;
+    if (util_pct > 100u) util_pct = 100u;
+
+    if (!st->active) {
+        if (util_pct >= 50u) {
+            st->busy_ticks++;
+            if (st->busy_ticks >= 2u) {
+                st->active     = 1u;
+                st->busy_ticks = 0u;
+                st->idle_ticks = 0u;
+                return 1;
+            }
+        } else {
+            st->busy_ticks = 0u;
+        }
+    } else {
+        if (util_pct < 25u && ring_busy == 0u) {
+            st->idle_ticks++;
+            if (st->idle_ticks >= 25u) {
+                st->active     = 0u;
+                st->idle_ticks = 0u;
+                st->busy_ticks = 0u;
+                return -1;
+            }
+        } else {
+            st->idle_ticks = 0u;
+        }
+    }
+    return 0;
+}
+
 void ls_render_note_vpu_submit(ls_render_dev *d, uint64_t owner_id, uint64_t duration_ns) {
     if (!d) return;
     uint64_t now = core_now_abs(d);

@@ -55,7 +55,7 @@
 | ✅ | 显示 | DP HDR10 静态元数据输出（`LsGopFB 1.2.14` → `1.2.15`） | 实现 EDID CTA-861 Ext `0x06`（ST 2084）解析、BT.2020/BT.2100 10 bpc VSC SDP + VESA Full Range + DRM InfoFrame SDP（`0x87` v1.3）+ 双缓冲零闪烁热更新 + `kIOFBHDRMetaDataAttribute` + HDR 态 Gamma LUT 自动旁路（`-lshdroff` 开关）；在 DELL U2725QE 开启 Smart HDR 后免重启热更新 `IOFBTimingRange` 与 53 档 HDR10 孪生模式，macOS 系统设置原生出现「高动态范围（HDR）」开关，`1.2.15` 进一步支持多屏 `debug.lsgopfb_hdr*` 聚合观测与控制 |
 | ✅ | 渲染 | WebGL 单元素采样器数组兼容（`fps3ademo-saltline` 白屏修复，`libnvmtl_translate FF0EEC74`） | 补丁 [translator-single-element-sampler-array.patch](patches/translator-single-element-sampler-array.patch) 修复 `metal2vulkan` 对 Three.js/ANGLE `array<sampler, 1>`（`byval([1 x ptr addrspace(2)])`）翻译拒收导致的 GPU 进程崩溃与 WebGL 白屏，已接入 CI 自动编译并实机验通 |
 | ✅ | 稳定性 | `LsDRM` Ring0 流控 / `kcmd` 防覆写 / 真 `drm_syncobj` / 高 DMA 上限与 WindowServer 40s Watchdog 根治（`LsDRM 1.3.26` + `libvulkan_lisuan 6ED78880`） | 补齐 Ring0 `mmio_head` 空间校验、64 KiB `kcmd`（2048 槽）退休保护、非强抢无锁 `procid` 驱逐、真实 `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`、WindowServer/Blit 高优直通与 `hw_limit=4`（普通应用双在途防串行限流）；`1.3.21+` 进一步将 `LS_MAX_DMA_PER_CS` 提至 `1000`、`LS_MAX_CS_SYNCOBJS` 提至 `256`（`>16` 堆路径降栈）、保护 VPU `dma_count==0` 分发不误劫持 GFX 围栏、新增 `LS_GF_CS` 错误日志与 `WAIT_SUBMIT >5s` 二进制 syncobj 排空兜底，实机 `reset_count=0`、`syncobj_timeouts=0`、`--ws-preflight 9/9 PASS` |
-| ✅ | 进阶 | 超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`） | 已接入 7G100 MCU 邮箱 Boost 锁定接口并在 `LisuanMonitor.app` 提供交互开关 |
+| ✅ | 进阶 | 超频模式与自动动态 MCU Boost 开关（1836 ↔ 1998 MHz，`LsDRM 1.3.51` + `LisuanMonitor 1.0.3`） | 支持手动常驻 Boost Lock（`debug.lsdrm_boost`）与独立专用 workloop 滞回自动动态 Boost（`debug.lsdrm_auto_boost`，默认 `0` 关闭，开启后负载 `>=50%` 持续 `200 ms` 自动升频、空闲 `<25%` 持续 `2.5 s` 自动回落，支持 `lsautoboost=1` / `-lsnoautoboost` / `-lsboostoff`），并在 `LisuanMonitor.app` 顶部与菜单栏提供双独立交互开关及实时加速状态显示 |
 | ✅ | 中断 | MSI 杂项向量（Vector 1：MHB 故障 / 热告警 / 可选显示 IRQ，`LsDRM 1.3.32`） | 已冷启实机验通（`debug.lsdrm_msi_vecs=2`，`ioreg` 连续双向量 `0x0a/0x0b`，`verify_hw_primitives` 55/55 逐 MMIO 一致，`spurious=0`/`storm=0`/`mhb_pf=0`/`reset_count=0`） |
 | ✅ | 体验 | 全栈内核日志默认静默（`-lsverbose` 启动参数 + 运行期 RW `sysctl`，`LsDRM 1.3.38+` / `LsAccel 1.1.14` / `LsGopFB 1.2.17+` / `LsAudio 1.0.2+`） | 日常运行零多余内核日志，故障/告警/复位始终保留，支持 `-lsverbose` 与运行期 `debug.ls*_verbose=0/1` 热切 |
 
@@ -76,7 +76,7 @@
 |   LsAccel.kext (1.1.14)         |   LsAudio.kext (1.0.4)          |
 |   IOAccelerator 代理/遥测/限速  |   按需热插拔 + S3 恢复 DP 音频  |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.50)                      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.51)                      |
 | (1.2.21)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE 2D) · MSI2|
 | VRR/HDR/HAU/S3 |  Clock Gating · Boost · Guilty VM · VPU并锁 · S3  |
 +----------------+--------------------------------------------------+

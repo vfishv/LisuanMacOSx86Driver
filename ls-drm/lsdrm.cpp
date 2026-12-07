@@ -22,6 +22,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -74,7 +75,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261208";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.50)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.51)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -275,6 +276,10 @@ static int       gHugePageEnabled     = 1; /* RW sysctl debug.lsdrm_huge_page (1
 static int       gHugePageBootOff     = 0; /* set by boot-arg -lsnohugepage */
 static int       gBoostLockEnabled    = 0; /* RW sysctl debug.lsdrm_boost (1.3.27 default OFF; lsboost=1 / -lsboostoff) */
 static int       gBoostBootOff        = 0; /* set by boot-arg -lsboostoff */
+static int       gAutoBoostEnabled    = 0; /* RW sysctl debug.lsdrm_auto_boost (1.3.51 default OFF; lsautoboost=1 / -lsnoautoboost / -lsboostoff) */
+static int       gAutoBoostBootOff    = 0; /* set by boot-arg -lsnoautoboost or -lsboostoff */
+static volatile SInt32 gBoostHwActive = 0; /* RO sysctl debug.lsdrm_boost_active (0=1836MHz, 1=1998MHz manual or auto) */
+static uint32_t  gAutoBoostSwitches   = 0; /* RO sysctl debug.lsdrm_auto_boost_switches (cumulative auto ON/OFF transitions) */
 static int       gBanEnabled          = 1; /* RW sysctl debug.lsdrm_ban_enable (1.3.28 default ON; -lsnoban locks OFF) */
 static int       gBanBootOff          = 0; /* set by boot-arg -lsnoban */
 static uint32_t  gBanThreshold        = 1; /* RW sysctl debug.lsdrm_ban_threshold (1..16, default 1 hang -> ban) */
@@ -423,6 +428,7 @@ static void lsdrm_on_va_invalidate_locked(void *ctx, uint64_t ownerId,
 
 static void lsdrm_arm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
 static void lsdrm_disarm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
+static void lsdrm_sync_all_auto_boost_timers();
 
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
     if (slotIdx < 0 || slotIdx >= kMaxDevices || !gMailboxLock || !gVpuDecLock || !gVpuEncLock || !gLock) return ENXIO;
@@ -478,9 +484,13 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
     if (boostMmio) {
         ls_gf_set_boost_lock(boostMmio, 1u);
         IOSleep(10);
+        gBoostHwActive = 1;
         LSDRM_LOG("MCU Boost Lock re-applied after GPU soft-reset (arg0=3)");
+    } else if (rc == 0 && !gBoostLockEnabled) {
+        gBoostHwActive = 0;
     }
     IOLockUnlock(gMailboxLock);
+    if (rc == 0) lsdrm_sync_all_auto_boost_timers();
     return rc < 0 ? -rc : rc;
 }
 
@@ -2406,6 +2416,15 @@ class LsDRMDevice : public IOService {
     uint64_t                      fMiscRateWinStartAbs = 0ULL;
     uint64_t                      fRateWinDurAbs = 0ULL;
 
+    /* 1.3.51 Auto dynamic MCU Boost governor on dedicated IOWorkLoop (never blocks MSI/DPE fWorkLoop).
+     * Lock order: fBoostWorkLoop gate -> gMailboxLock -> gLock (NEVER call timer methods under gLock/gMailboxLock!). */
+    static constexpr uint32_t     kAutoBoostTickMs = 100u;
+    IOWorkLoop                   *fBoostWorkLoop = nullptr;
+    IOTimerEventSource           *fBoostTimer = nullptr;
+    ls_auto_boost_state           fAutoBoostSt = {};
+    volatile SInt32               fAutoBoostResetPending = 0;
+
+    void onAutoBoostTimer(IOTimerEventSource *sender);
     static void togglePciMsiCb(void *ctx, int enable);
     uint32_t computeActiveIrqMaskLocked() const;
     bool interruptFilter(IOFilterInterruptEventSource *sender);
@@ -2423,9 +2442,111 @@ public:
     bool armHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev);
     void disarmHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev);
     void refreshMiscIrqMaskLocked(uint8_t *mmio);
+    void syncAutoBoostTimer();
+    void pauseAutoBoostTimer();
     int slotIndex() const { return fSlot; }
     IOPCIDevice *pciDevice() const { return fPci; }
 };
+
+void LsDRMDevice::pauseAutoBoostTimer() {
+    fAutoBoostResetPending = 1;
+    if (fBoostTimer) fBoostTimer->cancelTimeout();
+}
+
+void LsDRMDevice::syncAutoBoostTimer() {
+    fAutoBoostResetPending = 1;
+    if (!fBoostTimer) return;
+    if (!gBoostBootOff && !gAutoBoostBootOff && gAutoBoostEnabled != 0 && gBoostLockEnabled == 0) {
+        fBoostTimer->setTimeoutMS(kAutoBoostTickMs);
+    } else {
+        fBoostTimer->cancelTimeout();
+    }
+}
+
+void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
+    (void)sender;
+    if (gBoostBootOff != 0 || gAutoBoostBootOff != 0 || gAutoBoostEnabled == 0 || gBoostLockEnabled != 0 ||
+        fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock) {
+        ls_auto_boost_reset(&fAutoBoostSt);
+        return;
+    }
+    if (OSCompareAndSwap(1, 0, &fAutoBoostResetPending)) {
+        ls_auto_boost_reset(&fAutoBoostSt);
+    }
+
+    uint64_t gpuNs = 0ULL;
+    uint32_t busy  = 0u;
+    bool     alive = false;
+    IOLockLock(gLock);
+    {
+        LsDRMSlot &sl = gSlots[fSlot];
+        if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended) {
+            alive = true;
+            if (sl.hwInited && sl.rdev) {
+                ls_render_poll_gpu_time(sl.rdev);
+                gpuNs = ls_render_get_total_gpu_ns(sl.rdev);
+                busy  = ls_render_is_busy(sl.rdev) ? 1u : 0u;
+            }
+        }
+    }
+    IOLockUnlock(gLock);
+
+    if (!alive) {
+        ls_auto_boost_reset(&fAutoBoostSt);
+        return;
+    }
+
+    int act = ls_auto_boost_step(&fAutoBoostSt, gpuNs, k_now_ns(), busy);
+    if (act != 0) {
+        IOLockLock(gMailboxLock);
+        uint8_t *mmio = nullptr;
+        IOLockLock(gLock);
+        {
+            LsDRMSlot &sl = gSlots[fSlot];
+            if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended &&
+                gBoostBootOff == 0 && gAutoBoostBootOff == 0 &&
+                gAutoBoostEnabled != 0 && gBoostLockEnabled == 0 &&
+                sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+            }
+        }
+        IOLockUnlock(gLock);
+        if (mmio) {
+            ls_gf_set_boost_lock(mmio, (act > 0) ? 1u : 0u);
+            IOSleep(10);
+            gBoostHwActive = (act > 0) ? 1 : 0;
+            OSIncrementAtomic((volatile SInt32 *)&gAutoBoostSwitches);
+            LSDRM_LOG("auto MCU boost -> %s (arg0=%u, switches=%u)",
+                      (act > 0) ? "ON" : "OFF", (act > 0) ? 3u : 0u, gAutoBoostSwitches);
+        } else {
+            fAutoBoostSt.active = (act > 0) ? 0u : 1u;
+        }
+        IOLockUnlock(gMailboxLock);
+    }
+
+    if (fBoostTimer && gBoostBootOff == 0 && gAutoBoostBootOff == 0 &&
+        gAutoBoostEnabled != 0 && gBoostLockEnabled == 0) {
+        fBoostTimer->setTimeoutMS(kAutoBoostTickMs);
+    }
+}
+
+static void lsdrm_sync_all_auto_boost_timers() {
+    if (!gLock) return;
+    LsDRMDevice *devs[kMaxDevices] = {};
+    int n = 0;
+    IOLockLock(gLock);
+    for (int i = 0; i < kMaxDevices; i++) {
+        if (gSlots[i].used && !gSlots[i].gone && gSlots[i].dev) {
+            gSlots[i].dev->retain();
+            devs[n++] = gSlots[i].dev;
+        }
+    }
+    IOLockUnlock(gLock);
+    for (int i = 0; i < n; i++) {
+        devs[i]->syncAutoBoostTimer();
+        devs[i]->release();
+    }
+}
 
 static inline void lsdrm_atomic_or32(volatile SInt32 *dst, uint32_t bits) {
     if (!bits) return;
@@ -3473,8 +3594,21 @@ bool LsDRMDevice::start(IOService *provider) {
     if (PE_parse_boot_argn("-lsboostoff", nullptr, 0)) {
         gBoostBootOff     = 1;
         gBoostLockEnabled = 0;
-        LSDRM_LOG("MCU Boost Lock locked OFF by -lsboostoff boot-arg");
+        gAutoBoostBootOff = 1;
+        gAutoBoostEnabled = 0;
+        LSDRM_LOG("MCU Boost Lock & Auto Boost locked OFF by -lsboostoff boot-arg");
     } else {
+        if (PE_parse_boot_argn("-lsnoautoboost", nullptr, 0)) {
+            gAutoBoostBootOff = 1;
+            gAutoBoostEnabled = 0;
+            LSDRM_LOG("Auto dynamic MCU Boost locked OFF by -lsnoautoboost boot-arg");
+        } else {
+            int autoBoostFlag = 0;
+            if (PE_parse_boot_argn("lsautoboost", &autoBoostFlag, sizeof autoBoostFlag) && autoBoostFlag != 0) {
+                gAutoBoostEnabled = 1;
+                LSDRM_LOG("Auto dynamic MCU Boost auto-enabled by lsautoboost=%d boot-arg", autoBoostFlag);
+            }
+        }
         int boostFlag = 0;
         if (PE_parse_boot_argn("lsboost", &boostFlag, sizeof boostFlag) && boostFlag != 0) {
             gBoostLockEnabled = 1;
@@ -3858,9 +3992,23 @@ bool LsDRMDevice::start(IOService *provider) {
         if (boostMmio) {
             ls_gf_set_boost_lock(boostMmio, 1u);
             IOSleep(10);
+            gBoostHwActive = 1;
             LSDRM_LOG("MCU Boost Lock applied at attach (lsboost=1, arg0=3)");
         }
         IOLockUnlock(gMailboxLock);
+    }
+    if (!effectiveRO && !gBoostBootOff) {
+        fBoostWorkLoop = IOWorkLoop::workLoop();
+        if (fBoostWorkLoop) {
+            fBoostTimer = IOTimerEventSource::timerEventSource(
+                this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &LsDRMDevice::onAutoBoostTimer));
+            if (fBoostTimer && fBoostWorkLoop->addEventSource(fBoostTimer) == kIOReturnSuccess) {
+                syncAutoBoostTimer();
+            } else {
+                OSSafeReleaseNULL(fBoostTimer);
+                OSSafeReleaseNULL(fBoostWorkLoop);
+            }
+        }
     }
     LSDRM_LOG("Stage 5 v1.3.0 attached %04x:%04x at %s -> /dev/dri/renderD%d + IOAccelLsDRMClient + LsDRMBlitSurface + S3 PM + GPU soft-reset (mode=%s, mhb_pci=%d, 128 VMs/13 procid LRU, per-VM 64k BOs, 262k O(1) umaps, zero-copy VRAM->BAR0, boot_mmio_writes=%d)",
               pinfo.vendor_id, pinfo.device_id, gSlots[s].unique, kRenderMinorBase + s,
@@ -4709,6 +4857,8 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
         IOLockUnlock(gVpuDecLock);
         IOLockUnlock(gMailboxLock);
         if (didSuspend) {
+            pauseAutoBoostTimer();
+            gBoostHwActive = 0;
             lsdrm_wake_fence_waiters();
             /* Disable OS interrupt sources outside gLock (prevents fWorkLoop lock inversion, NVRM.cpp:2338) */
             if (fMiscIntSrc) fMiscIntSrc->disable();
@@ -5115,8 +5265,12 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
         if (boostMmio) {
             ls_gf_set_boost_lock(boostMmio, 1u);
             IOSleep(10);
+            gBoostHwActive = 1;
+        } else {
+            gBoostHwActive = 0;
         }
         IOLockUnlock(gMailboxLock);
+        syncAutoBoostTimer();
 
         uint64_t t1Abs = 0ULL, durNs = 0ULL;
         clock_get_uptime(&t1Abs);
@@ -5167,6 +5321,13 @@ void LsDRMDevice::stop(IOService *provider) {
         if (gVpuEncLock)  IOLockUnlock(gVpuEncLock);
         if (gVpuDecLock)  IOLockUnlock(gVpuDecLock);
         if (gMailboxLock) IOLockUnlock(gMailboxLock);
+        if (fBoostTimer) {
+            fBoostTimer->cancelTimeout();
+            fBoostTimer->disable();
+            if (fBoostWorkLoop) fBoostWorkLoop->removeEventSource(fBoostTimer);
+            OSSafeReleaseNULL(fBoostTimer);
+        }
+        OSSafeReleaseNULL(fBoostWorkLoop);
         if (vpuFree) IOFree(vpuFree, sizeof(ls_vpu_state));
         lsdrm_wake_fence_waiters();
         if (fMiscIntSrc) {
@@ -5579,9 +5740,48 @@ static int lsdrm_sysctl_boost SYSCTL_HANDLER_ARGS {
     }
     IOSleep(10);
     gBoostLockEnabled = want;
+    gBoostHwActive    = want;
     IOLockUnlock(gMailboxLock);
+    lsdrm_sync_all_auto_boost_timers();
     LSDRM_LOG("debug.lsdrm_boost set to %d (applied to %d GPU%s, arg0=%u)",
               gBoostLockEnabled, nMmio, nMmio == 1 ? "" : "s", want ? 3u : 0u);
+    return 0;
+}
+
+static int lsdrm_sysctl_auto_boost SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gBoostBootOff != 0 || gAutoBoostBootOff != 0) ? 0 : gAutoBoostEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if ((gBoostBootOff != 0 || gAutoBoostBootOff != 0) && val != 0) return EPERM;
+    int want = (val != 0) ? 1 : 0;
+    if (!gMailboxLock || !gLock) return ENXIO;
+
+    IOLockLock(gMailboxLock);
+    gAutoBoostEnabled = want;
+    /* If disabling auto boost while hardware is currently boosted by auto mode (not manual lock),
+     * drop hardware immediately back to normal 1836 MHz clocks. */
+    if (want == 0 && gBoostLockEnabled == 0 && gBoostHwActive != 0) {
+        uint8_t *mmios[kMaxDevices];
+        int nMmio = 0;
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended &&
+                sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
+            }
+        }
+        IOLockUnlock(gLock);
+        for (int i = 0; i < nMmio; i++) {
+            ls_gf_set_boost_lock(mmios[i], 0u);
+        }
+        if (nMmio > 0) IOSleep(10);
+        gBoostHwActive = 0;
+    }
+    IOLockUnlock(gMailboxLock);
+    lsdrm_sync_all_auto_boost_timers();
+    LSDRM_LOG("debug.lsdrm_auto_boost set to %d (boost_active=%d)", gAutoBoostEnabled, (int)gBoostHwActive);
     return 0;
 }
 
@@ -6212,7 +6412,10 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_ms,   CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_parallel,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuParallelHits,   0, "VPU VC9000D+VC9000E simultaneous parallel hardware executions");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_err_resets,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuErrResets,      0, "VPU VCMD timeout/BUSERR/CMDERR auto-resets");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sensors,     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_sensors, "S,ls_drm_sensors_v1", "LsDRM hardware telemetry snapshot");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,              CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_auto_boost,         CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_auto_boost, "I", "7G100 Auto Dynamic MCU Boost (default 0=OFF; 1=auto 1998MHz on load >=50% 200ms / idle <25% 2.5s; lsautoboost=1 / -lsnoautoboost)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_boost_active,       CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gBoostHwActive, 0, "7G100 current active hardware MCU Boost state (0=1836MHz, 1=1998MHz via manual or auto)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_auto_boost_switches,CTLFLAG_RD | CTLFLAG_LOCKED, &gAutoBoostSwitches,    0, "7G100 cumulative auto dynamic MCU Boost ON/OFF transitions");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_enable,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_ban_enable, "I", "Quarantine guilty non-WindowServer VM on GPU hang reset (0/1, default 1, -lsnoban overrides)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_threshold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_ban_threshold, "I", "GPU hang strikes before banning a non-WindowServer VM (1..16, default 1)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_vms,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 26, lsdrm_sysctl_stat, "IU", "LsDRM cumulative non-WindowServer VMs banned after GPU hangs");
@@ -6366,6 +6569,9 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost);
+        sysctl_register_oid(&sysctl__debug_lsdrm_auto_boost);
+        sysctl_register_oid(&sysctl__debug_lsdrm_boost_active);
+        sysctl_register_oid(&sysctl__debug_lsdrm_auto_boost_switches);
         sysctl_register_oid(&sysctl__debug_lsdrm_ban_enable);
         sysctl_register_oid(&sysctl__debug_lsdrm_ban_threshold);
         sysctl_register_oid(&sysctl__debug_lsdrm_banned_vms);
@@ -6399,8 +6605,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.50 VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.51 Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -6490,6 +6696,9 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sensors);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_boost);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_active);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_boost_switches);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ban_enable);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ban_threshold);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_banned_vms);
@@ -6533,4 +6742,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.50", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.51", lsdrm_kmod_start, lsdrm_kmod_stop) }

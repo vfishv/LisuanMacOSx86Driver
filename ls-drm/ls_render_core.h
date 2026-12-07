@@ -175,8 +175,25 @@ typedef struct ls_proc_usage {
 } ls_proc_usage;
 
 void     ls_render_poll_gpu_time(ls_render_dev *dev);
+uint64_t ls_render_get_total_gpu_ns(const ls_render_dev *dev);
 void     ls_render_note_vpu_submit(ls_render_dev *dev, uint64_t owner_id, uint64_t duration_ns);
 uint32_t ls_render_get_proc_usage(ls_render_dev *dev, ls_proc_usage *out, uint32_t max_entries);
+
+/* 1.3.51 Auto dynamic MCU Boost hysteresis governor (100 ms sample ticks):
+ * - util >= 50% for 2 consecutive ticks (>= 200 ms) -> returns +1 (engage Boost 1998 MHz)
+ * - util <  25% and !ring_busy for 25 ticks (2.5 s) -> returns -1 (release Boost 1836 MHz)
+ * - otherwise returns 0 (no HW state change). */
+typedef struct ls_auto_boost_state {
+    uint64_t prev_gpu_ns;
+    uint64_t prev_wall_ns;
+    uint32_t busy_ticks;
+    uint32_t idle_ticks;
+    uint8_t  active;
+    uint8_t  inited;
+} ls_auto_boost_state;
+
+void ls_auto_boost_reset(ls_auto_boost_state *st);
+int  ls_auto_boost_step(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t wall_ns, uint32_t ring_busy);
 
 /* Lookup BO VRAM/sysmem backing & size by mmap cookie (for LS_DRM_IOCTL_MMAP_BO) */
 int ls_render_lookup_mmap(ls_render_dev *dev, uint64_t cookie, uint64_t *vram_off_out,

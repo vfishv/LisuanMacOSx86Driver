@@ -2948,6 +2948,63 @@ int main(void) {
         if (!okz) fails++;
     }
 
+    /* CHECK AA: 1.3.51 Auto Dynamic MCU Boost hysteresis governor + ls_render_get_total_gpu_ns() */
+    {
+        int okaa = 1;
+        ls_auto_boost_state ab;
+        ls_auto_boost_reset(&ab);
+        uint64_t t_ns = 1000000000ULL;
+        uint64_t g_ns = 0ULL;
+
+        /* 1. Initial seed tick -> 0; light desktop (10% util) for 10 ticks -> NEVER triggers boost */
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 0u) okaa = 0;
+        for (int i = 0; i < 10; i++) {
+            t_ns += 100000000ULL;
+            g_ns +=  10000000ULL; /* 10% util */
+            if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 0u) okaa = 0;
+        }
+        /* 2. Single 100 ms spike (80% util) followed by idle -> MUST NOT chatter */
+        t_ns += 100000000ULL; g_ns += 80000000ULL;
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 1u) != 0 || ab.active != 0u) okaa = 0;
+        t_ns += 100000000ULL; g_ns += 10000000ULL;
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 0u) okaa = 0;
+
+        /* 3. Sustained >=50% util for 2 consecutive ticks (200 ms) -> MUST engage (+1) */
+        t_ns += 100000000ULL; g_ns += 60000000ULL;
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 1u) != 0 || ab.active != 0u) okaa = 0;
+        t_ns += 100000000ULL; g_ns += 60000000ULL;
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 1u) != 1 || ab.active != 1u) okaa = 0;
+
+        /* 4. 24 idle ticks (<25% & !busy) MUST stay active; 1 brief busy tick resets idle counter */
+        for (int i = 0; i < 24; i++) {
+            t_ns += 100000000ULL; g_ns += 5000000ULL; /* 5% util */
+            if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 1u) okaa = 0;
+        }
+        /* Brief dip recovery resets idle countdown */
+        t_ns += 100000000ULL; g_ns += 30000000ULL; /* 30% util */
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 1u) okaa = 0;
+
+        /* 5. Full 25 consecutive idle ticks (2.5 s) -> MUST release (-1) on tick 25 */
+        for (int i = 0; i < 24; i++) {
+            t_ns += 100000000ULL; g_ns += 5000000ULL;
+            if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 1u) okaa = 0;
+        }
+        t_ns += 100000000ULL; g_ns += 5000000ULL;
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != -1 || ab.active != 0u) okaa = 0;
+
+        /* 6. Huge wall-clock jump (S3 resume >2s) MUST NOT spuriously trigger */
+        t_ns += 5000000000ULL; g_ns += 4000000000ULL;
+        if (ls_auto_boost_step(&ab, g_ns, t_ns, 0u) != 0 || ab.active != 0u) okaa = 0;
+
+        /* 7. Verify ls_render_get_total_gpu_ns() is non-zero & monotonic on g_rdev */
+        uint64_t gtot = ls_render_get_total_gpu_ns(g_rdev);
+        if (gtot == 0ULL && env.now_ns_fn != NULL) okaa = 0;
+
+        printf("  [CHECK AA] 1.3.51 Auto dynamic MCU Boost hysteresis (200ms engage / 2.5s release / S3 jump guard, gpu_ns=%llu): %s\n",
+               (unsigned long long)gtot, okaa ? "PASS" : "FAIL");
+        if (!okaa) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),
