@@ -81,6 +81,12 @@ static int    gLsGopHdrFall         = 0;  /* RO sysctl debug.lsgopfb_hdr_fall (a
 static SInt64 gCntHdrMetaUpdates    = 0;  /* RO sysctl debug.lsgopfb_hdr_meta_cnt */
 static int    gLsGopAudioMask       = 0;  /* RO sysctl debug.lsgopfb_audio_mask (bit 0..3 = DP_A..DP_D HAU audio enabled) */
 static int    gLsGopDpRange         = 0;  /* RW sysctl debug.lsgopfb_dp_range (0 = VESA Full 0-255 default, 1 = CEA Limited 16-235) */
+static int    gLsGopHwVsync         = 0;  /* RW sysctl debug.lsgopfb_hw_vsync (0 = software Rback_Vcounter VBL default, 1 = Vec1 DPE HW VSync + watchdog) */
+static int    gLsGopHwHpd           = 0;  /* RW sysctl debug.lsgopfb_hw_hpd (0 = 1 Hz HPD poll default, 1 = Vec1 DPE HPD instant wake + 5s fallback) */
+static int    gLsGopDpeBound        = 0;  /* RO sysctl debug.lsgopfb_dpe_bound (1 = registered DPE IRQ sink with LsDRMDevice) */
+static SInt64 gCntHwVblDeliveries   = 0;  /* RO sysctl debug.lsgopfb_hw_vbl_cnt */
+static SInt64 gCntHwHpdEvents       = 0;  /* RO sysctl debug.lsgopfb_hw_hpd_cnt */
+static SInt64 gCntVblFallbacks      = 0;  /* RO sysctl debug.lsgopfb_vbl_fallbacks */
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
@@ -152,6 +158,21 @@ SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_dp_range, CTLTYPE_INT | CTLFLAG_RW | CTLFL
             nullptr, 0, lsgopfb_sysctl_dp_range, "I", "DP MSA dynamic range across heads (0=VESA Full 0-255 default, 1=CEA Limited 16-235)");
 SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_verbose, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             nullptr, 0, lsgopfb_sysctl_verbose, "I", "LsGopFB/DDM verbose kernel logging (0=errors only default, 1=full; -lsverbose sets 1 at boot)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hw_vsync, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHwVsync, 0, "1 = Deliver VBL from LsDRM Vector 1 DPE HW VSync IRQ (with automatic software watchdog fallback)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_hw_hpd, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopHwHpd, 0, "1 = Trigger immediate HPD poll on LsDRM Vector 1 DPE HPD IRQ (with 5s fallback poll)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_dpe_bound, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopDpeBound, 0, "1 when LsGopFB head 0 is bound to LsDRMDevice Vector 1 DPE IRQ sink");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_hw_vbl_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntHwVblDeliveries, "Number of VBL callbacks delivered from hardware DPE VSync IRQ");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_hw_hpd_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntHwHpdEvents, "Number of HPD wakeups triggered by hardware DPE HPD IRQ");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_vbl_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntVblFallbacks, "Number of times HW VSync watchdog seamlessly fell back to software Rback_Vcounter VBL");
+
+#define LS_DRM_REG_DPE_SINK_FN "LsDRMRegisterDpeSink"
+#define LS_GOPFB_DPE_IRQ_FN    "LsGopFBDpeIrq"
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -201,7 +222,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.17", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.18", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -277,6 +298,9 @@ class LsGopFB : public IOFramebuffer {
     Irq               fVbl, fConnect;
     thread_call_t     fVblTimer = nullptr;
     thread_call_t     fHpdTimer = nullptr;
+    IOService        *fDrmService = nullptr;  /* Head 0 retained ref to LsDRMDevice for Vector 1 DPE IRQ sink */
+    volatile uint64_t fLastHwVblNs = 0;       /* uptime ns of last HW DPE VSync delivery on this head */
+    volatile bool     fHwVblActive = false;   /* true while HW VSync is actively superseding vblFire() */
     uint64_t          fVblNext = 0;
     uint64_t          fFrameNs = 16666667ULL; /* dynamically updated from exact pixel clock */
     uint32_t          fVdisplay = 0;
@@ -1205,7 +1229,7 @@ private:
         nub->registerService();
         fHeadNubs[headIdx] = nub;
         fHeadFBs[headIdx]  = fb;
-        LSFB_LOG("v1.2.17 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)",
+        LSFB_LOG("v1.2.18 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)",
               headIdx, (unsigned long long)slotBaseOff, (unsigned long long)(slotBytes >> 20));
         return true;
     }
@@ -1347,6 +1371,10 @@ private:
         LsGopFB *me = (LsGopFB *)p0;
         if (!me || me->fStopping || !me->fDdm) return;
 
+        if (!me->fDrmService) {
+            me->tryBindDpeSink();
+        }
+
         uint8_t states[LS_DDM_MAX_PORTS] = {};
         uint8_t mask = ls_ddm_poll_hpd(me->fDdm, states);
 
@@ -1420,8 +1448,60 @@ private:
 
         if (!me->fStopping && me->fHpdTimer) {
             uint64_t d = 0;
-            clock_interval_to_deadline(1000, kMillisecondScale, &d);
+            uint32_t periodMs = (gLsGopHwHpd != 0 && gLsGopDpeBound != 0) ? 5000u : 1000u;
+            clock_interval_to_deadline(periodMs, kMillisecondScale, &d);
             thread_call_enter_delayed(me->fHpdTimer, d);
+        }
+    }
+
+    void tryBindDpeSink() {
+        if (fIsSecondary || fStopping || fDrmService) return;
+        OSDictionary *match = IOService::serviceMatching("LsDRMDevice");
+        if (!match) return;
+        IOService *drm = IOService::copyMatchingService(match);
+        match->release();
+        if (!drm) return;
+        IOReturn r = drm->callPlatformFunction(LS_DRM_REG_DPE_SINK_FN, false, (void *)this, nullptr, nullptr, nullptr);
+        if (r == kIOReturnSuccess) {
+            fDrmService    = drm;
+            gLsGopDpeBound = 1;
+            LSFB_LOG("bound Vector 1 DPE IRQ sink to LsDRMDevice (hw_vsync=%d hw_hpd=%d)",
+                     gLsGopHwVsync, gLsGopHwHpd);
+            return;
+        }
+        drm->release();
+    }
+
+    void unbindDpeSink() {
+        if (!fDrmService) return;
+        IOService *drm = fDrmService;
+        fDrmService    = nullptr;
+        gLsGopDpeBound = 0;
+        drm->callPlatformFunction(LS_DRM_REG_DPE_SINK_FN, false, nullptr, nullptr, nullptr, nullptr);
+        drm->release();
+    }
+
+    void handleDpeIrq(uint32_t vsyncMask, uint32_t hpdMask) {
+        if (fIsSecondary || fStopping) return;
+        if (vsyncMask && gLsGopHwVsync != 0) {
+            const uint64_t nowNs = nowUptimeNs();
+            for (uint32_t p = 0; p < LS_DDM_MAX_PORTS; p++) {
+                if ((vsyncMask & (1u << p)) == 0u) continue;
+                LsGopFB *head = fPortToHead[p];
+                if (!head || head->fStopping || !head->fConnected || !head->fPoweredOn || head->fVblPaused) continue;
+                head->fLastHwVblNs = nowNs;
+                OSAddAtomic64(1, &gCntHwVblDeliveries);
+                Irq vbl = head->fVbl;
+                if (vbl.proc) {
+                    vbl.proc(vbl.target, vbl.ref);
+                }
+            }
+        }
+        if (hpdMask && gLsGopHwHpd != 0) {
+            OSAddAtomic64(1, &gCntHwHpdEvents);
+            if (fHpdTimer) {
+                thread_call_enter_delayed(fHpdTimer, mach_absolute_time());
+            }
         }
     }
 
@@ -1502,10 +1582,31 @@ private:
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         LsGopFB *me = (LsGopFB *)p0;
         if (me->fStopping) return;
+        const uint64_t frameNs = me->fFrameNs ? me->fFrameNs : 16666667ULL;
+        const uint64_t wdCand  = (frameNs * 5ULL) / 2ULL;
+        const uint64_t watchdogNs = (wdCand > 50000000ULL) ? wdCand : 50000000ULL;
+        const uint64_t nowNs = nowUptimeNs();
+        const uint64_t lastHw = me->fLastHwVblNs;
+        if (gLsGopHwVsync != 0 && !me->fVblPaused && me->fPoweredOn &&
+            lastHw != 0ULL && nowNs >= lastHw && (nowNs - lastHw) < watchdogNs) {
+            /* Hardware Vector 1 DPE VSync is healthy: skip software VBL to avoid double-fire
+             * and sleep at lightweight watchdog cadence (auto-recovers within <= 2.5 frames if IRQ stops). */
+            me->fHwVblActive = true;
+            uint64_t wdDelta = 0;
+            nanoseconds_to_absolutetime(watchdogNs / 2ULL, &wdDelta);
+            me->fVblNext = mach_absolute_time() + wdDelta;
+            thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
+            return;
+        }
+        if (me->fHwVblActive) {
+            me->fHwVblActive = false;
+            if (gLsGopHwVsync != 0 && !me->fVblPaused && me->fPoweredOn) {
+                OSAddAtomic64(1, &gCntVblFallbacks);
+            }
+        }
         if (!me->fVblPaused && me->fVbl.proc) {
             me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
         }
-        const uint64_t frameNs = me->fFrameNs ? me->fFrameNs : 16666667ULL;
         uint64_t nextDelayNs = frameNs;
         if (gLsGopVsyncFlip != 0 && !me->fVrrOn && !me->fVblPaused && me->fPoweredOn &&
             me->fMmio && me->fPlnsOff && me->fVtotal > me->fVdisplay && me->fVdisplay > 0u) {
@@ -1628,7 +1729,7 @@ public:
             }
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.17 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.18 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -1653,6 +1754,13 @@ public:
         fHdrBootOff      = PE_parse_boot_argn("-lshdroff", nullptr, 0);
         fAudioBootOff    = PE_parse_boot_argn("-lsaudiooff", nullptr, 0);
         if (PE_parse_boot_argn("-lsvsyncoff", nullptr, 0)) gLsGopVsyncFlip = 0;
+        if (PE_parse_boot_argn("-lsdpeirq", nullptr, 0)) {
+            if (!PE_parse_boot_argn("-lsnohwvsync", nullptr, 0)) gLsGopHwVsync = 1;
+            if (!PE_parse_boot_argn("-lsnohwhpd", nullptr, 0))   gLsGopHwHpd   = 1;
+        } else {
+            if (PE_parse_boot_argn("-lshwvsync", nullptr, 0) && !PE_parse_boot_argn("-lsnohwvsync", nullptr, 0)) gLsGopHwVsync = 1;
+            if (PE_parse_boot_argn("-lshwhpd", nullptr, 0)   && !PE_parse_boot_argn("-lsnohwhpd", nullptr, 0))   gLsGopHwHpd   = 1;
+        }
 
         pci->setMemoryEnable(true);
 
@@ -1717,7 +1825,7 @@ public:
         if (fMmio && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            LSFB_LOG("v1.2.17 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA",
+            LSFB_LOG("v1.2.18 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA",
                   'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
@@ -1774,6 +1882,12 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_audio_mask);
             sysctl_register_oid(&sysctl__debug_lsgopfb_dp_range);
             sysctl_register_oid(&sysctl__debug_lsgopfb_verbose);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hw_vsync);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hw_hpd);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_dpe_bound);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hw_vbl_cnt);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_hw_hpd_cnt);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_vbl_fallbacks);
             fSysctlInstalled = true;
         }
         armVbl();
@@ -1782,9 +1896,10 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.17 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.18 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
+                 gLsGopHwVsync, gLsGopHwHpd,
                  vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0,
                  (unsigned long long)fFrameNs, fActivePlnsCount,
                  fModesetEnabled ? 1 : 0, fDpmsEnabled ? 1 : 0, fAllow10Bit ? 1 : 0);
@@ -1821,12 +1936,16 @@ public:
             }
         }
 
+        tryBindDpeSink();
         armHpdPoller();
         return true;
     }
 
     void stop(IOService *provider) override {
         fStopping = true;
+        if (!fIsSecondary) {
+            unbindDpeSink();
+        }
         if (fHpdTimer) {
             thread_call_cancel(fHpdTimer);
             while (!thread_call_free(fHpdTimer)) { thread_call_cancel(fHpdTimer); IOSleep(5); }
@@ -1883,6 +2002,12 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_audio_mask);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_dp_range);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_verbose);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hw_vsync);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hw_hpd);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_dpe_bound);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hw_vbl_cnt);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_hw_hpd_cnt);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_vbl_fallbacks);
             fSysctlInstalled = false;
         }
         hwCursorDisableSafe(true);
@@ -2547,6 +2672,10 @@ public:
         }
         if (fn && fn->isEqualTo(LS_GOPFB_FN_WAIT_FLIP)) {
             return waitFlipReady();
+        }
+        if (fn && fn->isEqualTo(LS_GOPFB_DPE_IRQ_FN)) {
+            handleDpeIrq((uint32_t)(uintptr_t)p1, (uint32_t)(uintptr_t)p2);
+            return kIOReturnSuccess;
         }
         return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
     }

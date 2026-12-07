@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-07 14:21  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.37`** `443FDF3A` + **`LsAccel 1.1.13`** `14574350` + **`LsGopFB 1.2.16`** `5E0E8225` + **`LsAudio 1.0.1`** `2C304118` + **`libnvmtl_translate v3.2`** `7513AB19` + **`libvulkan_lisuan.dylib`** `41EDA54E`；最新纯用户态构建 **`NVMTLDriver`** `35410D6E` + **`liblsvt_h264.dylib`** `1B7C728C` 已验通：涵盖 **`LsDRM 1.3.37` VPU 拆锁脱离全局 `gLock`（独立 `gVpuDecLock` / `gVpuEncLock` + `hw_pid_vpu_pins` 防驱逐）与 200 µs 亚毫秒 VCMD 等待（4K10 HEVC 硬解 `75.7 FPS`、4K10 AV1 `53.7 FPS (+32.9%)`、4K BGRA HEVC 录屏硬编 `77.9 FPS`、1080p BGRA `241.1 FPS`，4K 解码+4K 编码+3D 三路并发 `vpu_parallel=137`、并发 4K 编码 `16.7 → 41.1 FPS / 2.46×` 且 `[WS-5]` 3D 零掉帧）**、MCU Boost Lock、Guilty VM 隔离、双向量 PCIe MSI、A1 硬件时钟门控默认开启、`libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区修补、**阶段 1+2A 2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`、`row % 32` 全 7 组 `dst_sub256` 硅片验通、Chrome/Electron/Safari 沙箱全通）+ `SURF_PUBLISH` VA 区间精准失效（`pub_cache_hits` `99.95%`）**、**纯用户态四波高 Draw-Call 优化（Aquarium 10k 鱼 `40 FPS` / 30k 鱼 `25–26 FPS`）+ `NVMTLDriver` 热路径 `IOSurfaceCopyValue`/`CFSTR`/无锁 `_surfMonitor` 瘦身（`2.70×`）**、**`ls-vpu` SIMD 与编解码分域路由**、DP VRR、硬件光标、DP HDR10、DP VESA Full Range、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）！）  
+> **最后更新**：2026-12-07 16:04  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.39`** `6AE66F80` + **`LsAccel 1.1.14`** `99E871A6` + **`LsGopFB 1.2.18`** `EFA74F9E` + **`LsAudio 1.0.2`** `6441283D` + **`libnvmtl_translate`** `2BE88768` + **`libvulkan_lisuan.dylib`** `41EDA54E` + **`NVMTLDriver`** `35410D6E` + **`liblsvt_h264.dylib`** `1B7C728C`：涵盖 **`LsDRM 1.3.39` + `LsGopFB 1.2.18` Vector 1 DPE 真硬件 VSync/HPD 中断接入与看门狗兜底（60+120 Hz 双屏精确 `180.3 Hz` 硬件直驱、旧软件定时器 `+0` 静默让权、`spurious=0`/`storm=0`/`fallbacks=0`、`--ws-preflight` 9/9 @ `917.3 FPS`）**、**全栈四 kext 默认日志静默（`-lsverbose` + RW `sysctl`）**、**`LsDRM 1.3.37` VPU 拆锁脱离全局 `gLock` 与 200 µs 亚毫秒 VCMD 等待**、3D Memoji `MTLAttributeFormatHalf3` 计算着色器支持、MCU Boost Lock、Guilty VM 隔离、双向量 PCIe MSI、A1 硬件时钟门控默认开启、`libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区修补、**阶段 1+2A 2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`、沙箱全通、`pub_cache_hits` `99.95%`）**、**纯用户态四波高 Draw-Call 优化 + `NVMTLDriver` 热路径瘦身（`2.70×`）**、**`ls-vpu` AVX2 SIMD 与编解码分域路由**、DP VRR、硬件光标、DP HDR10、DP VESA Full Range、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）！）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -10,14 +10,14 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.37`** (`443FDF3A`) | **`1.3.37`** (`443FDF3A`) | ✅ 已冷启验通！在 `1.3.36` 基础上，**`1.3.37` 将 VC9000D（`0x58000`）与 VC9000E（`0x60000/0x62000`）拆出独立细粒度锁 `gVpuDecLock`/`gVpuEncLock` 完全脱离全局 3D/显示大锁 `gLock`，新增 `hw_pid_vpu_pins[14]` 防止 >13 进程下 Ring0/Ring1 LRU 驱逐在飞 VPU `proc_id`，全栈严格遵守无环锁序 `gMailboxLock → gVpuDecLock → gVpuEncLock → gLock → gFenceWaitLock`（补齐 S3 唤醒 `ls_vpu_reinit_hw` 与 `stop()` 释放 `sl.vpu`），并将 VCMD 等待升级为 200 µs `clock_delay_until` 三段自适应等待（`debug.lsdrm_vpu_fastwait=1`，消除 `IOSleep(1)` 1.5–3.4 ms 抖动悬崖，零新增硬件写与 MSI 改动）**；冷启实测 **4K10 HEVC 硬解 `75.7 FPS`**、**4K10 AV1 `53.7 FPS (+32.9%)`**、**4K8 H.264 `60.4 FPS (+11.6%)`**、**4K BGRA HEVC 硬编 `77.9 FPS (+18.6%)`**、**4K NV12 `86.7 FPS (+9.3%)`**、**1080p BGRA HEVC/H.264 `241.1/224.6 FPS (+33.1%/+36.8%)`**；**4K10 解码 + 4K 编码 + 3× `--ws-preflight` 3D 三路并发**实现 `vpu_parallel=137`、并发解码 `52.0–53.2 FPS` + 并发 4K 编码 **`41.1 FPS`（vs `1.3.36` `16.7 FPS` / `2.46×`）** + `[WS-5]` 3D `316–445 FPS`（27/27 PASS）、`wait_us=780/780 (100%)`、`wait_ms=0`、`reset_count=0`、`mhb_pf=0`、`mhb_cl_ill=0` |
-| `LsGopFB.kext` | **`1.2.16`** (`5E0E8225`) | **`1.2.16`** (`5E0E8225`) | ✅ 已冷启验通！涵盖 4K@120Hz + 2K@60Hz 混刷双屏、`1.2.8` 原生硬件光标平面、`1.2.9–1.2.12` 息屏 HPD 唤醒 + 单屏预留空闲 Head 1 随时热插副屏 + **DP Adaptive-Sync / FreeSync VRR 孪生模式**、`1.2.13` 副屏热插拔黑屏根治、`1.2.14` **DP HDR10 静态元数据**（DELL U2725QE 开启 Smart HDR 后免重启热更新 `IOFBTimingRange` 与 53 档 HDR10 孪生模式，macOS 系统设置原生出现「高动态范围（HDR）」开关）、`1.2.15` GPU 侧 HAU/ELD DP 音频桥接 + 多屏 `debug.lsgopfb_hdr*` 聚合观测，以及 **`1.2.16` DP VESA Full Range（0–255 / 0–1023，`MSA MISC0[3]=0` 根治 DELL U2725QE 画面发白，支持 `debug.lsgopfb_dp_range=0/1` 零灭屏实时切换）+ 恒等 Gamma LUT 10-bit 无损旁路** |
-| `LsAudio.kext` | **`1.0.1`** (`2C304118`) | **`1.0.1`** (`2C304118`) | ✅ 已冷启验通！独立原生 `IOAudioFamily` 驱动（零 Lilu / 零 `AppleALC` / 零 `AppleHDA` 补丁，与板载 Realtek `AppleHDAController` 100% 共存），直驱 PCI `4c54:5010`（实测 `GCAP=0x4001` 4 路 OSS / 64OK、`STATESTS=0x2` CAD 1、Codec `0x4c545020`、4 个 DP 输出 Pin）；**`1.0.1` 升级为按需热插拔动态发布**（`published=0x9 == eld_mask=0x9`，仅显示接入的 `DELL U2725QE` 与 `HD270 DP`，未接空口彻底隐藏；稳定端口 UID `LsAudio:4c54:5010:DP_A..D`；异步 `stopAudioEngine()` + `terminate(0)` 防死锁；`-lsaudioallpins` 可强开全 4 口），支持 44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器（`fp_insns=0`、0 LSB 误差）+ 原生音量滑块与静音、纯硬件 MSI 环回中断（`msi=1`、`timer_cnt=0`），支持 `-lsaudiooff` 急停 |
-| `LsAccel.kext` | **`1.1.13`** (`14574350`) | **`1.1.13`** (`14574350`) | ✅ 已冷启验通！在 `1.1.12`（`IOSurface::getLockSeed()` ABI v2 + `start()` 预缓存 9 个高频 `OSSymbol *` + 10-bit `l10r`/`BGRA`/`RGhA` 转换）基础上，`1.1.13` 新增 200/s 内核日志限速（#382） |
+| `LsDRM.kext` | **`1.3.39`** (`6AE66F80`) | **`1.3.39`** (`6AE66F80`) | ✅ 已冷启验通！在 `1.3.37`（VPU 拆锁 + 200 µs 亚毫秒 VCMD 等待）与 `1.3.38`（默认静默日志 `-lsverbose` + `debug.lsdrm_verbose`）基础上，**`1.3.39` 接入 Vector 1 DPE 真硬件 VSync/HPD 中断（`0xad20`/`0xad24` 8 位精确 RMW、清 `0xad34[0]` `En_Multi_Msi`、严格不碰 `0xad28` MCU 掩码；硬中断过滤器无锁 W1C 读清 + 原子掩码合并，`IOWorkLoop` 无 `gLock` 下经 `callPlatformFunction("LsGopFBDpeIrq")` 通知 `LsGopFB`；新增 `"LsDRMRegisterDpeSink"` 跨 kext 注册与 4 个 RO 诊断 `sysctl`）**；冷启实机双屏 60+120 Hz 精确 **`181/362` 次 / 3 s**、`10,151` 次 DPE 中断与 `394,436` 次 Vector 0 3D 围栏并发 0 伪中断 / 0 风暴、`reset_count=0`、`mhb_pf=0`、`mhb_cl_ill=0` |
+| `LsGopFB.kext` | **`1.2.18`** (`EFA74F9E`) | **`1.2.18`** (`EFA74F9E`) | ✅ 已冷启验通！在 `1.2.16`（4K@120Hz+2K@60Hz 混刷双屏、硬件光标、VRR、HDR10、HAU 音频桥接、DP VESA Full Range）与 `1.2.17`（默认静默日志 `-lsverbose` + `debug.lsgopfb_verbose`）基础上，**`1.2.18` 接入 `LsDRM` Vector 1 DPE 硬件 VSync/HPD 中断（Head 0 自动绑定/停机先注销；硬件 VSync 直驱 `fVbl.proc`，保留 `Rback_Vcounter` 锁相定时器作为 `max(2.5 帧, 50 ms)` 自动看门狗兜底；硬件 HPD 即时唤醒既有 `hpdPollFire` 线程）**；冷启实测 `debug.lsgopfb_hw_vbl_cnt` 3 s **`+541`（`180.3 Hz`）**、旧 `debug.lsgopfb_vbl_locks` 锁死 `+0` 零双发、`fallbacks=0` |
+| `LsAudio.kext` | **`1.0.2`** (`6441283D`) | **`1.0.2`** (`6441283D`) | ✅ 已冷启验通！在 `1.0.1`（独立原生 `IOAudioFamily`、按需热插拔动态发布、纯整数无 SSE 裁剪器 `fp_insns=0`、硬件 MSI）基础上，**`1.0.2` 接入全栈默认日志静默（`-lsverbose` + RW `debug.lsaudio_verbose`）** |
+| `LsAccel.kext` | **`1.1.14`** (`99E871A6`) | **`1.1.14`** (`99E871A6`) | ✅ 已冷启验通！在 `1.1.13`（200/s 日志限速、`IOSurface::getLockSeed()` ABI v2、10-bit `l10r`/`BGRA`/`RGhA`）基础上，**`1.1.14` 接入全栈默认日志静默（`-lsverbose` + RW `debug.lsaccel_verbose`）** |
 | `libvulkan_lisuan.dylib` | **`41EDA54E`** | **`41EDA54E`** | ✅ 已实机验通！含真实 `drmSyncobj*`、IOKit-first 零泄漏、`libSC.so` `MVT::i8` 修复、`libvulkan_gf.so` `os_wait_from_cpu`（`0x1796c0`）三阶段单调墙钟 + `LS_GF_SYNC_WAIT` 升级修补、v4 导入元数据与 `LS_DRM_IOCTL_SURF_OPEN_V2` 2D Tiled/`EXISTING_ONLY` 适配，以及 **沙箱安全 `ls_nvk_surfshare_caps()` 零副作用 ioctl 探针** |
-| `libnvmtl_translate.dylib` | **`7513AB19`** | **`7513AB19`** | ✅ NullMoth `v3.2` + `patches/translator-single-element-sampler-array.patch`（单元素采样器数组修复 + v3.2 翻译稳定性改进） |
-| `liblsvt_h264.dylib` | **`0277EA2B`** | **`1B7C728C`** | ✅ VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC）统一 VideoToolbox 插件（`LS_NO_VPU_ENC=1` / `LS_VPU_NO_SIMD=1` / `LS_VPU_DEC_DOM=1`）；**最新构建 `1B7C728C` 新增运行时 CPUID 4 路 AVX2/SSE2 非时态拷贝 + 单遍 16 像素 AVX2 BGRA→NV12 + WC `VMOVNTDQA` 读取 + 编解码分域路由（解码走缓存 SysMem 释放 BAR0、编码保留 BAR0）+ 解码拷贝释放 `g_va_lock` + CoreMedia vtable 8B 对齐启用 `LC_DYLD_CHAINED_FIXUPS`**，纯用户态免重启待装机 |
-| `NVMTLDriver.bundle` | **`AF0F45D8`** | **`35410D6E`** | ✅ 已实机验通（Wave 4 + 沙箱零拷贝全通 + IOSurface/CFString 热路径瘦身，纯用户态 `-O2`）！在 `AF0F45D8` 基础上，**最新构建 `35410D6E` 消除 `NVMTLVramAt`/`NVMTLBusyAt` 动态 `CFStringCreateWithFormat`（`708 → 82 ns / 8.6×`）、将 `nvmtl_surface_sync` 改为不可变 `_surfMonitor` ivar（`60.6 → 1.5 ns / 40×`，消除全局类锁与关联对象自旋锁）、合并首次 `busy` 双重读取、消除非 IOSurface 纹理的 `clock_gettime` 与 `objc_msgSend`，并以原子空快路径+单锁合并 `nvmtl_surface_check_writers`**；实机 Metal IOSurface 绑定 **`1846.8 → 684.6 ns/bind（2.70×）`**、普通 3D 纹理绑定 **`231.0 → 192.3 ns/bind（1.20×）`**，4 项同步/多平面/并发压测全 PASS，纯用户态免重启待装机 |
+| `libnvmtl_translate.dylib` | **`2BE88768`** | **`2BE88768`** | ✅ NullMoth `v3.2` + 单元素采样器数组补丁 + **`MTLAttributeFormatHalf3 (26)` 计算 `[[stage_in]]` 补丁**（登录页 3D Memoji 真实 GPU 变形计算） |
+| `liblsvt_h264.dylib` | **`1B7C728C`** | **`1B7C728C`** | ✅ 已装机验通！VC9000D 硬解（H.264 / HEVC / AV1）+ VC9000E 硬编（H.264 / HEVC）统一 VideoToolbox 插件，含运行时 CPUID 4 路 AVX2/SSE2 非时态拷贝 + 单遍 16 像素 AVX2 BGRA→NV12 + WC `VMOVNTDQA` 读取 + 编解码分域路由 + 解码拷贝释放 `g_va_lock` + `LC_DYLD_CHAINED_FIXUPS` |
+| `NVMTLDriver.bundle` | **`35410D6E`** | **`35410D6E`** | ✅ 已装机验通（Wave 4 + 沙箱零拷贝全通 + IOSurface/CFString 热路径瘦身 `2.70×` + Activity Monitor `maxTransferRate` PCIe 4.0 x16 `31.51 GB/s` 显示） |
 | `LisuanMonitor.app` | **`1.0.2`** | **`1.0.2`** | ✅ 原生菜单栏 + 暗色仪表盘 + `--once` CLI + 金色 `7G` Dock 图标 + MCU Boost 交互开关 |
 
 ---
@@ -214,7 +214,10 @@
   - **7G100 真机冷启验收（`liblsvt_h264 1B7C728C`）**：
     - **单路吞吐跃升（消除 `IOSleep(1)` 1.5–3.4 ms 悬崖）**：4K10 HEVC 硬解 **`75.7 FPS`**（vs FFmpeg 软解 Y/UV `max_diff=0`）、4K8 H.264 硬解 **`54.1 → 60.4 FPS (+11.6%)`**（Y/UV `max_diff=0`）、4K10 AV1 硬解 **`40.4 → 53.7 FPS (+32.9%)`**；4K BGRA HEVC 硬编 **`65.7 → 77.9 FPS (+18.6%)`**、4K NV12 HEVC **`79.3 → 86.7 FPS (+9.3%)`**、1080p BGRA HEVC **`181.2 → 241.1 FPS (+33.1%)`**、1080p BGRA H.264 **`164.2 → 224.6 FPS (+36.8%)`**；
     - **真三路并发压测（4K10 HEVC 硬解 120 帧 + 4K HEVC NV12 硬编 100 帧 + 3× `stage2_metal_test --ws-preflight` 同步满载）**：并发 4K10 解码 **`52.0 / 53.2 FPS`** + 并发 4K 编码 **`41.1 FPS`**（较 `1.3.36` `16.7 FPS` 提升 **`2.46×`**）+ 并发 3D `[WS-5]` **`445.1 / 316.0 / 406.1 FPS`**（`27/27 ALL PASS`，零 12–16 ms 卡顿）；硬件实证 `debug.lsdrm_vpu_parallel = 137`、`vpu_wait_us = 780/780 (100%)`、`vpu_wait_ms = 0`、`reset_count = 0`、`mhb_pf = 0`、`mhb_cl_ill = 0`。安装脚本：[install-lsdrm-1.3.37-vpu-unlock-fastwait.sh](ls-drm/install-lsdrm-1.3.37-vpu-unlock-fastwait.sh)。
-- [ ] **全栈内核日志静默**：为 `LsAccel` 与 `LsDRM` 补齐 `-lsverbose` 启动开关，日常运行零多余内核日志。
+- [x] **全栈内核日志静默（`LsDRM 1.3.38+` / `LsAccel 1.1.14` / `LsGopFB 1.2.17+` / `LsAudio 1.0.2`，`2b7d311`，2026-12-07 冷启验通！）**：四份 kext 常规运行期 `IOLog` 默认静默，保留错误/警告/超时/故障/软复位日志，统一支持开机 `-lsverbose` 与运行期 RW `debug.ls{drm,accel,gopfb,audio}_verbose` 热切。
+- [x] **Vector 1 DPE 真硬件 VSync / HPD 中断接入 `LsGopFB`（`LsDRM 1.3.39` `6AE66F80` + `LsGopFB 1.2.18` `EFA74F9E`，2026-12-07 冷启验通！）**：
+  - **依据与安全架构**：严格对照 Linux `disp_reg.h:37`（`INTR_OFFSET=0xad20`）、`INTR_register.h:42-382`、`disp_intr.c:95-194`、`gf_irq.c:351-360,416-450`；`LsDRM` 新增 `ls_gf_dpe_set_intr_enable()` / `ls_gf_dpe_decode_vsync_hpd()`（仅 RMW 写 `0xad20`/`0xad24` 8 个 VSync+HPD 位、清 `0xad34[0]` `En_Multi_Msi=0`、W1C `0xad2c`，严格不碰 `0xad28` MCU 掩码与 `Int_Codec1`）；Vector 1 硬中断过滤器内零锁 W1C 读清 + 原子掩码合并，`IOWorkLoop` 无 `gLock` 下经 `callPlatformFunction("LsGopFBDpeIrq")` 派发至注册的 `LsGopFB` Head 0；`LsGopFB` 硬件 VSync 直驱 `fVbl.proc` 并保留 `Rback_Vcounter` 锁相定时器作为 `max(2.5 帧, 50 ms)` 自动看门狗，硬件 HPD 即时唤醒既有 `hpdPollFire` 线程；默认关闭（`debug.lsdrm_irq_dpe_en=0`、`debug.lsgopfb_hw_vsync=0`、`debug.lsgopfb_hw_hpd=0`），支持运行期热切与 `-lsdpeirq` 启动启用；
+  - **离线与真机双屏冷启验收**：`verify_hw_primitives` **69/69 PASS**（含 `0xad34/2c/20/24` 逐 MMIO 验真与 `0xad28` 零写入断言）、`test_render_core_offline` **CHECK A~W 0 failures**、`NEW_EXT_SYMS=0`（`LsDRM 393/393`、`LsGopFB 414/414`）、`sysctl` 对称（`104/104`、`38/38`）；冷启自动绑定（`sink=1`、`dpe_bound=1`），阶段 A 实测 60+120 Hz 双屏精确 **`181/362` 次 / 3 s（`543` 次）**、阶段 B 实测 `debug.lsgopfb_hw_vbl_cnt` 3 s **`+541`（`180.3 Hz`）**、旧软件 `debug.lsgopfb_vbl_locks` 锁死 **`+0`**、`fallbacks=0`；并发 3D 回归 `--ws-preflight` **9/9 PASS（`[WS-5]` `917.3 FPS`）**，累计 `394,436` 次 Vector 0 围栏中断 + `10,151` 次 Vector 1 DPE 中断（`vsync=3384/0/0/6774`）双路 **0 伪中断 / 0 风暴 / `reset_count=0` / `mhb_pf=0` / `mhb_cl_ill=0`**。安装脚本：[install-lsdrm-1.3.39-dpe-vsync-hpd.sh](ls-drm/install-lsdrm-1.3.39-dpe-vsync-hpd.sh)。
 - [x] **超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`，2026-12-06 已验通！）**：已接入 7G100 MCU 邮箱 Boost Lock 与 Guilty VM 故障隔离（`64e0688`），并在 `LisuanMonitor.app` 集成交互开关。
 
 ---
@@ -229,12 +232,14 @@ kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
        debug.lsaccel_gpu_util debug.lsaccel_proc_submitters
 
-# 查看 LsDRM 1.3.37 VPU 并行与亚毫秒等待、时钟门控、双向量 MSI 中断、2D Tiled 跨进程共享、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
+# 查看 LsDRM 1.3.39 DPE VSync/HPD、VPU 并行与亚毫秒等待、时钟门控、双向量 MSI 中断、2D Tiled 跨进程共享、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
 sysctl debug.lsdrm_vpu_fastwait debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs \
        debug.lsdrm_vpu_wait_spin debug.lsdrm_vpu_wait_us debug.lsdrm_vpu_wait_ms debug.lsdrm_vpu_parallel \
        debug.lsdrm_cg debug.lsdrm_msi_vecs debug.lsdrm_irq_active debug.lsdrm_irq_wait \
        debug.lsdrm_irq_phb debug.lsdrm_irq_storm debug.lsdrm_irq_misc debug.lsdrm_irq_misc_storm \
-       debug.lsdrm_mhb_pf debug.lsdrm_mhb_cl_ill debug.lsdrm_irq_therm debug.lsdrm_irq_dpe debug.lsdrm_irq_dpe_en \
+       debug.lsdrm_mhb_pf debug.lsdrm_mhb_cl_ill debug.lsdrm_irq_therm \
+       debug.lsdrm_irq_dpe debug.lsdrm_irq_dpe_en debug.lsdrm_irq_dpe_vsync debug.lsdrm_irq_dpe_hpd \
+       debug.lsdrm_irq_dpe_sink debug.lsdrm_irq_dpe_detail \
        debug.lsdrm_huge_page debug.lsdrm_pt_l2_64k debug.lsdrm_huge_bos debug.lsdrm_huge_active \
        debug.lsdrm_gce_blit debug.lsdrm_gce_blits debug.lsdrm_zerocopy debug.lsdrm_zc_blits \
        debug.lsdrm_pub_cache_hits debug.lsdrm_pub_cache_misses debug.lsdrm_pub_cache_invs \
@@ -246,8 +251,10 @@ sysctl debug.lsdrm_vpu_fastwait debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_job
        debug.lsdrm_vram_mb debug.lsdrm_invis_mb debug.lsdrm_invis_spans debug.lsdrm_umaps \
        debug.lsdrm_reset_count
 
-# 查看 LsGopFB 1.2.16 VRR / DP Range / Gamma / HDR10 / HAU 音频诊断状态
-sysctl debug.lsgopfb_vrr debug.lsgopfb_vrr_cap debug.lsgopfb_dp_range debug.lsgopfb_gamma \
+# 查看 LsGopFB 1.2.18 硬件 DPE VSync/HPD、VRR / DP Range / Gamma / HDR10 / HAU 音频诊断状态
+sysctl debug.lsgopfb_dpe_bound debug.lsgopfb_hw_vsync debug.lsgopfb_hw_hpd \
+       debug.lsgopfb_hw_vbl_cnt debug.lsgopfb_hw_hpd_cnt debug.lsgopfb_vbl_fallbacks debug.lsgopfb_vbl_locks \
+       debug.lsgopfb_vrr debug.lsgopfb_vrr_cap debug.lsgopfb_dp_range debug.lsgopfb_gamma \
        debug.lsgopfb_hdr debug.lsgopfb_hdr_cap debug.lsgopfb_hdr_eotf \
        debug.lsgopfb_hdr_edid_nits debug.lsgopfb_hdr_active debug.lsgopfb_hdr_meta_cnt \
        debug.lsgopfb_audio_mask

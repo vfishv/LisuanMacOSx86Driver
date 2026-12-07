@@ -72,7 +72,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.38)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.39)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -309,7 +309,13 @@ static uint32_t  gMhbPfCount         = 0; /* RO sysctl debug.lsdrm_mhb_pf (MHB +
 static uint32_t  gMhbClIllCount      = 0; /* RO sysctl debug.lsdrm_mhb_cl_ill (MHB Cl_illegal faults) */
 static uint32_t  gIrqThermCount      = 0; /* RO sysctl debug.lsdrm_irq_therm (MCU high-temp MailBox IRQs) */
 static uint32_t  gIrqDpeCount        = 0; /* RO sysctl debug.lsdrm_irq_dpe (DPE display IRQs) */
-static int       gIrqDpeEnabled      = 0; /* RW sysctl debug.lsdrm_irq_dpe_en (0=default masked, 1=unmask DPE 0x40) */
+static uint32_t  gIrqDpeVsyncTotal   = 0; /* RO sysctl debug.lsdrm_irq_dpe_vsync (total DPE VSync IRQs) */
+static uint32_t  gIrqDpeHpdTotal     = 0; /* RO sysctl debug.lsdrm_irq_dpe_hpd (total DPE HPD IRQs) */
+static uint32_t  gIrqDpeVsyncPipe[4] = { 0, 0, 0, 0 }; /* per-pipe VSync A..D IRQ counters */
+static uint32_t  gIrqDpeHpdPort[4]   = { 0, 0, 0, 0 }; /* per-port DP_A..D HPD IRQ counters */
+static int       gIrqDpeSinkBound    = 0; /* RO sysctl debug.lsdrm_irq_dpe_sink (1=LsGopFB bound) */
+static int       gIrqDpeHwArmed      = 0; /* 1=DPE 0xad20/0xad24 VSync+HPD bits currently enabled */
+static int       gIrqDpeEnabled      = 0; /* RW sysctl debug.lsdrm_irq_dpe_en (0=default masked, 1=unmask DPE 0x40 + VSync/HPD) */
 static volatile SInt32 gFenceWaiters = 0; /* live count of threads sleeping/entering MSI fence wait */
 static uint32_t  gWaitIrqHits        = 0; /* RO sysctl debug.lsdrm_wait_irq (fence waits satisfied in IRQ loop) */
 static uint32_t  gWaitIrqWakes       = 0; /* RO sysctl debug.lsdrm_wait_irq_wakes (THREAD_AWAKENED by MSI) */
@@ -2247,6 +2253,13 @@ class LsDRMDevice : public IOService {
     uint8_t                      *fMmioBase = nullptr;
     volatile SInt32               fIrqArmed = 0;
     volatile SInt32               fMiscIrqArmed = 0;
+    volatile SInt32               fDpeHwArmed = 0;
+    volatile SInt32               fDpeSinkPresent = 0;
+    volatile SInt32               fPendingDpeVsync = 0;
+    volatile SInt32               fPendingDpeHpd = 0;
+    volatile uint64_t             fLastDpeTsAbs = 0ULL;
+    IOLock                       *fDpeSinkLock = nullptr;
+    IOService                    *fDpeSink = nullptr;
     volatile SInt32               fStormLogPending = 0;
     volatile SInt32               fMiscStormLogPending = 0;
     volatile SInt32               fMhbLogPending = 0;
@@ -2279,6 +2292,24 @@ public:
     void refreshMiscIrqMaskLocked(uint8_t *mmio);
     int slotIndex() const { return fSlot; }
 };
+
+static inline void lsdrm_atomic_or32(volatile SInt32 *dst, uint32_t bits) {
+    if (!bits) return;
+    for (;;) {
+        UInt32 oldVal = (UInt32)*dst;
+        UInt32 newVal = oldVal | bits;
+        if (oldVal == newVal) return;
+        if (OSCompareAndSwap(oldVal, newVal, dst)) return;
+    }
+}
+
+static inline uint32_t lsdrm_atomic_xchg0_32(volatile SInt32 *dst) {
+    for (;;) {
+        UInt32 oldVal = (UInt32)*dst;
+        if (oldVal == 0u) return 0u;
+        if (OSCompareAndSwap(oldVal, 0u, dst)) return oldVal;
+    }
+}
 
 void LsDRMDevice::togglePciMsiCb(void *ctx, int enable) {
     auto *self = (LsDRMDevice *)ctx;
@@ -2398,6 +2429,11 @@ bool LsDRMDevice::miscInterruptFilter(IOFilterInterruptEventSource *sender) {
         if (fMiscConsecSpurious >= 500u) {
             /* Disarm ONLY misc bits while keeping Vector 0 Phb fence IRQ active */
             k_mmio_w32(mmio + 0x22c028u, LS_GF_IRQ_BIT_PHB);
+            if (fDpeHwArmed) {
+                ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 0);
+                fDpeHwArmed    = 0;
+                gIrqDpeHwArmed = 0;
+            }
             fMiscIrqArmed        = 0;
             gIrqMiscStorm        = 1;
             fMiscStormLogPending = 1;
@@ -2417,8 +2453,34 @@ bool LsDRMDevice::miscInterruptFilter(IOFilterInterruptEventSource *sender) {
     }
 
     if (s1 & LS_GF_IRQ_BIT_DPE) {
-        (void)ls_gf_dpe_clear_intr_status(mmio);
+        uint32_t dpeSt = ls_gf_dpe_clear_intr_status(mmio);
         OSIncrementAtomic((volatile SInt32 *)&gIrqDpeCount);
+        uint32_t vMask = 0u, hMask = 0u;
+        ls_gf_dpe_decode_vsync_hpd(dpeSt, &vMask, &hMask);
+        if (vMask) {
+            OSIncrementAtomic((volatile SInt32 *)&gIrqDpeVsyncTotal);
+            for (uint32_t i = 0; i < 4u; i++) {
+                if (vMask & (1u << i)) {
+                    OSIncrementAtomic((volatile SInt32 *)&gIrqDpeVsyncPipe[i]);
+                }
+            }
+            lsdrm_atomic_or32(&fPendingDpeVsync, vMask);
+        }
+        if (hMask) {
+            OSIncrementAtomic((volatile SInt32 *)&gIrqDpeHpdTotal);
+            for (uint32_t i = 0; i < 4u; i++) {
+                if (hMask & (1u << i)) {
+                    OSIncrementAtomic((volatile SInt32 *)&gIrqDpeHpdPort[i]);
+                }
+            }
+            lsdrm_atomic_or32(&fPendingDpeHpd, hMask);
+        }
+        if ((vMask || hMask) && fDpeSinkPresent) {
+            uint64_t tsAbs = 0ULL;
+            clock_get_uptime(&tsAbs);
+            fLastDpeTsAbs = tsAbs;
+            wakeWorkLoop = true;
+        }
     }
 
     if (s1 & LS_GF_IRQ_BIT_MHU_PAGEERR) {
@@ -2447,6 +2509,11 @@ bool LsDRMDevice::miscInterruptFilter(IOFilterInterruptEventSource *sender) {
         fMiscRateWinCount++;
         if (fMiscRateWinCount > 50000u) {
             k_mmio_w32(mmio + 0x22c028u, LS_GF_IRQ_BIT_PHB);
+            if (fDpeHwArmed) {
+                ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 0);
+                fDpeHwArmed    = 0;
+                gIrqDpeHwArmed = 0;
+            }
             fMiscIrqArmed        = 0;
             gIrqMiscStorm        = 2;
             fMiscStormLogPending = 1;
@@ -2460,6 +2527,27 @@ bool LsDRMDevice::miscInterruptFilter(IOFilterInterruptEventSource *sender) {
 void LsDRMDevice::miscInterruptOccurred(IOInterruptEventSource *sender, int count) {
     (void)sender;
     (void)count;
+    /* Forward coalesced DPE VSync/HPD events to registered LsGopFB sink on IOWorkLoop thread
+     * (never inside primary hardware filter, never holding gLock). */
+    uint32_t vMask = lsdrm_atomic_xchg0_32(&fPendingDpeVsync);
+    uint32_t hMask = lsdrm_atomic_xchg0_32(&fPendingDpeHpd);
+    if ((vMask || hMask) && fDpeSinkLock) {
+        uint64_t tsAbs = fLastDpeTsAbs;
+        IOService *sink = nullptr;
+        IOLockLock(fDpeSinkLock);
+        if (fDpeSink) {
+            sink = fDpeSink;
+            sink->retain();
+        }
+        IOLockUnlock(fDpeSinkLock);
+        if (sink) {
+            sink->callPlatformFunction(LS_GOPFB_DPE_IRQ_FN, false,
+                                       (void *)(uintptr_t)vMask,
+                                       (void *)(uintptr_t)hMask,
+                                       (void *)(uintptr_t)tsAbs, nullptr);
+            sink->release();
+        }
+    }
     if (OSCompareAndSwap(1, 0, &fMiscStormLogPending)) {
         LSDRM_ERR("WARNING: MSI Vec1 misc IRQ storm guard tripped (reason=%d misc=%u spurious=%u pf=%u cl_ill=%u dpe=%u) — misc bits masked, Vec0 Phb kept active",
                   gIrqMiscStorm, gIrqMiscCount, gIrqMiscSpurious, gMhbPfCount, gMhbClIllCount, gIrqDpeCount);
@@ -2522,7 +2610,13 @@ bool LsDRMDevice::armHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev) {
 
     uint32_t mask1 = computeActiveIrqMaskLocked();
     if (mask1 & LS_GF_IRQ_BIT_DPE) {
-        (void)ls_gf_dpe_clear_intr_status(mmio);
+        ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 1);
+        fDpeHwArmed    = 1;
+        gIrqDpeHwArmed = 1;
+    } else if (fDpeHwArmed) {
+        ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 0);
+        fDpeHwArmed    = 0;
+        gIrqDpeHwArmed = 0;
     }
 
     fMmioBase            = mmio;
@@ -2551,9 +2645,18 @@ void LsDRMDevice::refreshMiscIrqMaskLocked(uint8_t *mmio) {
     }
     uint32_t mask1 = computeActiveIrqMaskLocked();
     if (mask1 & LS_GF_IRQ_BIT_DPE) {
-        (void)ls_gf_dpe_clear_intr_status(mmio);
+        ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 1);
+        fDpeHwArmed    = 1;
+        gIrqDpeHwArmed = 1;
+        k_mmio_w32(mmio + 0x22c028u, mask1);
+    } else {
+        k_mmio_w32(mmio + 0x22c028u, mask1);
+        if (fDpeHwArmed) {
+            ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 0);
+            fDpeHwArmed    = 0;
+            gIrqDpeHwArmed = 0;
+        }
     }
-    k_mmio_w32(mmio + 0x22c028u, mask1);
     fMiscIrqArmed = (mask1 != LS_GF_IRQ_BIT_PHB) ? 1 : 0;
     __sync_synchronize();
 }
@@ -2562,7 +2665,14 @@ void LsDRMDevice::disarmHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev) {
     fIrqArmed     = 0;
     fMiscIrqArmed = 0;
     __sync_synchronize();
-    if (mmio) ls_gf_interrupt_disable(mmio, 0u);
+    if (mmio) {
+        ls_gf_interrupt_disable(mmio, 0u);
+        if (fDpeHwArmed) {
+            ls_gf_dpe_set_intr_enable(mmio, LS_GF_DPE_MASK_VSYNC_HPD, 0);
+            fDpeHwArmed    = 0;
+            gIrqDpeHwArmed = 0;
+        }
+    }
     gIrqActive = 0;
     if (rdev) ls_render_set_irq_active(rdev, 0);
 }
@@ -2678,6 +2788,22 @@ OSDefineMetaClassAndStructors(LsDRMDevice, IOService)
 
 IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
                                            void *param1, void *param2, void *param3, void *param4) {
+    if (functionName && functionName->isEqualTo(LS_DRM_REG_DPE_SINK_FN)) {
+        if (!fDpeSinkLock) return kIOReturnNotReady;
+        auto *newSink = (IOService *)param1;
+        IOService *oldSink = nullptr;
+        IOLockLock(fDpeSinkLock);
+        oldSink  = fDpeSink;
+        fDpeSink = newSink;
+        if (fDpeSink) fDpeSink->retain();
+        fDpeSinkPresent  = (fDpeSink != nullptr) ? 1 : 0;
+        gIrqDpeSinkBound = fDpeSinkPresent;
+        IOLockUnlock(fDpeSinkLock);
+        if (oldSink) oldSink->release();
+        LSDRM_LOG("DPE IRQ sink %s (dpe_en=%d vecs=%d)",
+                  newSink ? "registered" : "unregistered", gIrqDpeEnabled, fMsiVecNum);
+        return kIOReturnSuccess;
+    }
     if (functionName && functionName->isEqualTo(LS_DRM_NEW_ACCEL_CLIENT_FN)) {
         if (!param1 || !param2 || fSlot < 0 || fSlot >= kMaxDevices)
             return kIOReturnBadArgument;
@@ -3152,6 +3278,9 @@ bool LsDRMDevice::start(IOService *provider) {
     if (PE_parse_boot_argn("-lsnomiscirq", nullptr, 0)) {
         gIrqMiscBootOff = 1;
         LSDRM_LOG("PCIe MSI Vector 1 misc IRQ locked OFF by -lsnomiscirq boot-arg (1-vector mode)");
+    } else if (gIrqBootOff == 0 && PE_parse_boot_argn("-lsdpeirq", nullptr, 0)) {
+        gIrqDpeEnabled = 1;
+        LSDRM_LOG("PCIe MSI Vector 1 DPE VSync/HPD IRQ enabled at boot by -lsdpeirq boot-arg");
     }
     if (PE_parse_boot_argn("-lscgoff", nullptr, 0)) {
         gCgBootOff = 1;
@@ -3406,6 +3535,7 @@ bool LsDRMDevice::start(IOService *provider) {
     fSlot   = s;
     fPci    = pci;
     fMhbNum = (mhbNum > 0u && mhbNum <= 6u) ? mhbNum : 6u;
+    fDpeSinkLock = IOLockAlloc();
     nanoseconds_to_absolutetime(100000000ULL, &fRateWinDurAbs); /* 100 ms storm guard window */
 
     /* 1.3.32 Request 2-vector PCIe MSI via IOPCIDevice::configureInterrupts (BootKC 0xffffff800289a316):
@@ -3646,6 +3776,18 @@ void LsDRMDevice::stop(IOService *provider) {
         fMsiVecNum = 0;
         gMsiVecNum = 0;
         OSSafeReleaseNULL(fWorkLoop);
+        if (fDpeSinkLock) {
+            IOService *oldSink = nullptr;
+            IOLockLock(fDpeSinkLock);
+            oldSink          = fDpeSink;
+            fDpeSink         = nullptr;
+            fDpeSinkPresent  = 0;
+            gIrqDpeSinkBound = 0;
+            IOLockUnlock(fDpeSinkLock);
+            if (oldSink) oldSink->release();
+            IOLockFree(fDpeSinkLock);
+            fDpeSinkLock = nullptr;
+        }
         fMmioBase = nullptr;
         OSSafeReleaseNULL(bar2ToFree);
         if (accelFree) accelFree->release();
@@ -4169,9 +4311,20 @@ static int lsdrm_sysctl_irq_dpe_en SYSCTL_HANDLER_ARGS {
         }
         IOLockUnlock(gLock);
     }
-    LSDRM_LOG("debug.lsdrm_irq_dpe_en set to %d (vecs=%d dpe=%u misc=%u misc_storm=%d)",
-              gIrqDpeEnabled, gMsiVecNum, gIrqDpeCount, gIrqMiscCount, gIrqMiscStorm);
+    LSDRM_LOG("debug.lsdrm_irq_dpe_en set to %d (vecs=%d dpe=%u vsync=%u hpd=%u sink=%d armed=%d misc=%u misc_storm=%d)",
+              gIrqDpeEnabled, gMsiVecNum, gIrqDpeCount, gIrqDpeVsyncTotal, gIrqDpeHpdTotal,
+              gIrqDpeSinkBound, gIrqDpeHwArmed, gIrqMiscCount, gIrqMiscStorm);
     return 0;
+}
+
+static int lsdrm_sysctl_irq_dpe_detail SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "vsync=%u/%u/%u/%u hpd=%u/%u/%u/%u sink=%d armed=%d",
+             gIrqDpeVsyncPipe[0], gIrqDpeVsyncPipe[1], gIrqDpeVsyncPipe[2], gIrqDpeVsyncPipe[3],
+             gIrqDpeHpdPort[0], gIrqDpeHpdPort[1], gIrqDpeHpdPort[2], gIrqDpeHpdPort[3],
+             gIrqDpeSinkBound, gIrqDpeHwArmed);
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
 static int lsdrm_sysctl_last_guilty SYSCTL_HANDLER_ARGS {
@@ -4522,7 +4675,11 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_mhb_pf,            CTLFLAG_RD | CTLFLAG_LOCK
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_mhb_cl_ill,        CTLFLAG_RD | CTLFLAG_LOCKED, &gMhbClIllCount,    0, "LsDRM MHB Cl_illegal fault IRQs (Vec1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_therm,         CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqThermCount,    0, "LsDRM MCU high-temperature MailBox IRQs (Vec1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_dpe,           CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqDpeCount,      0, "LsDRM Display Engine (DPE) IRQs (Vec1)");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_dpe_en,        CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_dpe_en, "I", "Unmask DPE (0x40) bit on MSI Vec1 (0=default masked, 1=unmask + W1C 0xad2c)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_dpe_vsync,     CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqDpeVsyncTotal, 0, "LsDRM DPE VSync IRQs across pipes A..D (Vec1)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_dpe_hpd,       CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqDpeHpdTotal,   0, "LsDRM DPE HPD IRQs across DP_A..D (Vec1)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_dpe_sink,      CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqDpeSinkBound,  0, "LsDRM DPE IRQ sink bound to LsGopFB (0/1)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_dpe_detail,    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_dpe_detail, "A", "LsDRM DPE per-pipe VSync & per-port HPD IRQ breakdown");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_dpe_en,        CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_dpe_en, "I", "Enable DPE VSync+HPD (0xad20/0xad24) & unmask DPE (0x40) on MSI Vec1 (0=default off, 1=on)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq,      CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqHits,      0, "LsDRM fence waits satisfied via MSI IRQ sleep loop");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_wakes,CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqWakes,     0, "LsDRM fence wait sleeps woken by MSI THREAD_AWAKENED");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 10 ms safety cap");
@@ -4654,6 +4811,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_mhb_cl_ill);
         sysctl_register_oid(&sysctl__debug_lsdrm_irq_therm);
         sysctl_register_oid(&sysctl__debug_lsdrm_irq_dpe);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_dpe_vsync);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_dpe_hpd);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_dpe_sink);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_dpe_detail);
         sysctl_register_oid(&sysctl__debug_lsdrm_irq_dpe_en);
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq);
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_wakes);
@@ -4663,8 +4824,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.38 -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.39 DPE-VSync/HPD-Vec1 + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -4767,6 +4928,10 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_mhb_cl_ill);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_therm);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_dpe);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_dpe_vsync);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_dpe_hpd);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_dpe_sink);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_dpe_detail);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_dpe_en);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_wakes);
@@ -4786,4 +4951,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.38", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.39", lsdrm_kmod_start, lsdrm_kmod_stop) }

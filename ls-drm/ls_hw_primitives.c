@@ -326,6 +326,41 @@ uint32_t ls_gf_dpe_clear_intr_status(uint8_t *mmio) {
     return st;
 }
 
+/* disp_reg.h:37 + disp_intr.c:95-121,184-194 + gf_irq.c:416-450:
+ * Enable/disable PCIe DPE interrupt bits in Register_Intr_Mmio_0 (0xad20) & Mmio_1 (0xad24).
+ * Strictly NEVER touches Register_Intr_Mmio_2 (0xad28, MCU mask).
+ * When enabling in 2-vector MSI mode, ensures Register_Intr_Mmio_5[0] (En_Multi_Msi) is 0
+ * so VSync A..D merge into Vector 1 DPE (0x40), and W1C-clears stale status in 0xad2c. */
+void ls_gf_dpe_set_intr_enable(uint8_t *mmio, uint32_t mask, int enable) {
+    if (!mmio || mask == 0u) return;
+    if (enable) {
+        uint32_t m5 = r32(mmio, 0xad34u);
+        if (m5 & 1u) {
+            w32(mmio, 0xad34u, m5 & ~1u);
+        }
+        (void)ls_gf_dpe_clear_intr_status(mmio);
+        w32(mmio, 0xad20u, r32(mmio, 0xad20u) | mask);
+        w32(mmio, 0xad24u, r32(mmio, 0xad24u) | mask);
+    } else {
+        w32(mmio, 0xad20u, r32(mmio, 0xad20u) & ~mask);
+        w32(mmio, 0xad24u, r32(mmio, 0xad24u) & ~mask);
+        (void)ls_gf_dpe_clear_intr_status(mmio);
+    }
+}
+
+/* INTR_register.h:289-321 (Reg_Intr_Mmio_3):
+ *   Vsynca..d = bits 4..7  -> vsync_mask bits 0..3
+ *   Dpa..d_Hpd = bits 8,12,16,20 -> hpd_mask bits 0..3 */
+void ls_gf_dpe_decode_vsync_hpd(uint32_t raw_st, uint32_t *vsync_mask_out, uint32_t *hpd_mask_out) {
+    uint32_t v = (raw_st >> 4) & 0xfu;
+    uint32_t h = ((raw_st & 0x00000100u) ? 1u : 0u) |
+                 ((raw_st & 0x00001000u) ? 2u : 0u) |
+                 ((raw_st & 0x00010000u) ? 4u : 0u) |
+                 ((raw_st & 0x00100000u) ? 8u : 0u);
+    if (vsync_mask_out) *vsync_mask_out = v;
+    if (hpd_mask_out)   *hpd_mask_out   = h;
+}
+
 /* misc.dis:0x2460 - 64-bit GPU timestamp with rollover guard */
 void ls_gf_get_time_stamp(uint8_t *mmio, uint32_t *hi, uint32_t *low) {
     uint32_t h1 = r32(mmio, 0x1026cu);

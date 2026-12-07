@@ -768,6 +768,53 @@ int main(void) {
             check_bytes("ls_gf_dpe_clear_intr_status ret", &exp_st, sizeof exp_st, &st, sizeof st);
         }
 
+        /* 14b. ls_gf_dpe_set_intr_enable(enable=1 & enable=0) + decode (disp_intr.c:95-194)
+         * Verifies exact RMW on 0xad34/0xad2c/0xad20/0xad24 and ZERO touches to 0xad28 (MCU mask). */
+        {
+            g_nlog_c = 0; g_rec_c = 1; g_fake_read_seq = 0; g_fake_read_or_mask = 1u;
+            ls_gf_dpe_set_intr_enable(fake_mmio, LS_GF_DPE_MASK_VSYNC_HPD, 1);
+            g_fake_read_or_mask = 0u;
+            uint32_t r5 = (0x12340000u ^ 0xad34u ^ (0u << 8)) | 1u;
+            uint32_t r3 = (0x12340000u ^ 0xad2cu ^ (1u << 8)) | 1u;
+            uint32_t r0 = (0x12340000u ^ 0xad20u ^ (2u << 8)) | 1u;
+            uint32_t r1 = (0x12340000u ^ 0xad24u ^ (3u << 8)) | 1u;
+            mmio_ev exp_en[8] = {
+                { 0, 0xad34u, r5 },
+                { 1, 0xad34u, r5 & ~1u },
+                { 0, 0xad2cu, r3 },
+                { 1, 0xad2cu, r3 },
+                { 0, 0xad20u, r0 },
+                { 1, 0xad20u, r0 | LS_GF_DPE_MASK_VSYNC_HPD },
+                { 0, 0xad24u, r1 },
+                { 1, 0xad24u, r1 | LS_GF_DPE_MASK_VSYNC_HPD },
+            };
+            g_nlog_ref = 8; memcpy(g_log_ref, exp_en, sizeof exp_en);
+            check_mmio("ls_gf_dpe_set_intr_enable(1) 0xad34/2c/20/24 (0xad28 untouched)");
+
+            g_nlog_c = 0; g_rec_c = 1; g_fake_read_seq = 0;
+            ls_gf_dpe_set_intr_enable(fake_mmio, LS_GF_DPE_MASK_VSYNC_HPD, 0);
+            uint32_t d0 = 0x12340000u ^ 0xad20u ^ (0u << 8);
+            uint32_t d1 = 0x12340000u ^ 0xad24u ^ (1u << 8);
+            uint32_t d3 = 0x12340000u ^ 0xad2cu ^ (2u << 8);
+            mmio_ev exp_dis[6] = {
+                { 0, 0xad20u, d0 },
+                { 1, 0xad20u, d0 & ~LS_GF_DPE_MASK_VSYNC_HPD },
+                { 0, 0xad24u, d1 },
+                { 1, 0xad24u, d1 & ~LS_GF_DPE_MASK_VSYNC_HPD },
+                { 0, 0xad2cu, d3 },
+                { 1, 0xad2cu, d3 },
+            };
+            g_nlog_ref = 6; memcpy(g_log_ref, exp_dis, sizeof exp_dis);
+            check_mmio("ls_gf_dpe_set_intr_enable(0) 0xad20/24/2c (0xad28 untouched)");
+
+            /* Verify ls_gf_dpe_decode_vsync_hpd bit mapping across all 8 VSync/HPD bits + ignored bits */
+            uint32_t vm = 0u, hm = 0u;
+            ls_gf_dpe_decode_vsync_hpd(0x00000010u | 0x00000080u | 0x00001000u | 0x00100000u | 0x0f000002u, &vm, &hm);
+            uint32_t got_dec[2] = { vm, hm };
+            uint32_t exp_dec[2] = { 0x9u, 0xau }; /* Vsynca+d (bits 0,3), Dpb+d HPD (bits 1,3) */
+            check_bytes("ls_gf_dpe_decode_vsync_hpd bit mapping", exp_dec, sizeof exp_dec, got_dec, sizeof got_dec);
+        }
+
         /* 15. ls_gf_hw_get_gce_2d_detile_cmds (112 B golden captures from libvulkan_gf.so:0x197150) */
         {
             /* Golden capture 1: BGRA8 3840x2160 tight (row=15360, src=0x111a40000, dst=0x113a20000) */

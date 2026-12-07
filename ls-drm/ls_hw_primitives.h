@@ -90,6 +90,11 @@ void ls_gf_hw_init_tlb_level2_pte(uint32_t *pte, uint32_t valid, uint32_t sec,
 #define LS_GF_IRQ_BIT_MHU_PAGEERR  0x00800000u /* 6x MHB + PHB PageFault / Cl_illegal (Vector 1) */
 #define LS_GF_IRQ_MASK_VPU         0x3c000000u /* VPU VCMD bits - MUST remain masked (userspace polled) */
 
+/* 7G100 DPE INTR_OFFSET=0xad20 bitmasks (INTR_register.h:88-321, disp_intr.c:95-194) */
+#define LS_GF_DPE_MASK_VSYNC       0x000000f0u /* bits 4..7: Int_Vsynca..d */
+#define LS_GF_DPE_MASK_HPD         0x00111100u /* bits 8,12,16,20: Int_Dpa..d_Hpd */
+#define LS_GF_DPE_MASK_VSYNC_HPD   (LS_GF_DPE_MASK_VSYNC | LS_GF_DPE_MASK_HPD)
+
 typedef struct ls_gf_mhb_fault_summary {
     uint32_t pf_count;
     uint32_t cl_ill_count;
@@ -119,6 +124,8 @@ void ls_gf_clear_mail_box_irq_flag(uint8_t *mmio);
 void ls_gf_handle_mhb_irq(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id,
                           uint32_t mhb_num, ls_gf_mhb_fault_summary *out);
 uint32_t ls_gf_dpe_clear_intr_status(uint8_t *mmio);
+void ls_gf_dpe_set_intr_enable(uint8_t *mmio, uint32_t mask, int enable);
+void ls_gf_dpe_decode_vsync_hpd(uint32_t raw_st, uint32_t *vsync_mask_out, uint32_t *hpd_mask_out);
 void ls_gf_get_time_stamp(uint8_t *mmio, uint32_t *hi, uint32_t *low);
 void ls_gf_map_cf_buffer(uint8_t *mmio);
 

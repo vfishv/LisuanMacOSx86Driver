@@ -24,6 +24,8 @@
 #define LS_ACCEL_SURF_DIRTY_FN_NAME  "LsAccelSurfDirty"
 #define LS_ACCEL_SURF_PIN_ABI_VER    1u
 #define LS_ACCEL_SURF_PIN_FN_NAME    "LsAccelSurfPin"
+#define LS_DRM_REG_DPE_SINK_FN       "LsDRMRegisterDpeSink"
+#define LS_GOPFB_DPE_IRQ_FN          "LsGopFBDpeIrq"
 
 #define LS_SS_STATUS_OK              0u
 #define LS_SS_STATUS_OFF             0x80000002u
