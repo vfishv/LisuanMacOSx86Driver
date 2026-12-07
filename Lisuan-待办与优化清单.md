@@ -168,7 +168,7 @@
   - **实机冷启 A/B 验收（`debug.lsdrm_surfshare=1`, `debug.lsdrm_surfshare_tiled=1`）**：
     - `test_surfshare_2proc` **6/6 ALL PASS**：`2560×1440` BGRA8 双进程 60 帧 **`75.2 → 487.8 FPS (2.05 ms/frame，6.49×)`**；`2560×1440`（3,686,400 px）、`777×555`（431,235 px）、`512×256 RGBA16F`（131,072 px）、`2560×38` 菜单栏方形子块（97,280 px）CPU `IOSurfaceLock` Ring1 GCE 2D 解块全像素 0 误差；`1008×512` 与 `128×128` 干净回退；
     - `stage2_metal_test --ws-preflight` **9/9 ALL PASS**（`[WS-5]` **`1020.6 FPS`**）；`pageoffs(7) == pageoffs_tiled(7) == pageoff_ok(7) == pins(7) == unpins(7) == drm_unpins(7)`、`shared_surfs == 0`、`reset_count == 0`、`mhb_pf == 0`。
-  - **后续观察**：`debug.lsdrm_surfshare` 暂维持默认 `0`（随时 `sudo sysctl -w debug.lsdrm_surfshare=1` 开启，`-lssurfshareoff` 启动锁关），待真实多应用桌面（Chrome/Safari/视频/截屏/窗口缩放/休眠唤醒）长压无异常后再考虑翻默认 `1`（并放宽 2D Tiled `row % 32` 门控覆盖任意浏览器窗口宽度）与推进阶段 2B（2D Tiled+DCC）。安装脚本：[install-lsdrm-1.3.33-surfshare-2d-tiled.sh](ls-drm/install-lsdrm-1.3.33-surfshare-2d-tiled.sh) + [install-lsdrm-1.3.34-gce-subtile.sh](ls-drm/install-lsdrm-1.3.34-gce-subtile.sh)。
+  - **后续观察**：`debug.lsdrm_surfshare` 暂维持默认 `0`（随时 `sudo sysctl -w debug.lsdrm_surfshare=1` 开启，`-lssurfshareoff` 启动锁关），`row % 32` 已在 `LsDRM 1.3.35` 全 7 组 `dst_sub256` 真机硅片验通（见下文），待全桌面注销重登长压无异常后再定版 `LsDRM 1.3.36` 翻默认 `1` 与推进阶段 2B（2D Tiled+DCC）。安装脚本：[install-lsdrm-1.3.33-surfshare-2d-tiled.sh](ls-drm/install-lsdrm-1.3.33-surfshare-2d-tiled.sh) + [install-lsdrm-1.3.34-gce-subtile.sh](ls-drm/install-lsdrm-1.3.34-gce-subtile.sh) + [install-lsdrm-1.3.35-surfshare32-pubcache.sh](ls-drm/install-lsdrm-1.3.35-surfshare32-pubcache.sh)。
 - [x] **WebGL / 高 Draw-Call 性能突破三波联发：分级精简 `VkDescriptorSetLayout` + SPIR-V 紧凑 Binding 重映射 + 分 Set 增量绑定 + 零时钟 trace + 零 ARC / `last_p == p` / `UBO_ONLY` 尾区跳过 + VB/VF 安全修正（`NVMTLDriver 76955217 → AF92E485 → 60ACE3FD`，纯用户态免重启，2026-12-07 实机验通！）**
   - **第一波（`76955217`）**：定位 10 FPS 根因（`gf_bind_descriptor_sets_internal` 遍历 32 `STORAGE_BUFFER` + 128 `STORAGE_IMAGE` 触发每 draw 320 次 `pil_cs_add_buffer` / 640 次 `LOCK` 原子锁，吃掉 ~60% CPU）→ 落地 6 档分级 `VkDescriptorSetLayout`（`UBO_ONLY`/`TEX16`/`FULL` + per-tier `dcache[6][32]`）+ 分 Set 增量 `vkCmdBindDescriptorSets` + `nvk_buffer.bda` / `tex_used_hi` / `_embState` / `_vertFn/_fragFn` / `_lastRetainedPs`；Chrome Aquarium 10,000 鱼 `10 → 30 FPS (3.0×)`，Metal 10k-draw `12.4 → 63.1–67.0 FPS`。
   - **第二波（`AF92E485`）**：对 30 FPS 现场二次采样发现剩余热点为 `gf_bind_descriptor_sets_internal` 641 次前缀和循环（16.6%，因 `binding=640`）与 `nvmtl_trace_on()` 每 draw 5–7 次 `clock_gettime_nsec_np`（~7.5%）→ ① 新增 `nvmtl_spirv_remap_bindings()` 将 `UBO_ONLY` 压至 `binding 0/1`、`TEX16` 压至 `0..33`（不触碰 set 2/3）；② `nvmtl_trace_refresh()` 移至 `commandBuffer` 创建时刷新，热路径零时钟调用；③ `_lastRetainedIb` + `nvmtlBindBytes` 同对象跳过 ARC retain/release + `nvmtl_bytes_ring` 溢出块 256 KiB；Chrome Aquarium 10,000 鱼提至 **`40 FPS (4.0×)`**。
@@ -177,7 +177,15 @@
     - **Chrome WebGL Aquarium 10,000 条鱼**：**`10 FPS → 30 FPS → 40 FPS (4.0×)`**，Chrome GPU 内 `libvulkan_gf.so` 占比从 **66.1% 压至 < 2.5%**；桌面 + 10,000 鱼实机均正常；
     - **7G100 直连 Metal A/B（`44255B11 → 60ACE3FD`）**：10,000 draws 编码 **`71.26 → 5.25 ms`（`13.6×`）**，总帧 **`12.6 → 97.3 FPS (7.7×)`**；2,000 Three.js 多材质切换编码 **`22.25 → 3.33 ms`（`6.7×`）**，总帧 **`34.1 → 107.7 FPS (3.16×)`**；
     - **回归全通**：`stage2_metal_test --ws-preflight` **9/9 PASS**、混合 Tier+重映射（`UBO → TEX16 → FULL → UBO → STEX`）**5/5 逐像素 PASS**、动态↔静态顶点 stride 切换回归（`test_dyn_stride_switch`：`AF92E485 FAIL → 60ACE3FD PASS`）。
-  - **后续进阶路线（实采排除 `VkPipelineCache` 空 stub）**：`LsDRM 1.3.35`（2D Tiled `surfshare` 放宽 `row % 32` 消除 Electron/Antigravity GPU 66.7% `_platform_memmove` + `SURF_PUBLISH` VA 区间精准失效修复 `pub_cache_hits=0`）。
+  - **后续进阶路线（实采排除 `VkPipelineCache` 空 stub）**：`LsDRM 1.3.35` 两项已冷启验通（见下方条目）；下一步为全桌面 `debug.lsdrm_surfshare=1` 长压评估默认开启（`LsDRM 1.3.36`）及阶段 2B（2D Tiled+DCC）。
+- [x] **`LsDRM 1.3.35` (`DD71D1D3`) + `NVMTLDriver` (`8CB74899`)：2D Tiled `surfshare` 放宽 `row % 32`（全 7 组 `dst_sub256` 硅片验通）+ `SURF_PUBLISH` VA 区间精准失效修复 `pub_cache_hits`（2026-12-07 冷启验通！）**
+  - **改动与依据**：
+    1. **2D Tiled `surfshare` `row % 32`**：依据 `libvulkan_gf.so` `hw_gce_copy`（`0x1977e0..0x19781d` 写 3-bit `dst_sub256 = ((row_pitch >> 5) & 7) << 7`）+ `init_layout_common`/`init_desc2d`（`0x19105f..0x191081`, `0x195b90..0x195b9b`），将 `ls_render_surf_open_ex` 与 `NVMTLDevice.m` / `nvmtl_vk.c` 的 2D Tiled 行步长门控从 `row % 256` 放宽至 `row % 32`（覆盖任意宽度 Electron/浏览器窗口 `IOSurface`），同时保持 Lisuan Linear 回退路径严格 `row % 256`；
+    2. **`SURF_PUBLISH` VA 区间精准失效**：新增 `ls_render_set_va_inv_cb()` 在 `pt_map_bo_range()`（`MAP_VA`/`FREE_VA`/`GEM_CLOSE`）、`ls_render_release_owner()`、`ls_render_recover_gpu_ex()`（含软复位与 S3 唤醒）触发精确区间重叠失效，取代按整 VM `va_unmap_gen++` 误清扫描输出双槽乒乓 PT 缓存；新增 RO sysctl `debug.lsdrm_pub_cache_misses` 与 `debug.lsdrm_pub_cache_invs`（94/94 对称）。
+  - **离线与真机冷启验收**：
+    - 离线门禁：`verify_hw_primitives` **66/66 PASS**，`test_render_core_offline` **CHECK A~V 0 failures**，外部符号 `393`（`NEW_EXT_SYMS=0`），sysctl `94/94` 对称；
+    - **`pub_cache_hits` 实机跃升**：由 1.3.34 的 **`1.81%`**（`2,871/158,591`）跃升至 **`99.75%`**（`debug.lsdrm_pub_cache_hits = 12,456`、`misses = 31`、`invs = 0`，稳态连续 +8,489 次发布 0 miss）；
+    - **7G100 硅片 7 组 `dst_sub256` 全部 0 误差**：`debug.lsdrm_surfshare=1` 下 `test_surfshare_2proc` **13/13 ALL PASS**（`+32/+64/+96/+128/+160/+192/+224 B` 全部 7 组非零余数共 **2,134,016 像素** Ring1 GCE 硬件 2D 解块 0 误差、`2560×1440` 60 帧 **525.2 FPS / 1.90 ms**、`row=4016` 非 32B 干净回退），`--ws-preflight` **9/9 PASS**（`[WS-5]` **`153.6 → 861.0 FPS / 5.6×`**），`pins(14) == unpins(14) == pageoffs_tiled(14)`、`shared_surfs=0`、`reset_count=0`、`mhb_pf=0`。安装脚本：[install-lsdrm-1.3.35-surfshare32-pubcache.sh](ls-drm/install-lsdrm-1.3.35-surfshare32-pubcache.sh)。
 - [ ] **全栈内核日志静默**：为 `LsAccel` 与 `LsDRM` 补齐 `-lsverbose` 启动开关，日常运行零多余内核日志。
 - [x] **超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`，2026-12-06 已验通！）**：已接入 7G100 MCU 邮箱 Boost Lock 与 Guilty VM 故障隔离（`64e0688`），并在 `LisuanMonitor.app` 集成交互开关。
 
@@ -193,12 +201,13 @@ kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
        debug.lsaccel_gpu_util debug.lsaccel_proc_submitters
 
-# 查看 LsDRM 1.3.34 时钟门控、双向量 MSI 中断、2D Tiled 跨进程共享、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
+# 查看 LsDRM 1.3.35 时钟门控、双向量 MSI 中断、2D Tiled 跨进程共享、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
 sysctl debug.lsdrm_cg debug.lsdrm_msi_vecs debug.lsdrm_irq_active debug.lsdrm_irq_wait \
        debug.lsdrm_irq_phb debug.lsdrm_irq_storm debug.lsdrm_irq_misc debug.lsdrm_irq_misc_storm \
        debug.lsdrm_mhb_pf debug.lsdrm_mhb_cl_ill debug.lsdrm_irq_therm debug.lsdrm_irq_dpe debug.lsdrm_irq_dpe_en \
        debug.lsdrm_huge_page debug.lsdrm_pt_l2_64k debug.lsdrm_huge_bos debug.lsdrm_huge_active \
-       debug.lsdrm_gce_blit debug.lsdrm_gce_blits debug.lsdrm_zerocopy debug.lsdrm_zc_blits debug.lsdrm_pub_cache_hits \
+       debug.lsdrm_gce_blit debug.lsdrm_gce_blits debug.lsdrm_zerocopy debug.lsdrm_zc_blits \
+       debug.lsdrm_pub_cache_hits debug.lsdrm_pub_cache_misses debug.lsdrm_pub_cache_invs \
        debug.lsdrm_cf_enable debug.lsdrm_cf_allocs debug.lsdrm_cf_clears debug.lsdrm_cf_fails \
        debug.lsdrm_sched_prio debug.lsdrm_hw_limit debug.lsdrm_sched_throttles debug.lsdrm_sched_ws_yields \
        debug.lsdrm_syncobj_wait debug.lsdrm_syncobj_waits debug.lsdrm_syncobj_timeouts debug.lsdrm_syncobjs \
