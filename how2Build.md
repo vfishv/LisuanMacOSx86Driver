@@ -147,8 +147,11 @@ sudo bash ls-metal-plugin/install-nvmtl-o2.sh
 ### 3.2 安装内核扩展并重建 AuxKC
 
 ```bash
-# 联合安装 LsDRM 1.3.32（双向量 MSI Vector 0/1 + A1 硬件时钟门控 + MCU Boost + 64 KiB 大页 + DCC/CF）+ libvulkan_lisuan.dylib（os_wait_from_cpu 修补）
-sudo bash ls-drm/install-lsdrm-1.3.32-msi-vec1-vkwait.sh
+# 联合安装 LsDRM 1.3.33 + libvulkan_lisuan.dylib + NVMTLDriver（阶段 1 智能门控 + 阶段 2A 2D Tiled 跨进程共享显存与 Ring1 GCE 2D 解块）
+sudo bash ls-drm/install-lsdrm-1.3.33-surfshare-2d-tiled.sh
+
+# 升级 LsDRM 1.3.34（修复小尺寸方形子块如 2560x38 菜单栏的 Ring1 GCE 2D 解块对齐，已含完整 1.3.32/1.3.33 全部特性）
+sudo bash ls-drm/install-lsdrm-1.3.34-gce-subtile.sh
 
 # 安装 LsAccel 1.1.13（200/s 日志限速 + 10-bit 扫描适配 + 逐进程 GPU 统计）
 sudo bash ls-accel/install-lsaccel-1.1.13-lograte.sh
@@ -199,7 +202,7 @@ ls-metal-plugin/stage2_metal_test --ws-preflight
 |---|---|
 | 运行期热开关 Ring1 GCE 拷贝环（免重启，默认 `1`，启动急停 `-lsgceoff`） | `sudo sysctl -w debug.lsdrm_gce_blit=0`（或 `=1`） |
 | 运行期热开关零拷贝扫描输出（免重启，默认 `1`，启动急停 `-lszerocopyoff`） | `sudo sysctl -w debug.lsdrm_zerocopy=0`（或 `=1`） |
-| 运行期热开关跨进程共享 VRAM（免重启，默认 `0`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`） |
+| 运行期热开关 2D Tiled 跨进程共享 VRAM（免重启，默认 `0`，`surfshare_tiled` 默认 `1`，启动急停 `-lssurfshareoff`） | `sudo sysctl -w debug.lsdrm_surfshare=1`（或 `=0`；退回线性共享：`debug.lsdrm_surfshare_tiled=0` / `NVMTL_NO_TILED_SURFSHARE=1`） |
 | 关闭 DP / HDMI 硬件音频 / 强制暴露全部 4 口（排障） | OpenCore boot-arg 加 `-lsaudiooff` / `-lsaudioallpins` |
 | 运行期热切 DP RGB 动态范围（免灭屏，默认 `0=VESA 0–255`） | `sudo sysctl -w debug.lsgopfb_dp_range=0`（或 `=1` 切回 CEA 16–235 对比） |
 | 关闭活动监视器逐进程 GPU 统计 / 10-bit 硬件扫描 / HDR10 | boot-arg 加 `-lsprocstatsoff` / `-lsno10bit` / `-lshdroff` |
