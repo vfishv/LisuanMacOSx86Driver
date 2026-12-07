@@ -74,7 +74,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.48)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.49)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -333,6 +333,7 @@ static uint32_t  gSyncobjWaits       = 0; /* RO sysctl debug.lsdrm_syncobj_waits
 static uint32_t  gSyncobjTimeouts    = 0; /* RO sysctl debug.lsdrm_syncobj_timeouts */
 static int       gSchedPrioEnabled   = 1; /* RW sysctl debug.lsdrm_sched_prio (1=WS priority + hw_limit, 0=1.3.15 passthrough) */
 static uint32_t  gSchedHwLimit       = 4; /* RW sysctl debug.lsdrm_hw_limit (1.3.26 default 4 -> per_owner_cap=2 per lisuan_ring.c:110; 0=unlimited) */
+static uint32_t  gSchedWsAppCap      = 1; /* RW sysctl debug.lsdrm_ws_app_cap (1.3.49 default 1: cap normal app to 1 in-flight Ring0 GFX job while WS active; 0=off) */
 static volatile SInt32 gHighPrioWaiters = 0; /* atomic live count of WindowServer / blit submits waiting to enter Ring0 */
 static volatile SInt32 gWsPid           = 0; /* cached WindowServer BSD PID for pre-lock high-priority yield */
 static int       gAutoResetOnHang    = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
@@ -619,6 +620,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     }
     ls_render_bind_high_waiters(sl.rdev, (const volatile int32_t *)&gHighPrioWaiters);
     ls_render_set_sched_config(sl.rdev, gSchedPrioEnabled, gSchedHwLimit);
+    ls_render_set_sched_ws_app_cap(sl.rdev, gSchedWsAppCap);
     ls_render_set_gce_blit(sl.rdev, (gGceBootOff == 0) ? gGceBlitEnabled : 0);
     ls_render_set_surfshare_tiled(sl.rdev, gSurfShareTiledEnabled);
     ls_render_set_cf_enable(sl.rdev, (gCfBootOff == 0) ? gCfEnabled : 0);
@@ -1144,6 +1146,18 @@ static int lsdrm_handle_surf_dirty(int s, IOService *directAccel, task_t task, l
                                 &dreq, (void *)task, nullptr, nullptr);
     req->status = dreq.status;
     if (needRelease) accel->release();
+    /* 1.3.49 Record producer VM's latest Ring0 fence on this shared surface (gLock is safe here because
+     * LsVkAccel's family lock has already been released above). */
+    if (req->surface_id != 0u && gLock && s >= 0 && s < kMaxDevices) {
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (sl.used && !sl.gone && !sl.suspended && sl.rdev) {
+            ls_render_surf_note_dirty(sl.rdev, req->surface_id,
+                                      req->plane & 0x3fffffffu,
+                                      (uint64_t)(uintptr_t)task);
+        }
+        IOLockUnlock(gLock);
+    }
     return 0;
 }
 
@@ -3100,76 +3114,109 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             blitGuard.enter();
         }
 
-        IOLockLock(gLock);
-        if (fSlot >= 0 && fSlot < kMaxDevices) {
-            LsDRMSlot &sl = gSlots[fSlot];
-            if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
-                lsdrm_set_current_owner_locked(sl.rdev);
-                lsdrm_record_scanout_surf_locked(sl, req->surface_id);
-                if (gZeroCopyEnabled != 0) {
-                    /* Prefer live cross-process shared VRAM first when surfshare is active:
-                     * linear uses Ring1 bypass raw-blit; 2D tiled uses 1.3.48 Ring1 GCE 2D hardware detile. */
-                    if (gSurfShareEnabled != 0 && !gSurfShareBootOff) {
-                        uint64_t svOff = 0, svSz = 0;
-                        uint8_t  svTiled = 0;
-                        if (ls_render_lookup_shared_surf_ex(sl.rdev, req->surface_id, 0, &svOff, &svSz, &svTiled) == 0) {
-                            if (!svTiled && svSz >= (uint64_t)req->bytes) {
-                                rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
-                                                                svOff, (uint64_t)req->bytes,
-                                                                req->dst_vram_off,
-                                                                &targetFence, &fenceOff);
-                                if (rc == 0) {
-                                    fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
-                                    usedZeroCopy = true;
-                                    gZeroCopyBlits++;
-                                }
-                            } else if (svTiled) {
-                                rc = ls_render_blit_tiled_shared_submit(sl.rdev, req->surface_id,
-                                                                        (uint64_t)req->bytes,
-                                                                        req->dst_vram_off,
-                                                                        &targetFence, &fenceOff);
-                                if (rc == 0) {
-                                    fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
-                                    usedZeroCopy = true;
-                                    gZeroCopyBlits++;
-                                    gZeroCopyTiledBlits++;
+        /* 1.3.49 Zero-copy retry loop: any -EAGAIN from tiled detile or VRAM blit unlocks gLock
+         * and waits via MSI IRQ (lsdrm_backpressure_wait_unlocked) instead of busy-waiting under gLock
+         * or falling through to sysmem blit. */
+        uint64_t zcBudgetEnd = 0ULL;
+        bool     zcDidReset  = false;
+        for (;;) {
+            uint64_t waitFence = 0ULL, wfOff = 0ULL;
+            const uint8_t *bar0 = nullptr;
+            uint32_t startReset = gResetCount;
+            bool retryZc = false;
+
+            IOLockLock(gLock);
+            if (fSlot >= 0 && fSlot < kMaxDevices) {
+                LsDRMSlot &sl = gSlots[fSlot];
+                if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                    lsdrm_set_current_owner_locked(sl.rdev);
+                    lsdrm_record_scanout_surf_locked(sl, req->surface_id);
+                    if (gZeroCopyEnabled != 0) {
+                        /* Prefer live cross-process shared VRAM first when surfshare is active:
+                         * linear uses Ring1 bypass raw-blit; 2D tiled uses 1.3.48/1.3.49 Ring1 GCE 2D hardware detile. */
+                        if (gSurfShareEnabled != 0 && !gSurfShareBootOff) {
+                            uint64_t svOff = 0, svSz = 0;
+                            uint8_t  svTiled = 0;
+                            if (ls_render_lookup_shared_surf_ex(sl.rdev, req->surface_id, 0, &svOff, &svSz, &svTiled) == 0) {
+                                if (!svTiled && svSz >= (uint64_t)req->bytes) {
+                                    rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
+                                                                    svOff, (uint64_t)req->bytes,
+                                                                    req->dst_vram_off,
+                                                                    &targetFence, &fenceOff);
+                                    if (rc == 0) {
+                                        fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                                        usedZeroCopy = true;
+                                        gZeroCopyBlits++;
+                                    } else if (rc == -EAGAIN) {
+                                        waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+                                        wfOff     = ls_render_get_pending_wait_fence_off(sl.rdev);
+                                        bar0      = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+                                        retryZc   = true;
+                                    }
+                                } else if (svTiled) {
+                                    rc = ls_render_blit_tiled_shared_submit(sl.rdev, req->surface_id,
+                                                                            (uint64_t)req->bytes,
+                                                                            req->dst_vram_off,
+                                                                            &targetFence, &fenceOff);
+                                    if (rc == 0) {
+                                        fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                                        usedZeroCopy = true;
+                                        gZeroCopyBlits++;
+                                        gZeroCopyTiledBlits++;
+                                    } else if (rc == -EAGAIN) {
+                                        waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+                                        wfOff     = ls_render_get_pending_wait_fence_off(sl.rdev);
+                                        bar0      = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+                                        retryZc   = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    if (!usedZeroCopy) {
-                        for (int i = 0; i < kMaxScanoutSurfs; i++) {
-                            if (sl.vramSurfs[i].used &&
-                                sl.vramSurfs[i].surfaceId == req->surface_id &&
-                                sl.vramSurfs[i].bytes >= (uint64_t)req->bytes) {
-                                if (sl.vramSurfs[i].hasSeed &&
-                                    req->abi_version >= LS_DRM_BLIT_ABI_VERSION2 &&
-                                    sl.vramSurfs[i].surfSeed != req->surf_seed) {
-                                    /* CPU IOSurfaceLock wrote newer pixels after last GPU zerocopy publish:
-                                     * drop stale VRAM entry immediately and fall through to sysmem DMA blit! */
-                                    lsdrm_clear_vram_surf_locked(sl.vramSurfs[i]);
-                                    ls_render_blit_vram_invalidate(sl.rdev, req->surface_id);
-                                    gZeroCopySeedDrops++;
+                        if (!usedZeroCopy && !retryZc) {
+                            for (int i = 0; i < kMaxScanoutSurfs; i++) {
+                                if (sl.vramSurfs[i].used &&
+                                    sl.vramSurfs[i].surfaceId == req->surface_id &&
+                                    sl.vramSurfs[i].bytes >= (uint64_t)req->bytes) {
+                                    if (sl.vramSurfs[i].hasSeed &&
+                                        req->abi_version >= LS_DRM_BLIT_ABI_VERSION2 &&
+                                        sl.vramSurfs[i].surfSeed != req->surf_seed) {
+                                        /* CPU IOSurfaceLock wrote newer pixels after last GPU zerocopy publish:
+                                         * drop stale VRAM entry immediately and fall through to sysmem DMA blit! */
+                                        lsdrm_clear_vram_surf_locked(sl.vramSurfs[i]);
+                                        ls_render_blit_vram_invalidate(sl.rdev, req->surface_id);
+                                        gZeroCopySeedDrops++;
+                                        break;
+                                    }
+                                    rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
+                                                                    sl.vramSurfs[i].vramOff,
+                                                                    (uint64_t)req->bytes,
+                                                                    req->dst_vram_off,
+                                                                    &targetFence, &fenceOff);
+                                    if (rc == 0) {
+                                        fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                                        usedZeroCopy = true;
+                                        gZeroCopyBlits++;
+                                    } else if (rc == -EAGAIN) {
+                                        waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+                                        wfOff     = ls_render_get_pending_wait_fence_off(sl.rdev);
+                                        bar0      = (const uint8_t *)sl.bar0Map->getVirtualAddress();
+                                        retryZc   = true;
+                                    }
                                     break;
                                 }
-                                rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
-                                                                sl.vramSurfs[i].vramOff,
-                                                                (uint64_t)req->bytes,
-                                                                req->dst_vram_off,
-                                                                &targetFence, &fenceOff);
-                                if (rc == 0) {
-                                    fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
-                                    usedZeroCopy = true;
-                                    gZeroCopyBlits++;
-                                }
-                                break;
                             }
                         }
                     }
                 }
             }
+            IOLockUnlock(gLock);
+            if (!retryZc) break;
+            if (zcBudgetEnd == 0ULL) zcBudgetEnd = k_now_ns() + 2000000000ULL;
+            volatile uint64_t *fv = bar0 ? (volatile uint64_t *)(bar0 + wfOff) : nullptr;
+            if (lsdrm_backpressure_wait_unlocked(fSlot, fv, waitFence, zcBudgetEnd, startReset, &zcDidReset) != 0) {
+                break;
+            }
         }
-        IOLockUnlock(gLock);
 
         bool mdPrepared = false;
         if (!usedZeroCopy) {
@@ -3298,7 +3345,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                         fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
                     } else if (rc == -EAGAIN) {
                         waitFence = ls_render_get_pending_wait_fence(sl.rdev);
-                        wfOff     = ls_render_get_fence_vram_off(sl.rdev);
+                        wfOff     = ls_render_get_pending_wait_fence_off(sl.rdev);
                         bar0      = (const uint8_t *)sl.bar0Map->getVirtualAddress();
                     }
                 } else {
@@ -5399,26 +5446,31 @@ static int lsdrm_sysctl_surfshare_tiled SYSCTL_HANDLER_ARGS {
 
 static int lsdrm_sysctl_sched SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1;
-    int val = (arg2 == 0) ? gSchedPrioEnabled : (int)gSchedHwLimit;
+    int val = (arg2 == 0) ? gSchedPrioEnabled : ((arg2 == 1) ? (int)gSchedHwLimit : (int)gSchedWsAppCap);
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
     if (arg2 == 0) {
         gSchedPrioEnabled = (val != 0) ? 1 : 0;
-    } else {
+    } else if (arg2 == 1) {
         if (val < 0) val = 0;
         if (val > 16) val = 16;
         gSchedHwLimit = (uint32_t)val;
+    } else {
+        if (val < 0) val = 0;
+        if (val > 4) val = 4;
+        gSchedWsAppCap = (uint32_t)val;
     }
     if (gLock) {
         IOLockLock(gLock);
         for (int i = 0; i < kMaxDevices; i++) {
             if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
                 ls_render_set_sched_config(gSlots[i].rdev, gSchedPrioEnabled, gSchedHwLimit);
+                ls_render_set_sched_ws_app_cap(gSlots[i].rdev, gSchedWsAppCap);
             }
         }
         IOLockUnlock(gLock);
     }
-    LSDRM_LOG("sched config updated: prio=%d hw_limit=%u", gSchedPrioEnabled, gSchedHwLimit);
+    LSDRM_LOG("sched config updated: prio=%d hw_limit=%u ws_app_cap=%u", gSchedPrioEnabled, gSchedHwLimit, gSchedWsAppCap);
     return 0;
 }
 
@@ -6088,7 +6140,8 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_syncobjs,     CTLTYPE_INT | CTLFLAG_RD | CTL
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sched_throttles, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 15, lsdrm_sysctl_stat, "IU", "LsDRM normal submits paced by hw_limit/contention");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sched_ws_yields, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 16, lsdrm_sysctl_stat, "IU", "LsDRM normal submits yielded to WindowServer/blit");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sched_prio,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_sched, "I", "Enable WindowServer priority & Ring0 hw_limit scheduler (0/1)");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_hw_limit,     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 1,  lsdrm_sysctl_sched, "IU", "Max concurrent in-flight GFX jobs in Ring0 (default 2, 0=unlimited)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_hw_limit,     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 1,  lsdrm_sysctl_sched, "IU", "Max concurrent in-flight GFX jobs in Ring0 (default 4, 0=unlimited)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ws_app_cap,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 2,  lsdrm_sysctl_sched, "IU", "Per-app in-flight Ring0 GFX cap while WindowServer is active (default 1, 0=off)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_surfshare,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_surfshare,       "I",  "Enable cross-process IOSurface VRAM zero-copy sharing (0/1)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_surfshare_tiled, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_surfshare_tiled, "I",  "Enable 2D Tiled shared IOSurface VRAM + Ring1 GCE detile pageoff (1=tiled, 0=linear)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pageoffs,        CTLFLAG_RD | CTLFLAG_LOCKED, &gPageoffBlits,   0, "LsDRM VRAM->SysMem hardware DMA pageoffs");
@@ -6240,6 +6293,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sched_ws_yields);
         sysctl_register_oid(&sysctl__debug_lsdrm_sched_prio);
         sysctl_register_oid(&sysctl__debug_lsdrm_hw_limit);
+        sysctl_register_oid(&sysctl__debug_lsdrm_ws_app_cap);
         sysctl_register_oid(&sysctl__debug_lsdrm_surfshare);
         sysctl_register_oid(&sysctl__debug_lsdrm_surfshare_tiled);
         sysctl_register_oid(&sysctl__debug_lsdrm_pageoffs);
@@ -6332,8 +6386,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.48 MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.49 LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -6362,6 +6416,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sched_ws_yields);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sched_prio);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_hw_limit);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_ws_app_cap);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_surfshare);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_surfshare_tiled);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pageoffs);
@@ -6464,4 +6519,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.48", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.49", lsdrm_kmod_start, lsdrm_kmod_stop) }

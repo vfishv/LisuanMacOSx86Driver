@@ -189,11 +189,13 @@ int ls_render_sync_vram_off(const ls_render_dev *dev, uint32_t sync_handle, uint
 uint64_t ls_render_get_fence_vram_off(const ls_render_dev *dev);
 uint64_t ls_render_get_last_fence(const ls_render_dev *dev);
 uint64_t ls_render_get_pending_wait_fence(const ls_render_dev *dev);
+uint64_t ls_render_get_pending_wait_fence_off(const ls_render_dev *dev);
 int      ls_render_ctx_rb_index(const ls_render_dev *dev, uint32_t ctx_handle);
 
 /* 1.3.16 WindowServer high-priority gate & Ring0 hw_submission_limit scheduler
  * (lisuan_ring.c:110 hw_submission_limit=2, lisuan_sched_main.c:608-648) */
 void ls_render_set_sched_config(ls_render_dev *dev, int prio_enabled, uint32_t hw_limit);
+void ls_render_set_sched_ws_app_cap(ls_render_dev *dev, uint32_t ws_app_cap);
 void ls_render_bind_high_waiters(ls_render_dev *dev, const volatile int32_t *waiters_ptr);
 void ls_render_set_high_waiters(ls_render_dev *dev, int32_t waiters);
 int  ls_render_is_ws_owner(const ls_render_dev *dev, uint64_t owner_id);
@@ -293,6 +295,7 @@ int ls_render_surf_open_ex(ls_render_dev *dev, uint32_t surface_id, uint32_t pla
 int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
                         uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
 int ls_render_surf_unpin(ls_render_dev *dev, uint32_t surface_id, uint32_t plane);
+void ls_render_surf_note_dirty(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t owner_id);
 int ls_render_lookup_shared_surf_ex(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,
                                     uint64_t *vram_off_out, uint64_t *size_out, uint8_t *is_tiled_out);
 int ls_render_lookup_shared_surf(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,

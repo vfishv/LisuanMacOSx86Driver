@@ -161,6 +161,7 @@ typedef struct ls_shared_surf {
     uint32_t width;         /* surface width in pixels */
     uint32_t height;        /* surface height in pixels */
     uint32_t row_pitch;     /* linear IOSurface bytesPerRow (256B aligned) */
+    uint64_t last_writer_fence; /* 1.3.49 producer VM's Ring0 fence at last SURF_DIRTY */
 } ls_shared_surf;
 
 typedef struct ls_ctx {
@@ -235,6 +236,7 @@ typedef struct ls_vm {
     char       proc_name[32];   /* BSD p_comm for IOUserClientCreator */
     uint64_t   gpu_time_ns;     /* monotonic accumulated GPU time (mach_absolute_time ticks / ns) */
     uint64_t   last_submit_abs; /* last GPU submit timestamp (mach_absolute_time ticks / ns) */
+    uint64_t   last_ring0_fence;/* 1.3.49 latest Ring0 GFX fence submitted by this VM */
     uint64_t   pt_l0_vram_off;
     vram_span *va_spans;        /* dynamically allocated [LS_MAX_VM_VA_SPANS] per active VM (4 KiB pool) */
     uint32_t   va_nspans;
@@ -419,6 +421,7 @@ struct ls_render_dev {
 
     /* Backpressure hint & telemetry for lock-free -EAGAIN retries in lsdrm.cpp */
     uint64_t      pending_wait_fence;
+    uint8_t       pending_wait_is_gce; /* 1.3.49 1 = wait on gce_fence_vram_off (Ring1), 0 = fence_vram_off (Ring0) */
     uint32_t      ring_wait_hits;
     uint32_t      kcmd_wait_hits;
     uint32_t      procid_wait_hits;
@@ -429,6 +432,7 @@ struct ls_render_dev {
     uint32_t      gfx_flight_pos;
     int           sched_prio_enabled;
     uint32_t      sched_hw_limit;
+    uint32_t      sched_ws_app_cap; /* 1.3.49 per-app Ring0 cap while WindowServer is active (default 1, 0=off) */
     const volatile int32_t *sched_high_waiters_ptr;
     int32_t       sched_high_waiters_local;
     uint64_t      sched_recent_owner[2];
@@ -448,6 +452,8 @@ struct ls_render_dev {
     int32_t       cur_bsd_pid;
     char          cur_proc_name[32];
     uint64_t      ws_owner_id;
+    uint64_t      ws_last_fence;     /* 1.3.49 WindowServer's latest Ring0 fence */
+    uint64_t      ws_last_submit_ts; /* 1.3.49 timestamp of WindowServer's latest Ring0 submit */
 
     /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */
     int           ban_enabled;
@@ -1063,7 +1069,8 @@ static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
         }
         if (idle_pid < 0) {
             d->procid_wait_hits++;
-            d->pending_wait_fence = (earliest_pid >= 0) ? d->hw_pid_fence[earliest_pid] : 0ULL;
+            d->pending_wait_fence  = (earliest_pid >= 0) ? d->hw_pid_fence[earliest_pid] : 0ULL;
+            d->pending_wait_is_gce = 0u;
             return -EAGAIN;
         }
         chosen = idle_pid;
@@ -1449,14 +1456,16 @@ static int ring0_check_space(ls_render_dev *d, uint32_t bytes) {
          * so we never overwrite unread tail bytes nor land on tail == head (empty). */
         if (head > d->ring0_tail || bytes >= head) {
             d->ring_wait_hits++;
-            d->pending_wait_fence = 0ULL;
+            d->pending_wait_fence  = 0ULL;
+            d->pending_wait_is_gce = 0u;
             return -EAGAIN;
         }
     } else {
         /* Linear advance must never reach or lap head when head > tail (gf_ringbuffer.c:301-306). */
         if (head > d->ring0_tail && d->ring0_tail + bytes >= head) {
             d->ring_wait_hits++;
-            d->pending_wait_fence = 0ULL;
+            d->pending_wait_fence  = 0ULL;
+            d->pending_wait_is_gce = 0u;
             return -EAGAIN;
         }
     }
@@ -1823,7 +1832,8 @@ static int ring0_sched_admit(ls_render_dev *d, uint64_t owner_id, uint8_t job_ki
     int32_t hw = d->sched_high_waiters_ptr ? *d->sched_high_waiters_ptr : d->sched_high_waiters_local;
     if (hw > 0) {
         d->sched_ws_yields++;
-        d->pending_wait_fence = 0ULL;
+        d->pending_wait_fence  = 0ULL;
+        d->pending_wait_is_gce = 0u;
         return -EAGAIN;
     }
 
@@ -1845,9 +1855,9 @@ static int ring0_sched_admit(ls_render_dev *d, uint64_t owner_id, uint8_t job_ki
         }
     }
 
+    uint64_t now = core_now_abs(d);
     int other_active = (n_inflight > n_mine) ? 1 : 0;
     if (!other_active) {
-        uint64_t now = core_now_abs(d);
         for (int k = 0; k < 2; k++) {
             uint64_t ro = d->sched_recent_owner[k];
             if (ro != 0ULL && ro != owner_id) {
@@ -1859,15 +1869,30 @@ static int ring0_sched_admit(ls_render_dev *d, uint64_t owner_id, uint8_t job_ki
         }
     }
 
+    /* 1.3.49 While WindowServer is actively compositing (submitted within LS_SCHED_CONTEND_WIN_NS),
+     * cap each normal process to sched_ws_app_cap (default 1) in-flight Ring0 GFX job so heavy WebGL/3D
+     * apps cannot queue 2 back-to-back draws ahead of WindowServer on the single GFX FIFO. */
+    int ws_active = 0;
+    if (d->ws_owner_id != 0ULL && d->ws_last_fence != 0ULL) {
+        if (now == 0ULL || (now >= d->ws_last_submit_ts && (now - d->ws_last_submit_ts) <= LS_SCHED_CONTEND_WIN_NS)) {
+            ws_active = 1;
+        }
+    }
+
     uint32_t per_owner_cap = (limit > 1u) ? (limit / 2u) : 1u;
-    if (other_active && n_mine >= per_owner_cap) {
+    if (ws_active && d->sched_ws_app_cap > 0u && d->sched_ws_app_cap < per_owner_cap) {
+        per_owner_cap = d->sched_ws_app_cap;
+    }
+    if ((other_active || ws_active) && n_mine >= per_owner_cap) {
         d->sched_throttles++;
-        d->pending_wait_fence = (oldest_mine != ~0ULL) ? oldest_mine : 0ULL;
+        d->pending_wait_fence  = (oldest_mine != ~0ULL) ? oldest_mine : 0ULL;
+        d->pending_wait_is_gce = 0u;
         return -EAGAIN;
     }
     if (n_inflight >= limit) {
         d->sched_throttles++;
-        d->pending_wait_fence = (oldest_any != ~0ULL) ? oldest_any : 0ULL;
+        d->pending_wait_fence  = (oldest_any != ~0ULL) ? oldest_any : 0ULL;
+        d->pending_wait_is_gce = 0u;
         return -EAGAIN;
     }
     return 0;
@@ -1882,6 +1907,10 @@ static void ring0_sched_note_submit(ls_render_dev *d, uint64_t fence, uint64_t o
     }
     if ((job_kind == LS_GPU_JOB_GFX || job_kind == LS_GPU_JOB_BLIT) && owner_id != 0ULL) {
         uint64_t now = core_now_abs(d);
+        if (d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) {
+            d->ws_last_fence     = fence;
+            d->ws_last_submit_ts = now;
+        }
         if (d->sched_recent_owner[0] == owner_id) {
             d->sched_recent_ts[0] = now;
         } else if (d->sched_recent_owner[1] == owner_id) {
@@ -1943,6 +1972,9 @@ static int ring0_submit_dmas_ex(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
     ring0_push_bytes(d, buf, rb_bytes);
     if (buf != stack_buf) g_core_ops.zfree(buf);
     d->hw_pid_fence[pid] = d->last_fence;
+    if (job_kind == LS_GPU_JOB_GFX) {
+        vm->last_ring0_fence = d->last_fence;
+    }
     d->submits++;
     ring0_sched_note_submit(d, d->last_fence, acct_owner_id, job_kind);
 
@@ -2231,6 +2263,7 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->next_sync_handle   = 1;
     d->sched_prio_enabled = 1;
     d->sched_hw_limit     = 4u; /* 1.3.26: default 4 (per_owner_cap = limit/2 = 2 matching lisuan_ring.c:110) */
+    d->sched_ws_app_cap   = 1u; /* 1.3.49: cap each normal app to 1 in-flight Ring0 GFX job while WS is active */
     d->gce_blit_enabled        = 1;
     d->surfshare_tiled_enabled = 1; /* 1.3.33: 2D Tiled shared VRAM + Ring1 GCE detile pageoff */
     d->cf_enabled         = 1; /* 1.3.25: hardware DCC/CF ON by default (-lscfoff & live RW sysctl override) */
@@ -2692,7 +2725,8 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
             uint64_t hw_f = ls_hw_fence_now(d);
             if (hw_f < d->kcmd_slot_fence[kslot]) {
                 d->kcmd_wait_hits++;
-                d->pending_wait_fence = d->kcmd_slot_fence[kslot];
+                d->pending_wait_fence  = d->kcmd_slot_fence[kslot];
+                d->pending_wait_is_gce = 0u;
                 return -EAGAIN;
             }
         }
@@ -3132,7 +3166,11 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
             wait_ring1_fence(d, d->gce_last_fence);
         }
         ls_gpu_time_retire(d);
-        if (d->ws_owner_id == owner_id) d->ws_owner_id = 0ULL;
+        if (d->ws_owner_id == owner_id) {
+            d->ws_owner_id       = 0ULL;
+            d->ws_last_fence     = 0ULL;
+            d->ws_last_submit_ts = 0ULL;
+        }
         if (vm->bos) {
             for (uint32_t i = 0; i < vm->bo_cap; i++) {
                 if (vm->bos[i].used) gem_close_bo_in_vm(d, vm, i + 1u);
@@ -3210,6 +3248,11 @@ uint64_t ls_render_get_pending_wait_fence(const ls_render_dev *d) {
     return d ? d->pending_wait_fence : 0ULL;
 }
 
+uint64_t ls_render_get_pending_wait_fence_off(const ls_render_dev *d) {
+    if (!d) return 0ULL;
+    return d->pending_wait_is_gce ? d->gce_fence_vram_off : d->fence_vram_off;
+}
+
 int ls_render_ctx_rb_index(const ls_render_dev *d, uint32_t ctx_handle) {
     if (!d || !ctx_handle) return -ENOENT;
     for (uint32_t i = 0; i < LS_MAX_CTXS; i++) {
@@ -3224,6 +3267,11 @@ void ls_render_set_sched_config(ls_render_dev *d, int prio_enabled, uint32_t hw_
     if (!d) return;
     d->sched_prio_enabled = prio_enabled ? 1 : 0;
     d->sched_hw_limit     = (hw_limit > LS_GFX_FLIGHT_CAP) ? LS_GFX_FLIGHT_CAP : hw_limit;
+}
+
+void ls_render_set_sched_ws_app_cap(ls_render_dev *d, uint32_t ws_app_cap) {
+    if (!d) return;
+    d->sched_ws_app_cap = (ws_app_cap > LS_GFX_FLIGHT_CAP) ? LS_GFX_FLIGHT_CAP : ws_app_cap;
 }
 
 void ls_render_bind_high_waiters(ls_render_dev *d, const volatile int32_t *waiters_ptr) {
@@ -3902,7 +3950,10 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
     d->sched_recent_owner[1] = 0ULL;
     d->sched_recent_ts[0]    = 0ULL;
     d->sched_recent_ts[1]    = 0ULL;
-    d->pending_wait_fence = 0ULL;
+    d->pending_wait_fence    = 0ULL;
+    d->pending_wait_is_gce   = 0u;
+    d->ws_last_fence         = 0ULL;
+    d->ws_last_submit_ts     = 0ULL;
     ls_gpu_time_retire(d);
     d->job_q_head  = 0u;
     d->job_q_count = 0u;
@@ -4206,10 +4257,26 @@ int ls_render_blit_tiled_shared_submit(ls_render_dev *d, uint32_t surf_id, uint6
     if (rc != 0) return rc;
     ls_vm *vm = &d->vms[d->blit_vm_idx];
 
-    /* Drain producer Ring0 writes + any prior pageoff/tiled-scanout reusing LS_PAGEOFF_SRC/DST_VA */
-    if (d->last_fence > 0u) wait_ring0_fence(d, d->last_fence);
-    if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
-    if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
+    /* 1.3.49 Lock-free producer/pageoff fence checks: wait ONLY on this surface's recorded
+     * producer fence (or WindowServer's own latest Ring0 fence), NEVER on global d->last_fence
+     * (which would stall scanout blits behind unrelated heavy WebGL/3D Ring0 submits while holding gLock!).
+     * Any unretired fence returns -EAGAIN so lsdrm.cpp unlocks gLock and sleeps via MSI IRQ. */
+    uint64_t need_r0 = ss_copy.last_writer_fence ? ss_copy.last_writer_fence : d->ws_last_fence;
+    if (need_r0 > 0ULL && ls_hw_fence_now(d) < need_r0) {
+        d->pending_wait_fence  = need_r0;
+        d->pending_wait_is_gce = 0u;
+        return -EAGAIN;
+    }
+    if (d->pageoff_last_fence > 0ULL && ls_hw_fence_now(d) < d->pageoff_last_fence) {
+        d->pending_wait_fence  = d->pageoff_last_fence;
+        d->pending_wait_is_gce = 0u;
+        return -EAGAIN;
+    }
+    if (d->pageoff_gce_last_fence > 0ULL && ls_gce_fence_now(d) < d->pageoff_gce_last_fence) {
+        d->pending_wait_fence  = d->pageoff_gce_last_fence;
+        d->pending_wait_is_gce = 1u;
+        return -EAGAIN;
+    }
 
     int pid = vm_acquire_hw_procid(d, vm, d->blit_vm_idx);
     if (pid < 0) return pid;
@@ -4220,14 +4287,18 @@ int ls_render_blit_tiled_shared_submit(ls_render_dev *d, uint32_t surf_id, uint6
 
     uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
     if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
-        wait_ring1_fence(d, d->gce_cmd_slot_fence[slot]);
-        if (ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) return -EAGAIN;
+        d->pending_wait_fence  = d->gce_cmd_slot_fence[slot];
+        d->pending_wait_is_gce = 1u;
+        return -EAGAIN;
     }
     int sp_rc = ring1_check_space(d, rb_bytes);
     if (sp_rc != 0) {
-        if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
-        sp_rc = ring1_check_space(d, rb_bytes);
-        if (sp_rc != 0) return sp_rc;
+        if (sp_rc == -EAGAIN) {
+            uint64_t gf = (d->gce_last_fence > 0ULL && ls_gce_fence_now(d) < d->gce_last_fence) ? d->gce_last_fence : 0ULL;
+            d->pending_wait_fence  = gf;
+            d->pending_wait_is_gce = (gf > 0ULL) ? 1u : 0u;
+        }
+        return sp_rc;
     }
 
     /* Map 2D Tiled shared VRAM source -> LS_PAGEOFF_SRC_VA */
@@ -4445,6 +4516,7 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
             ss->height      = 0u;
             ss->row_pitch   = 0u;
         }
+        ss->last_writer_fence = 0ULL;
         shared_surf_hash_insert(d, (int16_t)ss_idx);
         d->shared_surf_count++;
     } else {
@@ -4509,6 +4581,16 @@ int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) 
     return 0;
 }
 
+void ls_render_surf_note_dirty(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint64_t owner_id) {
+    if (!d || !surface_id) return;
+    int i = shared_surf_find_slot(d, surface_id, plane);
+    if (i < 0) return;
+    ls_vm *vm = find_vm_by_owner(d, owner_id);
+    if (vm && vm->last_ring0_fence > 0ULL) {
+        d->shared_surfs[i].last_writer_fence = vm->last_ring0_fence;
+    }
+}
+
 int ls_render_lookup_shared_surf_ex(const ls_render_dev *d, uint32_t surface_id, uint32_t plane,
                                     uint64_t *vram_off_out, uint64_t *size_out, uint8_t *is_tiled_out) {
     int i = shared_surf_find_slot(d, surface_id, plane);
@@ -4552,10 +4634,24 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
         uint64_t dst_need = (uint64_t)ss_copy.row_pitch * (uint64_t)ss_copy.height;
         if (bytes < dst_need) return -EINVAL;
 
-        /* Ensure Ring0 producer 3D writes + GL2 flush & any prior pageoff are retired before GCE reads VRAM / rewrites PTEs */
-        if (d->last_fence > 0u) wait_ring0_fence(d, d->last_fence);
-        if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
-        if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
+        /* 1.3.49 Lock-free fence checks: scope Ring0 dependency to this surface's writer when recorded,
+         * and return -EAGAIN on any unretired Ring0/Ring1 fence so lsdrm.cpp waits outside gLock. */
+        uint64_t need_r0 = ss_copy.last_writer_fence ? ss_copy.last_writer_fence : d->last_fence;
+        if (need_r0 > 0ULL && ls_hw_fence_now(d) < need_r0) {
+            d->pending_wait_fence  = need_r0;
+            d->pending_wait_is_gce = 0u;
+            return -EAGAIN;
+        }
+        if (d->pageoff_last_fence > 0ULL && ls_hw_fence_now(d) < d->pageoff_last_fence) {
+            d->pending_wait_fence  = d->pageoff_last_fence;
+            d->pending_wait_is_gce = 0u;
+            return -EAGAIN;
+        }
+        if (d->pageoff_gce_last_fence > 0ULL && ls_gce_fence_now(d) < d->pageoff_gce_last_fence) {
+            d->pending_wait_fence  = d->pageoff_gce_last_fence;
+            d->pending_wait_is_gce = 1u;
+            return -EAGAIN;
+        }
 
         int pid = vm_acquire_hw_procid(d, vm, d->blit_vm_idx);
         if (pid < 0) return pid;
@@ -4566,14 +4662,18 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
 
         uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
         if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
-            wait_ring1_fence(d, d->gce_cmd_slot_fence[slot]);
-            if (ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) return -EAGAIN;
+            d->pending_wait_fence  = d->gce_cmd_slot_fence[slot];
+            d->pending_wait_is_gce = 1u;
+            return -EAGAIN;
         }
         int sp_rc = ring1_check_space(d, rb_bytes);
         if (sp_rc != 0) {
-            if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
-            sp_rc = ring1_check_space(d, rb_bytes);
-            if (sp_rc != 0) return sp_rc;
+            if (sp_rc == -EAGAIN) {
+                uint64_t gf = (d->gce_last_fence > 0ULL && ls_gce_fence_now(d) < d->gce_last_fence) ? d->gce_last_fence : 0ULL;
+                d->pending_wait_fence  = gf;
+                d->pending_wait_is_gce = (gf > 0ULL) ? 1u : 0u;
+            }
+            return sp_rc;
         }
 
         /* Map full 2D Tiled VRAM backing -> LS_PAGEOFF_SRC_VA */
@@ -4669,9 +4769,17 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
     bytes &= ~3ULL;
     if (bytes == 0) return -EINVAL;
 
-    /* Wait for prior pageoff DMA (Ring0 or Ring1) before overwriting dedicated pageoff VA PTEs */
-    if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
-    if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
+    /* 1.3.49 Lock-free wait for prior pageoff DMA (Ring0 or Ring1) before overwriting dedicated pageoff VA PTEs */
+    if (d->pageoff_last_fence > 0ULL && ls_hw_fence_now(d) < d->pageoff_last_fence) {
+        d->pending_wait_fence  = d->pageoff_last_fence;
+        d->pending_wait_is_gce = 0u;
+        return -EAGAIN;
+    }
+    if (d->pageoff_gce_last_fence > 0ULL && ls_gce_fence_now(d) < d->pageoff_gce_last_fence) {
+        d->pending_wait_fence  = d->pageoff_gce_last_fence;
+        d->pending_wait_is_gce = 1u;
+        return -EAGAIN;
+    }
 
     uint64_t npages = (bytes + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
 

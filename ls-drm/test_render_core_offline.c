@@ -484,6 +484,9 @@ static uint64_t fake_blit_pa(void *ctx, uint64_t p) {
     return *(const uint64_t *)ctx + p * 4096ULL;
 }
 
+static uint64_t g_y_now_ns = 1000000000ULL;
+static uint64_t test_y_now_ns(void) { return g_y_now_ns; }
+
 int main(void) {
     printf("=== Stage 1B Offline End-to-End Test: REAL libvulkan_gf.so -> REAL ls_render_core.c ===\n");
 
@@ -2037,7 +2040,9 @@ int main(void) {
         ls_render_get_diag(g_rdev, &dq4);
         if (dq4.pt_l2_64k_count != dq0.pt_l2_64k_count || dq4.huge_active != dq0.huge_active) okq = 0;
 
-        /* 5. Verify default hw_limit=4 semantics on fresh ls_render_create() (allows 2 in-flight/owner vs WS, throttles 3rd) */
+        /* 5. Verify default hw_limit=4 semantics on fresh ls_render_create():
+         *    - 1.3.49 default ws_app_cap=1 caps Chrome to 1 in-flight while WindowServer is active;
+         *    - with ws_app_cap=0 (or non-WS contention), per_owner_cap = hw_limit/2 = 2 (1st & 2nd pass, 3rd -EAGAIN). */
         int def_hw4_ok = 1;
         {
             ls_render_env env4 = env;
@@ -2057,11 +2062,15 @@ int main(void) {
                 ls_ctx_alloc_uapi capp = { .ring_buffer = 0 };
                 ls_render_gf_ioctl(r4, LS_GF_CTX_ALLOC, &capp);
                 cs.context = capp.context;
-                /* With default hw_limit=4, per_owner_cap = 4/2 = 2: 1st & 2nd pass, 3rd returns -EAGAIN! */
+                /* 1.3.49 default ws_app_cap=1: 1st passes, 2nd returns -EAGAIN while WS is active */
                 int r_s1 = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
                 int r_s2 = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
-                int r_s3 = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
-                if (r_s1 != 0 || r_s2 != 0 || r_s3 != -EAGAIN) def_hw4_ok = 0;
+                if (r_s1 != 0 || r_s2 != -EAGAIN) def_hw4_ok = 0;
+                /* With ws_app_cap=0, per_owner_cap = hw_limit/2 = 2: 2nd now passes, 3rd returns -EAGAIN! */
+                ls_render_set_sched_ws_app_cap(r4, 0);
+                int r_s2b = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
+                int r_s3  = ls_render_gf_ioctl(r4, LS_GF_CS, &cs);
+                if (r_s2b != 0 || r_s3 != -EAGAIN) def_hw4_ok = 0;
                 ls_render_destroy(r4);
             }
         }
@@ -2729,6 +2738,170 @@ int main(void) {
         printf("  [CHECK X] 1.3.48 Ring1 GCE 2D Tiled shared VRAM -> BAR0 scanout detile (gce_submits %llu->%llu): %s\n",
                (unsigned long long)gce_before, (unsigned long long)gce_after, okx ? "PASS" : "FAIL");
         if (!okx) fails++;
+    }
+
+    /* CHECK Y: 1.3.49 Lock-free tiled scanout detile (never stalls on unrelated app Ring0 fence)
+     *          + WindowServer-active Ring0 contention cap (ws_app_cap=1 with hw_limit=4) */
+    {
+        int oky = 1;
+        uint32_t y_eagain_r0 = 0u, y_eagain_gce = 0u, y_ws_cap_hit = 0u, y_idle_2ok = 0u;
+        ls_render_env envY = env;
+        envY.now_ns_fn = test_y_now_ns;
+        envY.udelay_fn = NULL;
+        g_y_now_ns = 1000000000ULL;
+        ls_render_dev *rY = ls_render_create(&envY);
+        if (!rY || ls_render_hw_init(rY) != 0) {
+            oky = 0;
+        } else {
+            ls_render_set_surfshare_tiled(rY, 1);
+            ls_render_set_sched_config(rY, 1, 4);
+            ls_render_set_sched_ws_app_cap(rY, 1);
+
+            const uint64_t owWS   = 0x57531349ULL;
+            const uint64_t owGame = 0x67611349ULL;
+            uint64_t vaWS = 0ULL, vaGame = 0ULL;
+
+            ls_render_set_owner_proc(rY, owWS, 177, "WindowServer");
+            {
+                ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi gm = { 0 };
+                if (ls_render_gf_ioctl(rY, LS_GF_GEM_CREATE, &gc) != 0) oky = 0;
+                gm.buffer = gc.buffer;
+                if (ls_render_gf_ioctl(rY, LS_GF_GEM_MAP_VA, &gm) != 0) oky = 0;
+                vaWS = gm.gpu_va;
+            }
+            ls_render_set_owner_proc(rY, owGame, 4949, "ChromeHelper");
+            {
+                ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi gm = { 0 };
+                if (ls_render_gf_ioctl(rY, LS_GF_GEM_CREATE, &gc) != 0) oky = 0;
+                gm.buffer = gc.buffer;
+                if (ls_render_gf_ioctl(rY, LS_GF_GEM_MAP_VA, &gm) != 0) oky = 0;
+                vaGame = gm.gpu_va;
+            }
+
+            /* Open 2D Tiled shared scanout surface owned by WindowServer */
+            ls_render_set_owner(rY, owWS);
+            const uint32_t w = 256u, h = 256u, bpp = 4u, pitch = 256u * 4u;
+            const uint64_t lin_bytes = (uint64_t)pitch * (uint64_t)h;
+            ls_surf_open_meta m = { LS_SURF_OPEN_IN_TILED, w, h, pitch, bpp, 0x0ccu };
+            uint32_t hnd = 0u, out_fl = 0u;
+            uint64_t act_sz = 0ULL;
+            if (ls_render_surf_open_ex(rY, 0x4949u, 0u, lin_bytes, 1u, &m, &hnd, &act_sz, &out_fl) != 0) oky = 0;
+
+            uint64_t r0_foff = ls_render_get_fence_vram_off(rY);
+            volatile uint64_t *r0_f = (volatile uint64_t *)(g_vram_base + r0_foff);
+
+            /* Part 1A: WindowServer submits Ring0 GFX -> SURF_DIRTY records fWS; while fWS unretired,
+             * tiled scanout detile MUST return -EAGAIN pointing to Ring0 fWS (lock-free!). */
+            ls_dma_info_uapi dmWS   = { .dma_gpu_va = vaWS,   .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_dma_info_uapi dmGame = { .dma_gpu_va = vaGame, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi csWS = { 0 }, csGame = { 0 };
+            csWS.context = 1; csWS.dma_count = 1; csWS.dma_info = (uint64_t)(uintptr_t)&dmWS;
+            csGame.context = 1; csGame.dma_count = 1; csGame.dma_info = (uint64_t)(uintptr_t)&dmGame;
+
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csWS) != 0) oky = 0;
+            ls_render_diag dy;
+            ls_render_get_diag(rY, &dy);
+            uint64_t fWS = dy.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dy.ring0_tail_bytes, 4);
+            ls_render_surf_note_dirty(rY, 0x4949u, 0u, owWS);
+
+            uint64_t tf = 0ULL, foff = 0ULL;
+            int rc_wait_r0 = ls_render_blit_tiled_shared_submit(rY, 0x4949u, lin_bytes, 0x100000ULL, &tf, &foff);
+            if (rc_wait_r0 == -EAGAIN &&
+                ls_render_get_pending_wait_fence(rY) == fWS &&
+                ls_render_get_pending_wait_fence_off(rY) == r0_foff) {
+                y_eagain_r0 = 1u;
+            } else {
+                oky = 0;
+            }
+
+            /* Part 1B: Retire fWS, then submit UNRETIRED heavy game draw fGame on Ring0.
+             * Tiled scanout blit MUST succeed IMMEDIATELY without blocking on fGame! */
+            *r0_f = fWS;
+            ls_render_set_owner(rY, owGame);
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) != 0) oky = 0;
+            ls_render_get_diag(rY, &dy);
+            uint64_t fGame = dy.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dy.ring0_tail_bytes, 4);
+            if (fGame <= fWS || *r0_f >= fGame) oky = 0;
+
+            ls_render_set_owner(rY, owWS);
+            if (ls_render_blit_tiled_shared_submit(rY, 0x4949u, lin_bytes, 0x100000ULL, &tf, &foff) != 0 ||
+                tf == 0ULL || foff == r0_foff) {
+                oky = 0;
+            }
+
+            /* Part 1C: While Ring1 GCE fence tf is unretired, next tiled blit MUST return -EAGAIN
+             * pointing to Ring1 GCE fence (foff != r0_foff), then succeed once Ring1 fence retires. */
+            uint64_t tf2 = 0ULL, foff2 = 0ULL;
+            int rc_wait_gce = ls_render_blit_tiled_shared_submit(rY, 0x4949u, lin_bytes, 0x100000ULL, &tf2, &foff2);
+            if (rc_wait_gce == -EAGAIN &&
+                ls_render_get_pending_wait_fence(rY) == tf &&
+                ls_render_get_pending_wait_fence_off(rY) == foff) {
+                y_eagain_gce = 1u;
+            } else {
+                oky = 0;
+            }
+            ls_render_get_diag(rY, &dy);
+            *(volatile uint64_t *)(g_vram_base + foff) = tf;
+            memcpy(g_mmio_base + 0x10014, &dy.ring1_tail_bytes, 4);
+            if (ls_render_blit_tiled_shared_submit(rY, 0x4949u, lin_bytes, 0x100000ULL, &tf2, &foff2) != 0 ||
+                tf2 != tf + 1ULL) {
+                oky = 0;
+            }
+            ls_render_get_diag(rY, &dy);
+            *(volatile uint64_t *)(g_vram_base + foff2) = tf2;
+            memcpy(g_mmio_base + 0x10014, &dy.ring1_tail_bytes, 4);
+
+            /* Part 2A: ws_app_cap=1 with hw_limit=4 while WindowServer active (t = 1.05s, within 250ms):
+             * owGame already has 1 in-flight (fGame) -> 2nd submit MUST return -EAGAIN, while owWS bypasses! */
+            g_y_now_ns = 1050000000ULL;
+            ls_render_set_owner(rY, owGame);
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) == -EAGAIN &&
+                ls_render_get_pending_wait_fence(rY) == fGame &&
+                ls_render_get_pending_wait_fence_off(rY) == r0_foff) {
+                y_ws_cap_hit = 1u;
+            } else {
+                oky = 0;
+            }
+            /* WindowServer bypasses while owGame is capped */
+            ls_render_set_owner(rY, owWS);
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csWS) != 0) oky = 0;
+            ls_render_get_diag(rY, &dy);
+            *r0_f = dy.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dy.ring0_tail_bytes, 4);
+
+            /* Part 2B: ws_app_cap=0 rollback while WindowServer active -> per_owner_cap returns to limit/2=2 */
+            ls_render_set_sched_ws_app_cap(rY, 0);
+            ls_render_set_owner(rY, owGame);
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) != 0) oky = 0;
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) != 0) oky = 0;
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) != -EAGAIN) oky = 0;
+            ls_render_get_diag(rY, &dy);
+            *r0_f = dy.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dy.ring0_tail_bytes, 4);
+
+            /* Part 2C: Re-enable ws_app_cap=1, advance clock >250ms (WindowServer idle) -> owGame gets full hw_limit=4 */
+            ls_render_set_sched_ws_app_cap(rY, 1);
+            g_y_now_ns = 2000000000ULL;
+            if (ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) == 0 &&
+                ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) == 0 &&
+                ls_render_gf_ioctl(rY, LS_GF_CS, &csGame) == 0) {
+                y_idle_2ok = 1u;
+            } else {
+                oky = 0;
+            }
+            ls_render_get_diag(rY, &dy);
+            *r0_f = dy.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dy.ring0_tail_bytes, 4);
+
+            ls_render_destroy(rY);
+        }
+        printf("  [CHECK Y] 1.3.49 Lock-free tiled scanout detile + WS-active Ring0 cap (r0_eagain=%u gce_eagain=%u ws_cap=%u idle_unthrottled=%u): %s\n",
+               y_eagain_r0, y_eagain_gce, y_ws_cap_hit, y_idle_2ok, oky ? "PASS" : "FAIL");
+        if (!oky) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
