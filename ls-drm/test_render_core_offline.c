@@ -2621,6 +2621,63 @@ int main(void) {
         if (!okv) fails++;
     }
 
+    /* [CHECK W] 1.3.37 VPU lock-split hw_pid_vpu_pins eviction protection:
+     * Pinning a VPU owner's hw procid MUST prevent Ring0/other-VM LRU eviction across >13 VMs
+     * even when hw_pid_fence==0, and unpinning MUST immediately restore normal LRU eviction. */
+    {
+        int okw = 1;
+        int pin_dec = 0, pin_enc = 0;
+        uint32_t l0_dec = 0, l0_enc = 0;
+        ls_render_dev *rW = ls_render_create(&env);
+        if (!rW || ls_render_hw_init(rW) != 0) {
+            okw = 0;
+        } else {
+            const uint64_t owDec = 0x56505501ULL;
+            const uint64_t owEnc = 0x56505502ULL;
+            if (ls_render_vpu_pin_vm_mmu(rW, owDec, &pin_dec, &l0_dec) != 0 || pin_dec < 1 || pin_dec > 13 || l0_dec == 0u) okw = 0;
+            if (ls_render_vpu_pin_vm_mmu(rW, owEnc, &pin_enc, &l0_enc) != 0 || pin_enc < 1 || pin_enc > 13 || pin_enc == pin_dec) okw = 0;
+            /* Nested pin on same owner (refcount=2) */
+            int pin_dec2 = 0; uint32_t l0_dec2 = 0;
+            if (ls_render_vpu_pin_vm_mmu(rW, owDec, &pin_dec2, &l0_dec2) != 0 || pin_dec2 != pin_dec || l0_dec2 != l0_dec) okw = 0;
+
+            /* Churn 20 distinct Ring0 owners through all 13 hw procid slots — pinned DEC/ENC procids MUST survive! */
+            for (int k = 0; k < 20; k++) {
+                uint64_t ow = 0x77000000ULL + (uint64_t)k;
+                int pid = 0; uint32_t l0 = 0;
+                if (ls_render_get_owner_vm_mmu(rW, ow, &pid, &l0) != 0 || pid < 1 || pid > 13) { okw = 0; break; }
+                if (pid == pin_dec || pid == pin_enc) { okw = 0; break; }
+            }
+            if (ls_render_owner_procid(rW, owDec) != pin_dec) okw = 0;
+            if (ls_render_owner_procid(rW, owEnc) != pin_enc) okw = 0;
+
+            /* Unpin once on owDec (refcount 2 -> 1): MUST STILL be protected! */
+            ls_render_vpu_unpin_procid(rW, pin_dec);
+            for (int k = 20; k < 35; k++) {
+                uint64_t ow = 0x77000000ULL + (uint64_t)k;
+                int pid = 0; uint32_t l0 = 0;
+                if (ls_render_get_owner_vm_mmu(rW, ow, &pid, &l0) != 0 || pid == pin_dec || pid == pin_enc) { okw = 0; break; }
+            }
+            if (ls_render_owner_procid(rW, owDec) != pin_dec) okw = 0;
+
+            /* Final unpin on owDec (1 -> 0) and owEnc (1 -> 0): LRU eviction MUST now reclaim them cleanly */
+            ls_render_vpu_unpin_procid(rW, pin_dec);
+            ls_render_vpu_unpin_procid(rW, pin_enc);
+            int evicted_dec = 0, evicted_enc = 0;
+            for (int k = 35; k < 55; k++) {
+                uint64_t ow = 0x77000000ULL + (uint64_t)k;
+                int pid = 0; uint32_t l0 = 0;
+                if (ls_render_get_owner_vm_mmu(rW, ow, &pid, &l0) != 0) { okw = 0; break; }
+                if (pid == pin_dec) evicted_dec = 1;
+                if (pid == pin_enc) evicted_enc = 1;
+            }
+            if (!evicted_dec || !evicted_enc) okw = 0;
+            ls_render_destroy(rW);
+        }
+        printf("  [CHECK W] 1.3.37 VPU hw_pid_vpu_pins eviction protection (dec_pid=%d enc_pid=%d, 20-VM churn + refcount + unpin): %s\n",
+               pin_dec, pin_enc, okw ? "PASS" : "FAIL");
+        if (!okw) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

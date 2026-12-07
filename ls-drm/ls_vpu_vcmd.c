@@ -211,17 +211,62 @@ static int vcmd_exec_sync(const ls_vpu_state *v, uint32_t vcmd_off,
     /* Trigger execution */
     v_w32(v, vcmd_off + VCMD_REG_CTRL, 0x21u);           /* MASTER_OUT_CLK_GATE_DISABLE=1, START=1 */
 
-    /* Fast-poll 200 us, then 1 ms sleep up to timeout_ms */
+    /* 1.3.37 3-stage adaptive wait (zero HW/IRQ changes; matches lsdrm_wait_fence_deadline):
+     *   Stage 1 (0..200 us):    20 x udelay(10)       — covers init cmdbufs & tiny slices
+     *   Stage 2 (0.2..40 ms):   clock_delay_until(200) — 0% CPU spin, ~200 us wakeup (eliminates IOSleep(1) 1.5-3.4 ms cliff)
+     *   Stage 3 (>40 ms):       IOSleep(1) to deadline — zero overhead on abnormal/hang waits */
     uint32_t irq = 0;
     for (uint32_t i = 0; i < 20u; i++) {
         irq = v_r32(v, vcmd_off + VCMD_REG_IRQ_STATUS);
-        if (irq != 0u) break;
+        if (irq != 0u) {
+            if (v->env.note_wait_stage) v->env.note_wait_stage(0);
+            break;
+        }
         if (v->env.udelay) v->env.udelay(10);
     }
-    for (uint32_t ms = 0; irq == 0u && ms < timeout_ms; ms++) {
-        if (v->env.msleep) v->env.msleep(1);
-        else if (v->env.udelay) v->env.udelay(1000);
+    if (irq == 0u) {
         irq = v_r32(v, vcmd_off + VCMD_REG_IRQ_STATUS);
+        if (irq != 0u && v->env.note_wait_stage) v->env.note_wait_stage(0);
+    }
+    if (irq == 0u && timeout_ms > 0u) {
+        int fastwait = (!v->env.fastwait_enabled || *v->env.fastwait_enabled != 0) &&
+                       (v->env.usleep_subms != NULL);
+        if (v->env.now_ns) {
+            uint64_t t0       = v->env.now_ns();
+            uint64_t deadline = t0 + (uint64_t)timeout_ms * 1000000ULL;
+            if (fastwait) {
+                uint64_t us_end = t0 + 40000000ULL; /* 40 ms covers 1080p/4K/8K frames */
+                if (us_end > deadline) us_end = deadline;
+                for (;;) {
+                    uint64_t now = v->env.now_ns();
+                    if (now >= us_end) break;
+                    uint64_t rem_us = (us_end - now) / 1000ULL;
+                    uint32_t step_us = (rem_us > 200ULL) ? 200u : (rem_us > 0ULL ? (uint32_t)rem_us : 1u);
+                    v->env.usleep_subms(step_us);
+                    irq = v_r32(v, vcmd_off + VCMD_REG_IRQ_STATUS);
+                    if (irq != 0u) {
+                        if (v->env.note_wait_stage) v->env.note_wait_stage(1);
+                        break;
+                    }
+                }
+            }
+            while (irq == 0u && v->env.now_ns() < deadline) {
+                if (v->env.msleep) v->env.msleep(1);
+                else if (v->env.udelay) v->env.udelay(1000);
+                irq = v_r32(v, vcmd_off + VCMD_REG_IRQ_STATUS);
+                if (irq != 0u) {
+                    if (v->env.note_wait_stage) v->env.note_wait_stage(2);
+                    break;
+                }
+            }
+        } else {
+            for (uint32_t ms = 0; irq == 0u && ms < timeout_ms; ms++) {
+                if (v->env.msleep) v->env.msleep(1);
+                else if (v->env.udelay) v->env.udelay(1000);
+                irq = v_r32(v, vcmd_off + VCMD_REG_IRQ_STATUS);
+                if (irq != 0u && v->env.note_wait_stage) v->env.note_wait_stage(2);
+            }
+        }
     }
 
     /* Acknowledge IRQ and return VCMD to IDLE */
@@ -363,9 +408,16 @@ int ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env) {
     return 0;
 }
 
+int ls_vpu_is_dec_cmd(uint32_t gf_cmd) {
+    return (gf_cmd >= LS_VCMD_DEC_GET_CMDBUF_PARAM && gf_cmd <= LS_VCMD_DEC_POLLING_CMDBUF);
+}
+
+int ls_vpu_is_enc_cmd(uint32_t gf_cmd) {
+    return (gf_cmd >= LS_VCMD_ENC_GET_CMDBUF_PARAM && gf_cmd <= LS_VCMD_ENC_GET_MMU_ENABLE);
+}
+
 int ls_vpu_is_vcmd_cmd(uint32_t gf_cmd) {
-    return (gf_cmd >= LS_VCMD_DEC_GET_CMDBUF_PARAM && gf_cmd <= LS_VCMD_DEC_POLLING_CMDBUF) ||
-           (gf_cmd >= LS_VCMD_ENC_GET_CMDBUF_PARAM && gf_cmd <= LS_VCMD_ENC_GET_MMU_ENABLE);
+    return ls_vpu_is_dec_cmd(gf_cmd) || ls_vpu_is_enc_cmd(gf_cmd);
 }
 
 static int alloc_slot(ls_vpu_slot *slots, uint64_t owner_id, uint16_t core_id, uint16_t *id_out) {
@@ -383,7 +435,8 @@ static int alloc_slot(ls_vpu_slot *slots, uint64_t owner_id, uint16_t core_id, u
     return -ENOMEM;
 }
 
-int ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id) {
+int ls_vpu_ioctl_ex(ls_vpu_state *v, uint32_t gf_cmd, void *data,
+                    uint64_t owner_id, const ls_vpu_mmu_info *mmu) {
     if (!v || !v->inited || !data) return -ENODEV;
 
     switch (gf_cmd) {
@@ -445,15 +498,26 @@ int ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id
         uint32_t nwords   = p->cmdbuf_size / 4u;
 
         /* Fill GPU MMU indicator (proc_id + L0 page table >> 9) + end fence (hantro_vcmd.c:2148) */
-        if (v->env.get_vm_mmu && nwords >= 24u) {
+        if (nwords >= 24u) {
             int proc_id = 1;
             uint32_t l0_shr9 = 0;
-            if (v->env.get_vm_mmu(v->env.vm_ctx, owner_id, &proc_id, &l0_shr9) == 0) {
+            int has_mmu = 0;
+            if (mmu) {
+                if (mmu->valid) {
+                    proc_id = mmu->proc_id;
+                    l0_shr9 = mmu->l0_off_shr9;
+                    has_mmu = 1;
+                }
+            } else if (v->env.get_vm_mmu &&
+                       v->env.get_vm_mmu(v->env.vm_ctx, owner_id, &proc_id, &l0_shr9) == 0) {
+                has_mmu = 1;
+            }
+            if (has_mmu) {
                 uint32_t *cb_ptr = cb;
                 uint64_t fence_bus = reg_bus + 4096u;
                 ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(&cb_ptr, p->cmdbuf_size,
                                                               proc_id, l0_shr9,
-                                                              fence_bus, ++v->fence_seq);
+                                                              fence_bus, ++v->dec_fence_seq);
             }
         }
 
@@ -583,15 +647,26 @@ int ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id
         uint64_t reg_bus  = pool_bus + LS_VPU_CMDBUF_POOL_SIZE * 2u;
         uint64_t cb_bus   = pool_bus + (uint64_t)id * LS_VPU_CMDBUF_UNIT_SIZE;
         uint32_t *cb      = (uint32_t *)(v->env.vram_cpu_base + v->env.enc_vram_off + (uint64_t)id * LS_VPU_CMDBUF_UNIT_SIZE);
-        if (v->env.get_vm_mmu && p->cmdbuf_size >= 96u) {
+        if (p->cmdbuf_size >= 96u) {
             int proc_id = 1;
             uint32_t l0_shr9 = 0;
-            if (v->env.get_vm_mmu(v->env.vm_ctx, owner_id, &proc_id, &l0_shr9) == 0) {
+            int has_mmu = 0;
+            if (mmu) {
+                if (mmu->valid) {
+                    proc_id = mmu->proc_id;
+                    l0_shr9 = mmu->l0_off_shr9;
+                    has_mmu = 1;
+                }
+            } else if (v->env.get_vm_mmu &&
+                       v->env.get_vm_mmu(v->env.vm_ctx, owner_id, &proc_id, &l0_shr9) == 0) {
+                has_mmu = 1;
+            }
+            if (has_mmu) {
                 uint32_t *cb_ptr = cb;
                 uint64_t fence_bus = reg_bus + 4096u;
                 ls_gf_hw_get_vcmd_fill_indicator_and_end_cmds(&cb_ptr, p->cmdbuf_size,
                                                               proc_id, l0_shr9,
-                                                              fence_bus, ++v->fence_seq);
+                                                              fence_bus, ++v->enc_fence_seq);
             }
         }
         uint32_t irq = 0;
@@ -628,6 +703,10 @@ int ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id
     default:
         return -EINVAL;
     }
+}
+
+int ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id) {
+    return ls_vpu_ioctl_ex(v, gf_cmd, data, owner_id, NULL);
 }
 
 void ls_vpu_cleanup_owner(ls_vpu_state *v, uint64_t owner_id) {

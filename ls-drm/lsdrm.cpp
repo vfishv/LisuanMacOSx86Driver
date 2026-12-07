@@ -70,7 +70,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.31)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.37)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -117,6 +117,11 @@ static void k_udelay(uint32_t us) {
 }
 static void k_msleep(uint32_t ms) {
     IOSleep(ms);
+}
+static void k_usleep_subms(uint32_t us) {
+    uint64_t dl = 0;
+    clock_interval_to_deadline(us ? us : 1u, kMicrosecondScale, &dl);
+    clock_delay_until(dl);
 }
 static uint64_t k_now_ns(void) {
     uint64_t ab = 0, ns = 0;
@@ -242,9 +247,13 @@ struct LsDRMSlot {
     uint32_t         preDmc1c[6];
 };
 
+/* Strict global lock hierarchy (zero ABBA cycles):
+ *   gMailboxLock -> gVpuDecLock -> gVpuEncLock -> gLock -> gFenceWaitLock */
 static LsDRMSlot gSlots[kMaxDevices];
 static IOLock   *gLock = nullptr;
 static IOLock   *gMailboxLock = nullptr;
+static IOLock   *gVpuDecLock = nullptr;
+static IOLock   *gVpuEncLock = nullptr;
 static IOLock   *gFenceWaitLock = nullptr;
 static int       gFenceWaitChan = 0;
 static int       gMajor = -1;
@@ -327,8 +336,20 @@ static int k_vpu_get_vm_mmu(void *ctx, uint64_t owner_id, int *proc_id, uint32_t
     return ls_render_get_owner_vm_mmu((ls_render_dev *)ctx, owner_id, proc_id, l0_off_shr9);
 }
 
-static uint32_t  gVpuDecJobs      = 0; /* Total completed VC9000D VCMD jobs */
-static uint32_t  gVpuEncJobs      = 0; /* Total completed VC9000E VCMD jobs */
+static uint32_t  gVpuDecJobs         = 0; /* Total completed VC9000D VCMD jobs */
+static uint32_t  gVpuEncJobs         = 0; /* Total completed VC9000E VCMD jobs */
+static int       gVpuFastWaitEnabled = 1; /* RW sysctl debug.lsdrm_vpu_fastwait (1=200us sub-ms, 0=legacy IOSleep(1)) */
+static uint32_t  gVpuWaitSpinHits    = 0; /* RO sysctl debug.lsdrm_vpu_wait_spin */
+static uint32_t  gVpuWaitUsHits      = 0; /* RO sysctl debug.lsdrm_vpu_wait_us */
+static uint32_t  gVpuWaitMsHits      = 0; /* RO sysctl debug.lsdrm_vpu_wait_ms */
+static uint32_t  gVpuParallelHits    = 0; /* RO sysctl debug.lsdrm_vpu_parallel (DEC & ENC executing simultaneously) */
+static uint32_t  gVpuActiveMask      = 0; /* bit0=DEC active, bit1=ENC active (atomic lock-free) */
+
+static void k_vpu_note_wait_stage(int stage) {
+    if (stage == 0)      OSIncrementAtomic((volatile SInt32 *)&gVpuWaitSpinHits);
+    else if (stage == 1) OSIncrementAtomic((volatile SInt32 *)&gVpuWaitUsHits);
+    else                 OSIncrementAtomic((volatile SInt32 *)&gVpuWaitMsHits);
+}
 
 static IOPMPowerState kLsDrmPowerStates[2] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -381,11 +402,15 @@ static void lsdrm_arm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
 static void lsdrm_disarm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
 
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
-    if (slotIdx < 0 || slotIdx >= kMaxDevices || !gMailboxLock || !gLock) return ENXIO;
+    if (slotIdx < 0 || slotIdx >= kMaxDevices || !gMailboxLock || !gVpuDecLock || !gVpuEncLock || !gLock) return ENXIO;
     IOLockLock(gMailboxLock);
+    IOLockLock(gVpuDecLock);
+    IOLockLock(gVpuEncLock);
     IOLockLock(gLock);
     if (expectedReset != UINT32_MAX && gResetCount != expectedReset) {
         IOLockUnlock(gLock);
+        IOLockUnlock(gVpuEncLock);
+        IOLockUnlock(gVpuDecLock);
         IOLockUnlock(gMailboxLock);
         return 0; /* another thread already recovered this hang */
     }
@@ -425,6 +450,8 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
         }
     }
     IOLockUnlock(gLock);
+    IOLockUnlock(gVpuEncLock);
+    IOLockUnlock(gVpuDecLock);
     if (boostMmio) {
         ls_gf_set_boost_lock(boostMmio, 1u);
         IOSleep(10);
@@ -628,10 +655,14 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
                 venv.enc_vram_off  = encOff;
                 venv.r32           = k_mmio_r32;
                 venv.w32           = k_mmio_w32;
-                venv.udelay        = k_udelay;
-                venv.msleep        = k_msleep;
-                venv.get_vm_mmu    = k_vpu_get_vm_mmu;
-                venv.vm_ctx        = sl.rdev;
+                venv.udelay           = k_udelay;
+                venv.msleep           = k_msleep;
+                venv.usleep_subms     = k_usleep_subms;
+                venv.now_ns           = k_now_ns;
+                venv.fastwait_enabled = &gVpuFastWaitEnabled;
+                venv.note_wait_stage  = k_vpu_note_wait_stage;
+                venv.get_vm_mmu       = k_vpu_get_vm_mmu;
+                venv.vm_ctx           = sl.rdev;
                 ls_vpu_init(sl.vpu, &venv);
                 gVpuDecAsic = sl.vpu->dec_asic_id;
                 gVpuEncAsic = sl.vpu->enc_asic_id[0];
@@ -982,23 +1013,29 @@ static void lsdrm_cleanup_task(int s, task_t t) {
                 }
             }
         }
-        if (n == 0) {
-            uint64_t oid = (uint64_t)(uintptr_t)t;
-            for (int i = 0; i < kMaxScanoutSurfs; i++) {
-                if (sl.vramSurfs[i].used && sl.vramSurfs[i].ownerId == oid) {
-                    uint32_t sid = sl.vramSurfs[i].surfaceId;
-                    lsdrm_clear_vram_surf_locked(sl.vramSurfs[i]);
-                    if (sl.rdev) ls_render_blit_vram_invalidate(sl.rdev, sid);
-                }
-            }
-            if (sl.rdev) ls_render_release_owner(sl.rdev, oid);
-            if (sl.vpu)  ls_vpu_cleanup_owner(sl.vpu, oid);
-            IOLockUnlock(gLock);
-            break;
-        }
         IOLockUnlock(gLock);
+        if (n == 0) break;
         for (int i = 0; i < n; i++) if (batch[i]) batch[i]->release();
     }
+    /* Strict lock order: gVpuDecLock -> gVpuEncLock -> gLock.
+     * Drains any in-flight VC9000D/VC9000E DMA BEFORE releasing this owner's BOs & L0/L1/L2 page tables! */
+    if (gVpuDecLock) IOLockLock(gVpuDecLock);
+    if (gVpuEncLock) IOLockLock(gVpuEncLock);
+    IOLockLock(gLock);
+    LsDRMSlot &sl = gSlots[s];
+    uint64_t oid = (uint64_t)(uintptr_t)t;
+    for (int i = 0; i < kMaxScanoutSurfs; i++) {
+        if (sl.vramSurfs[i].used && sl.vramSurfs[i].ownerId == oid) {
+            uint32_t sid = sl.vramSurfs[i].surfaceId;
+            lsdrm_clear_vram_surf_locked(sl.vramSurfs[i]);
+            if (sl.rdev) ls_render_blit_vram_invalidate(sl.rdev, sid);
+        }
+    }
+    if (sl.vpu)  ls_vpu_cleanup_owner(sl.vpu, oid);
+    if (sl.rdev) ls_render_release_owner(sl.rdev, oid);
+    IOLockUnlock(gLock);
+    if (gVpuEncLock) IOLockUnlock(gVpuEncLock);
+    if (gVpuDecLock) IOLockUnlock(gVpuDecLock);
 }
 
 static int lsdrm_close(dev_t dev, int flags, int devtype, struct proc *p) {
@@ -1432,6 +1469,171 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
     return err;
 }
 
+/* 1.3.37 Lock-split VPU VCMD ioctl dispatcher (called with ZERO locks held):
+ *   - VC9000D (0x25..0x2b, 0x58000) holds ONLY gVpuDecLock;
+ *   - VC9000E (0x40..0x48, 0x60000/0x62000) holds ONLY gVpuEncLock;
+ *   - gLock is acquired ONLY briefly (~1 us) for lazy init, ban check, hw_pid_vpu_pins
+ *     pin/unpin (preventing Ring0/Ring1 LRU eviction of in-flight VPU proc_id), and
+ *     accounting — NEVER held across vcmd_exec_sync (0.5-16 ms)!
+ *   - Lock order strictly obeys gMailboxLock -> gVpuDecLock -> gVpuEncLock -> gLock. */
+static int lsdrm_dispatch_vpu_ioctl(int s, uint32_t gfCmd, void *data, uint64_t ownerId) {
+    const bool isDec = (ls_vpu_is_dec_cmd(gfCmd) != 0);
+    const bool isEnc = (ls_vpu_is_enc_cmd(gfCmd) != 0);
+    if (!isDec && !isEnc) return EINVAL;
+    IOLock *vpuLock = isDec ? gVpuDecLock : gVpuEncLock;
+    if (!vpuLock || !gLock) return ENXIO;
+
+    const bool isLinkRun  = (gfCmd == LS_VCMD_DEC_LINK_RUN_CMDBUF || gfCmd == LS_VCMD_ENC_LINK_RUN_CMDBUF);
+    const bool isGetParam = (gfCmd == LS_VCMD_DEC_GET_CMDBUF_PARAM || gfCmd == LS_VCMD_ENC_GET_CMDBUF_PARAM);
+
+    uint64_t bpBudgetEnd = 0ULL;
+    bool     bpDidReset  = false;
+    ls_vpu_state *vpu = nullptr;
+    ls_vpu_mmu_info mmu {};
+    uint64_t mapPhys = 0ULL, mapSz = 0ULL;
+
+    for (;;) {
+        IOLockLock(vpuLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(vpuLock);
+            return ENXIO;
+        }
+        if (sl.suspended) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(vpuLock);
+            return EAGAIN;
+        }
+        int initErr = ensureRenderInitedLocked(sl);
+        if (initErr != 0) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(vpuLock);
+            return initErr;
+        }
+        if (!sl.vpu) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(vpuLock);
+            return ENODEV;
+        }
+        lsdrm_set_current_owner_locked(sl.rdev);
+
+        if (isLinkRun) {
+            if (sl.rdev && ls_render_is_owner_banned(sl.rdev, ownerId)) {
+                ls_render_note_banned_reject(sl.rdev);
+                IOLockUnlock(gLock);
+                IOLockUnlock(vpuLock);
+                return EIO;
+            }
+            int procId = 0;
+            uint32_t l0Shr9 = 0;
+            int mrc = sl.rdev ? ls_render_vpu_pin_vm_mmu(sl.rdev, ownerId, &procId, &l0Shr9) : -ENODEV;
+            if (mrc == -EAGAIN) {
+                if (bpBudgetEnd == 0ULL) bpBudgetEnd = k_now_ns() + 5000000000ULL;
+                uint64_t waitFence = ls_render_get_pending_wait_fence(sl.rdev);
+                uint64_t fenceOff  = ls_render_get_fence_vram_off(sl.rdev);
+                const uint8_t *bar0 = sl.bar0Map ? (const uint8_t *)sl.bar0Map->getVirtualAddress() : nullptr;
+                uint32_t startReset = gResetCount;
+                IOLockUnlock(gLock);
+                IOLockUnlock(vpuLock);
+                volatile uint64_t *fv = bar0 ? (volatile uint64_t *)(bar0 + fenceOff) : nullptr;
+                int berr = lsdrm_backpressure_wait_unlocked(s, fv, waitFence, bpBudgetEnd, startReset, &bpDidReset);
+                if (berr != 0) return berr;
+                continue;
+            }
+            if (mrc == 0) {
+                mmu.valid       = 1;
+                mmu.proc_id     = procId;
+                mmu.l0_off_shr9 = l0Shr9;
+            }
+        }
+        if (isGetParam) {
+            uint64_t vpuOff = isDec ? sl.vpuDecOff : sl.vpuEncOff;
+            mapSz   = isDec ? LS_VPU_DEC_TOTAL_POOL_SIZE : LS_VPU_ENC_TOTAL_POOL_SIZE;
+            mapPhys = sl.bar0Phys + vpuOff;
+        }
+        vpu = sl.vpu;
+        IOLockUnlock(gLock);
+        break;
+    }
+
+    const uint32_t myBit    = isDec ? 1u : 2u;
+    const uint32_t otherBit = isDec ? 2u : 1u;
+    uint64_t tStart = 0ULL;
+    if (isLinkRun) {
+        tStart = k_now_ns();
+        uint32_t prev = __atomic_fetch_or(&gVpuActiveMask, myBit, __ATOMIC_ACQ_REL);
+        if (prev & otherBit) {
+            OSIncrementAtomic((volatile SInt32 *)&gVpuParallelHits);
+        }
+    }
+
+    int rc = ls_vpu_ioctl_ex(vpu, gfCmd, data, ownerId, isLinkRun ? &mmu : nullptr);
+
+    uint64_t elapsedNs = 0ULL;
+    if (isLinkRun) {
+        __atomic_fetch_and(&gVpuActiveMask, ~myBit, __ATOMIC_RELEASE);
+        uint64_t tEnd = k_now_ns();
+        elapsedNs = (tEnd > tStart) ? (tEnd - tStart) : 200000ULL;
+    }
+
+    if (isDec) __atomic_store_n(&gVpuDecJobs, vpu->dec_jobs, __ATOMIC_RELEASE);
+    else       __atomic_store_n(&gVpuEncJobs, vpu->enc_jobs, __ATOMIC_RELEASE);
+
+    if (mmu.valid || (isLinkRun && rc == 0)) {
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (sl.used && !sl.gone && sl.rdev) {
+            if (mmu.valid) {
+                ls_render_vpu_unpin_procid(sl.rdev, mmu.proc_id);
+            }
+            if (isLinkRun && rc == 0) {
+                lsdrm_set_current_owner_locked(sl.rdev);
+                ls_render_note_vpu_submit(sl.rdev, ownerId, elapsedNs ? elapsedNs : 200000ULL);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+
+    IOLockUnlock(vpuLock);
+
+    if (rc == 0 && isGetParam) {
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            mapPhys, mapSz, kIODirectionInOut | kIOMemoryMapperNone | (kIOWriteCombineCache << kCacheShift), TASK_NULL);
+        if (!md) return ENOMEM;
+        task_t t = current_task();
+        IOMemoryMap *m = md->createMappingInTask(t, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        md->release();
+        if (!m) return ENOMEM;
+        uint64_t uva = (uint64_t)m->getAddress();
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        int freeSlot = (sl.used && !sl.gone) ? umapAllocInsertLocked(sl, 0u, t, uva, m) : -1;
+        if (freeSlot < 0) {
+            IOLockUnlock(gLock);
+            m->release();
+            return ENOMEM;
+        }
+        IOLockUnlock(gLock);
+        /* Fill userspace virtual addresses directly (replaces Linux vm_mmap) */
+        uint64_t *q = (uint64_t *)data;
+        if (isDec) {
+            /* virt_cmdbuf_addr at +0x00, virt_status_cmdbuf_addr at +0x20 */
+            q[0] = uva;
+            q[4] = uva + LS_VPU_CMDBUF_POOL_SIZE;
+        } else {
+            /* cmd_virt_addr at +0x00, status_virt_addr at +0x20, reg_virt_addr at +0x48 */
+            q[0] = uva;
+            q[4] = uva + LS_VPU_CMDBUF_POOL_SIZE;
+            q[9] = uva + LS_VPU_CMDBUF_POOL_SIZE * 2u;
+        }
+        return 0;
+    }
+
+    return rc < 0 ? -rc : rc;
+}
+
 static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *directAccel = nullptr) {
     if (s < 0 || s >= kMaxDevices) return ENXIO;
 
@@ -1512,6 +1714,16 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
         default:   /* LS_GF_QUERY_CARD_INFO */
             *(ls_adapter_info *)data = ai;
             return 0;
+        }
+    }
+
+    /* 1.3.37 Hantro VC9000D / VC9000E VCMD ioctls (0x25..0x2b dec, 0x40..0x48 enc):
+     * dispatch OUTSIDE gLock under independent gVpuDecLock / gVpuEncLock! */
+    if (nr >= LS_DRM_COMMAND_BASE && nr <= LS_DRM_COMMAND_BASE + 0x55u) {
+        uint32_t gfCmd = nr - LS_DRM_COMMAND_BASE;
+        if (ls_vpu_is_vcmd_cmd(gfCmd)) {
+            if (IOCPARM_LEN(cmd) == 0) return 0;
+            return lsdrm_dispatch_vpu_ioctl(s, gfCmd, (void *)data, (uint64_t)(uintptr_t)current_task());
         }
     }
 
@@ -1830,66 +2042,22 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
                     }
                 }
                 if (allowDec && decSz > 0u) {
-                    int rc = ls_vpu_ioctl(sl.vpu, LS_VCMD_DEC_LINK_RUN_CMDBUF, decPara, ownerId);
-                    gVpuDecJobs = sl.vpu->dec_jobs;
-                    if (rc == 0 && sl.rdev) ls_render_note_vpu_submit(sl.rdev, ownerId, 200000ULL);
+                    uint8_t decCopy[24];
+                    memcpy(decCopy, decPara, sizeof(decCopy));
                     IOLockUnlock(gLock);
-                    return rc < 0 ? -rc : rc;
+                    int rc = lsdrm_dispatch_vpu_ioctl(s, LS_VCMD_DEC_LINK_RUN_CMDBUF, decCopy, ownerId);
+                    memcpy(decPara, decCopy, sizeof(decCopy));
+                    return rc;
                 }
                 if (allowEnc && encSz > 0u) {
-                    int rc = ls_vpu_ioctl(sl.vpu, LS_VCMD_ENC_LINK_RUN_CMDBUF, encPara, ownerId);
-                    gVpuEncJobs = sl.vpu->enc_jobs;
-                    if (rc == 0 && sl.rdev) ls_render_note_vpu_submit(sl.rdev, ownerId, 200000ULL);
+                    uint8_t encCopy[20];
+                    memcpy(encCopy, encPara, sizeof(encCopy));
                     IOLockUnlock(gLock);
-                    return rc < 0 ? -rc : rc;
+                    int rc = lsdrm_dispatch_vpu_ioctl(s, LS_VCMD_ENC_LINK_RUN_CMDBUF, encCopy, ownerId);
+                    memcpy(encPara, encCopy, sizeof(encCopy));
+                    return rc;
                 }
             }
-        }
-        /* Hantro VC9000D / VC9000E VCMD ioctls (0x25..0x2b dec, 0x40..0x48 enc) */
-        if (ls_vpu_is_vcmd_cmd(gfCmd)) {
-            if (!sl.vpu) { IOLockUnlock(gLock); return ENODEV; }
-            uint64_t ownerId = (uint64_t)(uintptr_t)current_task();
-            int rc = ls_vpu_ioctl(sl.vpu, gfCmd, data, ownerId);
-            gVpuDecJobs = sl.vpu->dec_jobs;
-            gVpuEncJobs = sl.vpu->enc_jobs;
-            if (rc == 0 && (gfCmd == LS_VCMD_DEC_GET_CMDBUF_PARAM || gfCmd == LS_VCMD_ENC_GET_CMDBUF_PARAM)) {
-                uint64_t vpuOff = (gfCmd == LS_VCMD_DEC_GET_CMDBUF_PARAM) ? sl.vpuDecOff : sl.vpuEncOff;
-                uint64_t mapSz  = (gfCmd == LS_VCMD_DEC_GET_CMDBUF_PARAM) ? LS_VPU_DEC_TOTAL_POOL_SIZE : LS_VPU_ENC_TOTAL_POOL_SIZE;
-                uint64_t phys   = sl.bar0Phys + vpuOff;
-                IOLockUnlock(gLock);
-                IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
-                    phys, mapSz, kIODirectionInOut | kIOMemoryMapperNone | (kIOWriteCombineCache << kCacheShift), TASK_NULL);
-                if (!md) return ENOMEM;
-                task_t t = current_task();
-                IOMemoryMap *m = md->createMappingInTask(t, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-                md->release();
-                if (!m) return ENOMEM;
-                uint64_t uva = (uint64_t)m->getAddress();
-                IOLockLock(gLock);
-                int freeSlot = (sl.used && !sl.gone) ? umapAllocInsertLocked(sl, 0u, t, uva, m) : -1;
-                if (freeSlot < 0) {
-                    IOLockUnlock(gLock);
-                    m->release();
-                    return ENOMEM;
-                }
-                IOLockUnlock(gLock);
-                /* Fill userspace virtual addresses directly (replaces Linux vm_mmap) */
-                if (gfCmd == LS_VCMD_DEC_GET_CMDBUF_PARAM) {
-                    /* virt_cmdbuf_addr at +0x00, virt_status_cmdbuf_addr at +0x20 */
-                    uint64_t *q = (uint64_t *)data;
-                    q[0] = uva;
-                    q[4] = uva + LS_VPU_CMDBUF_POOL_SIZE;
-                } else {
-                    /* cmd_virt_addr at +0x00, status_virt_addr at +0x20, reg_virt_addr at +0x48 */
-                    uint64_t *q = (uint64_t *)data;
-                    q[0] = uva;
-                    q[4] = uva + LS_VPU_CMDBUF_POOL_SIZE;
-                    q[9] = uva + LS_VPU_CMDBUF_POOL_SIZE * 2u;
-                }
-                return 0;
-            }
-            IOLockUnlock(gLock);
-            return rc < 0 ? -rc : rc;
         }
         /* Lock-free LS_GF_SYNC_WAIT: never hold gLock while waiting on GPU fence so
          * WindowServer and other processes can submit concurrently without blocking! */
@@ -3350,11 +3518,13 @@ bool LsDRMDevice::start(IOService *provider) {
 
 IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice) {
     (void)whatDevice;
-    if (fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock) return kIOPMAckImplied;
+    if (fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock || !gVpuDecLock || !gVpuEncLock) return kIOPMAckImplied;
 
     if (ordinal == 0) {
-        /* S3 Suspend (D0 -> D3): quiesce GPU & mark suspended so no MMIO touches hardware in D3 */
+        /* S3 Suspend (D0 -> D3): quiesce VPU + GPU & mark suspended so no MMIO touches hardware in D3 */
         IOLockLock(gMailboxLock);
+        IOLockLock(gVpuDecLock);
+        IOLockLock(gVpuEncLock);
         IOLockLock(gLock);
         LsDRMSlot &sl = gSlots[fSlot];
         if (sl.used && !sl.gone && !sl.suspended) {
@@ -3369,10 +3539,14 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
             LSDRM_LOG("S3 suspend: slot %d drained, MSI IRQ disarmed & paused", fSlot);
         }
         IOLockUnlock(gLock);
+        IOLockUnlock(gVpuEncLock);
+        IOLockUnlock(gVpuDecLock);
         IOLockUnlock(gMailboxLock);
     } else {
-        /* S3 Resume (D3 -> D0): re-enable PCI, wait DMC 0xdeadbeef (lisuan_drv.c:1087), reinit MHB/MMU/Ring0 */
+        /* S3 Resume (D3 -> D0): re-enable PCI, wait DMC 0xdeadbeef (lisuan_drv.c:1087), reinit MHB/MMU/Ring0/VPU */
         IOLockLock(gMailboxLock);
+        IOLockLock(gVpuDecLock);
+        IOLockLock(gVpuEncLock);
         IOLockLock(gLock);
         LsDRMSlot &sl = gSlots[fSlot];
         uint8_t *boostMmio = nullptr;
@@ -3392,6 +3566,7 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
             }
             if (sl.hwInited && sl.rdev && !sl.readOnly) {
                 ls_render_recover_gpu(sl.rdev, 0 /* S3 resume: full MHB+CF+PCIe+MMU+Ring0 reinit */);
+                if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
                 if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                     armHwMsiIrqLocked((uint8_t *)sl.bar2Map->getVirtualAddress(), sl.rdev);
                 }
@@ -3402,10 +3577,12 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
                 boostMmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
             }
             gWakeCount++;
-            LSDRM_LOG("S3 resume #%u: slot %d dmc=%s (%u ms), MHB/MMU/Ring0 restored",
+            LSDRM_LOG("S3 resume #%u: slot %d dmc=%s (%u ms), MHB/MMU/Ring0/VPU restored",
                       gWakeCount, fSlot, dmcReady ? "ready" : "timeout", dmcMs);
         }
         IOLockUnlock(gLock);
+        IOLockUnlock(gVpuEncLock);
+        IOLockUnlock(gVpuDecLock);
         if (boostMmio) {
             ls_gf_set_boost_lock(boostMmio, 1u);
             IOSleep(10);
@@ -3419,8 +3596,11 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
 void LsDRMDevice::stop(IOService *provider) {
     PMstop();
     IOMemoryMap *bar2ToFree = nullptr;
+    ls_vpu_state *vpuFree = nullptr;
     if (fSlot >= 0) {
         if (gMailboxLock) IOLockLock(gMailboxLock);
+        if (gVpuDecLock)  IOLockLock(gVpuDecLock);
+        if (gVpuEncLock)  IOLockLock(gVpuEncLock);
         IOLockLock(gLock);
         LsDRMSlot &sl = gSlots[fSlot];
         uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
@@ -3431,6 +3611,8 @@ void LsDRMDevice::stop(IOService *provider) {
         int *boFree      = sl.umapBoBuckets;
         int *adFree      = sl.umapAddrBuckets;
         IOService *accelFree = sl.accelSvc;
+        vpuFree          = sl.vpu;
+        sl.vpu           = nullptr;
         sl.cardNode = sl.renderNode = nullptr;
         sl.umaps           = nullptr;
         sl.umapBoBuckets   = nullptr;
@@ -3444,7 +3626,10 @@ void LsDRMDevice::stop(IOService *provider) {
         bar2ToFree = sl.bar2Map;
         sl.bar2Map = nullptr;
         IOLockUnlock(gLock);
+        if (gVpuEncLock)  IOLockUnlock(gVpuEncLock);
+        if (gVpuDecLock)  IOLockUnlock(gVpuDecLock);
         if (gMailboxLock) IOLockUnlock(gMailboxLock);
+        if (vpuFree) IOFree(vpuFree, sizeof(ls_vpu_state));
         lsdrm_wake_fence_waiters();
         if (fMiscIntSrc) {
             fMiscIntSrc->disable();
@@ -3888,6 +4073,8 @@ static int lsdrm_sysctl_cg SYSCTL_HANDLER_ARGS {
     uint32_t r10768 = 0u, r1076c = 0u;
     bool applied = false;
     if (gLock) {
+        if (gVpuDecLock) IOLockLock(gVpuDecLock);
+        if (gVpuEncLock) IOLockLock(gVpuEncLock);
         IOLockLock(gLock);
         gCgEnabled = newVal;
         for (int i = 0; i < kMaxDevices; i++) {
@@ -3906,6 +4093,8 @@ static int lsdrm_sysctl_cg SYSCTL_HANDLER_ARGS {
             }
         }
         IOLockUnlock(gLock);
+        if (gVpuEncLock) IOLockUnlock(gVpuEncLock);
+        if (gVpuDecLock) IOLockUnlock(gVpuDecLock);
     } else {
         gCgEnabled = newVal;
     }
@@ -4303,8 +4492,13 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_venc0,   CTLFLAG_RD | CTLFLAG_LOCKED, &g
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_cutree,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuCutreeId,     0, "VPU VC9000E cutree VCMD HWID (BAR2+0x62000)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_dec_asic,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuDecAsic,      0, "VPU VC9000D main ASIC HWID");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_enc_asic,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuEncAsic,      0, "VPU VC9000E main ASIC HWID");
-SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_dec_jobs,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuDecJobs,      0, "VPU VC9000D completed VCMD jobs");
-SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_enc_jobs,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuEncJobs,      0, "VPU VC9000E completed VCMD jobs");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_dec_jobs,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuDecJobs,        0, "VPU VC9000D completed VCMD jobs");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_enc_jobs,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuEncJobs,        0, "VPU VC9000E completed VCMD jobs");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_vpu_fastwait,  CTLFLAG_RW | CTLFLAG_LOCKED, &gVpuFastWaitEnabled,0, "Enable adaptive 200us sub-ms VPU VCMD wait (1=200us sub-ms, 0=legacy IOSleep(1))");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_spin, CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuWaitSpinHits,   0, "VPU VCMD jobs completed in 200us fast spin");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_us,   CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuWaitUsHits,     0, "VPU VCMD jobs completed in 200us sub-ms sleep");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_ms,   CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuWaitMsHits,     0, "VPU VCMD jobs completed in 1ms IOSleep");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_parallel,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuParallelHits,   0, "VPU VC9000D+VC9000E simultaneous parallel hardware executions");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sensors,     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_sensors, "S,ls_drm_sensors_v1", "LsDRM hardware telemetry snapshot");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_enable,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_ban_enable, "I", "Quarantine guilty non-WindowServer VM on GPU hang reset (0/1, default 1, -lsnoban overrides)");
@@ -4339,11 +4533,15 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
     gLock = IOLockAlloc();
     gMailboxLock = IOLockAlloc();
+    gVpuDecLock = IOLockAlloc();
+    gVpuEncLock = IOLockAlloc();
     gFenceWaitLock = IOLockAlloc();
-    if (!gLock || !gMailboxLock || !gFenceWaitLock) {
+    if (!gLock || !gMailboxLock || !gVpuDecLock || !gVpuEncLock || !gFenceWaitLock) {
         if (gFenceWaitLock) { IOLockFree(gFenceWaitLock); gFenceWaitLock = nullptr; }
-        if (gMailboxLock) { IOLockFree(gMailboxLock); gMailboxLock = nullptr; }
-        if (gLock) { IOLockFree(gLock); gLock = nullptr; }
+        if (gVpuEncLock)    { IOLockFree(gVpuEncLock);    gVpuEncLock = nullptr; }
+        if (gVpuDecLock)    { IOLockFree(gVpuDecLock);    gVpuDecLock = nullptr; }
+        if (gMailboxLock)   { IOLockFree(gMailboxLock);   gMailboxLock = nullptr; }
+        if (gLock)          { IOLockFree(gLock);          gLock = nullptr; }
         return KERN_FAILURE;
     }
     ls_hw_ops ops = { k_mmio_r32, k_mmio_w32, k_zalloc, k_zfree, k_msleep, k_udelay };
@@ -4351,8 +4549,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     gMajor = cdevsw_add(-1, &gCdevsw);
     if (gMajor < 0) {
         IOLockFree(gFenceWaitLock); gFenceWaitLock = nullptr;
-        IOLockFree(gMailboxLock); gMailboxLock = nullptr;
-        IOLockFree(gLock); gLock = nullptr;
+        IOLockFree(gVpuEncLock);    gVpuEncLock = nullptr;
+        IOLockFree(gVpuDecLock);    gVpuDecLock = nullptr;
+        IOLockFree(gMailboxLock);   gMailboxLock = nullptr;
+        IOLockFree(gLock);          gLock = nullptr;
         LSDRM_LOG("cdevsw_add failed");
         return KERN_FAILURE;
     }
@@ -4424,6 +4624,11 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_enc_asic);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_dec_jobs);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_enc_jobs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vpu_fastwait);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vpu_wait_spin);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vpu_wait_us);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vpu_wait_ms);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vpu_parallel);
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost);
         sysctl_register_oid(&sysctl__debug_lsdrm_ban_enable);
@@ -4453,8 +4658,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.36 SurfShare-Default-ON+32B+Exact-VA-PubCache surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.37 VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -4531,6 +4736,11 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_enc_asic);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_dec_jobs);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_enc_jobs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_fastwait);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_wait_spin);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_wait_us);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_wait_ms);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_parallel);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sensors);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ban_enable);
@@ -4563,9 +4773,11 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
     gMajor = -1;
     if (gFenceWaitLock) { IOLockFree(gFenceWaitLock); gFenceWaitLock = nullptr; }
-    if (gMailboxLock) { IOLockFree(gMailboxLock); gMailboxLock = nullptr; }
-    if (gLock) { IOLockFree(gLock); gLock = nullptr; }
+    if (gVpuEncLock)    { IOLockFree(gVpuEncLock);    gVpuEncLock = nullptr; }
+    if (gVpuDecLock)    { IOLockFree(gVpuDecLock);    gVpuDecLock = nullptr; }
+    if (gMailboxLock)   { IOLockFree(gMailboxLock);   gMailboxLock = nullptr; }
+    if (gLock)          { IOLockFree(gLock);          gLock = nullptr; }
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.32", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.37", lsdrm_kmod_start, lsdrm_kmod_stop) }

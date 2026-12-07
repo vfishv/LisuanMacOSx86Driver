@@ -336,6 +336,7 @@ struct ls_render_dev {
     int           hw_pid_vm[LS_HW_PROCID_MAX + 1];
     uint64_t      hw_pid_fence[LS_HW_PROCID_MAX + 1];
     uint64_t      hw_pid_fence_gce[LS_HW_PROCID_MAX + 1];
+    uint32_t      hw_pid_vpu_pins[LS_HW_PROCID_MAX + 1]; /* 1.3.37 active VC9000D/VC9000E DMA pins (lisuan_procid.c:103-112) */
     uint64_t      hw_pid_lru[LS_HW_PROCID_MAX + 1];
     uint64_t      hw_pid_tick;
     ls_pt_l1      pt_l1[LS_MAX_PT_L1];
@@ -1041,26 +1042,27 @@ static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
         uint64_t hw_f1 = ls_gce_fence_now(d);
         int idle_pid = -1;
         uint64_t idle_lru = ~0ULL;
-        int earliest_pid = 1;
-        uint64_t earliest_fence = d->hw_pid_fence[1];
+        int earliest_pid = -1;
+        uint64_t earliest_fence = 0ULL;
         for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
             uint64_t pf  = d->hw_pid_fence[pid];
             uint64_t pf1 = d->hw_pid_fence_gce[pid];
-            int r0_idle = (pf == 0ULL || hw_f >= pf);
-            int r1_idle = (!d->gce_inited || pf1 == 0ULL || hw_f1 >= pf1);
-            if (r0_idle && r1_idle) {
+            int r0_idle  = (pf == 0ULL || hw_f >= pf);
+            int r1_idle  = (!d->gce_inited || pf1 == 0ULL || hw_f1 >= pf1);
+            int vpu_idle = (d->hw_pid_vpu_pins[pid] == 0u);
+            if (r0_idle && r1_idle && vpu_idle) {
                 if (idle_pid < 0 || d->hw_pid_lru[pid] < idle_lru) {
                     idle_pid = pid;
                     idle_lru = d->hw_pid_lru[pid];
                 }
-            } else if (!r0_idle && (pf < earliest_fence || earliest_fence == 0ULL)) {
+            } else if (!r0_idle && (earliest_pid < 0 || pf < earliest_fence)) {
                 earliest_fence = pf;
                 earliest_pid = pid;
             }
         }
         if (idle_pid < 0) {
             d->procid_wait_hits++;
-            d->pending_wait_fence = d->hw_pid_fence[earliest_pid];
+            d->pending_wait_fence = (earliest_pid >= 0) ? d->hw_pid_fence[earliest_pid] : 0ULL;
             return -EAGAIN;
         }
         chosen = idle_pid;
@@ -2233,6 +2235,7 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
         d->hw_pid_vm[pid]        = -1;
         d->hw_pid_fence[pid]     = 0;
         d->hw_pid_fence_gce[pid] = 0;
+        d->hw_pid_vpu_pins[pid]  = 0;
         d->hw_pid_lru[pid]       = 0;
     }
     return d;
@@ -2320,6 +2323,27 @@ int ls_render_get_owner_vm_mmu(ls_render_dev *d, uint64_t owner_id,
     *proc_id_out     = pid;
     *l0_off_shr9_out = (uint32_t)(vm->pt_l0_vram_off >> 9);
     return 0;
+}
+
+int ls_render_vpu_pin_vm_mmu(ls_render_dev *d, uint64_t owner_id,
+                             int *proc_id_out, uint32_t *l0_off_shr9_out) {
+    if (!d || !proc_id_out || !l0_off_shr9_out) return -EINVAL;
+    uint8_t vm_idx = 0;
+    ls_vm *vm = vm_get_or_alloc(d, owner_id, &vm_idx);
+    if (!vm) return -ENOMEM;
+    int pid = vm_acquire_hw_procid(d, vm, vm_idx);
+    if (pid < 0) return pid;
+    d->hw_pid_vpu_pins[pid]++;
+    *proc_id_out     = pid;
+    *l0_off_shr9_out = (uint32_t)(vm->pt_l0_vram_off >> 9);
+    return 0;
+}
+
+void ls_render_vpu_unpin_procid(ls_render_dev *d, int proc_id) {
+    if (!d || proc_id < 1 || proc_id > LS_HW_PROCID_MAX) return;
+    if (d->hw_pid_vpu_pins[proc_id] > 0u) {
+        d->hw_pid_vpu_pins[proc_id]--;
+    }
 }
 
 int ls_render_hw_init(ls_render_dev *d) {
@@ -3140,6 +3164,7 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
             d->hw_pid_vm[vm->procid]        = -1;
             d->hw_pid_fence[vm->procid]     = 0;
             d->hw_pid_fence_gce[vm->procid] = 0;
+            d->hw_pid_vpu_pins[vm->procid]  = 0;
         }
         notify_va_inv(d, owner_id, 0ULL, 0ULL, 1);
         vm->procid     = 0;
@@ -3813,6 +3838,7 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
         d->hw_pid_vm[pid]        = -1;
         d->hw_pid_fence[pid]     = 0;
         d->hw_pid_fence_gce[pid] = 0;
+        d->hw_pid_vpu_pins[pid]  = 0;
         d->hw_pid_lru[pid]       = 0;
     }
     for (uint8_t i = 0; i < LS_MAX_VMS; i++) {

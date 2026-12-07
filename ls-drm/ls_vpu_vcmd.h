@@ -61,9 +61,19 @@ typedef struct ls_vpu_env {
     void     (*w32)(volatile uint8_t *addr, uint32_t val);
     void     (*udelay)(uint32_t us);
     void     (*msleep)(uint32_t ms);
+    void     (*usleep_subms)(uint32_t us); /* 1.3.37 non-spinning sub-ms sleep (clock_delay_until) */
+    uint64_t (*now_ns)(void);              /* 1.3.37 monotonic uptime ns for exact timeout deadlines */
+    const volatile int *fastwait_enabled;  /* 1.3.37 RW toggle (debug.lsdrm_vpu_fastwait) */
+    void     (*note_wait_stage)(int stage);/* 1.3.37 wait stage telemetry: 0=spin, 1=200us, 2=1ms */
     int      (*get_vm_mmu)(void *ctx, uint64_t owner_id, int *proc_id, uint32_t *l0_off_shr9);
     void     *vm_ctx;
 } ls_vpu_env;
+
+typedef struct ls_vpu_mmu_info {
+    int      valid;
+    int      proc_id;
+    uint32_t l0_off_shr9;
+} ls_vpu_mmu_info;
 
 typedef struct ls_vpu_slot {
     uint8_t   used;
@@ -77,29 +87,34 @@ typedef struct ls_vpu_state {
     ls_vpu_env env;
     int        inited;
 
-    /* Active decoder VCMD core (vdec1 @ 0x58000 on LX 7G100 FE) */
+    /* Active decoder VCMD core (vdec1 @ 0x58000 on LX 7G100 FE) — guarded by gVpuDecLock */
     uint32_t   dec_core_num;
     uint32_t   dec_mmio_off;    /* 0x50000 or 0x58000 */
     uint32_t   dec_vcmd_hwid;   /* 0x43421506 */
     uint32_t   dec_asic_id;     /* VC9000D main HWID read by init cmdbuf */
     uint32_t   dec_init_irq;    /* IRQ status from init cmdbuf */
     uint32_t   dec_jobs;        /* total completed decoder cmdbufs */
+    uint64_t   dec_fence_seq;   /* 1.3.37 dedicated DEC fence sequence (zero cross-talk with ENC) */
     ls_vpu_slot dec_slots[LS_VPU_MAX_SLOTS];
 
-    /* Active encoder VCMD cores: [0]=venc0 @ 0x60000, [1]=cutree @ 0x62000 */
+    /* Active encoder VCMD cores: [0]=venc0 @ 0x60000, [1]=cutree @ 0x62000 — guarded by gVpuEncLock */
     uint32_t   enc_core_num;
     uint32_t   enc_mmio_off[2];
     uint32_t   enc_vcmd_hwid[2];
     uint32_t   enc_asic_id[2];
     uint32_t   enc_init_irq[2];
     uint32_t   enc_jobs;
-    uint64_t   fence_seq;
+    uint64_t   enc_fence_seq;   /* 1.3.37 dedicated ENC fence sequence (zero cross-talk with DEC) */
     ls_vpu_slot enc_slots[LS_VPU_MAX_SLOTS];
 } ls_vpu_state;
 
 int  ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env);
 void ls_vpu_reinit_hw(ls_vpu_state *v);
+int  ls_vpu_is_dec_cmd(uint32_t gf_cmd);
+int  ls_vpu_is_enc_cmd(uint32_t gf_cmd);
 int  ls_vpu_is_vcmd_cmd(uint32_t gf_cmd);
+int  ls_vpu_ioctl_ex(ls_vpu_state *v, uint32_t gf_cmd, void *data,
+                     uint64_t owner_id, const ls_vpu_mmu_info *mmu);
 int  ls_vpu_ioctl(ls_vpu_state *v, uint32_t gf_cmd, void *data, uint64_t owner_id);
 void ls_vpu_cleanup_owner(ls_vpu_state *v, uint64_t owner_id);
 

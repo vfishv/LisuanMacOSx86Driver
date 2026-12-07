@@ -149,6 +149,12 @@ int ls_render_alloc_vram_fixed(ls_render_dev *dev, uint64_t size, uint64_t align
                                uint64_t *vram_off_out, uint64_t *bypass_va_out);
 int ls_render_get_owner_vm_mmu(ls_render_dev *dev, uint64_t owner_id,
                                int *proc_id_out, uint32_t *l0_off_shr9_out);
+/* 1.3.37 VPU lock-split procid pin/unpin (always called under gLock):
+ * pins hw_pid_vpu_pins[proc_id] so Ring0/Ring1 LRU eviction cannot steal the
+ * hardware procid while VC9000D/VC9000E executes outside gLock. */
+int  ls_render_vpu_pin_vm_mmu(ls_render_dev *dev, uint64_t owner_id,
+                              int *proc_id_out, uint32_t *l0_off_shr9_out);
+void ls_render_vpu_unpin_procid(ls_render_dev *dev, int proc_id);
 
 /* Dispatch GF_* ioctls (cmd_idx = 0x00..0x24) */
 int ls_render_gf_ioctl(ls_render_dev *dev, uint32_t cmd_idx, void *data);
