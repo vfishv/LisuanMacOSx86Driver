@@ -800,6 +800,12 @@ static VkResult nvmtl_opaque_AllocateCommandBuffers(VkDevice dev, const VkComman
 #define VKCK(x, what) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { nvlog("vk: %s -> %d", what, r_); return -1; } } while (0)
 #include <fcntl.h>
 typedef struct { uint32_t version, surfaceID, plane, pad; uint64_t size_B; } nvmtl_vram_rec;
+typedef struct {
+    uint32_t version, surfaceID, plane, flags;
+    uint64_t size_B;
+    uint32_t width, height, row_pitch, bpp;
+    uint32_t pru_gce_fmt, reserved;
+} nvmtl_vram_rec_v4;
 static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
 static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
 static int (*pnvk_sparse)(void);
@@ -2944,6 +2950,50 @@ int nvmtl_vk_surface_share_on(void)
     }
     return 1;
 }
+int nvmtl_vk_surface_share_tiled_on(void)
+{
+    if (nvmtl_vk_vendor() != 0x4c54 || !nvmtl_vk_surface_share_on()) return 0;
+    static int env_off = -1;
+    if (env_off < 0) {
+        const char *e = getenv("NVMTL_NO_TILED_SURFSHARE");
+        env_off = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (env_off) return 0;
+    static _Atomic uint64_t next_check_ns = 0;
+    static _Atomic int kern_tiled = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check_ns, memory_order_relaxed)) {
+        int v = 0; size_t n = sizeof v;
+        const int ok = (sysctlbyname("debug.lsdrm_surfshare_tiled", &v, &n, NULL, 0) == 0 && v != 0) ? 1 : 0;
+        const int prev = atomic_exchange_explicit(&kern_tiled, ok, memory_order_relaxed);
+        atomic_store_explicit(&next_check_ns, now + 1000000000ULL, memory_order_relaxed);
+        if (prev != ok) nvlog("item 7 (0x4c54): debug.lsdrm_surfshare_tiled -> %d", ok);
+        return ok;
+    }
+    return atomic_load_explicit(&kern_tiled, memory_order_relaxed);
+}
+/* Canonical non-sRGB pru_gce_fmt for Ring1 GCE 2D hardware detile pageoff (libvulkan_gf.so:0x1a9ff0).
+ * Always returns non-sRGB bit-copy codes so sRGB and UNORM views of the same IOSurface share one
+ * backing and GCE never applies an sRGB transfer curve during VRAM -> SysMem pageoff. */
+uint32_t nvmtl_vk_pru_gce_fmt(uint32_t vkfmt)
+{
+    switch (vkfmt) {
+    case 9: case 10: case 13: case 14: case 15:        return 0x003u; /* R8_* (1 B) */
+    case 16: case 17: case 20: case 21:                return 0x043u; /* R8G8_* (2 B) */
+    case 70: case 71: case 74: case 75: case 76:       return 0x010u; /* R16_* (2 B) */
+    case 37: case 38: case 41: case 42: case 43:       return 0x0c2u; /* R8G8B8A8_* (4 B) */
+    case 44: case 50:                                  return 0x0ccu; /* B8G8R8A8_* (4 B) */
+    case 58:                                           return 0x14cu; /* A2R10G10B10_UNORM / BGR10A2 (4 B) */
+    case 64: case 68:                                  return 0x142u; /* A2B10G10R10_* / RGB10A2 (4 B) */
+    case 77: case 78: case 81: case 82: case 83:       return 0x050u; /* R16G16_* (4 B) */
+    case 98: case 99: case 100:                        return 0x020u; /* R32_* (4 B) */
+    case 122:                                          return 0x158u; /* B10G11R11_UFLOAT / RG11B10F (4 B) */
+    case 91: case 92: case 95: case 96: case 97:       return 0x0d0u; /* R16G16B16A16_* (8 B) */
+    case 101: case 102: case 103:                      return 0x060u; /* R32G32_* (8 B) */
+    case 107: case 108: case 109:                      return 0x0e0u; /* R32G32B32A32_* (16 B) */
+    default:                                           return 0u;
+    }
+}
 static int nvmtl_vk_surface_mark_newest(uint32_t surfaceID, uint32_t plane, uint32_t flags)
 {
     static int on = -1;
@@ -2985,26 +3035,36 @@ int nvmtl_vk_accel_surface_wait(void)
     IOObjectRelease(s);
     return on == 1;
 }
-int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out)
+int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, uint32_t flags,
+                             uint32_t w, uint32_t h, uint32_t row_pitch, uint32_t bpp, uint32_t pru_gce_fmt,
+                             nvk_buffer *out)
 {
     memset(out, 0, sizeof *out);
     if (!nvmtl_vk_surface_share_on() || !need) return -1;
     uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
     int mt = memtype(all, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mt < 0) return -1;
-    nvmtl_vram_rec r = { 3, surfaceID, plane, 0, (uint64_t)need };
     VkImportMemoryFdInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
                                     open("/dev/null", O_RDONLY | O_CLOEXEC) };
     if (imp.fd < 0) return -1;
     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp, need, (uint32_t)mt };
     VkDeviceMemory m = VK_NULL_HANDLE;
-    pnvk_stage_import(&r);
+    if (nvmtl_vk_vendor() == 0x4c54) {
+        nvmtl_vram_rec_v4 r4 = { 4u, surfaceID, plane, flags, (uint64_t)need, w, h, row_pitch, bpp, pru_gce_fmt, 0u };
+        pnvk_stage_import((const nvmtl_vram_rec *)&r4);
+    } else {
+        nvmtl_vram_rec r = { 3u, surfaceID, plane, 0u, (uint64_t)need };
+        pnvk_stage_import(&r);
+    }
     VkResult vr = pvkAllocateMemory(g_dev, &mai, NULL, &m);
     pnvk_stage_import(NULL);
     if (vr != VK_SUCCESS) {
         close(imp.fd);
-        static unsigned n; if (n++ < 8 || n % 1000 == 0)
-            nvlog("item 7: surface %u plane %u: family VRAM import refused (%d) - private image + copies (%u so far)", surfaceID, plane, (int)vr, n);
+        if (!(flags & NVMTL_SURF_OPEN_IN_EXISTING_ONLY)) {
+            static unsigned n; if (n++ < 8 || n % 1000 == 0)
+                nvlog("item 7: surface %u plane %u (flags 0x%x): family VRAM import refused (%d) - private image + copies (%u so far)",
+                      surfaceID, plane, flags, (int)vr, n);
+        }
         return -1;
     }
     VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, need,
@@ -3017,8 +3077,13 @@ int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_b
         return -1;
     }
     out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1; out->mtype1 = mt + 1;
+    out->tiled = (flags & NVMTL_SURF_OPEN_IN_TILED) ? 1u : 0u;
     g_buf_made++;
     return 0;
+}
+int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out)
+{
+    return nvmtl_vk_surface_vram_ex(surfaceID, plane, need, 0u, 0u, 0u, 0u, 0u, 0u, out);
 }
 int nvmtl_vk_image_create_fmt(uint32_t w, uint32_t h, int bgra, nvk_image *out) { return nvmtl_vk_image_create_mips(w, h, bgra, 1, out); }
 
@@ -12391,6 +12456,131 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
 
     nvlog("buffer texture: %ux%u VkFormat %u pitch %zu bound at %zu (%s, align %llu, size %llu, storage %d, render %d, view formats 0x%x)", w, h, vkfmt, row_pitch, at,
           g_linmod ? "DRM linear" : "LINEAR", (unsigned long long)mr.alignment, (unsigned long long)mr.size, storage, render, out->vfl);
+    return 0;
+}
+
+static int nvmtl_vk_image_create_tiled_share_lifetime_body(
+    uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
+    size_t row_pitch, uint32_t pru_gce_fmt, uint32_t open_flags,
+    int (*get_vram)(size_t need, uint32_t flags, uint32_t pru_gce_fmt, nvk_buffer *out, void *ctx),
+    void (*put_vram)(nvk_buffer *b, void *ctx), void *ctx, nvk_buffer *vb_out, nvk_image *out);
+
+int nvmtl_vk_image_create_tiled_share(
+    uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
+    size_t row_pitch, uint32_t pru_gce_fmt, uint32_t open_flags,
+    int (*get_vram)(size_t need, uint32_t flags, uint32_t pru_gce_fmt, nvk_buffer *out, void *ctx),
+    void (*put_vram)(nvk_buffer *b, void *ctx), void *ctx, nvk_buffer *vb_out, nvk_image *out)
+{
+    nvk_image pending = {0};
+    memset(vb_out, 0, sizeof *vb_out);
+    int result = nvmtl_vk_image_create_tiled_share_lifetime_body(
+        w, h, vkfmt, bpp, a8, storage, render, row_pitch, pru_gce_fmt, open_flags,
+        get_vram, put_vram, ctx, vb_out, &pending);
+    if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); memset(vb_out, 0, sizeof *vb_out); }
+    else { nvmtl_commit_image(&pending); *out = pending; }
+    return result;
+}
+
+static int nvmtl_vk_image_create_tiled_share_lifetime_body(
+    uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, int storage, int render,
+    size_t row_pitch, uint32_t pru_gce_fmt, uint32_t open_flags,
+    int (*get_vram)(size_t need, uint32_t flags, uint32_t pru_gce_fmt, nvk_buffer *out, void *ctx),
+    void (*put_vram)(nvk_buffer *b, void *ctx), void *ctx, nvk_buffer *vb_out, nvk_image *out)
+{
+    if (nvmtl_vk_init() || !w || !h || !row_pitch || !pru_gce_fmt || !get_vram || !put_vram || !vb_out) return -1;
+    { uint32_t bw = 0, bh = 0, bb = 0;
+      if (nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb)) return -1; }
+    if (!bpp) bpp = 4;
+    if (row_pitch < (size_t)w * bpp || row_pitch > UINT32_MAX || (row_pitch % bpp) != 0 || (row_pitch % 256u) != 0)
+        return -1;
+
+    PFN_vkGetPhysicalDeviceFormatProperties gfp = (PFN_vkGetPhysicalDeviceFormatProperties)
+        pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
+    VkFormatProperties fp; memset(&fp, 0, sizeof fp);
+    if (gfp) gfp(g_pdev, (VkFormat)vkfmt, &fp);
+    const VkFormatFeatureFlags of = fp.optimalTilingFeatures;
+    if (!(of & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) return -1;
+
+    /* Force COLOR_ATTACHMENT (or STORAGE) on BOTH Producer & Consumer so libvulkan_gf.so:0x1928a0
+     * (is_2d_texture_linear_opt) ALWAYS chooses 2D Tiled layout and never downgrades read-only
+     * consumers to linear! Also keep storage enabled whenever the format supports it (like private). */
+    const int canRender  = (of & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    const int canStorage = !a8 && (of & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+    if (!canRender && !canStorage) return -1;
+    (void)storage;
+    (void)render;
+    storage = canStorage ? 1 : 0;
+    render  = canRender  ? 1 : 0;
+
+    memset(out, 0, sizeof *out);
+    out->w = w; out->h = h; out->mips = 1; out->fmt = vkfmt; out->bpp = bpp;
+    out->storage = storage ? 1u : 0u; out->mtl_type = 2; out->layers = 1;
+
+    VkExternalMemoryImageCreateInfo ext = {
+        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkImageCreateInfo ici = {
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext, 0, VK_IMAGE_TYPE_2D, (VkFormat)vkfmt,
+        { w, h, 1 }, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            | (render ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u)
+            | (storage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u),
+        VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    nvmtl_vk_image_mutable(&ici, out);
+    VKCK(nvmtl_opaque_CreateImage(g_dev, &ici, NULL, &out->img), "vkCreateImage(tiled surfshare)");
+    out->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkMemoryRequirements mr;
+    pvkGetImageMemoryRequirements(g_dev, (VkImage)out->img, &mr);
+    if (!mr.size) return -1;
+
+    size_t lin_bytes = row_pitch * (size_t)h;
+    size_t need = (size_t)mr.size > lin_bytes ? (size_t)mr.size : lin_bytes;
+    size_t gran = 65536u;
+    if (mr.alignment > gran && (mr.alignment & (mr.alignment - 1u)) == 0) gran = (size_t)mr.alignment;
+    if (need > SIZE_MAX - (gran - 1u)) return -1;
+    need = (need + gran - 1u) & ~(gran - 1u);
+
+    nvk_buffer vb;
+    memset(&vb, 0, sizeof vb);
+    if (get_vram(need, open_flags | NVMTL_SURF_OPEN_IN_TILED, pru_gce_fmt, &vb, ctx) != 0) {
+        return -1;
+    }
+
+    uint32_t all = g_memp.memoryTypeCount >= 32 ? 0xffffffffu : ((1u << g_memp.memoryTypeCount) - 1u);
+    const uint32_t mbit = vb.mtype1 ? (1u << (vb.mtype1 - 1)) : all;
+    if (!vb.mem || !vb.tiled || vb.size < mr.size || (mr.memoryTypeBits & mbit) != mbit) {
+        nvlog("tiled surfshare: %ux%u fmt %u rejected on memory check (tiled=%u vb=%zu mr=%llu types=0x%x/0x%x)",
+              w, h, vkfmt, (unsigned)vb.tiled, vb.size, (unsigned long long)mr.size, mr.memoryTypeBits, mbit);
+        put_vram(&vb, ctx);
+        return -1;
+    }
+
+    out->placed = 1;
+    VkResult bvr = pvkBindImageMemory(g_dev, (VkImage)out->img, (VkDeviceMemory)vb.mem, 0);
+    if (bvr != VK_SUCCESS) {
+        nvlog("tiled surfshare: vkBindImageMemory failed (%d) for %ux%u fmt %u", (int)bvr, w, h, vkfmt);
+        put_vram(&vb, ctx);
+        return -1;
+    }
+    out->mem = vb.mem; out->alloc = 0; out->hz_off = 0; out->hz_len = mr.size;
+
+    VkComponentMapping swz = nvmtl_a8_mapping(a8);
+    VkImageViewCreateInfo vci = {
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, NULL, 0, out->img, VK_IMAGE_VIEW_TYPE_2D,
+        (VkFormat)vkfmt, swz, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+    };
+    VkResult vvr = nvmtl_opaque_CreateImageView(g_dev, &vci, NULL, &out->view);
+    if (vvr != VK_SUCCESS) {
+        nvlog("tiled surfshare: vkCreateImageView failed (%d) for %ux%u fmt %u", (int)vvr, w, h, vkfmt);
+        out->mem = NULL;
+        put_vram(&vb, ctx);
+        return -1;
+    }
+
+    *vb_out = vb;
     return 0;
 }
 

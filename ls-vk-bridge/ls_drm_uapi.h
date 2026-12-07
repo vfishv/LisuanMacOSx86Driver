@@ -72,6 +72,27 @@ struct ls_drm_surf_open {
     uint64_t actual_size;   /* [out] aligned byte size of shared VRAM backing */
 };
 
+/* V2 shared IOSurface open (LsDRM 1.3.33+): supports 2D Tiled uncompressed layout + EXISTING_ONLY */
+#define LS_SURF_OPEN_IN_TILED         (1u << 0) /* request/expect 2D Tiled uncompressed VRAM layout */
+#define LS_SURF_OPEN_IN_EXISTING_ONLY (1u << 1) /* open ONLY if already shared; never allocate or pin */
+#define LS_SURF_OPEN_OUT_CREATED      (1u << 0) /* newly allocated shared VRAM backing */
+#define LS_SURF_OPEN_OUT_TILED        (1u << 1) /* backing uses 2D Tiled uncompressed layout */
+
+struct ls_drm_surf_open_v2 {
+    uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
+    uint32_t plane;         /* [in]  IOSurface plane (0) */
+    uint64_t size;          /* [in]  required byte size (align_up(max(linear, tiled mr.size), 64K)) */
+    uint32_t handle;        /* [out] GEM handle in caller's VM backed by shared VRAM */
+    uint32_t flags;         /* [in]  LS_SURF_OPEN_IN_*  /  [out] LS_SURF_OPEN_OUT_* */
+    uint64_t actual_size;   /* [out] aligned byte size of shared VRAM backing */
+    uint32_t width;         /* [in]  surface width in pixels */
+    uint32_t height;        /* [in]  surface height in pixels */
+    uint32_t row_pitch;     /* [in]  linear IOSurface bytesPerRow (256B aligned) */
+    uint32_t bpp;           /* [in]  bytes per pixel (1, 2, 4, 8, 16) */
+    uint32_t pru_gce_fmt;   /* [in]  7G100 map_rt_fmt_to_pru_gce_fmt() code */
+    uint32_t reserved;      /* [in]  must be 0 */
+};
+
 struct ls_drm_surf_dirty {
     uint32_t surface_id;    /* [in]  IOSurfaceGetID() */
     uint32_t plane;         /* [in]  plane (bit30=TRYLOCK, bit31=GPU_MARK) */
@@ -104,6 +125,7 @@ struct ls_drm_surf_publish {
 #define LS_DRM_IOCTL_GET_CAP      _IOWR(LS_DRM_IOCTL_BASE, 0x0c, struct ls_drm_get_cap)
 #define LS_DRM_IOCTL_GET_PCIINFO  _IOR (LS_DRM_IOCTL_BASE, 0x15, struct ls_drm_pciinfo)
 
+#define LS_DRM_IOCTL_SURF_OPEN_V2 _IOWR(LS_DRM_IOCTL_BASE, 0x3a, struct ls_drm_surf_open_v2)
 #define LS_DRM_IOCTL_SURF_OPEN    _IOWR(LS_DRM_IOCTL_BASE, 0x3b, struct ls_drm_surf_open)
 #define LS_DRM_IOCTL_SURF_DIRTY   _IOWR(LS_DRM_IOCTL_BASE, 0x3c, struct ls_drm_surf_dirty)
 #define LS_DRM_IOCTL_SURF_PUBLISH _IOWR(LS_DRM_IOCTL_BASE, 0x3d, struct ls_drm_surf_publish)
@@ -248,6 +270,8 @@ struct ls_adapter_info {
 static_assert(sizeof(ls_drm_version) == 64, "ls_drm_version layout");
 static_assert(sizeof(ls_drm_pciinfo) == 16, "ls_drm_pciinfo layout");
 static_assert(sizeof(ls_drm_mmap_bo) == 32, "ls_drm_mmap_bo layout");
+static_assert(sizeof(ls_drm_surf_open) == 32, "ls_drm_surf_open layout");
+static_assert(sizeof(ls_drm_surf_open_v2) == 56, "ls_drm_surf_open_v2 layout");
 static_assert(sizeof(ls_drm_surf_open) == 32, "ls_drm_surf_open layout");
 static_assert(sizeof(ls_drm_surf_dirty) == 16, "ls_drm_surf_dirty layout");
 static_assert(sizeof(ls_drm_syncobj_create) == 8, "ls_drm_syncobj_create layout");

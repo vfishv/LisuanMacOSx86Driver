@@ -1699,6 +1699,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
+          if (r->_i.layout == 0u) r->_i.layout = 1u; /* VK_IMAGE_LAYOUT_UNDEFINED -> VK_IMAGE_LAYOUT_GENERAL */
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; }
       /* Stage 5B Zero-Copy Scanout restore: when a new/recreated/aliased NVMTLTexture wraps a

@@ -1711,19 +1711,38 @@ static void nvmtl_ic_expire_now(void)
     os_unfair_lock_unlock(&g_ic_lock);
     nvmtl_ic_destroy_all(gone, n);
 }
+static int nvmtl_ic_has_sid_locked(const nvmtl_ic *c, uint32_t sid)
+{
+    for (int i = 0; i < NVMTL_IC_SLOTS; i++)
+        if (c->s[i].id && c->s[i].sid == sid && !c->s[i].stale) return 1;
+    return 0;
+}
 // The plane-0 family VRAM of `surf` as a buffer: the shared import when the cache is on and has one, else a new import.
 // Release with nvmtl_ic_put. 0 = ok.
-static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
+static int nvmtl_ic_put(nvk_buffer *b);
+static int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t need, uint32_t flags,
+                           uint32_t w, uint32_t h, uint32_t row_pitch, uint32_t bpp, uint32_t pru_gce_fmt,
+                           nvk_buffer *out)
 {
     const uint32_t sid = IOSurfaceGetID(surf);
-    if (!nvmtl_ic_on() || need > nvmtl_ic_max_bytes()) return nvmtl_vk_surface_vram(sid, 0, need, out);
+    const uint8_t want_tiled = (flags & NVMTL_SURF_OPEN_IN_TILED) ? 1u : 0u;
+    if (!nvmtl_ic_on() || need > nvmtl_ic_max_bytes())
+        return nvmtl_vk_surface_vram_ex(sid, 0, need, flags, w, h, row_pitch, bpp, pru_gce_fmt, out);
     nvmtl_ic_expire_now();
-    const uint64_t have = nvmtl_ic_cookie_read(surf);
     os_unfair_lock_lock(&g_ic_lock);
-    const int hit = have && nvmtl_ic_acquire(&g_ic, sid, need, have, out, sizeof *out);
+    const int maybe = nvmtl_ic_has_sid_locked(&g_ic, sid);
     os_unfair_lock_unlock(&g_ic_lock);
-    if (hit) return 0;
-    if (nvmtl_vk_surface_vram(sid, 0, need, out)) return -1;
+    if (maybe) {
+        const uint64_t have = nvmtl_ic_cookie_read(surf);
+        os_unfair_lock_lock(&g_ic_lock);
+        const int hit = have && nvmtl_ic_acquire(&g_ic, sid, need, have, out, sizeof *out);
+        os_unfair_lock_unlock(&g_ic_lock);
+        if (hit) {
+            if (out->tiled == want_tiled) return 0;
+            if (!nvmtl_ic_put(out)) nvmtl_vk_buffer_destroy(out);
+        }
+    }
+    if (nvmtl_vk_surface_vram_ex(sid, 0, need, flags, w, h, row_pitch, bpp, pru_gce_fmt, out)) return -1;
     static _Atomic uint64_t next = 1;
     const uint64_t cookie = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
     CFNumberRef cn = CFNumberCreate(NULL, kCFNumberSInt64Type, &cookie); IOSurfaceSetValue(surf, nvmtl_ic_key(), cn); CFRelease(cn);
@@ -1733,6 +1752,10 @@ static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
     os_unfair_lock_unlock(&g_ic_lock);
     if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
     return 0;
+}
+static int nvmtl_ic_get(IOSurfaceRef surf, size_t need, nvk_buffer *out)
+{
+    return nvmtl_ic_get_ex(surf, need, 0u, 0u, 0u, 0u, 0u, 0u, out);
 }
 // A wrapper lets go of its buffer: 1 = the cache owns it now, 0 = it was never cached (destroy it).
 static int nvmtl_ic_put(nvk_buffer *b)
@@ -1745,26 +1768,93 @@ static int nvmtl_ic_put(nvk_buffer *b)
     if (r) memset(b, 0, sizeof *b);
     return r != 0;
 }
+typedef struct {
+    IOSurfaceRef surf;
+    uint32_t     w, h, row_pitch, bpp;
+} nvmtl_tiled_vram_ctx;
+
+static int nvmtl_tiled_get_vram_cb(size_t need, uint32_t flags, uint32_t pru_gce_fmt, nvk_buffer *out, void *ctx)
+{
+    const nvmtl_tiled_vram_ctx *c = (const nvmtl_tiled_vram_ctx *)ctx;
+    return nvmtl_ic_get_ex(c->surf, need, flags, c->w, c->h, c->row_pitch, c->bpp, pru_gce_fmt, out);
+}
+
+static void nvmtl_tiled_put_vram_cb(nvk_buffer *b, void *ctx)
+{
+    (void)ctx;
+    if (!nvmtl_ic_put(b)) nvmtl_vk_buffer_destroy(b);
+}
+
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
-    const size_t alignReq = (nvmtl_vk_vendor() == 0x4c54) ? 256 : 32;
+    const int isLisuan = (nvmtl_vk_vendor() == 0x4c54);
+    const size_t alignReq = isLisuan ? 256u : 32u;
+    static int isWS = -1;
+    if (isWS < 0) { const char *me = getprogname(); isWS = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
+    static size_t minBytes = (size_t)-1;
+    if (minBytes == (size_t)-1) {
+        const char *e = getenv("NVMTL_SURF_SHARE_MIN_KB");
+        if (e && *e) minBytes = (size_t)strtoull(e, NULL, 10) * 1024u;
+        else minBytes = isLisuan ? (256u * 1024u) : 0u;
+    }
+    int skippedScanout = 0, skippedSmall = 0, wsExistingMiss = 0;
     if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
-        size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
-        if ((size_t)w * (bpp ? bpp : 4) <= row && h <= sh && row % alignReq == 0) {
-            nvk_buffer vb;
-            if (!nvmtl_ic_get(surf, row * h, &vb)) {
-                if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
+        const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+        const size_t sw = IOSurfaceGetWidth(surf), sh = IOSurfaceGetHeight(surf);
+        const size_t row = IOSurfaceGetBytesPerRow(surf);
+        const uint32_t effBpp = bpp ? bpp : 4u;
+        const size_t linBytes = row * (size_t)h;
+        if (isLisuan && isWS && nvmtl_ls_scanout_has_slot(sid)) {
+            skippedScanout = 1;
+        } else if (isLisuan && linBytes < minBytes) {
+            skippedSmall = 1;
+        } else if ((size_t)w * effBpp <= row && h <= sh && row % alignReq == 0 &&
+                   (!isLisuan || (w == sw && h == sh && (row % effBpp) == 0 && w <= 16384u && h <= 16384u))) {
+            const uint32_t openFlags = (isLisuan && isWS) ? NVMTL_SURF_OPEN_IN_EXISTING_ONLY : 0u;
+            const uint32_t pruFmt = isLisuan ? nvmtl_vk_pru_gce_fmt(vkf) : 0u;
+            const int tryTiled = isLisuan && nvmtl_vk_surface_share_tiled_on() && pruFmt != 0u;
+            if (tryTiled) {
+                nvmtl_tiled_vram_ctx vctx = { surf, w, h, (uint32_t)row, effBpp };
+                nvk_buffer vb;
+                memset(&vb, 0, sizeof vb);
+                if (!nvmtl_vk_image_create_tiled_share(w, h, vkf, effBpp, a8, stex, 1, row, pruFmt, openFlags,
+                                                       nvmtl_tiled_get_vram_cb, nvmtl_tiled_put_vram_cb, &vctx,
+                                                       &vb, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
                     int current = nvmtl_vram_tag_current(surf, 0, seed);
-                    if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                    if (current) {
+                        t->_surfSeed = seed; t->_surfSynced = YES;
+                        if (t->_i.layout == 0u) t->_i.layout = 1u; /* VK_IMAGE_LAYOUT_GENERAL */
+                    }
                     static unsigned n; if (n++ < 8 || n % 2000 == 0)
-                        nvlog("item 7: surface %u %ux%u pitch %zu -> the family's VRAM%s (vram %llu, private %llu)", (unsigned)IOSurfaceGetID(surf),
-                              w, h, row, current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
+                        nvlog("item 7: surface %u %ux%u pitch %zu -> 2D tiled family VRAM%s (vram %llu, private %llu)",
+                              (unsigned)sid, w, h, row, current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
                     return 0;
                 }
-                if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                if (isWS) wsExistingMiss = 1;
+            }
+            /* Linear fallback: non-Lisuan, debug.lsdrm_surfshare_tiled=0, or unsupported pru_gce_fmt.
+             * WindowServer already probed EXISTING_ONLY above when tryTiled=1; don't issue a second ioctl. */
+            if (!(isLisuan && isWS && tryTiled)) {
+                size_t linNeed = isLisuan ? ((linBytes + 65535u) & ~(size_t)65535u) : linBytes;
+                nvk_buffer vb;
+                if (!nvmtl_ic_get_ex(surf, linNeed, openFlags, w, h, (uint32_t)row, effBpp, 0u, &vb)) {
+                    if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
+                        t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
+                        uint32_t seed = IOSurfaceGetSeed(surf);
+                        int current = nvmtl_vram_tag_current(surf, 0, seed);
+                        if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
+                        static unsigned n; if (n++ < 8 || n % 2000 == 0)
+                            nvlog("item 7: surface %u %ux%u pitch %zu -> linear family VRAM%s (vram %llu, private %llu)",
+                                  (unsigned)sid, w, h, row, current ? ", already current (no upload)" : "", g_surf_vram, g_surf_private);
+                        return 0;
+                    }
+                    if (!nvmtl_ic_put(&vb)) nvmtl_vk_buffer_destroy(&vb);
+                } else if (isWS) {
+                    wsExistingMiss = 1;
+                }
             }
         }
     }
@@ -1773,7 +1863,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // (nvmtlNewSurfaceTexture caches it), or what one writes the other never sees. So it is made writable whenever the
     // format can be, whatever the first wrapper asked for.
     if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
-    if (surf) {
+    if (surf && !skippedScanout && !skippedSmall && !wsExistingMiss) {
         const size_t prow = IOSurfaceGetBytesPerRow(surf), pplanes = IOSurfaceGetPlaneCount(surf);
         nvlog("item 7: surface %u %ux%u plane %lu -> a private image, copied in and out (%s; row %zu bytes, %zu plane(s))",
               (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane,
@@ -1836,7 +1926,8 @@ static char nvmtl_surface_cache_key;
     // surface must share that image, just as successful family imports do,
     // whether a wrapper reads it or writes it (the image is made writable).
     // Weak entries do not pin the image after the application's last wrapper.
-    if (backing && !backing->_vramOn) {
+    const BOOL allowVramCache = (nvmtl_vk_vendor() == 0x4c54);
+    if (backing && (!backing->_vramOn || (allowVramCache && nvmtl_vk_surface_share_on())) && (!wantStex || backing->_stex)) {
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
@@ -1853,7 +1944,7 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && !t->_vramOn) [cache setObject:t forKey:key];
+    if (key && (!t->_vramOn || allowVramCache)) [cache setObject:t forKey:key];
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }

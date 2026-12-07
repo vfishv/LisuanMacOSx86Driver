@@ -46,10 +46,30 @@ static inline uint32_t expected_bgra(uint32_t x, uint32_t y, uint32_t frame) {
     return (0xffu << 24) | (r << 16) | (g << 8) | b;
 }
 
+static inline uint16_t u8_div256_to_f16(uint32_t v) {
+    v &= 0xffu;
+    if (!v) return 0u;
+    uint32_t msb = 31u - (uint32_t)__builtin_clz(v);
+    uint32_t exp = 7u + msb;
+    uint32_t man = (v << (10u - msb)) & 0x3ffu;
+    return (uint16_t)((exp << 10) | man);
+}
+
+static inline uint64_t expected_rgba16f(uint32_t x, uint32_t y, uint32_t frame) {
+    uint32_t r = ((x ^ y) + frame * 17u) & 0xffu;
+    uint32_t g = (x * 3u + 7u + frame * 11u) & 0xffu;
+    uint32_t b = (y * 5u + 13u + frame * 23u) & 0xffu;
+    uint64_t hr = u8_div256_to_f16(r);
+    uint64_t hg = u8_div256_to_f16(g);
+    uint64_t hb = u8_div256_to_f16(b);
+    uint64_t ha = 0x3c00ull; /* 1.0h */
+    return hr | (hg << 16) | (hb << 32) | (ha << 48);
+}
+
 static NSString *const kShaderSrc = @""
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
-"struct FrameUniform { uint width; uint height; uint frame; uint pad; };\n"
+"struct FrameUniform { uint width; uint height; uint frame; uint is_f16; };\n"
 "struct VOut { float4 pos [[position]]; };\n"
 "vertex VOut vs_quad(uint vid [[vertex_id]]) {\n"
 "    float2 pts[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };\n"
@@ -61,7 +81,8 @@ static NSString *const kShaderSrc = @""
 "    uint r = ((x ^ y) + u.frame * 17u) & 0xffu;\n"
 "    uint g = (x * 3u + 7u + u.frame * 11u) & 0xffu;\n"
 "    uint b = (y * 5u + 13u + u.frame * 23u) & 0xffu;\n"
-"    return float4(float(r)/255.0, float(g)/255.0, float(b)/255.0, 1.0);\n"
+"    float denom = u.is_f16 ? 256.0f : 255.0f;\n"
+"    return float4(float(r)/denom, float(g)/denom, float(b)/denom, 1.0f);\n"
 "}\n"
 "kernel void cs_sample(texture2d<float, access::read> tex [[texture(0)]],\n"
 "                      device uint *outBuf [[buffer(0)]],\n"
@@ -71,34 +92,36 @@ static NSString *const kShaderSrc = @""
 "    uint sx = (gid.x * (u.width - 1u)) / 63u;\n"
 "    uint sy = (gid.y * (u.height - 1u)) / 63u;\n"
 "    float4 c = tex.read(uint2(sx, sy));\n"
-"    uint r = uint(round(clamp(c.r, 0.0f, 1.0f) * 255.0f));\n"
-"    uint g = uint(round(clamp(c.g, 0.0f, 1.0f) * 255.0f));\n"
-"    uint b = uint(round(clamp(c.b, 0.0f, 1.0f) * 255.0f));\n"
+"    float scale = u.is_f16 ? 256.0f : 255.0f;\n"
+"    uint r = uint(round(clamp(c.r, 0.0f, 1.0f) * scale));\n"
+"    uint g = uint(round(clamp(c.g, 0.0f, 1.0f) * scale));\n"
+"    uint b = uint(round(clamp(c.b, 0.0f, 1.0f) * scale));\n"
 "    uint a = uint(round(clamp(c.a, 0.0f, 1.0f) * 255.0f));\n"
 "    outBuf[gid.y * 64u + gid.x] = (a << 24) | (r << 16) | (g << 8) | b;\n"
 "}\n";
 
-typedef struct { uint32_t width, height, frame, pad; } FrameUniform;
+typedef struct { uint32_t width, height, frame, is_f16; } FrameUniform;
 
-static int run_producer(uint32_t sid, uint32_t w, uint32_t h) {
+static int run_producer(uint32_t sid, uint32_t w, uint32_t h, uint32_t is_f16) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) { fprintf(stderr, "[producer] no Metal device\n"); return 10; }
         IOSurfaceRef surf = IOSurfaceLookup(sid);
         if (!surf) { fprintf(stderr, "[producer] IOSurfaceLookup(%u) failed\n", sid); return 11; }
 
+        MTLPixelFormat pixFmt = is_f16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
         NSError *err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:kShaderSrc options:nil error:&err];
         if (!lib) { fprintf(stderr, "[producer] shader err: %s\n", err.localizedDescription.UTF8String); return 12; }
         MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
         rpd.vertexFunction   = [lib newFunctionWithName:@"vs_quad"];
         rpd.fragmentFunction = [lib newFunctionWithName:@"fs_pattern"];
-        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        rpd.colorAttachments[0].pixelFormat = pixFmt;
         id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
         if (!pso) { fprintf(stderr, "[producer] pso err: %s\n", err.localizedDescription.UTF8String); return 13; }
         id<MTLCommandQueue> q = [dev newCommandQueue];
 
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixFmt
                                                                                       width:w height:h mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
@@ -124,7 +147,7 @@ static int run_producer(uint32_t sid, uint32_t w, uint32_t h) {
                     rp.colorAttachments[0].clearColor  = MTLClearColorMake(0, 0, 0, 1);
                     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
                     [enc setRenderPipelineState:pso];
-                    FrameUniform u = { w, h, frame, 0 };
+                    FrameUniform u = { w, h, frame, is_f16 };
                     [enc setFragmentBytes:&u length:sizeof u atIndex:0];
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                     [enc endEncoding];
@@ -142,8 +165,9 @@ static int run_producer(uint32_t sid, uint32_t w, uint32_t h) {
 }
 
 static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_t h,
-                    uint32_t rowBytes, int expectShared, int benchFrames) {
-    printf("\n=== [%s] %ux%u (row=%u, expectShared=%d) ===\n", label, w, h, rowBytes, expectShared);
+                    uint32_t rowBytes, uint32_t is_f16, int expectShared, int expectTiledPo, int benchFrames) {
+    printf("\n=== [%s] %ux%u (%s, row=%u, expectShared=%d, expectTiledPo=%d) ===\n",
+           label, w, h, is_f16 ? "RGBA16F" : "BGRA8", rowBytes, expectShared, expectTiledPo);
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) { fprintf(stderr, "no Metal device\n"); return 1; }
     NSError *err = nil;
@@ -152,30 +176,37 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
     id<MTLCommandQueue> q = [dev newCommandQueue];
     id<MTLBuffer> sampleBuf = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
 
-    int64_t ssBase     = read_sysctl_i64("debug.lsdrm_shared_surfs");
-    int64_t dirtyBase  = read_sysctl_i64("debug.lsaccel_surf_dirty");
-    int64_t poOkBase   = read_sysctl_i64("debug.lsaccel_pageoff_ok");
-    int64_t drmPoBase  = read_sysctl_i64("debug.lsdrm_pageoffs");
+    int64_t ssBase      = read_sysctl_i64("debug.lsdrm_shared_surfs");
+    int64_t dirtyBase   = read_sysctl_i64("debug.lsaccel_surf_dirty");
+    int64_t poOkBase    = read_sysctl_i64("debug.lsaccel_pageoff_ok");
+    int64_t drmPoBase   = read_sysctl_i64("debug.lsdrm_pageoffs");
+    int64_t tiledPoBase = read_sysctl_i64("debug.lsdrm_pageoffs_tiled");
 
+    MTLPixelFormat pixFmt = is_f16 ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm;
     NSDictionary *props = @{
         (id)kIOSurfaceWidth: @(w),
         (id)kIOSurfaceHeight: @(h),
-        (id)kIOSurfaceBytesPerElement: @4,
+        (id)kIOSurfaceBytesPerElement: is_f16 ? @8 : @4,
         (id)kIOSurfaceBytesPerRow: @(rowBytes),
-        (id)kIOSurfacePixelFormat: @(0x42475241),
+        (id)kIOSurfacePixelFormat: is_f16 ? @(0x52476841) : @(0x42475241), /* 'RGhA' / 'BGRA' */
         (id)kIOSurfaceIsGlobal: @YES,
     };
     IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
     if (!surf) { fprintf(stderr, "IOSurfaceCreate failed\n"); return 1; }
     uint32_t sid = IOSurfaceGetID(surf);
 
-    /* Fill host SysMem with sentinel 0x11223344 BEFORE producer renders */
+    /* Fill host SysMem with poison sentinel BEFORE producer renders */
     IOSurfaceLock(surf, 0, NULL);
-    uint32_t *base0 = (uint32_t *)IOSurfaceGetBaseAddress(surf);
+    uint8_t *base0 = (uint8_t *)IOSurfaceGetBaseAddress(surf);
     size_t actualRow = IOSurfaceGetBytesPerRow(surf);
     for (uint32_t y = 0; y < h; y++) {
-        uint32_t *rp = (uint32_t *)((uint8_t *)base0 + y * actualRow);
-        for (uint32_t x = 0; x < w; x++) rp[x] = 0x11223344u;
+        if (is_f16) {
+            uint64_t *rp = (uint64_t *)(base0 + y * actualRow);
+            for (uint32_t x = 0; x < w; x++) rp[x] = 0x1122334455667788ull;
+        } else {
+            uint32_t *rp = (uint32_t *)(base0 + y * actualRow);
+            for (uint32_t x = 0; x < w; x++) rp[x] = 0x11223344u;
+        }
     }
     IOSurfaceUnlock(surf, 0, NULL);
 
@@ -191,11 +222,12 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
     posix_spawn_file_actions_addclose(&fa, fromChild[0]);
     posix_spawn_file_actions_addclose(&fa, fromChild[1]);
 
-    char sSid[32], sW[32], sH[32];
+    char sSid[32], sW[32], sH[32], sF16[8];
     snprintf(sSid, sizeof sSid, "%u", sid);
     snprintf(sW, sizeof sW, "%u", w);
     snprintf(sH, sizeof sH, "%u", h);
-    char *cargv[] = { (char *)selfPath, "--producer", sSid, sW, sH, NULL };
+    snprintf(sF16, sizeof sF16, "%u", is_f16);
+    char *cargv[] = { (char *)selfPath, "--producer", sSid, sW, sH, sF16, NULL };
     pid_t cpid = 0;
     if (posix_spawn(&cpid, selfPath, &fa, NULL, cargv, environ) != 0) {
         fprintf(stderr, "posix_spawn failed\n");
@@ -218,7 +250,7 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
     int64_t dirtyAfterDraw = read_sysctl_i64("debug.lsaccel_surf_dirty");
 
     /* Step 2: Consumer opens the SAME IOSurface in Metal & samples directly on GPU (NO IOSurfaceLock!) */
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixFmt
                                                                                   width:w height:h mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> ctex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
@@ -230,7 +262,7 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
         [ce setComputePipelineState:cps];
         [ce setTexture:ctex atIndex:0];
         [ce setBuffer:sampleBuf offset:0 atIndex:0];
-        FrameUniform u = { w, h, 1, 0 };
+        FrameUniform u = { w, h, 1, is_f16 };
         [ce setBytes:&u length:sizeof u atIndex:1];
         [ce dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [ce endEncoding];
@@ -257,27 +289,41 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
            (long long)ssBase, (long long)ssAfterDraw,
            (long long)dirtyBase, (long long)dirtyAfterDraw);
 
-    /* Step 3: CPU IOSurfaceLock triggers LsVkResource::pageoff -> Ring0 VRAM->SysMem DMA! */
+    /* Step 3: CPU IOSurfaceLock triggers LsVkResource::pageoff -> Ring1 GCE 2D detile (or Ring0 linear) DMA! */
     IOSurfaceLock(surf, kIOSurfaceLockReadOnly, NULL);
-    int64_t poOkAfter  = read_sysctl_i64("debug.lsaccel_pageoff_ok");
-    int64_t drmPoAfter = read_sysctl_i64("debug.lsdrm_pageoffs");
+    int64_t poOkAfter    = read_sysctl_i64("debug.lsaccel_pageoff_ok");
+    int64_t drmPoAfter   = read_sysctl_i64("debug.lsdrm_pageoffs");
+    int64_t tiledPoAfter = read_sysctl_i64("debug.lsdrm_pageoffs_tiled");
     const uint8_t *cpuBase = (const uint8_t *)IOSurfaceGetBaseAddress(surf);
     int cpuBad = 0;
     for (uint32_t y = 0; y < h; y++) {
-        const uint32_t *rp = (const uint32_t *)(cpuBase + y * actualRow);
-        for (uint32_t x = 0; x < w; x++) {
-            uint32_t exp = expected_bgra(x, y, 1);
-            if (rp[x] != exp) {
-                if (cpuBad < 5) printf("  CPU PAGEOFF MISMATCH (%u,%u): got=0x%08x exp=0x%08x\n", x, y, rp[x], exp);
-                cpuBad++;
+        if (is_f16) {
+            const uint64_t *rp = (const uint64_t *)(cpuBase + y * actualRow);
+            for (uint32_t x = 0; x < w; x++) {
+                uint64_t exp = expected_rgba16f(x, y, 1);
+                if (rp[x] != exp) {
+                    if (cpuBad < 5) printf("  CPU PAGEOFF F16 MISMATCH (%u,%u): got=0x%016llx exp=0x%016llx\n",
+                                           x, y, (unsigned long long)rp[x], (unsigned long long)exp);
+                    cpuBad++;
+                }
+            }
+        } else {
+            const uint32_t *rp = (const uint32_t *)(cpuBase + y * actualRow);
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t exp = expected_bgra(x, y, 1);
+                if (rp[x] != exp) {
+                    if (cpuBad < 5) printf("  CPU PAGEOFF MISMATCH (%u,%u): got=0x%08x exp=0x%08x\n", x, y, rp[x], exp);
+                    cpuBad++;
+                }
             }
         }
     }
     IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, NULL);
-    printf("  [CPU IOSurfaceLock pageoff] %s (%u/%u 全像素核验, bad=%d | lsaccel_pageoff_ok: %lld->%lld, lsdrm_pageoffs: %lld->%lld)\n",
+    printf("  [CPU IOSurfaceLock pageoff] %s (%u/%u 全像素核验, bad=%d | pageoff_ok: %lld->%lld, lsdrm_pageoffs: %lld->%lld, tiled_pageoffs: %lld->%lld)\n",
            cpuBad == 0 ? "PASS" : "FAIL", w * h, w * h, cpuBad,
            (long long)poOkBase, (long long)poOkAfter,
-           (long long)drmPoBase, (long long)drmPoAfter);
+           (long long)drmPoBase, (long long)drmPoAfter,
+           (long long)tiledPoBase, (long long)tiledPoAfter);
 
     /* Optional Step 4: 60-frame cross-process Producer -> Consumer throughput benchmark */
     if (benchFrames > 0) {
@@ -292,7 +338,7 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
                 [ce setComputePipelineState:cps];
                 [ce setTexture:ctex atIndex:0];
                 [ce setBuffer:sampleBuf offset:0 atIndex:0];
-                FrameUniform u = { w, h, (uint32_t)f, 0 };
+                FrameUniform u = { w, h, (uint32_t)f, is_f16 };
                 [ce setBytes:&u length:sizeof u atIndex:1];
                 [ce dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [ce endEncoding];
@@ -323,6 +369,14 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
         if (dirtyAfterDraw <= dirtyBase) { printf("  !!! WARN: debug.lsaccel_surf_dirty did not increment!\n"); ok = 0; }
         if (poOkAfter <= poOkBase)       { printf("  !!! WARN: debug.lsaccel_pageoff_ok did not increment!\n"); ok = 0; }
         if (drmPoAfter <= drmPoBase)     { printf("  !!! WARN: debug.lsdrm_pageoffs did not increment!\n"); ok = 0; }
+        if (expectTiledPo && tiledPoBase >= 0 && tiledPoAfter <= tiledPoBase) {
+            printf("  !!! WARN: debug.lsdrm_pageoffs_tiled did not increment!\n");
+            ok = 0;
+        }
+    } else if (expectShared == 0 && ssBase >= 0 && ssAfterDraw > ssBase) {
+        printf("  !!! WARN: expected private fallback but shared_surfs incremented (%lld -> %lld)!\n",
+               (long long)ssBase, (long long)ssAfterDraw);
+        ok = 0;
     }
     return ok ? 0 : 1;
 }
@@ -381,7 +435,7 @@ static int run_transient_release_case(const char *selfPath, int expectShared) {
     snprintf(sSid, sizeof sSid, "%u", sid);
     snprintf(sW, sizeof sW, "%u", w);
     snprintf(sH, sizeof sH, "%u", h);
-    char *cargv[] = { (char *)selfPath, "--producer", sSid, sW, sH, NULL };
+    char *cargv[] = { (char *)selfPath, "--producer", sSid, sW, sH, "0", NULL };
     pid_t cpid = 0;
     if (posix_spawn(&cpid, selfPath, &fa, NULL, cargv, environ) != 0) return 1;
     posix_spawn_file_actions_destroy(&fa);
@@ -482,22 +536,32 @@ static int run_transient_release_case(const char *selfPath, int expectShared) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 5 && !strcmp(argv[1], "--producer")) {
+    if (argc >= 5 && !strcmp(argv[1], "--producer")) {
+        uint32_t is_f16 = (argc >= 6) ? (uint32_t)strtoul(argv[5], NULL, 10) : 0u;
         return run_producer((uint32_t)strtoul(argv[2], NULL, 10),
                             (uint32_t)strtoul(argv[3], NULL, 10),
-                            (uint32_t)strtoul(argv[4], NULL, 10));
+                            (uint32_t)strtoul(argv[4], NULL, 10),
+                            is_f16);
     }
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        int64_t ssOn = read_sysctl_i64("debug.lsdrm_surfshare");
-        printf("Device: %s | debug.lsdrm_surfshare=%lld\n",
-               dev ? dev.name.UTF8String : "(none)", (long long)ssOn);
+        int64_t ssOn    = read_sysctl_i64("debug.lsdrm_surfshare");
+        int64_t tiledOn = read_sysctl_i64("debug.lsdrm_surfshare_tiled");
+        printf("Device: %s | debug.lsdrm_surfshare=%lld | debug.lsdrm_surfshare_tiled=%lld\n",
+               dev ? dev.name.UTF8String : "(none)", (long long)ssOn, (long long)tiledOn);
 
-        int rc1 = run_case(argv[0], "256B对齐跨进程零拷贝", 2560, 1440, 10240, (ssOn == 1), 60);
-        int rc2 = run_case(argv[0], "非256B对齐自动回退",   1008,  512,  4032, 0, 0);
-        int rc3 = run_transient_release_case(argv[0], (ssOn == 1));
+        int expectShared = (ssOn == 1);
+        int expectTiled  = (ssOn == 1 && tiledOn == 1);
 
-        printf("\n=== 总结：%s ===\n", (rc1 == 0 && rc2 == 0 && rc3 == 0) ? "ALL PASS" : "FAILED");
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
+        int rc1 = run_case(argv[0], "2560x1440 BGRA8 跨进程零拷贝+GCE解块", 2560, 1440, 10240, 0, expectShared, expectTiled, 60);
+        int rc2 = run_case(argv[0], "777x555 BGRA8 奇数尺寸+256B对齐GCE解块", 777,  555,  3328, 0, expectShared, expectTiled, 0);
+        int rc3 = run_case(argv[0], "512x256 RGBA16F 8BPP 跨进程+GCE解块",   512,  256,  4096, 1, expectShared, expectTiled, 0);
+        int rc4 = run_case(argv[0], "非256B对齐自动回退",                    1008,  512,  4032, 0, 0, 0, 0);
+        int rc5 = run_case(argv[0], "小尺寸门控回退(<256KiB)",                128,  128,   512, 0, 0, 0, 0);
+        int rc6 = run_transient_release_case(argv[0], expectShared);
+
+        int all_ok = (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0);
+        printf("\n=== 总结：%s ===\n", all_ok ? "ALL PASS" : "FAILED");
+        return all_ok ? 0 : 1;
     }
 }

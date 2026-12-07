@@ -2331,6 +2331,142 @@ int main(void) {
         if (!okt) fails++;
     }
 
+    /* Check U (1.3.33): 2D Tiled SurfShare V2 (TILED + EXISTING_ONLY + GEM_QUERY_INFOS is_tiled=1)
+     *                   + Ring1 GCE 2D Hardware Detile Pageoff (112B detile + 188B GL2 flush + RB1 TLB inv) */
+    {
+        int oku = 1;
+        ls_render_env envU = env;
+        ls_render_dev *rU = ls_render_create(&envU);
+        uint32_t po_tiled_cnt = 0u, gce_sub_delta = 0u, r0_sub_delta = 0u;
+        uint8_t prod_tiled_q = 0u, cons_tiled_q = 0u;
+        if (!rU || ls_render_hw_init(rU) != 0) {
+            oku = 0;
+        } else {
+            const uint64_t owProd = 0x55133301ULL;
+            const uint64_t owCons = 0x55133302ULL;
+            const uint32_t sid    = 0x7333u;
+            const uint32_t w = 777u, h = 555u, bpp = 4u, row = 3328u, fmt = 0x0ccu;
+            const uint64_t tiled_need = 896ULL * 640ULL * 4ULL; /* 2,293,760 B */
+            const uint64_t lin_bytes  = (uint64_t)row * h;      /* 1,847,040 B */
+
+            /* 1. EXISTING_ONLY on non-existent surface MUST return -ENOENT and allocate 0 shared_surfs */
+            ls_render_set_owner(rU, owCons);
+            ls_surf_open_meta m_ex = { LS_SURF_OPEN_IN_TILED | LS_SURF_OPEN_IN_EXISTING_ONLY, w, h, row, bpp, fmt };
+            uint32_t h_none = 0, fl_none = 0; uint64_t asz_none = 0;
+            if (ls_render_surf_open_ex(rU, sid, 0, tiled_need, 0u, &m_ex, &h_none, &asz_none, &fl_none) != -ENOENT) oku = 0;
+            ls_render_diag du0; ls_render_get_diag(rU, &du0);
+            if (du0.shared_surf_count != 0u) oku = 0;
+
+            /* 2. Producer opens 2D Tiled shared surface -> CREATED | TILED, QUERY_INFOS reports is_tiled=1 & cf=0 */
+            ls_render_set_owner(rU, owProd);
+            ls_surf_open_meta m_prod = { LS_SURF_OPEN_IN_TILED, w, h, row, bpp, fmt };
+            uint32_t h_prod = 0, fl_prod = 0; uint64_t asz_prod = 0;
+            if (ls_render_surf_open_ex(rU, sid, 0, tiled_need, 1u, &m_prod, &h_prod, &asz_prod, &fl_prod) != 0) oku = 0;
+            if (h_prod == 0u || asz_prod != 2293760ULL ||
+                fl_prod != (LS_SURF_OPEN_OUT_CREATED | LS_SURF_OPEN_OUT_TILED)) oku = 0;
+
+            uint8_t info_buf[200]; memset(info_buf, 0, sizeof info_buf);
+            struct { uint32_t h, sz; uint64_t ptr; } qi = { h_prod, sizeof info_buf, (uint64_t)(uintptr_t)info_buf };
+            if (ls_render_gf_ioctl(rU, LS_GF_GEM_QUERY_INFOS, &qi) != 0) oku = 0;
+            prod_tiled_q = info_buf[0x6c];
+            uint32_t q_cf = 0; memcpy(&q_cf, info_buf + 0x40, 4);
+            if (prod_tiled_q != 1u || q_cf != 0u) oku = 0;
+            struct { uint32_t buf, cell, map, pad; uint64_t va; } gc = { h_prod, 0, 0, 0, 0 };
+            if (ls_render_gf_ioctl(rU, LS_GF_GET_CELLINDEX, &gc) != 0 || gc.cell != 0xFFFFFFFFu) oku = 0;
+
+            /* 3. Consumer opens EXISTING_ONLY | TILED -> attaches without CREATED, is_tiled=1; mismatched layout fails */
+            ls_render_set_owner(rU, owCons);
+            uint32_t h_cons = 0, fl_cons = 0; uint64_t asz_cons = 0;
+            if (ls_render_surf_open_ex(rU, sid, 0, tiled_need, 0u, &m_ex, &h_cons, &asz_cons, &fl_cons) != 0) oku = 0;
+            if (h_cons == 0u || asz_cons != asz_prod || fl_cons != LS_SURF_OPEN_OUT_TILED) oku = 0;
+            memset(info_buf, 0, sizeof info_buf);
+            qi.h = h_cons;
+            if (ls_render_gf_ioctl(rU, LS_GF_GEM_QUERY_INFOS, &qi) != 0) oku = 0;
+            cons_tiled_q = info_buf[0x6c];
+            if (cons_tiled_q != 1u) oku = 0;
+
+            /* Linear open or wrong width on a tiled shared surf MUST be rejected (-EINVAL) */
+            uint32_t h_bad = 0, fl_bad = 0; uint64_t asz_bad = 0;
+            if (ls_render_surf_open_ex(rU, sid, 0, lin_bytes, 0u, NULL, &h_bad, &asz_bad, &fl_bad) != -EINVAL) oku = 0;
+            ls_surf_open_meta m_bad = m_ex; m_bad.width = 800u;
+            if (ls_render_surf_open_ex(rU, sid, 0, tiled_need, 0u, &m_bad, &h_bad, &asz_bad, &fl_bad) != -EINVAL) oku = 0;
+
+            uint64_t lu_off = 0, lu_sz = 0; uint8_t lu_tiled = 0;
+            if (ls_render_lookup_shared_surf_ex(rU, sid, 0, &lu_off, &lu_sz, &lu_tiled) != 0 ||
+                lu_tiled != 1u || lu_sz != asz_prod) oku = 0;
+
+            /* 4. Tiled pageoff MUST run on Ring1 (RB_INDEX_GCE) with 112 B 2D detile + 188 B GL2 flush IDB */
+            ls_render_diag du_pre; ls_render_get_diag(rU, &du_pre);
+            uint64_t pf_f = 0, pf_foff = 0;
+            uint64_t po_dst_base = 0x240000000ULL;
+            uint64_t r0_foff = ls_render_get_fence_vram_off(rU);
+            int prc = ls_render_pageoff_submit(rU, sid, 0, lin_bytes, fake_blit_pa, &po_dst_base, &pf_f, &pf_foff);
+            ls_render_diag du_post; ls_render_get_diag(rU, &du_post);
+            gce_sub_delta = (uint32_t)(du_post.gce_submits - du_pre.gce_submits);
+            r0_sub_delta  = (uint32_t)(du_post.submits - du_pre.submits);
+            po_tiled_cnt  = du_post.pageoffs_tiled;
+            if (prc != 0 || pf_f == 0ULL || pf_foff == r0_foff) oku = 0;
+            if (gce_sub_delta != 1u || r0_sub_delta != 0u || po_tiled_cnt != 1u) oku = 0;
+            uint64_t po_src_pa = 0, po_dst_pa = 0;
+            if (ls_render_walk_pt_owner(rU, 0x4C53424C4954ULL, 0x3000000000ULL + 4096ULL, &po_src_pa, NULL) != 0 ||
+                po_src_pa != lu_off + 4096ULL) oku = 0;
+            if (ls_render_walk_pt_owner(rU, 0x4C53424C4954ULL, 0x3008000000ULL + 4096ULL, &po_dst_pa, NULL) != 0 ||
+                po_dst_pa != po_dst_base + 4096ULL) oku = 0;
+
+            /* Verify Ring1 RB header has non-zero procid + GF_CMD_TYPE_GCE, and slot-0 IDB matches exact 112 B detile + 0xb7851004 */
+            uint64_t gce_cmd_vram = pf_foff + 4096ULL;
+            const uint32_t *idb = (const uint32_t *)(g_vram_base + gce_cmd_vram);
+            if (idb[0] != 0xb0600000u || idb[3] != 0x18801806u ||
+                idb[4] != (uint32_t)(0x3008000000ULL >> 8) || idb[5] != 0x01158340u || idb[9] != 0x00006600u ||
+                idb[10] != 0x18803006u || idb[11] != (uint32_t)(0x3000000000ULL >> 8) ||
+                idb[12] != 0x01400380u || idb[16] != 0x00006640u ||
+                idb[23] != 0xb8820003u || idb[24] != 0x00000308u || idb[25] != 0x0000022au || idb[27] != 0xb0700000u) {
+                oku = 0;
+            }
+            /* Immediately following 112 B (28 dwords) is 188 B ifence_wait(rb=1, enable_gl2=true) with 0xb7851004 at dword 28+7=35 */
+            if (idb[35] != 0xb7851004u) oku = 0;
+
+            /* Retire simulated Ring1 fence, then test 1.3.34 2560x38 sub-tile strip (64x64 sub-tile: asz=655360, dw[12]=0x00200a00) */
+            *(volatile uint64_t *)(g_vram_base + pf_foff) = pf_f;
+            memcpy(g_mmio_base + 0x10014, &du_post.ring1_tail_bytes, 4);
+            {
+                const uint32_t sid_s = 0x55AA2560u;
+                ls_surf_open_meta ms = { LS_SURF_OPEN_IN_TILED, 2560u, 38u, 10240u, 4u, 0x0ccu };
+                uint32_t hs = 0, fls = 0; uint64_t aszs = 0;
+                ls_render_set_owner(rU, owProd);
+                if (ls_render_surf_open_ex(rU, sid_s, 0, 655360ULL, 1u, &ms, &hs, &aszs, &fls) != 0 ||
+                    aszs != 655360ULL || (fls & 3u) != 3u) oku = 0;
+                uint64_t pf_f2 = 0, pf_foff2 = 0;
+                int prc2 = ls_render_pageoff_submit(rU, sid_s, 0, 2560ULL * 4ULL * 38ULL, fake_blit_pa, &po_dst_base, &pf_f2, &pf_foff2);
+                ls_render_diag du_s; ls_render_get_diag(rU, &du_s);
+                /* Second GCE submit lands in slot 1 (+512 B inside gce_cmd_vram) */
+                const uint32_t *idb2 = (const uint32_t *)(g_vram_base + pf_foff2 + 4096ULL + 512ULL);
+                if (prc2 != 0 || du_s.pageoffs_tiled != 2u ||
+                    idb2[5] != 0x00130a00u || idb2[12] != 0x00200a00u ||
+                    idb2[24] != 0x000009ffu || idb2[25] != 0x00000025u) oku = 0;
+                *(volatile uint64_t *)(g_vram_base + pf_foff2) = pf_f2;
+                memcpy(g_mmio_base + 0x10014, &du_s.ring1_tail_bytes, 4);
+                ls_render_surf_unpin(rU, sid_s, 0);
+            }
+
+            /* Verify surfshare_tiled=0 rollback toggle refuses new tiled opens */
+            ls_render_set_surfshare_tiled(rU, 0);
+            ls_render_set_owner(rU, owProd);
+            if (ls_render_surf_open_ex(rU, sid + 1u, 0, tiled_need, 1u, &m_prod, &h_bad, &asz_bad, &fl_bad) != -ENOTSUP) oku = 0;
+
+            ls_render_surf_unpin(rU, sid, 0);
+            ls_render_release_owner(rU, owProd);
+            ls_render_release_owner(rU, owCons);
+            ls_render_diag du_end; ls_render_get_diag(rU, &du_end);
+            if (du_end.shared_surf_count != 0u) oku = 0;
+            ls_render_destroy(rU);
+        }
+        printf("  [CHECK U] 1.3.34 2D Tiled SurfShare V2 + Ring1 GCE macro/sub-tile detile pageoff (q=%u/%u gce=+%u r0=+%u tiled_po=%u): %s\n",
+               prod_tiled_q, cons_tiled_q, gce_sub_delta, r0_sub_delta, po_tiled_cnt,
+               oku ? "PASS" : "FAIL");
+        if (!oku) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

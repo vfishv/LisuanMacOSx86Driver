@@ -155,6 +155,12 @@ typedef struct ls_shared_surf {
     uint8_t  kernel_pinned; /* 1 = LsVkResource owns 1 pin ref until IOSurface destruction */
     uint8_t  in_hash;       /* 1 = linked in shared_surf_buckets[]; 0 = detached or free */
     int16_t  hash_next;     /* bucket chain next when in_hash; freelist next when !used */
+    uint8_t  is_tiled;      /* 1 = 2D Tiled uncompressed (TILE_NONECOMPRESS); 0 = Linear */
+    uint8_t  bpp;           /* bytes per pixel (1, 2, 4, 8, 16) when is_tiled */
+    uint16_t pru_gce_fmt;   /* 7G100 map_rt_fmt_to_pru_gce_fmt() code when is_tiled */
+    uint32_t width;         /* surface width in pixels */
+    uint32_t height;        /* surface height in pixels */
+    uint32_t row_pitch;     /* linear IOSurface bytesPerRow (256B aligned) */
 } ls_shared_surf;
 
 typedef struct ls_ctx {
@@ -329,6 +335,7 @@ struct ls_render_dev {
     ls_vm         vms[LS_MAX_VMS];
     int           hw_pid_vm[LS_HW_PROCID_MAX + 1];
     uint64_t      hw_pid_fence[LS_HW_PROCID_MAX + 1];
+    uint64_t      hw_pid_fence_gce[LS_HW_PROCID_MAX + 1];
     uint64_t      hw_pid_lru[LS_HW_PROCID_MAX + 1];
     uint64_t      hw_pid_tick;
     ls_pt_l1      pt_l1[LS_MAX_PT_L1];
@@ -353,6 +360,9 @@ struct ls_render_dev {
     int16_t         shared_surf_free_head;
     uint32_t        shared_surf_count;
     uint64_t        pageoff_last_fence;
+    uint64_t        pageoff_gce_last_fence;
+    int             surfshare_tiled_enabled;
+    uint32_t        pageoffs_tiled;
 
     /* Real DRM syncobj table (dynamically allocated [LS_MAX_SYNCOBJS]) + O(1) hash */
     ls_syncobj     *syncobjs;
@@ -1025,19 +1035,23 @@ static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
          * NEVER busy-wait under gLock and NEVER steal an in-flight hw procid: if all 13
          * slots are still executing on GPU, return -EAGAIN + earliest in-flight fence so
          * caller waits lock-free outside gLock and retries. */
-        uint64_t hw_f = ls_hw_fence_now(d);
+        uint64_t hw_f  = ls_hw_fence_now(d);
+        uint64_t hw_f1 = ls_gce_fence_now(d);
         int idle_pid = -1;
         uint64_t idle_lru = ~0ULL;
         int earliest_pid = 1;
         uint64_t earliest_fence = d->hw_pid_fence[1];
         for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
-            uint64_t pf = d->hw_pid_fence[pid];
-            if (pf == 0ULL || hw_f >= pf) {
+            uint64_t pf  = d->hw_pid_fence[pid];
+            uint64_t pf1 = d->hw_pid_fence_gce[pid];
+            int r0_idle = (pf == 0ULL || hw_f >= pf);
+            int r1_idle = (!d->gce_inited || pf1 == 0ULL || hw_f1 >= pf1);
+            if (r0_idle && r1_idle) {
                 if (idle_pid < 0 || d->hw_pid_lru[pid] < idle_lru) {
                     idle_pid = pid;
                     idle_lru = d->hw_pid_lru[pid];
                 }
-            } else if (pf < earliest_fence || earliest_fence == 0ULL) {
+            } else if (!r0_idle && (pf < earliest_fence || earliest_fence == 0ULL)) {
                 earliest_fence = pf;
                 earliest_pid = pid;
             }
@@ -1053,8 +1067,9 @@ static int vm_acquire_hw_procid(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
             d->vms[old_vm].procid = 0;
         }
     }
-    d->hw_pid_vm[chosen]    = (int)vm_idx;
-    d->hw_pid_fence[chosen] = 0;
+    d->hw_pid_vm[chosen]        = (int)vm_idx;
+    d->hw_pid_fence[chosen]     = 0;
+    d->hw_pid_fence_gce[chosen] = 0;
     d->hw_pid_lru[chosen]   = ++d->hw_pid_tick;
     vm->procid              = chosen;
     /* Rebinding a hw procid to a different L0 root MUST flush L0/L1/L2 TLB */
@@ -2188,15 +2203,17 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->next_sync_handle   = 1;
     d->sched_prio_enabled = 1;
     d->sched_hw_limit     = 4u; /* 1.3.26: default 4 (per_owner_cap = limit/2 = 2 matching lisuan_ring.c:110) */
-    d->gce_blit_enabled   = 1;
+    d->gce_blit_enabled        = 1;
+    d->surfshare_tiled_enabled = 1; /* 1.3.33: 2D Tiled shared VRAM + Ring1 GCE detile pageoff */
     d->cf_enabled         = 1; /* 1.3.25: hardware DCC/CF ON by default (-lscfoff & live RW sysctl override) */
     d->huge_page_enabled  = 1; /* 1.3.26: 64 KiB VRAM huge pages ON by default (-lsnohugepage & live RW sysctl override) */
     d->ban_enabled        = 1; /* 1.3.28: guilty VM isolation ON by default (-lsnoban & live RW sysctl override) */
     d->ban_threshold      = 1u;
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
-        d->hw_pid_vm[pid]    = -1;
-        d->hw_pid_fence[pid] = 0;
-        d->hw_pid_lru[pid]   = 0;
+        d->hw_pid_vm[pid]        = -1;
+        d->hw_pid_fence[pid]     = 0;
+        d->hw_pid_fence_gce[pid] = 0;
+        d->hw_pid_lru[pid]       = 0;
     }
     return d;
 }
@@ -2966,6 +2983,7 @@ static void shared_surf_release_ref(ls_render_dev *d, ls_shared_surf *ss) {
         int16_t slot = (int16_t)(ss - d->shared_surfs);
         /* Wait for any in-flight pageoff or scanout blit (Ring0 or Ring1 GCE) touching this VRAM before freeing */
         if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
+        if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
         if (d->gce_inited && d->gce_last_fence > 0u) wait_ring1_fence(d, d->gce_last_fence);
         uint32_t vkey = ss->surface_id | 0x80000000u;
         for (int k = 0; k < LS_BLIT_SLOTS; k++) {
@@ -3099,8 +3117,9 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
             vm->va64_spans = NULL;
         }
         if (vm->procid >= 1 && vm->procid <= LS_HW_PROCID_MAX && d->hw_pid_vm[vm->procid] == (int)idx) {
-            d->hw_pid_vm[vm->procid]    = -1;
-            d->hw_pid_fence[vm->procid] = 0;
+            d->hw_pid_vm[vm->procid]        = -1;
+            d->hw_pid_fence[vm->procid]     = 0;
+            d->hw_pid_fence_gce[vm->procid] = 0;
         }
         vm->procid     = 0;
         vm->hang_count = 0;
@@ -3172,6 +3191,11 @@ int ls_render_is_ws_owner(const ls_render_dev *d, uint64_t owner_id) {
 void ls_render_set_gce_blit(ls_render_dev *d, int enabled) {
     if (!d) return;
     d->gce_blit_enabled = enabled ? 1 : 0;
+}
+
+void ls_render_set_surfshare_tiled(ls_render_dev *d, int enabled) {
+    if (!d) return;
+    d->surfshare_tiled_enabled = enabled ? 1 : 0;
 }
 
 void ls_render_set_cf_enable(ls_render_dev *d, int enabled) {
@@ -3612,6 +3636,8 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->ban_threshold     = d->ban_threshold;
     out->banned_vms_total  = d->banned_vms_total;
     out->banned_cs_rejects = d->banned_cs_rejects;
+    out->surfshare_tiled_enabled = (uint32_t)(d->surfshare_tiled_enabled ? 1u : 0u);
+    out->pageoffs_tiled          = d->pageoffs_tiled;
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
@@ -3763,9 +3789,10 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
         if (vm_idx >= 0 && vm_idx < LS_MAX_VMS && d->vms[vm_idx].used) {
             d->vms[vm_idx].procid = 0;
         }
-        d->hw_pid_vm[pid]    = -1;
-        d->hw_pid_fence[pid] = 0;
-        d->hw_pid_lru[pid]   = 0;
+        d->hw_pid_vm[pid]        = -1;
+        d->hw_pid_fence[pid]     = 0;
+        d->hw_pid_fence_gce[pid] = 0;
+        d->hw_pid_lru[pid]       = 0;
     }
     for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
         if (d->vms[i].used) {
@@ -4107,22 +4134,55 @@ void ls_render_blit_vram_invalidate(ls_render_dev *d, uint32_t surf_id) {
 }
 
 /* ---- Cross-Process IOSurface Shared High-VRAM Backing & Hardware DMA Pageoff ---- */
-int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint64_t req_size,
-                        uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out) {
+int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint64_t req_size,
+                           uint32_t kernel_pin, const ls_surf_open_meta *meta,
+                           uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *out_flags_out) {
     if (!d || !d->shared_surfs || !surface_id || !req_size || !handle_out) return -EINVAL;
     if (d->invis_vram_size == 0) return -ENOMEM;
 
+    uint8_t want_tiled    = (meta && (meta->flags & LS_SURF_OPEN_IN_TILED)) ? 1u : 0u;
+    uint8_t existing_only = (meta && (meta->flags & LS_SURF_OPEN_IN_EXISTING_ONLY)) ? 1u : 0u;
+    if (want_tiled && !d->surfshare_tiled_enabled) return -ENOTSUP;
+
     uint64_t aligned_sz = align_up(req_size, 65536ULL);
     if (aligned_sz > LS_PAGEOFF_MAX_BYTES) return -EINVAL;
+
+    if (want_tiled) {
+        uint32_t tiled_w = 0u, tiled_h = 0u;
+        if (!meta || meta->width == 0u || meta->height == 0u ||
+            meta->width > 16384u || meta->height > 16384u ||
+            ls_gf_hw_tile_2d_aligned_dims(meta->width, meta->height, meta->bpp, &tiled_w, &tiled_h) != 0 ||
+            meta->pru_gce_fmt == 0u || meta->pru_gce_fmt > 0x1ffu ||
+            meta->row_pitch < meta->width * meta->bpp ||
+            (meta->row_pitch % meta->bpp) != 0u || (meta->row_pitch & 255u) != 0u) {
+            return -EINVAL;
+        }
+        uint64_t tiled_bytes = (uint64_t)tiled_w * (uint64_t)tiled_h * (uint64_t)meta->bpp;
+        uint64_t lin_bytes   = (uint64_t)meta->row_pitch * (uint64_t)meta->height;
+        uint64_t min_need    = (tiled_bytes > lin_bytes) ? tiled_bytes : lin_bytes;
+        if (aligned_sz < min_need) {
+            aligned_sz = align_up(min_need, 65536ULL);
+            if (aligned_sz > LS_PAGEOFF_MAX_BYTES) return -EINVAL;
+        }
+    }
 
     int ss_idx = shared_surf_find_slot(d, surface_id, plane);
     int newly_created = 0;
     uint64_t vram_off = 0, ss_size = 0;
     if (ss_idx >= 0) {
-        if (aligned_sz > d->shared_surfs[ss_idx].size) return -EINVAL;
-        vram_off = d->shared_surfs[ss_idx].vram_off;
-        ss_size  = d->shared_surfs[ss_idx].size;
+        const ls_shared_surf *ss = &d->shared_surfs[ss_idx];
+        if (aligned_sz > ss->size) return -EINVAL;
+        if (ss->is_tiled != want_tiled) return -EINVAL;
+        if (ss->is_tiled) {
+            if (!meta || ss->width != meta->width || ss->height != meta->height ||
+                ss->bpp != meta->bpp || ss->row_pitch != meta->row_pitch) {
+                return -EINVAL;
+            }
+        }
+        vram_off = ss->vram_off;
+        ss_size  = ss->size;
     } else {
+        if (existing_only) return -ENOENT;
         int16_t free_ss = shared_surf_alloc_slot(d);
         if (free_ss < 0) return -ENOMEM;
         if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) {
@@ -4168,13 +4228,28 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     vm->bo_alloc_cursor = (slot + 1u < vm->bo_cap) ? (slot + 1u) : 0u;
 
     if (newly_created) {
-        d->shared_surfs[ss_idx].used          = 1;
-        d->shared_surfs[ss_idx].surface_id    = surface_id;
-        d->shared_surfs[ss_idx].plane         = plane;
-        d->shared_surfs[ss_idx].vram_off      = vram_off;
-        d->shared_surfs[ss_idx].size          = ss_size;
-        d->shared_surfs[ss_idx].kernel_pinned = kernel_pin ? 1u : 0u;
-        d->shared_surfs[ss_idx].refcount      = 1u + (kernel_pin ? 1u : 0u);
+        ls_shared_surf *ss = &d->shared_surfs[ss_idx];
+        ss->used          = 1;
+        ss->surface_id    = surface_id;
+        ss->plane         = plane;
+        ss->vram_off      = vram_off;
+        ss->size          = ss_size;
+        ss->kernel_pinned = kernel_pin ? 1u : 0u;
+        ss->refcount      = 1u + (kernel_pin ? 1u : 0u);
+        ss->is_tiled      = want_tiled;
+        if (want_tiled && meta) {
+            ss->bpp         = (uint8_t)meta->bpp;
+            ss->pru_gce_fmt = (uint16_t)meta->pru_gce_fmt;
+            ss->width       = meta->width;
+            ss->height      = meta->height;
+            ss->row_pitch   = meta->row_pitch;
+        } else {
+            ss->bpp         = 0u;
+            ss->pru_gce_fmt = 0u;
+            ss->width       = 0u;
+            ss->height      = 0u;
+            ss->row_pitch   = 0u;
+        }
         shared_surf_hash_insert(d, (int16_t)ss_idx);
         d->shared_surf_count++;
     } else {
@@ -4193,14 +4268,27 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     b->vram_off    = vram_off;
     b->size        = ss_size;
     b->is_invis    = 1;
+    b->is_tiled    = d->shared_surfs[ss_idx].is_tiled;
     b->vm_idx      = vm_idx;
     b->shared_slot = (uint16_t)(ss_idx + 1);
     vm->bo_count++;
 
     *handle_out = b->handle;
     if (actual_size_out) *actual_size_out = ss_size;
-    if (created_out)     *created_out     = (uint32_t)newly_created;
+    if (out_flags_out) {
+        *out_flags_out = (newly_created ? LS_SURF_OPEN_OUT_CREATED : 0u) |
+                         (d->shared_surfs[ss_idx].is_tiled ? LS_SURF_OPEN_OUT_TILED : 0u);
+    }
     return 0;
+}
+
+int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint64_t req_size,
+                        uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out) {
+    uint32_t out_flags = 0u;
+    int rc = ls_render_surf_open_ex(d, surface_id, plane, req_size, kernel_pin, NULL,
+                                    handle_out, actual_size_out, &out_flags);
+    if (rc == 0 && created_out) *created_out = (out_flags & LS_SURF_OPEN_OUT_CREATED) ? 1u : 0u;
+    return rc;
 }
 
 int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) {
@@ -4226,13 +4314,19 @@ int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) 
     return 0;
 }
 
-int ls_render_lookup_shared_surf(const ls_render_dev *d, uint32_t surface_id, uint32_t plane,
-                                 uint64_t *vram_off_out, uint64_t *size_out) {
+int ls_render_lookup_shared_surf_ex(const ls_render_dev *d, uint32_t surface_id, uint32_t plane,
+                                    uint64_t *vram_off_out, uint64_t *size_out, uint8_t *is_tiled_out) {
     int i = shared_surf_find_slot(d, surface_id, plane);
     if (i < 0) return -ENOENT;
     if (vram_off_out) *vram_off_out = d->shared_surfs[i].vram_off;
     if (size_out)     *size_out     = d->shared_surfs[i].size;
+    if (is_tiled_out) *is_tiled_out = d->shared_surfs[i].is_tiled;
     return 0;
+}
+
+int ls_render_lookup_shared_surf(const ls_render_dev *d, uint32_t surface_id, uint32_t plane,
+                                 uint64_t *vram_off_out, uint64_t *size_out) {
+    return ls_render_lookup_shared_surf_ex(d, surface_id, plane, vram_off_out, size_out, NULL);
 }
 
 int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane, uint64_t bytes,
@@ -4242,19 +4336,147 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
         bytes > LS_PAGEOFF_MAX_BYTES || !page_pa_fn)
         return -EINVAL;
 
-    uint64_t src_vram_off = 0, ss_size = 0;
-    int rc = ls_render_lookup_shared_surf(d, surf_id, plane, &src_vram_off, &ss_size);
+    int ss_idx = shared_surf_find_slot(d, surf_id, plane);
+    if (ss_idx < 0) return -ENOENT;
+    const ls_shared_surf ss_copy = d->shared_surfs[ss_idx];
+    uint64_t src_vram_off = ss_copy.vram_off;
+    uint64_t ss_size      = ss_copy.size;
+
+    int rc = blit_ensure_vm(d);
     if (rc != 0) return rc;
+    ls_vm *vm = &d->vms[d->blit_vm_idx];
+
+    if (ss_copy.is_tiled) {
+        /* 1.3.33 Stage 2A: Hardware 2D Tiled -> Linear detile pageoff on Ring1 (RB_INDEX_GCE)
+         * Grounded in libvulkan_gf.so:0x197150 (hw_gce_copy, 112 B) + gf_job.c:353-434 (gf_gce_job_run
+         * with non-zero procid & per-ring gf_tlb_inv) + gf_trans.c:159 (188 B GL2 flush + GCE drain). */
+        if (!d->gce_inited || !d->cmd_tmpl || !d->env.vram_cpu_base) return -ENOTSUP;
+        if (!ss_copy.width || !ss_copy.height || !ss_copy.bpp || !ss_copy.row_pitch || !ss_copy.pru_gce_fmt)
+            return -EINVAL;
+        if (ss_size == 0ULL || ss_size > LS_PAGEOFF_MAX_BYTES) return -EINVAL;
+        uint64_t dst_need = (uint64_t)ss_copy.row_pitch * (uint64_t)ss_copy.height;
+        if (bytes < dst_need) return -EINVAL;
+
+        /* Ensure Ring0 producer 3D writes + GL2 flush & any prior pageoff are retired before GCE reads VRAM / rewrites PTEs */
+        if (d->last_fence > 0u) wait_ring0_fence(d, d->last_fence);
+        if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
+        if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
+
+        int pid = vm_acquire_hw_procid(d, vm, d->blit_vm_idx);
+        if (pid < 0) return pid;
+
+        uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(1u, false, LS_GF_CMD_TYPE_GCE);
+        uint32_t rb_bytes  = rb_dwords * 4u;
+        if (rb_bytes > 512u) return -EINVAL;
+
+        uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
+        if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
+            wait_ring1_fence(d, d->gce_cmd_slot_fence[slot]);
+            if (ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) return -EAGAIN;
+        }
+        int sp_rc = ring1_check_space(d, rb_bytes);
+        if (sp_rc != 0) {
+            if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
+            sp_rc = ring1_check_space(d, rb_bytes);
+            if (sp_rc != 0) return sp_rc;
+        }
+
+        /* Map full 2D Tiled VRAM backing -> LS_PAGEOFF_SRC_VA */
+        uint64_t src_npages = (ss_size + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
+        uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+        ls_pt_l2 *pt2 = NULL;
+        for (uint64_t p = 0; p < src_npages; p++) {
+            uint64_t pa = src_vram_off + p * LS_PAGE_SIZE;
+            uint64_t va = LS_PAGEOFF_SRC_VA + p * LS_PAGE_SIZE;
+            uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+            uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+            uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+            if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+                pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1, 0);
+                if (!pt2) return -ENOMEM;
+                prev_l0 = l0;
+                prev_l1 = l1;
+            }
+            uint32_t pte = 0;
+            uint32_t pa_enc = (uint32_t)(((pa >> LS_PAGE_SHIFT) << 2) & 0x7FFFFFCu);
+            ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
+            vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+        }
+
+        /* Map linear destination host SysMem pages -> LS_PAGEOFF_DST_VA */
+        uint64_t dst_npages = (bytes + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
+        prev_l0 = 0xFFFFu;
+        prev_l1 = 0xFFFFu;
+        pt2 = NULL;
+        for (uint64_t p = 0; p < dst_npages; p++) {
+            uint64_t pa = page_pa_fn(page_ctx, p);
+            if (!pa || (pa >> 40)) return -EFAULT;
+            uint64_t va = LS_PAGEOFF_DST_VA + p * LS_PAGE_SIZE;
+            uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+            uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+            uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+            if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+                pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1, 0);
+                if (!pt2) return -ENOMEM;
+                prev_l0 = l0;
+                prev_l1 = l1;
+            }
+            uint32_t pte = 0;
+            ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 1 /* sysmem */, 1 /* snoop */,
+                                         (uint32_t)((pa >> LS_PAGE_SHIFT) & 0xFFFFFFFu));
+            vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+        }
+        vm->dirty_l2 = 1;
+
+        /* Emit 112 B GCE 2D detile + 188 B GL2 flush & 4-stage GCE drain = 300 B <= 512 B slot */
+        uint32_t cmd_off = slot * LS_GCE_CMD_SLOT_SIZE;
+        uint32_t *cp  = (uint32_t *)(d->env.vram_cpu_base + d->gce_cmd_vram_off + cmd_off);
+        uint32_t *cp0 = cp;
+        if (ls_gf_hw_get_gce_2d_detile_cmds(&cp, LS_PAGEOFF_SRC_VA, LS_PAGEOFF_DST_VA,
+                                            ss_copy.width, ss_copy.height, ss_copy.bpp,
+                                            ss_copy.pru_gce_fmt, ss_copy.row_pitch, false) != 0) {
+            return -EINVAL;
+        }
+        ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, true);
+        uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+        if (cmd_bytes == 0u || cmd_bytes > LS_GCE_CMD_SLOT_SIZE) return -EINVAL;
+
+        uint8_t buf[512];
+        memset(buf, 0, rb_bytes);
+        uint8_t *p = buf;
+        ls_gf_hw_get_job_run_begin_cmds(&p, pid, d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+        {
+            uint32_t *dp = (uint32_t *)p;
+            ls_gf_get_tlb_inv_cmd(&dp, 1u /* RB_INDEX_GCE */, pid,
+                                  vm->pt_l0_vram_off, d->dummy_bypass_va,
+                                  1u, 1u, 1u, 0u);
+            p = (uint8_t *)dp;
+        }
+        ls_gf_hw_get_job_run_dma_cmds(&p, -1, 0u, cmd_bytes, d->gce_cmd_bypass_va + cmd_off, false, d->cmd_tmpl);
+        d->gce_last_fence++;
+        ls_gf_hw_get_job_run_fence_cmds(&p, false, d->gce_fence_bypass_va, d->gce_last_fence,
+                                        d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+        ls_gf_hw_get_job_run_end_cmds(&p, pid, buf, rb_dwords, d->cmd_tmpl);
+
+        ring1_push_bytes(d, buf, rb_bytes);
+        d->gce_cmd_slot_fence[slot] = d->gce_last_fence;
+        d->gce_cmd_slot = (slot + 1u) & (LS_GCE_CMD_SLOTS - 1u);
+        d->hw_pid_fence_gce[pid]  = d->gce_last_fence;
+        d->pageoff_gce_last_fence = d->gce_last_fence;
+        d->gce_submits++;
+        d->pageoffs_tiled++;
+        if (target_fence_out)   *target_fence_out   = d->gce_last_fence;
+        if (fence_vram_off_out) *fence_vram_off_out = d->gce_fence_vram_off;
+        return 0;
+    }
+
     if (bytes > ss_size) bytes = ss_size;
     bytes &= ~3ULL;
     if (bytes == 0) return -EINVAL;
 
-    rc = blit_ensure_vm(d);
-    if (rc != 0) return rc;
-    ls_vm *vm = &d->vms[d->blit_vm_idx];
-
-    /* Wait for prior pageoff DMA before overwriting dedicated pageoff VA PTEs */
+    /* Wait for prior pageoff DMA (Ring0 or Ring1) before overwriting dedicated pageoff VA PTEs */
     if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
+    if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
 
     uint64_t npages = (bytes + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
 

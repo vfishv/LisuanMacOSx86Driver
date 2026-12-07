@@ -264,9 +264,24 @@ int ls_render_blit_vram_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t sr
 void ls_render_blit_vram_invalidate(ls_render_dev *dev, uint32_t surf_id);
 
 /* Cross-process IOSurface shared high-VRAM pool + kernel pin/unpin + VRAM->SysMem hardware DMA pageoff */
+typedef struct ls_surf_open_meta {
+    uint32_t flags;       /* LS_SURF_OPEN_IN_TILED | LS_SURF_OPEN_IN_EXISTING_ONLY */
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_pitch;
+    uint32_t bpp;
+    uint32_t pru_gce_fmt;
+} ls_surf_open_meta;
+
+void ls_render_set_surfshare_tiled(ls_render_dev *dev, int enabled);
+int ls_render_surf_open_ex(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
+                           uint32_t kernel_pin, const ls_surf_open_meta *meta,
+                           uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *out_flags_out);
 int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
                         uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
 int ls_render_surf_unpin(ls_render_dev *dev, uint32_t surface_id, uint32_t plane);
+int ls_render_lookup_shared_surf_ex(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,
+                                    uint64_t *vram_off_out, uint64_t *size_out, uint8_t *is_tiled_out);
 int ls_render_lookup_shared_surf(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,
                                  uint64_t *vram_off_out, uint64_t *size_out);
 int ls_render_pageoff_submit(ls_render_dev *dev, uint32_t surf_id, uint32_t plane, uint64_t bytes,
@@ -294,6 +309,7 @@ typedef struct ls_render_diag {
     uint64_t cf_cells_used, cf_slot_num, cf_vram_off, cf_gap_size;
     uint32_t huge_page_enabled, pt_l2_64k_count, huge_bos, huge_active;
     uint32_t ban_enabled, ban_threshold, banned_vms_total, banned_cs_rejects;
+    uint32_t surfshare_tiled_enabled, pageoffs_tiled;
 } ls_render_diag;
 
 /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */

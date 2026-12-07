@@ -22,7 +22,8 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  uint32_t reg; /* handle in the live GPU-range registry (nvmtl_live.h), 0 when unregistered */
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
-                 uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */ } nvk_buffer;
+                 uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
+                 uint8_t tiled; /* 1 when imported IOSurface VRAM uses 2D Tiled uncompressed layout (LsDRM >= 1.3.33) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
 #include "nvmtl_page_life.h"
@@ -595,8 +596,24 @@ int nvmtl_vk_cmd_copy_image_to_buffer_layer(nvk_cmdbuf *c, nvk_image *img, uint3
 
 int nvmtl_vk_cmd_image_gen_mipmaps(nvk_cmdbuf *c, nvk_image *img);
 
+#define NVMTL_SURF_OPEN_IN_TILED         (1u << 0)
+#define NVMTL_SURF_OPEN_IN_EXISTING_ONLY (1u << 1)
+
 int nvmtl_vk_surface_share_on(void);
+int nvmtl_vk_surface_share_tiled_on(void);
+uint32_t nvmtl_vk_pru_gce_fmt(uint32_t vkfmt);
 int nvmtl_vk_surface_vram(uint32_t surfaceID, uint32_t plane, size_t need, nvk_buffer *out);
+int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, uint32_t flags,
+                             uint32_t w, uint32_t h, uint32_t row_pitch, uint32_t bpp, uint32_t pru_gce_fmt,
+                             nvk_buffer *out);
+int nvmtl_vk_image_create_tiled_share(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                                      int storage, int render, size_t row_pitch, uint32_t pru_gce_fmt,
+                                      uint32_t open_flags,
+                                      int (*get_vram)(size_t need, uint32_t flags, uint32_t pru_gce_fmt, nvk_buffer *out, void *ctx),
+                                      void (*put_vram)(nvk_buffer *b, void *ctx),
+                                      void *ctx,
+                                      nvk_buffer *vb_out,
+                                      nvk_image *out);
 int nvmtl_vk_surface_dirty(uint32_t surfaceID, uint32_t plane);
 int nvmtl_vk_surface_dirty_try(uint32_t surfaceID, uint32_t plane);
 uint32_t nvmtl_vk_surface_gpu_mark(uint32_t surfaceID, int pending);

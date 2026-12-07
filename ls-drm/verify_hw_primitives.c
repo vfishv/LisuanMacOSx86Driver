@@ -768,6 +768,150 @@ int main(void) {
             check_bytes("ls_gf_dpe_clear_intr_status ret", &exp_st, sizeof exp_st, &st, sizeof st);
         }
 
+        /* 15. ls_gf_hw_get_gce_2d_detile_cmds (112 B golden captures from libvulkan_gf.so:0x197150) */
+        {
+            /* Golden capture 1: BGRA8 3840x2160 tight (row=15360, src=0x111a40000, dst=0x113a20000) */
+            const uint32_t exp_4k[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x0113a200u, 0x04380f00u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00006600u, 0x18803006u, 0x0111a400u,
+                0x04400f00u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006640u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x00000effu, 0x0000086fu, 0x00000000u, 0xb0700000u,
+            };
+            uint32_t got[32];
+            memset(got, 0xaa, sizeof got);
+            uint32_t *cp = got;
+            int rc1 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x111a40000ULL, 0x113a20000ULL,
+                                                      3840u, 2160u, 4u, 0x0ccu, 15360u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (BGRA8 3840x2160)", exp_4k, sizeof exp_4k,
+                        got, (rc1 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* Golden capture 2: BGRA8 777x555 padded (row=3328, src=0x117ca0000, dst=0x117ed0000) */
+            const uint32_t exp_odd[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x0117ed00u, 0x01158340u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00006600u, 0x18803006u, 0x0117ca00u,
+                0x01400380u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006640u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x00000308u, 0x0000022au, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc2 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x117ca0000ULL, 0x117ed0000ULL,
+                                                      777u, 555u, 4u, 0x0ccu, 3328u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (BGRA8 777x555 pad256)", exp_odd, sizeof exp_odd,
+                        got, (rc2 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* Golden capture 3: RGBA16F 2560x1440 (bpp=8, tile 128x64, src=0x11eda0000, dst=0x120a60000) */
+            const uint32_t exp_16f[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x0120a600u, 0x02d00a00u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00006800u, 0x18803006u, 0x011eda00u,
+                0x02e00a00u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006840u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x000009ffu, 0x0000059fu, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc3 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x11eda0000ULL, 0x120a60000ULL,
+                                                      2560u, 1440u, 8u, 0x0d0u, 20480u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (RGBA16F 2560x1440)", exp_16f, sizeof exp_16f,
+                        got, (rc3 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* Golden capture 4: R8 1000x700 padded (bpp=1, tile 256x256, src=0x123180000, dst=0x123240000) */
+            const uint32_t exp_r8[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x01232400u, 0x015e0400u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00000180u, 0x18803006u, 0x01231800u,
+                0x01800400u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x000001c0u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x000003e7u, 0x000002bbu, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc4 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x123180000ULL, 0x123240000ULL,
+                                                      1000u, 700u, 1u, 0x003u, 1024u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (R8 1000x700 pad256)", exp_r8, sizeof exp_r8,
+                        got, (rc4 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* 1.3.34 Golden capture 5: BGRA8 2560x38 menu-bar strip (64x64 sub-tile: 2560x64, dw[12]=0x00200a00) */
+            const uint32_t exp_strip[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x0111c600u, 0x00130a00u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00006600u, 0x18803006u, 0x0111bc00u,
+                0x00200a00u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006640u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x000009ffu, 0x00000025u, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc5 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x111bc0000ULL, 0x111c60000ULL,
+                                                      2560u, 38u, 4u, 0x0ccu, 10240u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (BGRA8 2560x38 subtile)", exp_strip, sizeof exp_strip,
+                        got, (rc5 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* 1.3.34 Golden capture 6: BGRA8 192x38 (64x64 sub-tile: 192x64, NOT 256x64!) */
+            const uint32_t exp_192x38[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x0111a900u, 0x001300c0u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00006600u, 0x18803006u, 0x0111a800u,
+                0x002000c0u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006640u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x000000bfu, 0x00000025u, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc6 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x111a80000ULL, 0x111a90000ULL,
+                                                      192u, 38u, 4u, 0x0ccu, 768u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (BGRA8 192x38 subtile)", exp_192x38, sizeof exp_192x38,
+                        got, (rc6 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* 1.3.34 Golden capture 7: RGBA16F 38x300 tall strip (64x64 sub-tile: 64x320) */
+            const uint32_t exp_tall[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x01120a00u, 0x00960040u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00006800u, 0x18803006u, 0x01120700u,
+                0x00a00040u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006840u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x00000025u, 0x0000012bu, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc7 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x112070000ULL, 0x1120a0000ULL,
+                                                      38u, 300u, 8u, 0x0d0u, 512u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (RGBA16F 38x300 subtile)", exp_tall, sizeof exp_tall,
+                        got, (rc7 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* 1.3.34 Golden capture 8: R8 300x38 wide strip (64x64 sub-tile: 320x64, NOT 512x64!) */
+            const uint32_t exp_r8_strip[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x01120e00u, 0x00130200u, 0x00004000u, 0x01003c40u,
+                0x00000000u, 0x00000180u, 0x18803006u, 0x01120d00u,
+                0x00200140u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x000001c0u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x0000012bu, 0x00000025u, 0x00000000u, 0xb0700000u,
+            };
+            cp = got;
+            int rc8 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1120d0000ULL, 0x1120e0000ULL,
+                                                      300u, 38u, 1u, 0x003u, 512u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (R8 300x38 subtile)", exp_r8_strip, sizeof exp_r8_strip,
+                        got, (rc8 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            /* Invalid args MUST be rejected (-1) without advancing *ppCmd */
+            cp = got;
+            int bad[4] = {
+                ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1004ULL, 0x2000ULL, 64u, 64u, 4u, 0x0ccu, 256u, false),
+                ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 64u, 64u, 3u, 0x0ccu, 256u, false),
+                ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 100u, 64u, 4u, 0x0ccu, 256u, false),
+                ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 0u, 64u, 4u, 0x0ccu, 256u, false),
+            };
+            int exp_bad[4] = { -1, -1, -1, -1 };
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (invalid arg rejection)", exp_bad, sizeof exp_bad, bad, sizeof bad);
+        }
+
         free(fake_mmio);
         g_mmio_base = saved_base;
     }

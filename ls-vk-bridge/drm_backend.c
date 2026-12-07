@@ -785,10 +785,17 @@ static int b_drmIoctl(int fd, unsigned long lreq, void *arg) {
 
 static __thread struct {
     int      valid;
+    uint32_t version;
     uint32_t surf_id;
     uint32_t plane;
+    uint32_t flags;
     uint64_t size;
-} g_staged_imp = { 0, 0, 0, 0 };
+    uint32_t width;
+    uint32_t height;
+    uint32_t row_pitch;
+    uint32_t bpp;
+    uint32_t pru_gce_fmt;
+} g_staged_imp = { 0 };
 
 static __thread struct {
     int      fd;
@@ -979,6 +986,13 @@ typedef struct {
     uint64_t size_B;
 } ls_vram_stage_rec;
 
+typedef struct {
+    uint32_t version, surfaceID, plane, flags;
+    uint64_t size_B;
+    uint32_t width, height, row_pitch, bpp;
+    uint32_t pru_gce_fmt, reserved;
+} ls_vram_stage_rec_v4;
+
 static int find_active_drm_fd(void) {
     int fd = -1;
     pthread_mutex_lock(&g_lock);
@@ -1005,24 +1019,26 @@ static int find_active_drm_fd(void) {
 
 __attribute__((visibility("default")))
 void ls_nvk_stage_import(const void *rec_ptr) {
-    if (!rec_ptr) {
-        g_staged_imp.valid   = 0;
-        g_staged_imp.surf_id = 0;
-        g_staged_imp.plane   = 0;
-        g_staged_imp.size    = 0;
-        g_imp_fd_size.fd     = -1;
-        g_imp_fd_size.size   = 0;
-        g_imp_fd_size.failed = 0;
-        return;
-    }
-    const ls_vram_stage_rec *r = (const ls_vram_stage_rec *)rec_ptr;
-    g_staged_imp.valid   = (r->version >= 1u && r->surfaceID != 0u && r->size_B > 0u) ? 1 : 0;
-    g_staged_imp.surf_id = r->surfaceID;
-    g_staged_imp.plane   = r->plane;
-    g_staged_imp.size    = r->size_B;
+    memset(&g_staged_imp, 0, sizeof g_staged_imp);
     g_imp_fd_size.fd     = -1;
     g_imp_fd_size.size   = 0;
     g_imp_fd_size.failed = 0;
+    if (!rec_ptr) return;
+    const ls_vram_stage_rec *r = (const ls_vram_stage_rec *)rec_ptr;
+    g_staged_imp.valid   = (r->version >= 1u && r->surfaceID != 0u && r->size_B > 0u) ? 1 : 0;
+    g_staged_imp.version = r->version;
+    g_staged_imp.surf_id = r->surfaceID;
+    g_staged_imp.plane   = r->plane;
+    g_staged_imp.size    = r->size_B;
+    if (r->version >= 4u) {
+        const ls_vram_stage_rec_v4 *r4 = (const ls_vram_stage_rec_v4 *)rec_ptr;
+        g_staged_imp.flags       = r4->flags;
+        g_staged_imp.width       = r4->width;
+        g_staged_imp.height      = r4->height;
+        g_staged_imp.row_pitch   = r4->row_pitch;
+        g_staged_imp.bpp         = r4->bpp;
+        g_staged_imp.pru_gce_fmt = r4->pru_gce_fmt;
+    }
 }
 
 __attribute__((visibility("default")))
@@ -1051,12 +1067,61 @@ static int b_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
         errno = ENOTSUP;
         return -1;
     }
+    const uint32_t st_ver     = g_staged_imp.version;
+    const uint32_t st_sid     = g_staged_imp.surf_id;
+    const uint32_t st_plane   = g_staged_imp.plane;
+    const uint32_t st_flags   = g_staged_imp.flags;
+    const uint64_t st_size    = g_staged_imp.size;
+    const uint32_t st_w       = g_staged_imp.width;
+    const uint32_t st_h       = g_staged_imp.height;
+    const uint32_t st_row     = g_staged_imp.row_pitch;
+    const uint32_t st_bpp     = g_staged_imp.bpp;
+    const uint32_t st_gce_fmt = g_staged_imp.pru_gce_fmt;
+    g_staged_imp.valid = 0;
+
+    if (st_ver >= 4u) {
+        struct ls_drm_surf_open_v2 req2;
+        memset(&req2, 0, sizeof req2);
+        req2.surface_id  = st_sid;
+        req2.plane       = st_plane;
+        req2.size        = st_size;
+        req2.flags       = st_flags;
+        req2.width       = st_w;
+        req2.height      = st_h;
+        req2.row_pitch   = st_row;
+        req2.bpp         = st_bpp;
+        req2.pru_gce_fmt = st_gce_fmt;
+        int r2 = darwin_ioctl_retry(fd, LS_DRM_IOCTL_SURF_OPEN_V2, &req2);
+        if (r2 == 0 && req2.handle != 0u && req2.actual_size != 0u) {
+            *handle = req2.handle;
+            g_imp_fd_size.fd     = prime_fd;
+            g_imp_fd_size.size   = req2.actual_size;
+            g_imp_fd_size.failed = 0;
+            DLOG("PrimeFDToHandle(v2) surf=%u plane=%u sz=%llu in_fl=0x%x %ux%u row=%u bpp=%u fmt=0x%x -> handle=%u actual=%llu out_fl=0x%x\n",
+                 st_sid, st_plane, (unsigned long long)st_size, st_flags,
+                 st_w, st_h, st_row, st_bpp, st_gce_fmt,
+                 req2.handle, (unsigned long long)req2.actual_size, req2.flags);
+            return 0;
+        }
+        int saved_errno = (r2 == 0) ? EIO : errno;
+        if (!(r2 != 0 && saved_errno == ENOTTY &&
+              (st_flags & (LS_SURF_OPEN_IN_TILED | LS_SURF_OPEN_IN_EXISTING_ONLY)) == 0u)) {
+            DLOG("PrimeFDToHandle(v2) surf=%u plane=%u sz=%llu in_fl=0x%x -> FAILED (r=%d errno=%d)\n",
+                 st_sid, st_plane, (unsigned long long)st_size, st_flags, r2, saved_errno);
+            g_imp_fd_size.fd     = prime_fd;
+            g_imp_fd_size.size   = 0;
+            g_imp_fd_size.failed = 1;
+            errno = saved_errno;
+            return -1;
+        }
+        /* Older LsDRM (< 1.3.33) without SURF_OPEN_V2: fall back only for linear non-existing-only opens */
+    }
+
     struct ls_drm_surf_open req;
     memset(&req, 0, sizeof req);
-    req.surface_id = g_staged_imp.surf_id;
-    req.plane      = g_staged_imp.plane;
-    req.size       = g_staged_imp.size;
-    g_staged_imp.valid = 0;
+    req.surface_id = st_sid;
+    req.plane      = st_plane;
+    req.size       = st_size;
     int r = darwin_ioctl_retry(fd, LS_DRM_IOCTL_SURF_OPEN, &req);
     if (r != 0 || req.handle == 0u || req.actual_size == 0u) {
         DLOG("PrimeFDToHandle surf=%u plane=%u sz=%llu -> FAILED (r=%d errno=%d)\n",

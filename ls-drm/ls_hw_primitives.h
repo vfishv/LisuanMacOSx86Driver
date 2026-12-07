@@ -161,6 +161,13 @@ enum ls_gf_gce_cmd_kind {
 
 uint32_t ls_gf_hw_get_gce_cmd_size(uint32_t kind);
 void     ls_gf_hw_init_gce_blt_cmds(void **p_gce_blt);
+int      ls_gf_hw_tile_2d_dims(uint32_t bpp, uint32_t *tw_out, uint32_t *th_out);
+int      ls_gf_hw_tile_2d_aligned_dims(uint32_t width, uint32_t height, uint32_t bpp,
+                                       uint32_t *src_tw_out, uint32_t *src_th_out);
+int      ls_gf_hw_get_gce_2d_detile_cmds(uint32_t **ppCmd, uint64_t src_va, uint64_t dst_va,
+                                         uint32_t width, uint32_t height, uint32_t bpp,
+                                         uint32_t pru_gce_fmt, uint32_t dst_row_bytes,
+                                         bool dst_l2_stream);
 void     ls_gf_hw_get_raw_blit_cmds(uint32_t **ppCmd, uint32_t rb_index,
                                     uint64_t src_va, uint64_t dst_va,
                                     uint32_t size, void *gce_blt, bool enable_gl2);
