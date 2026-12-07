@@ -59,7 +59,9 @@ void   clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint
 void   clock_delay_until(uint64_t deadline);
 }
 
-#define LSDRM_LOG(fmt, ...) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__)
+static int gLsDrmVerbose = 0;
+#define LSDRM_ERR(fmt, ...) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__)
+#define LSDRM_LOG(fmt, ...) do { if (gLsDrmVerbose) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 static constexpr int      kMaxDevices               = 16;
 static constexpr int      kRenderMinorBase          = 128;
@@ -70,7 +72,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.37)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.38)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -438,13 +440,13 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
             gResetCount++;
             lsdrm_wake_fence_waiters();
             if (guilty.found) {
-                LSDRM_LOG("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
+                LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
                           gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0,
                           guilty.proc_name[0] ? guilty.proc_name : "unknown", guilty.bsd_pid,
                           (unsigned long long)guilty.fence, guilty.hang_count,
                           (unsigned)guilty.banned, (unsigned)guilty.exempt_ws);
             } else {
-                LSDRM_LOG("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=none)",
+                LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=none)",
                           gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0);
             }
         }
@@ -556,7 +558,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     if (sl.readOnly) return ENOTSUP;
     if (sl.hwInited) return 0;
     if (!sl.bar0Map || !sl.bar2Map) {
-        LSDRM_LOG("cannot init render core: BAR0/BAR2 not mapped");
+        LSDRM_ERR("cannot init render core: BAR0/BAR2 not mapped");
         return ENXIO;
     }
 
@@ -601,7 +603,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
 
     sl.rdev = ls_render_create(&env);
     if (!sl.rdev) {
-        LSDRM_LOG("ls_render_create failed");
+        LSDRM_ERR("ls_render_create failed");
         return ENOMEM;
     }
     ls_render_bind_high_waiters(sl.rdev, (const volatile int32_t *)&gHighPrioWaiters);
@@ -615,7 +617,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_set_va_inv_cb(sl.rdev, lsdrm_on_va_invalidate_locked, &sl);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
-        LSDRM_LOG("ls_render_hw_init failed (%d)", rc);
+        LSDRM_ERR("ls_render_hw_init failed (%d)", rc);
         ls_render_destroy(sl.rdev);
         sl.rdev = nullptr;
         return -rc;
@@ -673,7 +675,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
             } else {
                 IOFree(sl.vpu, sizeof(ls_vpu_state));
                 sl.vpu = nullptr;
-                LSDRM_LOG("VPU VCMD init skipped: BAR0 pool alloc failed");
+                LSDRM_ERR("VPU VCMD init skipped: BAR0 pool alloc failed");
             }
         }
     }
@@ -1437,14 +1439,14 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
                     (void)ls_render_syncobj_signal(sl2.rdev, handles, sigCnt);
                 }
                 IOLockUnlock(gLock);
-                LSDRM_LOG("syncobj WAIT_SUBMIT >5s binary fallback (pid=%d count=%u h0=%u flags=0x%x drain_target=%llu hw=%llu drain_rc=%d) -> signaled %u & return 0",
+                LSDRM_ERR("syncobj WAIT_SUBMIT >5s binary fallback (pid=%d count=%u h0=%u flags=0x%x drain_target=%llu hw=%llu drain_rc=%d) -> signaled %u & return 0",
                           proc_selfpid(), count, handles[0], coreFlags,
                           (unsigned long long)drainTarget, (unsigned long long)hwCur, drainRc, sigCnt);
                 firstSignaled = 0u;
                 err = 0;
                 break;
             }
-            LSDRM_LOG("syncobj WAIT_SUBMIT >5s (pid=%d count=%u flags=0x%x)", proc_selfpid(), count, coreFlags);
+            LSDRM_ERR("syncobj WAIT_SUBMIT >5s (pid=%d count=%u flags=0x%x)", proc_selfpid(), count, coreFlags);
         }
         uint64_t remUs = (deadlineNs == UINT64_MAX) ? 1000ULL : ((deadlineNs - now) / 1000ULL);
         if (submitSpins < 20u || remUs < 1000ULL) {
@@ -1944,7 +1946,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
 
         if (!sl.umaps || sl.umapCount >= kMaxUserMaps) {
             if (sl.umapFullLogs++ < 16)
-                LSDRM_LOG("MMAP_BO ENOMEM: umaps full (%d/%d) handle=%u",
+                LSDRM_ERR("MMAP_BO ENOMEM: umaps full (%d/%d) handle=%u",
                           sl.umapCount, kMaxUserMaps, (uint32_t)(req->offset >> 32));
             IOLockUnlock(gLock);
             return ENOMEM;
@@ -2127,7 +2129,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
                     if (cnt <= 16u || nowNs - sLastCsBpErrNs >= 1000000000ULL) {
                         sLastCsBpErrNs = nowNs;
                         const auto *csE = (const ls_submit_cmd_uapi *)ioData;
-                        LSDRM_LOG("LS_GF_CS backpressure err #%u: berr=%d pid=%d ctx=%u dma_count=%u sig_cnt=%u ioc_len=%u",
+                        LSDRM_ERR("LS_GF_CS backpressure err #%u: berr=%d pid=%d ctx=%u dma_count=%u sig_cnt=%u ioc_len=%u",
                                   cnt, berr, proc_selfpid(), csE->context,
                                   csE->dma_count, csE->signal_objects.syncobj_count, (unsigned)IOCPARM_LEN(cmd));
                     }
@@ -2146,7 +2148,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             if (sCsErrCount <= 32u || nowNs - sLastCsErrNs >= 1000000000ULL) {
                 sLastCsErrNs = nowNs;
                 const auto *csE = (const ls_submit_cmd_uapi *)ioData;
-                LSDRM_LOG("LS_GF_CS err #%u: rc=%d pid=%d ctx=%u dma_count=%u sig_cnt=%u ioc_len=%u",
+                LSDRM_ERR("LS_GF_CS err #%u: rc=%d pid=%d ctx=%u dma_count=%u sig_cnt=%u ioc_len=%u",
                           sCsErrCount, rc, proc_selfpid(), csE->context,
                           csE->dma_count, csE->signal_objects.syncobj_count, (unsigned)IOCPARM_LEN(cmd));
             }
@@ -2155,7 +2157,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             sl.oomLogCount++;
             ls_render_diag dg {};
             ls_render_get_diag(sl.rdev, &dg);
-            LSDRM_LOG("ENOMEM #%u on cmd=0x%02x: bos=%u vms=%u l1=%u l2=%u pt_arena=%u pt_free=%u vram=%lluMiB(sp=%u) invis=%lluMiB(sp=%u) umaps=%d syncs=%u ctxs=%u",
+            LSDRM_ERR("ENOMEM #%u on cmd=0x%02x: bos=%u vms=%u l1=%u l2=%u pt_arena=%u pt_free=%u vram=%lluMiB(sp=%u) invis=%lluMiB(sp=%u) umaps=%d syncs=%u ctxs=%u",
                       sl.oomLogCount, gfCmd, dg.bo_count, dg.active_vms, dg.pt_l1_count, dg.pt_l2_count,
                       dg.pt_arena_used_pages, dg.pt_free_pages,
                       (unsigned long long)(dg.vram_used_bytes >> 20), dg.vram_nspans,
@@ -2186,7 +2188,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             if (lsdrm_wait_fence(fv, cfFence, 1000u, nullptr, nullptr) != 0) {
                 static uint32_t sCfTo = 0;
                 if (sCfTo++ < 8) {
-                    LSDRM_LOG("CF Ring1 auto_clear TIMEOUT target=%llu cur=%llu",
+                    LSDRM_ERR("CF Ring1 auto_clear TIMEOUT target=%llu cur=%llu",
                               (unsigned long long)cfFence, (unsigned long long)*fv);
                 }
             }
@@ -2373,7 +2375,7 @@ void LsDRMDevice::interruptOccurred(IOInterruptEventSource *sender, int count) {
             }
             IOLockUnlock(gLock);
         }
-        LSDRM_LOG("WARNING: MSI Vec0 IRQ storm guard tripped (reason=%d irq=%u phb=%u spurious=%u) — HW IRQ disabled, falling back to polling",
+        LSDRM_ERR("WARNING: MSI Vec0 IRQ storm guard tripped (reason=%d irq=%u phb=%u spurious=%u) — HW IRQ disabled, falling back to polling",
                   gIrqStormTripped, gIrqCount, gIrqPhbCount, gIrqSpuriousCount);
     }
     lsdrm_wake_fence_waiters();
@@ -2459,15 +2461,15 @@ void LsDRMDevice::miscInterruptOccurred(IOInterruptEventSource *sender, int coun
     (void)sender;
     (void)count;
     if (OSCompareAndSwap(1, 0, &fMiscStormLogPending)) {
-        LSDRM_LOG("WARNING: MSI Vec1 misc IRQ storm guard tripped (reason=%d misc=%u spurious=%u pf=%u cl_ill=%u dpe=%u) — misc bits masked, Vec0 Phb kept active",
+        LSDRM_ERR("WARNING: MSI Vec1 misc IRQ storm guard tripped (reason=%d misc=%u spurious=%u pf=%u cl_ill=%u dpe=%u) — misc bits masked, Vec0 Phb kept active",
                   gIrqMiscStorm, gIrqMiscCount, gIrqMiscSpurious, gMhbPfCount, gMhbClIllCount, gIrqDpeCount);
     }
     if (OSCompareAndSwap(1, 0, &fThermLogPending)) {
-        LSDRM_LOG("WARNING: GPU thermal high-temperature threshold MailBox IRQ #%u", gIrqThermCount);
+        LSDRM_ERR("WARNING: GPU thermal high-temperature threshold MailBox IRQ #%u", gIrqThermCount);
     }
     if (OSCompareAndSwap(1, 0, &fMhbLogPending)) {
         ls_gf_mhb_fault_summary snap = fLastMhbFault;
-        LSDRM_LOG("WARNING: MHB fault IRQ (total pf=%u cl_ill=%u): last mhb=%u procid=%u inv(0,1,2)=%u-%u-%u gpuva=0x%llx eng=0x%x cl_addr=0x%x",
+        LSDRM_ERR("WARNING: MHB fault IRQ (total pf=%u cl_ill=%u): last mhb=%u procid=%u inv(0,1,2)=%u-%u-%u gpuva=0x%llx eng=0x%x cl_addr=0x%x",
                   gMhbPfCount, gMhbClIllCount, snap.last_mhb, snap.last_procid,
                   snap.last_inv_levels & 1u, (snap.last_inv_levels >> 1) & 1u, (snap.last_inv_levels >> 2) & 1u,
                   (unsigned long long)snap.last_gpuva, snap.last_engine_id, snap.last_cl_addr);
@@ -2511,7 +2513,7 @@ bool LsDRMDevice::armHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev) {
     int syncRc = ls_gf_msi_sync_mmio(mmio, addrLo, msiData, is64, msiMmEn, msiEn, 0u,
                                      togglePciMsiCb, this, &hwHi, &hwLo, &hwData);
     if (syncRc != 0) {
-        LSDRM_LOG("WARNING: MSI MMIO latch timeout (pci=0x%08x_%08x/0x%04x hw=0x%08x/0x%04x) — keeping polling",
+        LSDRM_ERR("WARNING: MSI MMIO latch timeout (pci=0x%08x_%08x/0x%04x hw=0x%08x/0x%04x) — keeping polling",
                   addrHi, addrLo, msiData, hwLo, hwData);
         gIrqActive = 0;
         if (rdev) ls_render_set_irq_active(rdev, 0);
@@ -2942,7 +2944,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         if (!done) {
             static uint32_t sBlitTo = 0;
             if (sBlitTo++ < 8) {
-                LSDRM_LOG("LsDRMBlitSurface TIMEOUT surf=0x%x bytes=%u target=%llu cur=%llu",
+                LSDRM_ERR("LsDRMBlitSurface TIMEOUT surf=0x%x bytes=%u target=%llu cur=%llu",
                           req->surface_id, req->bytes,
                           (unsigned long long)targetFence, (unsigned long long)*fencePtr);
             }
@@ -3043,7 +3045,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             req->timed_out = 1;
             static uint32_t sPoTo = 0;
             if (sPoTo++ < 8) {
-                LSDRM_LOG("LsDRMPageoffSurface TIMEOUT surf=0x%x bytes=%llu target=%llu cur=%llu",
+                LSDRM_ERR("LsDRMPageoffSurface TIMEOUT surf=0x%x bytes=%llu target=%llu cur=%llu",
                           req->surface_id, (unsigned long long)xfer,
                           (unsigned long long)targetFence, (unsigned long long)*fencePtr);
             }
@@ -3198,7 +3200,7 @@ bool LsDRMDevice::start(IOService *provider) {
             bar0Map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
             md->release();
         }
-        if (!bar0Map) LSDRM_LOG("WARNING: BAR0 WC map failed (falling back to RO mode)");
+        if (!bar0Map) LSDRM_ERR("WARNING: BAR0 WC map failed (falling back to RO mode)");
     }
 
     /* BAR2 = 8 MiB MMIO aperture */
@@ -3240,7 +3242,7 @@ bool LsDRMDevice::start(IOService *provider) {
                   gVpuVenc0Id, venc0Main, gVpuCutreeId, cutreeMain);
         mmioOk = true;
     } else {
-        LSDRM_LOG("WARNING: BAR2 map failed or too small, falling back to RO mode");
+        LSDRM_ERR("WARNING: BAR2 map failed or too small, falling back to RO mode");
         OSSafeReleaseNULL(bar2Map);
     }
 
@@ -3320,7 +3322,7 @@ bool LsDRMDevice::start(IOService *provider) {
         if (umapsBuf)    IOFree(umapsBuf, kUserMapsBytes);
         OSSafeReleaseNULL(bar0Map);
         OSSafeReleaseNULL(bar2Map);
-        LSDRM_LOG("failed to allocate umaps table/buckets (%zu + 2*%zu bytes)", kUserMapsBytes, kUmapBucketsBytes);
+        LSDRM_ERR("failed to allocate umaps table/buckets (%zu + 2*%zu bytes)", kUserMapsBytes, kUmapBucketsBytes);
         return false;
     }
     bzero(umapsBuf, kUserMapsBytes);
@@ -3367,7 +3369,7 @@ bool LsDRMDevice::start(IOService *provider) {
         IOFree(umapsBuf, kUserMapsBytes);
         OSSafeReleaseNULL(bar0Map);
         OSSafeReleaseNULL(bar2Map);
-        LSDRM_LOG("no free DRM slot");
+        LSDRM_ERR("no free DRM slot");
         return false;
     }
 
@@ -3392,7 +3394,7 @@ bool LsDRMDevice::start(IOService *provider) {
         if (adFree) IOFree(adFree, kUmapBucketsBytes);
         if (boFree) IOFree(boFree, kUmapBucketsBytes);
         if (uFree)  IOFree(uFree, kUserMapsBytes);
-        LSDRM_LOG("devfs_make_node failed for slot %d", s);
+        LSDRM_ERR("devfs_make_node failed for slot %d", s);
         return false;
     }
 
@@ -3462,7 +3464,7 @@ bool LsDRMDevice::start(IOService *provider) {
                             fMsiVecNum    = 2;
                             fMiscIntSrc->enable();
                         } else {
-                            LSDRM_LOG("WARNING: MSI Vec1 IOFilterInterruptEventSource failed (idx=%d) — using 1-vector mode", vec1Idx);
+                            LSDRM_ERR("WARNING: MSI Vec1 IOFilterInterruptEventSource failed (idx=%d) — using 1-vector mode", vec1Idx);
                             OSSafeReleaseNULL(fMiscIntSrc);
                         }
                     }
@@ -3472,7 +3474,7 @@ bool LsDRMDevice::start(IOService *provider) {
                     LSDRM_LOG("MSI registered (vecs=%d cfgRc=0x%x msiSlots=%d vec0=%d vec1=%d cap=0x%x pci_msi_ctl=0x%04x pre_22c00c=0x%08x; lazy HW arm on render init)",
                               fMsiVecNum, (unsigned)cfgRc, msiCount, fMsiIndex, fMsiMiscIndex, fMsiCapOff, ctl, k_mmio_r32(fMmioBase + 0x22c00cu));
                 } else {
-                    LSDRM_LOG("WARNING: IOFilterInterruptEventSource init/add failed (vec=%d) — polling only", vec0Idx);
+                    LSDRM_ERR("WARNING: IOFilterInterruptEventSource init/add failed (vec=%d) — polling only", vec0Idx);
                     OSSafeReleaseNULL(fIntSrc);
                     OSSafeReleaseNULL(fWorkLoop);
                 }
@@ -4526,11 +4528,13 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_wakes,CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 10 ms safety cap");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg,            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg, "I", "Enable 7G100 hardware clock gating 0x10768/0x1076c (1=Linux default ON, 0=off; lscg=0 / -lscgoff)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg_regs,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg_regs, "A", "LsDRM live BAR2 clock gating register readback (0x10768/0x1076c)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_verbose,       CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gLsDrmVerbose, 0, "LsDRM verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
 
 static bool gSysctlRegistered = false;
 
 extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
+    if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsDrmVerbose = 1;
     gLock = IOLockAlloc();
     gMailboxLock = IOLockAlloc();
     gVpuDecLock = IOLockAlloc();
@@ -4553,7 +4557,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         IOLockFree(gVpuDecLock);    gVpuDecLock = nullptr;
         IOLockFree(gMailboxLock);   gMailboxLock = nullptr;
         IOLockFree(gLock);          gLock = nullptr;
-        LSDRM_LOG("cdevsw_add failed");
+        LSDRM_ERR("cdevsw_add failed");
         return KERN_FAILURE;
     }
     if (!gSysctlRegistered) {
@@ -4656,9 +4660,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
         sysctl_register_oid(&sysctl__debug_lsdrm_cg);
         sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.37 VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.38 -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -4768,6 +4773,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cg);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cg_regs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = false;
     }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
@@ -4780,4 +4786,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.37", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.38", lsdrm_kmod_start, lsdrm_kmod_stop) }

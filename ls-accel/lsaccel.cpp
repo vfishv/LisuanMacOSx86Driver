@@ -61,11 +61,18 @@
 #include "ls_lograte.h"
 
 static SInt64 gCntLogDropped = 0;
+static int    gLsAccelVerbose = 0;
 
 static bool lsAccelVerbose(void) {
-    static int v = -1;
-    if (v < 0) v = PE_parse_boot_argn("-lsaccelverbose", nullptr, 0) ? 1 : 0;
-    return v == 1;
+    static int inited = 0;
+    if (!inited) {
+        if (PE_parse_boot_argn("-lsverbose", nullptr, 0) ||
+            PE_parse_boot_argn("-lsaccelverbose", nullptr, 0)) {
+            gLsAccelVerbose = 1;
+        }
+        inited = 1;
+    }
+    return gLsAccelVerbose != 0;
 }
 
 static bool lsAccelLogGate(uint32_t *dropped) {
@@ -79,10 +86,16 @@ static bool lsAccelLogGate(uint32_t *dropped) {
     return false;
 }
 
-#define LSACCEL_LOG(fmt, ...) do { \
+#define LSACCEL_ERR(fmt, ...) do { \
     uint32_t _ls_dr = 0; \
     if (lsAccelLogGate(&_ls_dr)) { \
-        if (_ls_dr) IOLog("LsVkAccel: %u log lines dropped by rate cap (-lsaccelverbose lifts it)\n", _ls_dr); \
+        if (_ls_dr) IOLog("LsVkAccel: %u log lines dropped by rate cap (-lsverbose/-lsaccelverbose lifts it)\n", _ls_dr); \
+        IOLog("LsVkAccel: " fmt "\n", ##__VA_ARGS__); \
+    } \
+} while (0)
+
+#define LSACCEL_LOG(fmt, ...) do { \
+    if (lsAccelVerbose()) { \
         IOLog("LsVkAccel: " fmt "\n", ##__VA_ARGS__); \
     } \
 } while (0)
@@ -307,11 +320,13 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTL
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_proc_submitters, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelProcSubmitters, 0, "Active per-PID IOAccelSubmitter2 nodes for Activity Monitor");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_log_dropped, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
-            &gCntLogDropped, "Kernel log lines dropped by LsAccel 200/s rate cap (-lsaccelverbose lifts it)");
+            &gCntLogDropped, "Kernel error log lines dropped by LsAccel 200/s rate cap (-lsverbose/-lsaccelverbose lifts it)");
+SYSCTL_INT(_debug, OID_AUTO, lsaccel_verbose, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAccelVerbose, 0, "LsAccel verbose kernel logging (0=errors only default, 1=full; -lsverbose/-lsaccelverbose sets 1 at boot)");
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.13", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.14", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -998,7 +1013,7 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
         fUtilTimer = IOTimerEventSource::timerEventSource(
             kIOTimerEventSourceOptionsPriorityWorkLoop, this, &LsVkAccel::utilTimerFired);
         if (!fUtilWL || !fUtilTimer || fUtilWL->addEventSource(fUtilTimer) != kIOReturnSuccess) {
-            LSACCEL_LOG("telemetry: failed to create dedicated workloop/timer");
+            LSACCEL_ERR("telemetry: failed to create dedicated workloop/timer");
             stopTelemetry();
             return;
         }
@@ -1437,12 +1452,12 @@ public:
                                 fAgdc = agdc;
                                 LSACCEL_LOG("LsVkAgdcControl: UP on %s (fbCount=%u)", fPCI->getName(), cnt);
                             } else {
-                                LSACCEL_LOG("LsVkAgdcControl: start() failed");
+                                LSACCEL_ERR("LsVkAgdcControl: start() failed");
                                 agdc->detach(fPCI);
                                 agdc->release();
                             }
                         } else {
-                            LSACCEL_LOG("LsVkAgdcControl: attach() failed");
+                            LSACCEL_ERR("LsVkAgdcControl: attach() failed");
                             agdc->release();
                         }
                     } else {
@@ -1522,6 +1537,7 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
             sysctl_register_oid(&sysctl__debug_lsaccel_proc_submitters);
             sysctl_register_oid(&sysctl__debug_lsaccel_log_dropped);
+            sysctl_register_oid(&sysctl__debug_lsaccel_verbose);
             fSysctlInstalled = true;
         }
 
@@ -1543,8 +1559,8 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.13 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1, symcache=1, lograte=%s)",
-                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, lsAccelVerbose() ? "off" : "200/s");
+        LSACCEL_LOG("started v1.1.14 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, lsAccelVerbose() ? 1 : 0);
         return true;
     }
 
@@ -1574,6 +1590,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_proc_submitters);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_log_dropped);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_verbose);
             fSysctlInstalled = false;
         }
         if (gLsAccel == this) gLsAccel = nullptr;
@@ -1593,7 +1610,7 @@ public:
             *handler = nullptr;
             IOService *drm = locateDRM();
             if (!drm) {
-                LSACCEL_LOG("newUserClient(0x%x): LsDRMDevice not ready", (unsigned)type);
+                LSACCEL_ERR("newUserClient(0x%x): LsDRMDevice not ready", (unsigned)type);
                 return kIOReturnNotReady;
             }
             const OSSymbol *sym = fSymNewClient ? fSymNewClient : OSSymbol::withCStringNoCopy(LS_DRM_NEW_ACCEL_CLIENT_FN);
@@ -1602,7 +1619,7 @@ public:
             IOReturn r = drm->callPlatformFunction(sym, false, (void *)owningTask, &uc, securityID, nullptr);
             if (sym != fSymNewClient) sym->release();
             if (r != kIOReturnSuccess || !uc) {
-                LSACCEL_LOG("newUserClient(0x%x): LsDRMNewAccelClient failed (0x%x)", (unsigned)type, (unsigned)r);
+                LSACCEL_ERR("newUserClient(0x%x): LsDRMNewAccelClient failed (0x%x)", (unsigned)type, (unsigned)r);
                 return (r != kIOReturnSuccess) ? r : kIOReturnNoResources;
             }
             if (!uc->attach(this)) {
@@ -1928,7 +1945,7 @@ void LsVkResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long l
     } else {
         SInt64 nf = OSAddAtomic64(1, &gCntPageoffFail);
         if (nf < 8 || (nf & 1023) == 0) {
-            LSACCEL_LOG("surfshare pageoff: surf=0x%x %llu B -> ERR 0x%x timedOut=%u (ok=%lld fail=%lld)",
+            LSACCEL_ERR("surfshare pageoff: surf=0x%x %llu B -> ERR 0x%x timedOut=%u (ok=%lld fail=%lld)",
                         sid, (unsigned long long)md->getLength(), (unsigned)ret, timedOut,
                         (long long)gCntPageoffOk, (long long)(nf + 1));
         }
@@ -1950,7 +1967,7 @@ bool LsVkDisplayMachine::displayModeDidChange() {
 IOAccelMemory *LsVkDisplayPipe::initFramebufferResource(unsigned int index, IOAccelResource2 *res) {
     LsVkAccel *a = fAccel ? fAccel : gLsAccel;
     if (!a || !res) {
-        LSACCEL_LOG("initFramebufferResource(idx=%u): no accel/res", index);
+        LSACCEL_ERR("initFramebufferResource(idx=%u): no accel/res", index);
         return nullptr;
     }
     /* IOAccelDisplayPipe+0x98 holds the IOFramebuffer* bound to this pipe (nvrm-accel.cpp:658) */
@@ -1958,14 +1975,14 @@ IOAccelMemory *LsVkDisplayPipe::initFramebufferResource(unsigned int index, IOAc
     LsGopScanoutInfo q {};
     IOReturn ret = a->queryScanout(fb, &q);
     if (ret != kIOReturnSuccess || !q.phys || !q.bytes) {
-        LSACCEL_LOG("initFramebufferResource(idx=%u fb=%p): queryScanout failed (0x%x phys=0x%llx bytes=%llu)",
+        LSACCEL_ERR("initFramebufferResource(idx=%u fb=%p): queryScanout failed (0x%x phys=0x%llx bytes=%llu)",
                     index, fb, (unsigned)ret, (unsigned long long)q.phys, (unsigned long long)q.bytes);
         return nullptr;
     }
     OSObject *o = a->createVidMemory(nullptr, res, q.bytes, nullptr);
     LsVkVidMemory *m = OSDynamicCast(LsVkVidMemory, o);
     if (!m) {
-        LSACCEL_LOG("initFramebufferResource(idx=%u): createVidMemory returned %p", index, o);
+        LSACCEL_ERR("initFramebufferResource(idx=%u): createVidMemory returned %p", index, o);
         if (o) o->release();
         return nullptr;
     }
@@ -1995,27 +2012,27 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
     const bool from10  = (fmt == NV_IOP_FMT_L10R);
     if (fmt != NV_IOP_FMT_BGRA && !from10 && fmt != NV_IOP_FMT_RGHA) {
         SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
-        if (nf < 6) LSACCEL_LOG("performTransaction: unsupported fmt=0x%08x id=0x%x", fmt, s->getSurfaceID());
+        if (nf < 6) LSACCEL_ERR("performTransaction: unsupported fmt=0x%08x id=0x%x", fmt, s->getSurfaceID());
         return kIOReturnUnsupported;
     }
     const uint64_t bpp = NV_IOP_BYTES_PER_PIXEL(fmt);
     const uint64_t W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
     if (!W || !H || P < bpp * W || (P & 3) || W > 16384 || H > 16384) {
         SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
-        if (nf < 6) LSACCEL_LOG("performTransaction: bad geom %llux%llu P=%llu fmt=0x%08x", W, H, P, fmt);
+        if (nf < 6) LSACCEL_ERR("performTransaction: bad geom %llux%llu P=%llu fmt=0x%08x", W, H, P, fmt);
         return kIOReturnBadArgument;
     }
     IOMemoryDescriptor *md = s->getMemoryDescriptor();
     if (!md) {
         SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
-        if (nf < 6) LSACCEL_LOG("performTransaction: no MemoryDescriptor for surf 0x%x", s->getSurfaceID());
+        if (nf < 6) LSACCEL_ERR("performTransaction: no MemoryDescriptor for surf 0x%x", s->getSurfaceID());
         return kIOReturnNoMemory;
     }
     IOService *fb = *(IOService *const volatile *)((const uint8_t *)this + 0x98u);
     LsGopScanoutInfo q {};
     if (a->queryScanout(fb, &q) != kIOReturnSuccess || !q.kva || q.width != W || q.height != H || q.pitch < 4u * W) {
         SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
-        if (nf < 6) LSACCEL_LOG("performTransaction: scanout mismatch/not-ready (fb=%p surf %llux%llu fmt=0x%08x vs gop %ux%u kva=%p)",
+        if (nf < 6) LSACCEL_ERR("performTransaction: scanout mismatch/not-ready (fb=%p surf %llux%llu fmt=0x%08x vs gop %ux%u kva=%p)",
                                 fb, W, H, fmt, q.width, q.height, q.kva);
         return kIOReturnNotReady;
     }
@@ -2065,7 +2082,7 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
     const volatile uint32_t *src = (const volatile uint32_t *)mapSurface(s->getSurfaceID(), md, H * P);
     if (!src) {
         SInt64 nf = OSAddAtomic64(1, &gCntFramesFail);
-        if (nf < 6) LSACCEL_LOG("performTransaction: mapSurface failed for surf 0x%x (%llux%llu P=%llu mdLen=%llu)",
+        if (nf < 6) LSACCEL_ERR("performTransaction: mapSurface failed for surf 0x%x (%llux%llu P=%llu mdLen=%llu)",
                                 s->getSurfaceID(), W, H, P, (unsigned long long)md->getLength());
         return kIOReturnVMError;
     }

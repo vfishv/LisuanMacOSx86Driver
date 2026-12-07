@@ -69,9 +69,18 @@ static disp_s32_t cb_vsnprintf(pdisp_s8_t buf, disp_u32_t size, const pdisp_s8_t
     return vsnprintf(buf, (size_t)size, fmt, ap);
 }
 
+static int gLsDdmVerbose = 0;
+
+void ls_ddm_set_verbose(int verbose) {
+    gLsDdmVerbose = verbose ? 1 : 0;
+}
+
+#define LSDDM_ERR(fmt, ...) IOLog("LsGopFB/DDM: " fmt "\n", ##__VA_ARGS__)
+#define LSDDM_LOG(fmt, ...) do { if (gLsDdmVerbose) IOLog("LsGopFB/DDM: " fmt "\n", ##__VA_ARGS__); } while (0)
+
 static disp_void_t cb_print(disp_u32_t level, pdisp_s8_t msg) {
     if (!msg) return;
-    if (level < DDM_KEY) {
+    if (level == DDM_ERROR || (gLsDdmVerbose && level < DDM_KEY)) {
         IOLog("LsGopFB/DDM: %s", msg);
     }
 }
@@ -241,7 +250,7 @@ static void fill_port_info(pdisp_connector_t conn, uint32_t idx, LsDdmPortInfo *
     pi->hdr_max_fall_code = (uint8_t)conn->disp_info.hdr_sink_metadata.data.hdmi_type1.max_fall;
     pi->hdr_edid_max_nits = ls_hdr_nits_from_code(pi->hdr_max_lum_code);
 
-    IOLog("LsGopFB/DDM: DP_%c CONNECTED edid=%u blk (%u B) mfg=0x%04x prod=0x%04x (%ux%u cm) modes=%u native=%ux%u@%uHz (pclk=%u kHz) vrr=%u(dpcd=%u %u..%uHz) hdr=%u(eotf=0x%02x max=%u)\n",
+    LSDDM_LOG("DP_%c CONNECTED edid=%u blk (%u B) mfg=0x%04x prod=0x%04x (%ux%u cm) modes=%u native=%ux%u@%uHz (pclk=%u kHz) vrr=%u(dpcd=%u %u..%uHz) hdr=%u(eotf=0x%02x max=%u)",
           'A' + (int)idx, pi->edid_blocks, (unsigned)pi->edid_blocks * 128u,
           pi->edid_mfg, pi->edid_prod, pi->width_cm, pi->height_cm,
           pi->mode_count, pi->native_w, pi->native_h, pi->native_hz, pi->native_clock_khz,
@@ -278,7 +287,7 @@ LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
 
     DISP_STATUS st = disp_set_callback(&cb);
     if (st != DISP_OK) {
-        IOLog("LsGopFB/DDM: disp_set_callback failed (%d)\n", (int)st);
+        LSDDM_ERR("disp_set_callback failed (%d)", (int)st);
         return NULL;
     }
 
@@ -308,7 +317,7 @@ LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len) {
     /* SW-only init: populates reg_off & DP AUX structs, ZERO hardware writes */
     st = disp_device_sw_init(dd);
     if (st != DISP_OK) {
-        IOLog("LsGopFB/DDM: disp_device_sw_init failed (%d)\n", (int)st);
+        LSDDM_ERR("disp_device_sw_init failed (%d)", (int)st);
         cb_free(dd);
         IOLockFree(ctx->lock);
         cb_free(ctx);
@@ -361,7 +370,7 @@ int ls_ddm_detect_ports(LsDdmCtx *ctx, uint8_t port_mask, LsDdmProbeResult *out)
     }
     IOLockUnlock(ctx->lock);
 
-    IOLog("LsGopFB/DDM: detect(mask=0x%x) done (st=%d detected=0x%x connected=%u)\n",
+    LSDDM_LOG("detect(mask=0x%x) done (st=%d detected=0x%x connected=%u)",
           port_mask, (int)st, out->detected_mask, out->connected_count);
     return (st == DISP_OK) ? 0 : -(int)st;
 }
@@ -560,7 +569,7 @@ int ls_ddm_set_mode_hdr(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     fill_ddm_hdr_static_meta(conn, hdr_enable, hdr_meta, &cm.hdr_metadata);
     DISP_STATUS st = display_crtc_set_mode(dd, cm);
     if (st != DISP_OK) {
-        IOLog("LsGopFB/DDM: port %u display_crtc_set_mode(%ux%u@%uHz hdr=%d) failed (%d)\n",
+        LSDDM_ERR("port %u display_crtc_set_mode(%ux%u@%uHz hdr=%d) failed (%d)",
               port, mode->hdisplay, mode->vdisplay, mode->vrefresh, hdr_enable ? 1 : 0, (int)st);
         IOLockUnlock(ctx->lock);
         return -(int)st;
@@ -590,14 +599,14 @@ int ls_ddm_set_mode_hdr(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     pp.blend.plane_alpha    = 0xFF;
     st = display_plane_update(dd, &pp);
     if (st != DISP_OK) {
-        IOLog("LsGopFB/DDM: port %u display_plane_update failed (%d)\n", port, (int)st);
+        LSDDM_ERR("port %u display_plane_update failed (%d)", port, (int)st);
     }
 
     /* 4. Program DP encoder MSA / VSC SDP / DRM InfoFrame SDP / stream attributes */
     disp_encoder_set_mode_t em = { (disp_u8_t)port };
     st = display_encoder_set_mode(dd, em);
     if (st != DISP_OK) {
-        IOLog("LsGopFB/DDM: port %u display_encoder_set_mode failed (%d)\n", port, (int)st);
+        LSDDM_ERR("port %u display_encoder_set_mode failed (%d)", port, (int)st);
     }
 
     /* Track the SDP FIFO slot that encoder_dp_set_sdp (disp_dp_encoder.c:809-834) programmed for DRM InfoFrame */
@@ -619,7 +628,7 @@ int ls_ddm_set_mode_hdr(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
     disp_u32_t r1 = cb_read_u32(&ctx->adapter, plns_off + 0x04u);
     cb_write_u32(&ctx->adapter, plns_off + 0x04u, r1 | (1u << 16) | 1u);
 
-    IOLog("LsGopFB/DDM: DP_%c modeset %ux%u@%uHz %ubpc hdr=%d(eotf=%u vsc=%u drm_slot=%u max=%u cll=%u fall=%u) -> st=%d\n",
+    LSDDM_LOG("DP_%c modeset %ux%u@%uHz %ubpc hdr=%d(eotf=%u vsc=%u drm_slot=%u max=%u cll=%u fall=%u) -> st=%d",
           'A' + (int)port, mode->hdisplay, mode->vdisplay, mode->vrefresh,
           (unsigned)want_bpc, hdr_enable ? 1 : 0,
           (unsigned)cm.hdr_metadata.data.static_data.eotf,
@@ -715,7 +724,7 @@ int ls_ddm_update_hdr_sdp(LsDdmCtx *ctx, uint32_t port, const LsDdmHdrStaticMeta
     }
     ctx->port_drm_slot[port] = new_slot;
 
-    IOLog("LsGopFB/DDM: DP_%c live HDR DRM SDP updated (slot %u->%u eotf=%u max=%u min=%u cll=%u fall=%u)\n",
+    LSDDM_LOG("DP_%c live HDR DRM SDP updated (slot %u->%u eotf=%u max=%u min=%u cll=%u fall=%u)",
           'A' + (int)port, (unsigned)old_slot, (unsigned)new_slot,
           (unsigned)enc->policy.hdr_metadata.data.static_data.eotf,
           (unsigned)enc->policy.hdr_metadata.data.static_data.max_luminance,
@@ -748,7 +757,7 @@ int ls_ddm_dpms(LsDdmCtx *ctx, uint32_t port, int enable) {
         st = display_encoder_dpms(dd, enc_dpms);
         st |= display_crtc_dpms(dd, crtc_dpms);
     }
-    IOLog("LsGopFB/DDM: DP_%c dpms(%s) -> st=%d\n",
+    LSDDM_LOG("DP_%c dpms(%s) -> st=%d",
           'A' + (int)port, enable ? "ON" : "OFF", (int)st);
 
     IOLockUnlock(ctx->lock);
@@ -887,7 +896,7 @@ int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
             Adaptive_En, 1);
 
         if (linsert_out) *linsert_out = linsert;
-        IOLog("LsGopFB/DDM: DP_%c FreeSync ON (range=%u..%uHz mode=%uHz vtotal=%u Max_Linsert=%u)\n",
+        LSDDM_LOG("DP_%c FreeSync ON (range=%u..%uHz mode=%uHz vtotal=%u Max_Linsert=%u)",
               'A' + (int)port, min_vf, max_vf, cur_vf, (unsigned)mode->vtotal, linsert);
     } else {
         enc->policy.flag.bits.free_sync_prefer = 0;
@@ -903,7 +912,7 @@ int ls_ddm_set_freesync(LsDdmCtx *ctx, uint32_t port, const LsDdmMode *mode,
             dp_free_sync_set_sink(conn, DISP_FALSE);
         }
         enc->state.flag.bits.free_sync_on = 0;
-        IOLog("LsGopFB/DDM: DP_%c FreeSync OFF\n", 'A' + (int)port);
+        LSDDM_LOG("DP_%c FreeSync OFF", 'A' + (int)port);
     }
 
     IOLockUnlock(ctx->lock);
@@ -975,7 +984,7 @@ int ls_ddm_set_audio(LsDdmCtx *ctx, uint32_t port, int enable) {
     }
 
     const uint32_t eld_len = (uint32_t)conn->audio_info.eld[2] * 4u;
-    IOLog("LsGopFB/DDM: DP_%c HAU audio %s (conn=%u eld_len=%uB sad=%u)\n",
+    LSDDM_LOG("DP_%c HAU audio %s (conn=%u eld_len=%uB sad=%u)",
           'A' + (int)port, on ? "ON" : "OFF",
           (unsigned)connected, eld_len,
           (unsigned)((conn->audio_info.eld[5] >> 4) & 0x0Fu));
@@ -1008,7 +1017,7 @@ int ls_ddm_set_dp_range(LsDdmCtx *ctx, uint32_t port, int cea_limited) {
         dp_write_field(port, Reg_Dpt_Reg21, Register_Dpt_Reg21_Start, 1, Misc0, new_misc0);
     }
 
-    IOLog("LsGopFB/DDM: DP_%c MSA dynamic range -> %s (MISC0 0x%02x -> 0x%02x)\n",
+    LSDDM_LOG("DP_%c MSA dynamic range -> %s (MISC0 0x%02x -> 0x%02x)",
           'A' + (int)port, cea_limited ? "CEA-Limited(16-235)" : "VESA-Full(0-255)",
           (unsigned)(old_misc0 & 0xFFu), (unsigned)(new_misc0 & 0xFFu));
 

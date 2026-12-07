@@ -88,6 +88,9 @@ typedef struct LsDdmProbeResult {
 
 typedef struct LsDdmCtx LsDdmCtx;
 
+/* 1.2.17 Control DDM glue verbosity (0=DDM_ERROR & hard failures only default, 1=full verbose). */
+void ls_ddm_set_verbose(int verbose);
+
 /* Create persistent DDM context (disp_device_sw_init only — ZERO hardware writes!) */
 LsDdmCtx *ls_ddm_create(volatile uint8_t *mmio, uint32_t mmio_len);
 void      ls_ddm_destroy(LsDdmCtx *ctx);

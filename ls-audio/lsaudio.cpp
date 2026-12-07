@@ -1,5 +1,5 @@
 /*
- * LsAudio v1.0.1 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
+ * LsAudio v1.0.2 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
  *
  * Architecture:
  *   - Pure standalone IOAudioDevice + IOAudioEngine kext linking ONLY Apple public KPIs
@@ -58,7 +58,7 @@
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.1", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.2", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -100,6 +100,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_timer_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | C
             &gLsAudioTimerCnt, "Backup poll timer wrap timestamp fallback count");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_starts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gLsAudioStarts, "Total LsAudioEngine playback start count");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_verbose, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioVerbose, 0, "LsAudio verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
 
 #define LSAUD_LOG(fmt, ...) IOLog("LsAudio: " fmt "\n", ##__VA_ARGS__)
 #define LSAUD_DBG(fmt, ...) do { if (gLsAudioVerbose) IOLog("LsAudio: " fmt "\n", ##__VA_ARGS__); } while (0)
@@ -584,7 +586,7 @@ private:
 
         initCorbRirb();
 
-        LSAUD_LOG("HDA controller v%u.%u reset OK: GCAP=0x%04x (OSS=%u ISS=%u BSS=%u 64OK=%u) STATESTS=0x%04x corb=%d",
+        LSAUD_DBG("HDA controller v%u.%u reset OK: GCAP=0x%04x (OSS=%u ISS=%u BSS=%u 64OK=%u) STATESTS=0x%04x corb=%d",
                   (unsigned)mmioR8(HDA_REG_VMAJ), (unsigned)mmioR8(HDA_REG_VMIN),
                   (unsigned)fGcap, (unsigned)fOss, (unsigned)fIss, (unsigned)fBss,
                   (unsigned)(fGcap & 1u), (unsigned)fStatests, fUseCorbRirb ? 1 : 0);
@@ -701,7 +703,7 @@ private:
         if (fOss > 0u && fOss < maxRoutes) maxRoutes = fOss;
         if (maxRoutes > kMaxPins) maxRoutes = kMaxPins;
 
-        LSAUD_LOG("codec 0x%08x (cad=%u afg=0x%02x widgets=0x%02x..0x%02x): found %u digital cvt, %u digital pin -> %u routes (dynamic=%d)",
+        LSAUD_DBG("codec 0x%08x (cad=%u afg=0x%02x widgets=0x%02x..0x%02x): found %u digital cvt, %u digital pin -> %u routes (dynamic=%d)",
                   vid, (unsigned)foundCad, (unsigned)afgNid, (unsigned)wStart, (unsigned)(wStart + wCount - 1u),
                   nCvts, nPins, maxRoutes, fExposeAllPins ? 0 : 1);
 
@@ -745,7 +747,7 @@ private:
             r.isDp        = pins[i].isDp;
             snprintf(r.label, sizeof(r.label), "Lisuan 7G100 DP %c", 'A' + (int)r.pinIdx);
 
-            LSAUD_LOG("  route[%u]: pin=0x%02x <- cvt=0x%02x (sel=%u/%u) OSD=%u tag=%u",
+            LSAUD_DBG("  route[%u]: pin=0x%02x <- cvt=0x%02x (sel=%u/%u) OSD=%u tag=%u",
                       fRouteCount, (unsigned)r.pinNid, (unsigned)r.cvtNid,
                       (unsigned)r.connSelIdx, (unsigned)r.connLen,
                       (unsigned)r.sdIdx, (unsigned)r.streamTag);
@@ -769,7 +771,7 @@ private:
             fEngines[i] = eng;
             eng->retain();
             gLsAudioPublished |= (1 << i);
-            LSAUD_LOG("PUBLISH route[%u] pin=0x%02x -> \"%s\" (published=0x%x)",
+            LSAUD_DBG("PUBLISH route[%u] pin=0x%02x -> \"%s\" (published=0x%x)",
                       i, (unsigned)fRoutes[i].pinNid, fRoutes[i].label, (unsigned)gLsAudioPublished);
         }
         eng->release();
@@ -783,7 +785,7 @@ private:
         gLsAudioPublished &= ~(1 << i);
         __atomic_fetch_and(&fPendingIrqMask, ~(1u << i), __ATOMIC_ACQ_REL);
 
-        LSAUD_LOG("UNPUBLISH route[%u] pin=0x%02x \"%s\" (published=0x%x)",
+        LSAUD_DBG("UNPUBLISH route[%u] pin=0x%02x \"%s\" (published=0x%x)",
                   i, (unsigned)fRoutes[i].pinNid, fRoutes[i].label, (unsigned)gLsAudioPublished);
 
         /* Mirror IOAudioDevice::deactivateAllAudioEngines (0x148cd268-0x148cd283):
@@ -965,7 +967,7 @@ private:
         if (fIntSrc && wl->addEventSource(fIntSrc) == kIOReturnSuccess) {
             fIntSrc->enable();
             gLsAudioMsi = (msiIdx >= 0) ? 1 : 0;
-            LSAUD_LOG("interrupt registered (idx=%d mode=%s)", chosenIdx, (msiIdx >= 0) ? "MSI" : "INTx");
+            LSAUD_DBG("interrupt registered (idx=%d mode=%s)", chosenIdx, (msiIdx >= 0) ? "MSI" : "INTx");
         } else {
             OSSafeReleaseNULL(fIntSrc);
             gLsAudioMsi = -1;
@@ -987,6 +989,7 @@ private:
         sysctl_register_oid(&sysctl__debug_lsaudio_irq_cnt);
         sysctl_register_oid(&sysctl__debug_lsaudio_timer_cnt);
         sysctl_register_oid(&sysctl__debug_lsaudio_starts);
+        sysctl_register_oid(&sysctl__debug_lsaudio_verbose);
         fSysctlInstalled = true;
     }
 
@@ -1004,6 +1007,7 @@ private:
         sysctl_unregister_oid(&sysctl__debug_lsaudio_irq_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_timer_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_starts);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_verbose);
         fSysctlInstalled = false;
     }
 
@@ -1089,7 +1093,7 @@ public:
         }
 
         registerSysctls();
-        LSAUD_LOG("v1.0.1 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
+        LSAUD_DBG("v1.0.2 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
                   fRouteCount, (unsigned)gLsAudioPublished, (unsigned)gLsAudioEldMask,
                   fCodecVendorId, gLsAudioMsi, fExposeAllPins ? 1 : 0);
         return true;
@@ -1449,7 +1453,7 @@ IOReturn LsAudioEngine::performAudioEngineStart() {
 
     gLsAudioActive |= (1 << fRoute.pinIdx);
     OSAddAtomic64(1, &gLsAudioStarts);
-    LSAUD_LOG("START route[%u] \"%s\": %uHz/%ubit/2ch fmt=0x%04x OSD=%u tag=%u cbl=%u dip=%s(%uB)",
+    LSAUD_DBG("START route[%u] \"%s\": %uHz/%ubit/2ch fmt=0x%04x OSD=%u tag=%u cbl=%u dip=%s(%uB)",
               (unsigned)fRoute.pinIdx, fRoute.label, fSampleRate, fBitDepth,
               (unsigned)sdFmt, (unsigned)fRoute.sdIdx, (unsigned)fRoute.streamTag,
               cbl, fRoute.isDp ? "DP" : "HDMI", dipLen);

@@ -47,6 +47,7 @@
 #include "ls_ddm_glue.h"
 
 static int gLsFbVerbose = 0;
+#define LSFB_ERR(fmt, ...) IOLog("LsGopFB: " fmt "\n", ##__VA_ARGS__)
 #define LSFB_LOG(fmt, ...) do { if (gLsFbVerbose) IOLog("LsGopFB: " fmt "\n", ##__VA_ARGS__); } while (0)
 
 static int    gLsGopVsyncFlip       = 1;  /* RW sysctl debug.lsgopfb_vsync_flip (0 = immediate 1.2.2 behavior) */
@@ -85,6 +86,7 @@ static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_dp_range SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_verbose SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
@@ -148,6 +150,8 @@ SYSCTL_INT(_debug, OID_AUTO, lsgopfb_audio_mask, CTLFLAG_RD | CTLFLAG_LOCKED | C
            &gLsGopAudioMask, 0, "Bitmask of DP ports (bit 0..3 = DP_A..DP_D) with GPU HAU ELD audio enabled");
 SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_dp_range, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             nullptr, 0, lsgopfb_sysctl_dp_range, "I", "DP MSA dynamic range across heads (0=VESA Full 0-255 default, 1=CEA Limited 16-235)");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_verbose, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_verbose, "I", "LsGopFB/DDM verbose kernel logging (0=errors only default, 1=full; -lsverbose sets 1 at boot)");
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -197,7 +201,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.16", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.17", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -579,7 +583,7 @@ public:
         uint32_t linsert = 0u;
         int rc = ls_ddm_set_freesync(fDdm, fPortIdx, &activeMode, on ? 1 : 0, &linsert);
         if (rc != 0) {
-            IOLog("LsGopFB: head %u (DP_%c): setVrr(%d) failed rc=%d (mode=%ux%u@%uHz range=%u..%uHz)\n",
+            LSFB_ERR("head %u (DP_%c): setVrr(%d) failed rc=%d (mode=%ux%u@%uHz range=%u..%uHz)",
                   fHeadIndex, 'A' + (int)fPortIdx, on ? 1 : 0, rc,
                   activeMode.hdisplay, activeMode.vdisplay, activeMode.vrefresh, fVrrMinHz, fVrrMaxHz);
             return kIOReturnUnsupported;
@@ -589,7 +593,7 @@ public:
         fVrrLinsert = on ? linsert : 0u;
         syncVrrHead0Sysctls();
         if (fStateLock) IOLockUnlock(fStateLock);
-        IOLog("LsGopFB: head %u (DP_%c): VRR %s (mode=%ux%u@%uHz linsert=%u range=%u..%uHz)\n",
+        LSFB_LOG("head %u (DP_%c): VRR %s (mode=%ux%u@%uHz linsert=%u range=%u..%uHz)",
               fHeadIndex, 'A' + (int)fPortIdx, on ? "ON" : "OFF",
               activeMode.hdisplay, activeMode.vdisplay, activeMode.vrefresh,
               fVrrLinsert, fVrrMinHz, fVrrMaxHz);
@@ -633,7 +637,7 @@ public:
             updateDoubleBufferGeometry(fWidth, fHeight, fRowBytes);
             fVblPaused = false;
             if (fStateLock) IOLockUnlock(fStateLock);
-            IOLog("LsGopFB: head %u (DP_%c): setHdr(%d) FAILED rc=%d\n",
+            LSFB_ERR("head %u (DP_%c): setHdr(%d) FAILED rc=%d",
                   fHeadIndex, portChar(fPortIdx), on ? 1 : 0, rc);
             return kIOReturnError;
         }
@@ -660,7 +664,7 @@ public:
             }
         }
         syncAudioPort(true);
-        IOLog("LsGopFB: head %u (DP_%c): HDR10 %s via sysctl (%ux%u@%uHz %ubpc edid_hdr_cap=%d)\n",
+        LSFB_LOG("head %u (DP_%c): HDR10 %s via sysctl (%ux%u@%uHz %ubpc edid_hdr_cap=%d)",
               fHeadIndex, portChar(fPortIdx), on ? "ON" : "OFF",
               m.hdisplay, m.vdisplay, m.vrefresh, (unsigned)bpc, fHdrCap ? 1 : 0);
         return kIOReturnSuccess;
@@ -699,7 +703,7 @@ public:
 
         SInt64 cnt = OSAddAtomic64(1, &gCntHdrMetaUpdates);
         if (cnt < 16) {
-            IOLog("LsGopFB: head %u (DP_%c): kIOFBHDRMetaDataAttribute #%lld max=%u min=%u cll=%u fall=%u live=%d\n",
+            LSFB_LOG("head %u (DP_%c): kIOFBHDRMetaDataAttribute #%lld max=%u min=%u cll=%u fall=%u live=%d",
                   fHeadIndex, portChar(fPortIdx), (long long)(cnt + 1),
                   (unsigned)hm.max_lum, (unsigned)hm.min_lum,
                   (unsigned)hm.max_cll, (unsigned)hm.max_fall, pushLive ? 1 : 0);
@@ -1201,7 +1205,7 @@ private:
         nub->registerService();
         fHeadNubs[headIdx] = nub;
         fHeadFBs[headIdx]  = fb;
-        IOLog("LsGopFB: v1.2.16 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)\n",
+        LSFB_LOG("v1.2.17 head %u: pre-reserved IDLE hotplug head (slot=0x%llx, %llu MiB, connected=0)",
               headIdx, (unsigned long long)slotBaseOff, (unsigned long long)(slotBytes >> 20));
         return true;
     }
@@ -1387,7 +1391,7 @@ private:
                         me->fHeadNubs[idleHead->fHeadIndex]->setProperty("ls-port-index", (UInt64)p, 32);
                     }
                     me->fPortToHead[p] = idleHead;
-                    IOLog("LsGopFB: bound hotplugged DP_%c onto pre-reserved head %u (fConnect=%s)\n",
+                    LSFB_LOG("bound hotplugged DP_%c onto pre-reserved head %u (fConnect=%s)",
                           portChar(p), idleHead->fHeadIndex, idleHead->fConnect.proc ? "registered" : "none");
                     idleHead->onHotplugIn();
                     if (!me->fPoweredOn) me->requestDisplayWake();
@@ -1607,6 +1611,7 @@ public:
 
     bool start(IOService *provider) override {
         if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsFbVerbose = 1;
+        ls_ddm_set_verbose(gLsFbVerbose);
         fStateLock  = IOLockAlloc();
         fCursorLock = IOSimpleLockAlloc();
         if (fIsSecondary) {
@@ -1623,7 +1628,7 @@ public:
             }
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.16 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.17 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -1712,7 +1717,7 @@ public:
         if (fMmio && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            IOLog("LsGopFB: v1.2.16 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA\n",
+            LSFB_LOG("v1.2.17 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA",
                   'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
@@ -1768,6 +1773,7 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
             sysctl_register_oid(&sysctl__debug_lsgopfb_audio_mask);
             sysctl_register_oid(&sysctl__debug_lsgopfb_dp_range);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_verbose);
             fSysctlInstalled = true;
         }
         armVbl();
@@ -1776,7 +1782,7 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.16 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.17 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                  vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0,
@@ -1876,6 +1882,7 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hdr_meta_cnt);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_audio_mask);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_dp_range);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_verbose);
             fSysctlInstalled = false;
         }
         hwCursorDisableSafe(true);
@@ -1968,7 +1975,7 @@ public:
                 fCurModeId = mode;
                 if (fStateLock) IOLockUnlock(fStateLock);
                 IOReturn vr = setVrrEnabled(m.is_vrr != 0u);
-                IOLog("LsGopFB: head %u (DP_%c): fast-switched %ux%u@%uHz VRR %s (no modeset, rc=0x%x)\n",
+                LSFB_LOG("head %u (DP_%c): fast-switched %ux%u@%uHz VRR %s (no modeset, rc=0x%x)",
                       fHeadIndex, 'A' + (int)fPortIdx, m.hdisplay, m.vdisplay, m.vrefresh,
                       m.is_vrr ? "ON" : "OFF", (unsigned)vr);
                 return kIOReturnSuccess;
@@ -2163,7 +2170,7 @@ public:
             } else {
                 ls_ddm_set_gamma(fb->fDdm, fb->fPortIdx, nullptr, nullptr, nullptr, 0);
             }
-            IOLog("LsGopFB: head %u (DP_%c): debug.lsgopfb_gamma -> %d (cached=%d id=%d hdr=%d)\n",
+            LSFB_LOG("head %u (DP_%c): debug.lsgopfb_gamma -> %d (cached=%d id=%d hdr=%d)",
                   fb->fHeadIndex, portChar(fb->fPortIdx), on ? 1 : 0,
                   fb->fGammaCached ? 1 : 0, fb->fGammaIdentity ? 1 : 0, fb->fHdrActive ? 1 : 0);
         }
@@ -2218,7 +2225,7 @@ public:
         if (allBlack && (!fConnected || (fBlackLutDeadlineNs != 0 && nowUptimeNs() < fBlackLutDeadlineNs))) {
             SInt64 ign = OSAddAtomic64(1, &gCntGammaBlackIgnored);
             if (ign < 12) {
-                IOLog("LsGopFB: head %u (DP_%c): ignored all-black reconnect/idle Gamma LUT (ch=%u n=%u w=%u conn=%d)\n",
+                LSFB_LOG("head %u (DP_%c): ignored all-black reconnect/idle Gamma LUT (ch=%u n=%u w=%u conn=%d)",
                       fHeadIndex, portChar(fPortIdx), (unsigned)channelCount, (unsigned)dataCount,
                       (unsigned)dataWidth, fConnected ? 1 : 0);
             }
@@ -2253,7 +2260,7 @@ public:
                                fDdm && fConnected && fPoweredOn && fPortIdx < LS_DDM_MAX_PORTS;
         static SInt32 sGammaLogs = 0;
         if (OSIncrementAtomic(&sGammaLogs) < 12) {
-            IOLog("LsGopFB: head %u (DP_%c): setGammaTable(ch=%u n=%u w=%u) -> r[0,128,255]=(%u,%u,%u) ident=%d hw=%d\n",
+            LSFB_LOG("head %u (DP_%c): setGammaTable(ch=%u n=%u w=%u) -> r[0,128,255]=(%u,%u,%u) ident=%d hw=%d",
                   fHeadIndex, portChar(fPortIdx), (unsigned)channelCount, (unsigned)dataCount, (unsigned)dataWidth,
                   (unsigned)fGammaR[0], (unsigned)fGammaR[128], (unsigned)fGammaR[255],
                   fGammaIdentity ? 1 : 0, wantHwGam ? 1 : 0);
@@ -2614,5 +2621,15 @@ static int lsgopfb_sysctl_dp_range SYSCTL_HANDLER_ARGS {
     LsGopFB *root = gHead0Fb;
     if (!root) return ENODEV;
     root->setGlobalDpRange(val != 0);
+    return 0;
+}
+
+static int lsgopfb_sysctl_verbose SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = gLsFbVerbose;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    gLsFbVerbose = val ? 1 : 0;
+    ls_ddm_set_verbose(gLsFbVerbose);
     return 0;
 }
