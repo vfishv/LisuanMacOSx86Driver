@@ -462,6 +462,147 @@ static void patch_libsc_i8_desirable(elfhost_module *sc) {
 }
 
 /*
+ * libSC.so G100PreRATrivials::optH2FInsts() missing SubReg copy fix:
+ *   In libSC.so, G100PreRATrivials::runOnMachineFunction collects H2F_16to32_SPOS1_HH_V1 (0x781)
+ *   into H2FInsts and calls optH2FInsts() (0x5ce56c) to fold away redundant zero-offset
+ *   Bfei_U16_V1 (0x2dc) producers:
+ *     H2F->getOperand(1).setReg(DefMI->getOperand(1).getReg());
+ *   Unlike optBfeiInsts() (which guards against non-zero SubReg via `testl $0xfff00, 0x28(%rax)`
+ *   at 0x5d649f), optH2FInsts() neither skips nor copies bits [19:8] (SubReg) of MachineOperand.
+ *   Whenever Bfei_U16_V1 reads a vector-load subregister (e.g. %5.ssub1 from LD_V2I32_1D for
+ *   half4/uint2 loads, or %32.ssub{1,2,3} from SMRD_v4i16 for threadgroup half4), the folded
+ *   H2F_16to32_SPOS1_HH_V1 drops SubReg to 0 and reads the base lane ($r0) instead of $r1/$r2/$r3
+ *   (e.g. half4(1,2,4,8) -> (1,2,1,8), threadgroup half4 -> (x,x,x,x), and VideoToolbox
+ *   VTMTSComputeFunction 420f NV12->BGRA reads Y in place of V -> pink/green Memoji).
+ *   Pre-hooking G100PreRATrivials::runOnMachineFunction() via _ZTV17G100PreRATrivials folds
+ *   SubReg != 0 Bfei_U16_V1 -> H2F_16to32_SPOS1_HH_V1 pairs BEFORE stock optH2FInsts() runs,
+ *   copying both Reg and SubReg (both opcodes share identical op[1] RegClass=512 in G100Insts).
+ *   Exact ABI fingerprint bytes are verified in optH2FInsts() and runOnMachineFunction() before
+ *   installing the hook so any future libSC.so build with different layout is skipped safely.
+ */
+typedef uint8_t (*pfn_prera_run_t)(void *pass, void *mf);
+typedef void   *(*pfn_mri_get_vreg_def_t)(const void *mri, uint32_t reg);
+typedef void   *(*pfn_mri_use_begin_t)(const void *mri, uint32_t reg);
+typedef void    (*pfn_mo_set_reg_t)(void *mo, uint32_t reg);
+typedef void    (*pfn_mi_erase_t)(void *mi);
+
+static pfn_prera_run_t        g_orig_prera_run   = NULL;
+static pfn_mri_get_vreg_def_t g_mri_get_vreg_def = NULL;
+static pfn_mri_use_begin_t    g_mri_use_begin    = NULL;
+static pfn_mo_set_reg_t       g_mo_set_reg       = NULL;
+static pfn_mi_erase_t         g_mi_erase         = NULL;
+
+static uint8_t g100_prera_run_hook(void *pass, void *mf) {
+    uint8_t pre_changed = 0;
+    if (mf && g_mri_get_vreg_def && g_mri_use_begin && g_mo_set_reg && g_mi_erase) {
+        const void *mri = *(const void *const *)((const uint8_t *)mf + 0x28);
+        const void *mbb_end = (const uint8_t *)mf + 0x158;
+        void *mbb = *(void **)((uint8_t *)mf + 0x160);
+        while (mri && mbb && mbb != mbb_end) {
+            const void *mi_end = (const uint8_t *)mbb + 0x18;
+            void *mi = *(void **)((uint8_t *)mbb + 0x20);
+            while (mi && mi != mi_end) {
+                void *next_mi = *(void **)((uint8_t *)mi + 0x08);
+                const uint16_t *mcid = *(const uint16_t *const *)((const uint8_t *)mi + 0x10);
+                if (mcid && *mcid == 0x781u) { /* H2F_16to32_SPOS1_HH_V1 */
+                    uint8_t *ops = *(uint8_t **)((uint8_t *)mi + 0x20);
+                    if (ops) {
+                        uint8_t *h2f_src = ops + 0x28; /* op[1] */
+                        uint32_t h2f_meta = *(const uint32_t *)h2f_src;
+                        if ((h2f_meta & 0xffu) == 0u && (h2f_meta & 0xfff00u) == 0u) {
+                            uint32_t src_reg = *(const uint32_t *)(h2f_src + 0x08);
+                            if (src_reg & 0x80000000u) {
+                                void *def_mi = g_mri_get_vreg_def(mri, src_reg);
+                                if (def_mi) {
+                                    const uint16_t *def_mcid = *(const uint16_t *const *)((const uint8_t *)def_mi + 0x10);
+                                    uint8_t *def_ops = *(uint8_t **)((uint8_t *)def_mi + 0x20);
+                                    if (def_mcid && *def_mcid == 0x2dcu && def_ops) { /* Bfei_U16_V1 */
+                                        int64_t imm = *(const int64_t *)(def_ops + 0x68);
+                                        uint8_t *bfei_src = def_ops + 0x28;
+                                        uint32_t bfei_meta = *(const uint32_t *)bfei_src;
+                                        uint32_t bfei_sub = bfei_meta & 0xfff00u;
+                                        uint32_t bfei_reg = *(const uint32_t *)(bfei_src + 0x08);
+                                        if (imm == 0 && (bfei_meta & 0xffu) == 0u &&
+                                            bfei_sub != 0u && (bfei_reg & 0x80000000u)) {
+                                            g_mo_set_reg(h2f_src, bfei_reg);
+                                            uint32_t cur = *(uint32_t *)h2f_src;
+                                            *(uint32_t *)h2f_src = (cur & 0xfff000ffu) | bfei_sub;
+                                            pre_changed = 1;
+                                            if (def_mi != next_mi && g_mri_use_begin(mri, src_reg) == NULL) {
+                                                g_mi_erase(def_mi);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                mi = next_mi;
+            }
+            mbb = *(void **)((uint8_t *)mbb + 0x08);
+        }
+    }
+    uint8_t orig_changed = g_orig_prera_run(pass, mf);
+    return (uint8_t)(orig_changed | pre_changed);
+}
+
+static void patch_libsc_h2f_subreg(elfhost_module *sc) {
+    size_t vt_sz = 0, h2f_sz = 0, run_sz = 0;
+    void *vt     = elfhost_symtab_sym(sc, "_ZTV17G100PreRATrivials", &vt_sz);
+    void *orig   = elfhost_symtab_sym(sc, "_ZN17G100PreRATrivials20runOnMachineFunctionERN4llvm15MachineFunctionE", &run_sz);
+    void *opth2f = elfhost_symtab_sym(sc, "_ZN17G100PreRATrivials11optH2FInstsEv", &h2f_sz);
+    void *getdef = elfhost_symtab_sym(sc, "_ZNK4llvm19MachineRegisterInfo10getVRegDefENS_8RegisterE", NULL);
+    void *usebeg = elfhost_symtab_sym(sc, "_ZNK4llvm19MachineRegisterInfo9use_beginENS_8RegisterE", NULL);
+    void *setreg = elfhost_symtab_sym(sc, "_ZN4llvm14MachineOperand6setRegENS_8RegisterE", NULL);
+    void *erase  = elfhost_symtab_sym(sc, "_ZN4llvm12MachineInstr15eraseFromParentEv", NULL);
+    if (!vt || !orig || !opth2f || !getdef || !usebeg || !setreg || !erase ||
+        vt_sz < 24 || (vt_sz & 7u) != 0 || h2f_sz < 0x80 || run_sz < 0x120) {
+        return;
+    }
+
+    /* Fingerprint exact ABI offsets in optH2FInsts() and runOnMachineFunction(). */
+    const uint8_t *hc = (const uint8_t *)opth2f;
+    const uint8_t *rc = (const uint8_t *)orig;
+    static const uint8_t k_cmp_bfei[5] = { 0x66, 0x81, 0x38, 0xdc, 0x02 };             /* cmpw $0x2dc, (%rax) */
+    static const uint8_t k_cmp_imm[5]  = { 0x48, 0x83, 0x78, 0x68, 0x00 };             /* cmpq $0x0, 0x68(%rax) */
+    static const uint8_t k_mov_reg[3]  = { 0x8b, 0x70, 0x30 };                         /* mov 0x30(%rax), %esi */
+    static const uint8_t k_add_op1[4]  = { 0x48, 0x83, 0xc7, 0x28 };                   /* add $0x28, %rdi */
+    static const uint8_t k_mf_mri[4]   = { 0x48, 0x8b, 0x40, 0x28 };                   /* mov 0x28(%rax), %rax */
+    static const uint8_t k_mf_mbb[7]   = { 0x48, 0x8b, 0x80, 0x60, 0x01, 0x00, 0x00 }; /* mov 0x160(%rax), %rax */
+    if (memcmp(hc + 0x5d, k_cmp_bfei, sizeof k_cmp_bfei) != 0 ||
+        memcmp(hc + 0x69, k_cmp_imm,  sizeof k_cmp_imm)  != 0 ||
+        memcmp(hc + 0x74, k_mov_reg,  sizeof k_mov_reg)  != 0 ||
+        memcmp(hc + 0x7a, k_add_op1,  sizeof k_add_op1)  != 0 ||
+        memcmp(rc + 0x108, k_mf_mri,  sizeof k_mf_mri)   != 0 ||
+        memcmp(rc + 0x118, k_mf_mbb,  sizeof k_mf_mbb)   != 0) {
+        return;
+    }
+
+    uint64_t *slots = (uint64_t *)vt;
+    size_t nslots = vt_sz / 8;
+    size_t match_idx = 0, matches = 0;
+    uint64_t want = (uint64_t)(uintptr_t)orig;
+    for (size_t i = 2; i < nslots; i++) {
+        if (slots[i] == want) {
+            match_idx = i;
+            matches++;
+        }
+    }
+    if (matches != 1) return;
+
+    __atomic_store_n(&g_mri_get_vreg_def, (pfn_mri_get_vreg_def_t)getdef, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mri_use_begin,    (pfn_mri_use_begin_t)usebeg,    __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mo_set_reg,       (pfn_mo_set_reg_t)setreg,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mi_erase,         (pfn_mi_erase_t)erase,          __ATOMIC_RELEASE);
+    __atomic_store_n(&g_orig_prera_run,   (pfn_prera_run_t)orig,          __ATOMIC_RELEASE);
+    __atomic_store_n(&slots[match_idx],   (uint64_t)(uintptr_t)g100_prera_run_hook, __ATOMIC_RELEASE);
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] hooked G100PreRATrivials::runOnMachineFunction (vtable slot %zu)\n", match_idx);
+    }
+}
+
+/*
  * libvulkan_gf.so GPU hang blind-spot fix (pil::device_icdlinux_c::os_wait_from_cpu @ 0x1796c0):
  *   The stock implementation polls `*(*(sync_obj + 0x30)) >= target` in a `usleep(2)` loop timed
  *   by `clock()` (process CPU time, not monotonic wall-clock) and NEVER calls `LS_GF_SYNC_WAIT`
@@ -630,7 +771,10 @@ static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
         snprintf(path, sizeof path, "%s/libSC.so", g_libdir);
         elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
         if (!sc) fprintf(stderr, "[ls-vk-icd] FAILED loading %s: %s\n", path, err);
-        else patch_libsc_i8_desirable(sc);
+        else {
+            patch_libsc_i8_desirable(sc);
+            patch_libsc_h2f_subreg(sc);
+        }
         return sc;
     }
     return NULL;
