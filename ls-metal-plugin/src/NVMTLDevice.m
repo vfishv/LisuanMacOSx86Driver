@@ -1828,18 +1828,22 @@ static void nvmtl_tiled_put_vram_cb(nvk_buffer *b, void *ctx)
 }
 
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
-                                      uint32_t vkf, uint32_t bpp, int a8, int stex)
+                                      uint32_t vkf, uint32_t bpp, int a8, int stex, NSUInteger usage)
 {
     const int isLisuan = (nvmtl_vk_vendor() == 0x4c54);
     const size_t linAlignReq = isLisuan ? 256u : 32u;
     static int isWS = -1;
     if (isWS < 0) { const char *me = getprogname(); isWS = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
+    static int wsRtShare = -1;
+    if (wsRtShare < 0) { const char *e = getenv("NVMTL_WS_RT_SHARE"); wsRtShare = !(e && e[0] == '0'); }
     static size_t minBytes = (size_t)-1;
     if (minBytes == (size_t)-1) {
         const char *e = getenv("NVMTL_SURF_SHARE_MIN_KB");
         if (e && *e) minBytes = (size_t)strtoull(e, NULL, 10) * 1024u;
         else minBytes = isLisuan ? (256u * 1024u) : 0u;
     }
+    const int wsWritable = isLisuan && isWS && wsRtShare &&
+                           ((usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
     int skippedScanout = 0, skippedSmall = 0, wsExistingMiss = 0;
     if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_vk_surface_share_on()) {
         const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
@@ -1847,20 +1851,26 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         const size_t row = IOSurfaceGetBytesPerRow(surf);
         const uint32_t effBpp = bpp ? bpp : 4u;
         const size_t linBytes = row * (size_t)h;
-        if (isLisuan && isWS && nvmtl_ls_scanout_has_slot(sid)) {
+        if (isLisuan && isWS &&
+            (nvmtl_ls_scanout_has_slot(sid) ||
+             (wsWritable && nvmtl_ls_scanout_is_known(sid, linBytes, (uint32_t)row)))) {
             skippedScanout = 1;
         } else if (isLisuan && linBytes < minBytes) {
             skippedSmall = 1;
         } else if ((size_t)w * effBpp <= row && h <= sh && row % 32u == 0 &&
                    (!isLisuan || (w == sw && h == sh && (row % effBpp) == 0 && w <= 16384u && h <= 16384u))) {
             const uint32_t openFlags = (isLisuan && isWS) ? NVMTL_SURF_OPEN_IN_EXISTING_ONLY : 0u;
+            /* WindowServer non-scanout writable targets (CompositorMetal 4K/2K intermediate DisplaySurfaces,
+             * CA backdrop/window backings) create 2D Tiled shared VRAM instead of falling back to fused PCIe
+             * readback + CPU memcpy; read-only client surfaces keep EXISTING_ONLY. */
+            const uint32_t tiledOpenFlags = wsWritable ? 0u : openFlags;
             const uint32_t pruFmt = isLisuan ? nvmtl_vk_pru_gce_fmt(vkf) : 0u;
             const int tryTiled = isLisuan && nvmtl_vk_surface_share_tiled_on() && pruFmt != 0u;
             if (tryTiled) {
                 nvmtl_tiled_vram_ctx vctx = { surf, w, h, (uint32_t)row, effBpp };
                 nvk_buffer vb;
                 memset(&vb, 0, sizeof vb);
-                if (!nvmtl_vk_image_create_tiled_share(w, h, vkf, effBpp, a8, stex, 1, row, pruFmt, openFlags,
+                if (!nvmtl_vk_image_create_tiled_share(w, h, vkf, effBpp, a8, stex, 1, row, pruFmt, tiledOpenFlags,
                                                        nvmtl_tiled_get_vram_cb, nvmtl_tiled_put_vram_cb, &vctx,
                                                        &vb, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
@@ -1994,7 +2004,7 @@ static char nvmtl_surface_cache_key;
             return alias;
         }
     }
-    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
+    if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, d.usage)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
     t->_surf = surf; if (surf) { CFRetain(surf); t->_surfOwned = YES; t->_surfMonitor = nvmtl_surface_sync_for_surface(surf, plane); t->_clientWritten = nvmtl_busy_foreign(surf, plane) != 0; }

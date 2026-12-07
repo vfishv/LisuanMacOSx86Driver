@@ -269,6 +269,10 @@ int ls_render_blit_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t bytes, 
 int ls_render_blit_vram_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t src_vram_off,
                                uint64_t bytes, uint64_t dst_vram_off,
                                uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
+/* 1.3.48 Ring1 GCE 2D Hardware Detile: 2D Tiled shared VRAM surface -> linear BAR0 GOP scanout */
+int ls_render_blit_tiled_shared_submit(ls_render_dev *dev, uint32_t surf_id, uint64_t bytes,
+                                       uint64_t dst_vram_off,
+                                       uint64_t *target_fence_out, uint64_t *fence_vram_off_out);
 /* Drain & drop cached VRAM blit PTE slots for surf_id before unpublish / buffer destruction */
 void ls_render_blit_vram_invalidate(ls_render_dev *dev, uint32_t surf_id);
 

@@ -11,7 +11,7 @@
 # 目前的问题
 
 - 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
-- 高负载 3D / WebGL 游戏（如 Saltline / Aquarium）在 `LsDRM 1.3.37` + `LsGopFB 1.2.16` + `LsAccel 1.1.13` + `LsAudio 1.0.1` + `NVMTLDriver 35410D6E` + `libvulkan_lisuan 41EDA54E` + `liblsvt_h264 1B7C728C` 下已实现零死机/零 watchdog、**VPU 拆锁脱离全局 `gLock`（VC9000D + VC9000E + Ring0 3D + Ring1 GCE 四路真正硬件并行）+ 200 µs 亚毫秒 VCMD 等待**、硬件 DCC/CF 压缩池 + 64 KiB 大页 + 双向量 MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断）+ A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离 + `os_wait_from_cpu` 挂死盲区修补、**2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`，`row % 32` 全 7 组 `dst_sub256` 32B 步长硅片验通，含沙箱 `ls_nvk_surfshare_caps` 探测与 `pipe()` 占位 fd 回退让 Chrome/Electron/Safari 全命中）+ Ring1 GCE 硬件 2D 宏块/子块解块 `pageoff` + `SURF_PUBLISH` VA 区间精准失效（`pub_cache_hits` 命中率 `1.81% → 99.95%`）**、**四波高 Draw-Call 优化 + `IOSurfaceCopyValue`/`CFSTR`/无锁 `_surfMonitor` 热路径瘦身（Chrome WebGL Aquarium 10,000 条鱼 `10 → 40 FPS` / `4.0×`、30,000 条鱼实机达 `25–26 FPS`，10k-draw 编码 `19.4×` / `132.2 FPS`，IOSurface 绑定 `2.70×`）**、DP VESA Full Range 全范围显色、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固与 PCIe `maxTransferRate` 带宽回退，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
+- 高负载 3D / WebGL 游戏（如 Saltline / Aquarium）与双屏 4K@120Hz 桌面在 `LsDRM 1.3.48` + `LsGopFB 1.2.21` + `LsAccel 1.1.14` + `LsAudio 1.0.4` + `NVMTLDriver DF7753D7` + `libvulkan_lisuan C41CDE64` + `liblsvt_h264 1B7C728C` 下已实现零死机/零 watchdog、**`WindowServer` 中间合成表面零拷贝（消除 4K/2K `5.2 GB` 无用 CPU 回读 `memcpy -99.3%` + Ring1 GCE 2D Tiled 直扫 BAR0 兜底 + `debug.lsdrm_irq_spin_us=20` 缩短 MSI 忙等，桌面输出 `62.4 → 146.4 fps (2.35×)`、单帧 CPU `-64%`、单帧 GPU `-85%`、主线程空闲余量 `4% → 53.3%`）**、**VPU 拆锁脱离全局 `gLock`（VC9000D + VC9000E + Ring0 3D + Ring1 GCE 四路真正硬件并行）+ 200 µs 亚毫秒 VCMD 等待**、硬件 DCC/CF 压缩池 + 64 KiB 大页 + 双向量 MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断）+ A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离 + `os_wait_from_cpu` 挂死盲区修补、**2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`，`row % 32` 全 7 组 `dst_sub256` 32B 步长硅片验通，含沙箱 `ls_nvk_surfshare_caps` 探测与 `pipe()` 占位 fd 回退让 Chrome/Electron/Safari 全命中）+ Ring1 GCE 硬件 2D 宏块/子块解块 `pageoff` + `SURF_PUBLISH` VA 区间精准失效（`pub_cache_hits` 命中率 `1.81% → 99.95%`）**、**四波高 Draw-Call 优化 + `IOSurfaceCopyValue`/`CFSTR`/无锁 `_surfMonitor` 热路径瘦身（Chrome WebGL Aquarium 10,000 条鱼 `10 → 40 FPS` / `4.0×`、30,000 条鱼实机达 `25–26 FPS`，10k-draw 编码 `19.4×` / `132.2 FPS`，IOSurface 绑定 `2.70×`）**、DP VESA Full Range 全范围显色、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固与 PCIe `maxTransferRate` 带宽回退，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
 
 ---
 
@@ -76,7 +76,7 @@
 |   LsAccel.kext (1.1.14)         |   LsAudio.kext (1.0.4)          |
 |   IOAccelerator 代理/遥测/限速  |   按需热插拔 + S3 恢复 DP 音频  |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.47)                      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.48)                      |
 | (1.2.21)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE 2D) · MSI2|
 | VRR/HDR/HAU/S3 |  Clock Gating · Boost · Guilty VM · VPU并锁 · S3  |
 +----------------+--------------------------------------------------+

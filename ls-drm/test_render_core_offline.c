@@ -2678,6 +2678,59 @@ int main(void) {
         if (!okw) fails++;
     }
 
+    /* CHECK X: 1.3.48 Ring1 GCE 2D Tiled shared VRAM -> BAR0 scanout detile blit */
+    {
+        int okx = 1;
+        uint64_t gce_before = 0, gce_after = 0;
+        ls_render_dev *rX = ls_render_create(&env);
+        if (!rX || ls_render_hw_init(rX) != 0) {
+            okx = 0;
+        } else {
+            ls_render_set_surfshare_tiled(rX, 1);
+            ls_render_set_owner(rX, 0x57530001ULL);
+            const uint32_t w = 256u, h = 256u, bpp = 4u, pitch = 256u * 4u;
+            const uint64_t lin_bytes = (uint64_t)pitch * (uint64_t)h;
+            ls_surf_open_meta m = { LS_SURF_OPEN_IN_TILED, w, h, pitch, bpp, 0x0ccu };
+            uint32_t hnd = 0u, out_fl = 0u;
+            uint64_t act_sz = 0ULL;
+            if (ls_render_surf_open_ex(rX, 0x4242u, 0u, lin_bytes, 1u, &m, &hnd, &act_sz, &out_fl) != 0 ||
+                hnd == 0u || act_sz < lin_bytes) okx = 0;
+
+            uint64_t sv_off = 0ULL, sv_sz = 0ULL;
+            uint8_t sv_tiled = 0u;
+            if (ls_render_lookup_shared_surf_ex(rX, 0x4242u, 0u, &sv_off, &sv_sz, &sv_tiled) != 0 || sv_tiled != 1u)
+                okx = 0;
+
+            /* Negative checks: mismatched bytes & out-of-bounds BAR0 offset must fail cleanly */
+            uint64_t tf = 0ULL, foff = 0ULL;
+            if (ls_render_blit_tiled_shared_submit(rX, 0x4242u, lin_bytes + 4096ULL, 0ULL, &tf, &foff) != -EINVAL) okx = 0;
+            if (ls_render_blit_tiled_shared_submit(rX, 0x4242u, lin_bytes, env.vram_reserve_low, &tf, &foff) != -EINVAL) okx = 0;
+            if (ls_render_blit_tiled_shared_submit(rX, 0x9999u, lin_bytes, 0ULL, &tf, &foff) != -ENOENT) okx = 0;
+
+            /* Linear shared surf must be rejected by tiled blit helper */
+            ls_surf_open_meta ml = { 0u, 0u, 0u, 0u, 0u, 0u };
+            uint32_t hnd_l = 0u, fl_l = 0u;
+            uint64_t sz_l = 0ULL;
+            if (ls_render_surf_open_ex(rX, 0x4243u, 0u, lin_bytes, 1u, &ml, &hnd_l, &sz_l, &fl_l) != 0) okx = 0;
+            if (ls_render_blit_tiled_shared_submit(rX, 0x4243u, lin_bytes, 0ULL, &tf, &foff) != -EINVAL) okx = 0;
+
+            /* Positive check: valid 2D Tiled shared surf -> BAR0 scanout detile */
+            ls_render_diag dx0, dx1;
+            ls_render_get_diag(rX, &dx0);
+            gce_before = dx0.gce_submits;
+            if (ls_render_blit_tiled_shared_submit(rX, 0x4242u, lin_bytes, 0x100000ULL, &tf, &foff) != 0 ||
+                tf == 0ULL || foff == 0ULL) okx = 0;
+            ls_render_get_diag(rX, &dx1);
+            gce_after = dx1.gce_submits;
+            if (gce_after != gce_before + 1ULL) okx = 0;
+
+            ls_render_destroy(rX);
+        }
+        printf("  [CHECK X] 1.3.48 Ring1 GCE 2D Tiled shared VRAM -> BAR0 scanout detile (gce_submits %llu->%llu): %s\n",
+               (unsigned long long)gce_before, (unsigned long long)gce_after, okx ? "PASS" : "FAIL");
+        if (!okx) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

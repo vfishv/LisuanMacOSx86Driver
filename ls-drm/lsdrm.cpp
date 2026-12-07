@@ -74,7 +74,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.47)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.48)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -264,6 +264,7 @@ static int       gMajor = -1;
 static SInt32    gOpenCount = 0;
 static int       gZeroCopyEnabled     = 1; /* default 1 in 1.3.18 (ping-pong+restore+seed coherence verified); -lszerocopyoff / sysctl 0/1 */
 static uint32_t  gZeroCopyBlits       = 0; /* RO sysctl debug.lsdrm_zc_blits */
+static uint32_t  gZeroCopyTiledBlits  = 0; /* RO sysctl debug.lsdrm_zc_blits_tiled (1.3.48 Ring1 GCE 2D detile shared->BAR0) */
 static uint32_t  gZeroCopySeedDrops   = 0; /* RO sysctl debug.lsdrm_zc_seed_drops (stale VRAM caught by IOSurface seed) */
 static uint32_t  gZeroCopyUnpublishes = 0; /* RO sysctl debug.lsdrm_zc_unpublishes */
 static int       gGceBlitEnabled      = 1; /* RW sysctl debug.lsdrm_gce_blit (1=Ring1 RB_INDEX_GCE bypass blit, 0=Ring0 fallback) */
@@ -300,6 +301,7 @@ static int       gIrqMiscBootOff     = 0; /* set by boot-arg -lsnomiscirq (force
 static int       gIrqDpeBootOff      = 0; /* set by boot-arg -lsnodpeirq (lock DPE VSync/HPD OFF) */
 static int       gMsiVecNum          = 0; /* RO sysctl debug.lsdrm_msi_vecs (0/1/2) */
 static int       gIrqWaitEnabled     = 1; /* RW sysctl debug.lsdrm_irq_wait (1.3.30 default 1=MSI wakeup, 0=count-only) */
+static uint32_t  gIrqSpinUs          = 20u; /* RW sysctl debug.lsdrm_irq_spin_us (1.3.48 default 20 us Stage 1 spin when MSI active; 0..200) */
 static int       gIrqActive          = 0; /* RO sysctl debug.lsdrm_irq_active (1=HW MSI armed) */
 static uint32_t  gIrqCount           = 0; /* RO sysctl debug.lsdrm_irq_count (total non-spurious HW IRQs) */
 static uint32_t  gIrqPhbCount        = 0; /* RO sysctl debug.lsdrm_irq_phb (Phb 0x10 fence IRQs) */
@@ -831,9 +833,15 @@ static int lsdrm_wait_fence_irq_loop(volatile uint64_t *fv, uint64_t target,
     return result;
 }
 
+static inline uint32_t lsdrm_effective_spin_us(bool irqReady) {
+    if (!irqReady) return 200u;
+    uint32_t u = gIrqSpinUs;
+    return (u > 200u) ? 200u : u;
+}
+
 /* Lock-free 3-stage adaptive GPU fence wait (zero hardware writes; official com.apple.kpi.mach):
- *   Stage 1 (0..200 us):    10 x IODelay(20)            — covers p50 short render submits (~130-180 us)
- *   Stage 1.5 (opt-in MSI): when debug.lsdrm_irq_wait=1, sleep on MSI Phb wakeup (2 ms safety cap)
+ *   Stage 1 (0..spinUs):    IODelay spin — 20 us default when MSI IRQ active (debug.lsdrm_irq_spin_us, 0..200), 200 us when polling
+ *   Stage 1.5 (opt-in MSI): when debug.lsdrm_irq_wait=1, sleep on MSI Phb wakeup (10 ms safety cap)
  *   Stage 2 (0.2..4.2 ms):  20 x clock_delay_until(200) — 0% CPU spin, ~200-250 us wakeup (eliminates IOSleep(1) 2.6-3.4 ms cliff)
  *   Stage 3 (>4.2 ms):      IOSleep(1) up to maxMs      — zero overhead on heavy/hang waits
  * Setting debug.lsdrm_fastwait=0 restores the legacy 100 us + IOSleep(1) path live for A/B benchmarking. */
@@ -843,13 +851,14 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
         OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits);
         return 0;
     }
+    const bool irqReady = (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0 && maxMs > 0u);
     if (gFastWaitEnabled == 0) {
         for (uint32_t i = 0; i < 4; i++) {
             if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
             if (goneFlag && *goneFlag) return ENXIO;
             IODelay(25);
         }
-        if (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0 && maxMs > 0u) {
+        if (irqReady) {
             uint64_t effDeadline = k_now_ns() + (uint64_t)maxMs * 1000000ULL;
             int irc = lsdrm_wait_fence_irq_loop(fv, target, effDeadline, goneFlag, startResetOpt, true);
             if (irc >= 0) return irc;
@@ -867,12 +876,18 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
         return ETIMEDOUT;
     }
 
-    for (uint32_t i = 0; i < 10; i++) {
+    const uint32_t spinUs = lsdrm_effective_spin_us(irqReady);
+    if (spinUs > 0u) {
+        const uint32_t stepUs = (spinUs < 20u) ? spinUs : 20u;
+        for (uint32_t elapsed = 0; elapsed < spinUs; elapsed += stepUs) {
+            if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+            if (goneFlag && *goneFlag) return ENXIO;
+            uint32_t d = spinUs - elapsed;
+            IODelay(d < stepUs ? d : stepUs);
+        }
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
-        if (goneFlag && *goneFlag) return ENXIO;
-        IODelay(20);
     }
-    if (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0 && maxMs > 0u) {
+    if (irqReady) {
         uint64_t effDeadline = k_now_ns() + (uint64_t)maxMs * 1000000ULL;
         int irc = lsdrm_wait_fence_irq_loop(fv, target, effDeadline, goneFlag, startResetOpt, true);
         if (irc >= 0) return irc;
@@ -902,7 +917,7 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
 }
 
 /* Deadline-aware lock-free adaptive GPU fence wait (absolute uptime ns; UINT64_MAX capped by infCapMs).
- * Respects short/sub-ms deadlines without overshooting, while keeping 0% CPU spin >200 us. */
+ * Respects short/sub-ms deadlines without overshooting, while keeping 0% CPU spin >spinUs. */
 static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
                                      uint64_t deadlineNs, uint32_t infCapMs,
                                      const volatile bool *goneFlag, const uint32_t *startResetOpt) {
@@ -916,18 +931,23 @@ static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
                          : deadlineNs;
     if (effDeadline <= now) return ETIMEDOUT;
 
-    /* Stage 1 (0..200 us): 20 us spin */
-    uint64_t spinEnd = now + 200000ULL;
-    if (spinEnd > effDeadline) spinEnd = effDeadline;
-    while (k_now_ns() < spinEnd) {
+    /* Stage 1 (0..spinUs): 20 us default when MSI IRQ active (debug.lsdrm_irq_spin_us), 200 us when polling */
+    const bool irqReady = (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0);
+    const uint32_t spinUs = lsdrm_effective_spin_us(irqReady);
+    if (spinUs > 0u) {
+        uint64_t spinEnd = now + (uint64_t)spinUs * 1000ULL;
+        if (spinEnd > effDeadline) spinEnd = effDeadline;
+        const uint32_t stepUs = (spinUs < 20u) ? spinUs : 20u;
+        while (k_now_ns() < spinEnd) {
+            if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
+            if (goneFlag && *goneFlag) return ENXIO;
+            IODelay(stepUs);
+        }
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
-        if (goneFlag && *goneFlag) return ENXIO;
-        IODelay(20);
     }
-    if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits); return 0; }
 
     /* Stage 1.5 (opt-in MSI wakeup when debug.lsdrm_irq_wait=1) */
-    if (gIrqWaitEnabled != 0 && gIrqActive != 0 && gIrqStormTripped == 0) {
+    if (irqReady) {
         int irc = lsdrm_wait_fence_irq_loop(fv, target, effDeadline, goneFlag, startResetOpt, false);
         if (irc >= 0) return irc;
     }
@@ -3087,20 +3107,33 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                 lsdrm_set_current_owner_locked(sl.rdev);
                 lsdrm_record_scanout_surf_locked(sl, req->surface_id);
                 if (gZeroCopyEnabled != 0) {
-                    /* Prefer live cross-process shared VRAM first when surfshare is active (linear only; never raw-blit 2D tiled to linear BAR0) */
+                    /* Prefer live cross-process shared VRAM first when surfshare is active:
+                     * linear uses Ring1 bypass raw-blit; 2D tiled uses 1.3.48 Ring1 GCE 2D hardware detile. */
                     if (gSurfShareEnabled != 0 && !gSurfShareBootOff) {
                         uint64_t svOff = 0, svSz = 0;
                         uint8_t  svTiled = 0;
-                        if (ls_render_lookup_shared_surf_ex(sl.rdev, req->surface_id, 0, &svOff, &svSz, &svTiled) == 0 &&
-                            !svTiled && svSz >= (uint64_t)req->bytes) {
-                            rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
-                                                            svOff, (uint64_t)req->bytes,
-                                                            req->dst_vram_off,
-                                                            &targetFence, &fenceOff);
-                            if (rc == 0) {
-                                fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
-                                usedZeroCopy = true;
-                                gZeroCopyBlits++;
+                        if (ls_render_lookup_shared_surf_ex(sl.rdev, req->surface_id, 0, &svOff, &svSz, &svTiled) == 0) {
+                            if (!svTiled && svSz >= (uint64_t)req->bytes) {
+                                rc = ls_render_blit_vram_submit(sl.rdev, req->surface_id,
+                                                                svOff, (uint64_t)req->bytes,
+                                                                req->dst_vram_off,
+                                                                &targetFence, &fenceOff);
+                                if (rc == 0) {
+                                    fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                                    usedZeroCopy = true;
+                                    gZeroCopyBlits++;
+                                }
+                            } else if (svTiled) {
+                                rc = ls_render_blit_tiled_shared_submit(sl.rdev, req->surface_id,
+                                                                        (uint64_t)req->bytes,
+                                                                        req->dst_vram_off,
+                                                                        &targetFence, &fenceOff);
+                                if (rc == 0) {
+                                    fencePtr = (volatile uint64_t *)((uint8_t *)sl.bar0Map->getVirtualAddress() + fenceOff);
+                                    usedZeroCopy = true;
+                                    gZeroCopyBlits++;
+                                    gZeroCopyTiledBlits++;
+                                }
                             }
                         }
                     }
@@ -6070,6 +6103,7 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_syncobj_waits,    CTLFLAG_RD | CTLFLAG_LOCKE
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_syncobj_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED, &gSyncobjTimeouts, 0, "LsDRM DRM syncobj waits that timed out (timeout > 0)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_zerocopy,       CTLFLAG_RW | CTLFLAG_LOCKED, &gZeroCopyEnabled,     0, "Enable VRAM->BAR0 zero-copy scanout blit (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_blits,       CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyBlits,       0, "LsDRM zero-copy VRAM->BAR0 blits");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_blits_tiled, CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyTiledBlits,  0, "LsDRM zero-copy 2D Tiled shared VRAM->BAR0 GCE detile blits");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_seed_drops,  CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopySeedDrops,   0, "LsDRM stale zero-copy VRAM entries dropped on IOSurface seed change");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_zc_unpublishes, CTLFLAG_RD | CTLFLAG_LOCKED, &gZeroCopyUnpublishes, 0, "LsDRM explicit zero-copy scanout unpublishes");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gce_blit,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_gce_blit, "I",  "Offload zero-copy VRAM->BAR0 blits to GCE Ring1 (1=Ring1, 0=Ring0 fallback)");
@@ -6120,6 +6154,7 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_vms,    CTLTYPE_INT | CTLFLAG_RD | CT
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_rejects,CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 27, lsdrm_sysctl_stat, "IU", "LsDRM cumulative CS/SYNC/VPU submits rejected from banned VMs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_last_guilty,   CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_last_guilty, "A", "Last GPU hang guilty VM summary");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_irq_wait,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_irq_wait, "I", "Enable PCIe MSI Phb fence wakeup (1=MSI wakeup default, 0=count-only; -lsnoirq locks OFF)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_spin_us,   CTLFLAG_RW | CTLFLAG_LOCKED, &gIrqSpinUs, 0, "LsDRM Stage 1 IODelay spin budget in us when MSI IRQ wakeup is active (0..200, default 20)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_msi_vecs,      CTLFLAG_RD | CTLFLAG_LOCKED, &gMsiVecNum,        0, "LsDRM active PCIe MSI vector count (1=Phb-only, 2=Phb+Misc)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_irq_active,    CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqActive,        0, "LsDRM PCIe MSI hardware IRQ armed (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_irq_count,     CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqCount,         0, "LsDRM total non-spurious PCIe MSI hardware IRQs");
@@ -6219,6 +6254,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_syncobj_timeouts);
         sysctl_register_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_blits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_zc_blits_tiled);
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_seed_drops);
         sysctl_register_oid(&sysctl__debug_lsdrm_zc_unpublishes);
         sysctl_register_oid(&sysctl__debug_lsdrm_gce_blit);
@@ -6269,6 +6305,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_banned_rejects);
         sysctl_register_oid(&sysctl__debug_lsdrm_last_guilty);
         sysctl_register_oid(&sysctl__debug_lsdrm_irq_wait);
+        sysctl_register_oid(&sysctl__debug_lsdrm_irq_spin_us);
         sysctl_register_oid(&sysctl__debug_lsdrm_msi_vecs);
         sysctl_register_oid(&sysctl__debug_lsdrm_irq_active);
         sysctl_register_oid(&sysctl__debug_lsdrm_irq_count);
@@ -6295,8 +6332,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.45 S3-Phase3-Invis+CF-GCE-DMA + Phase2-PT+BAR0 + ReBAR-Restore + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.48 MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -6339,6 +6376,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_syncobj_timeouts);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zerocopy);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_blits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_blits_tiled);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_seed_drops);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_zc_unpublishes);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gce_blit);
@@ -6389,6 +6427,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_banned_rejects);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_last_guilty);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_wait);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_spin_us);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_msi_vecs);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_active);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_irq_count);
@@ -6425,4 +6464,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.44", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.48", lsdrm_kmod_start, lsdrm_kmod_stop) }

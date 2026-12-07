@@ -4178,6 +4178,144 @@ int ls_render_blit_vram_submit(ls_render_dev *d, uint32_t surf_id, uint64_t src_
     return 0;
 }
 
+/* 1.3.48 Ring1 GCE 2D Hardware Detile: 2D Tiled shared VRAM surface -> linear BAR0 GOP scanout.
+ * Reuses the verified Stage 2A GCE 2D detile path (libvulkan_gf.so:0x197150, gf_job.c:353-434,
+ * ls_render_pageoff_submit) with VRAM L2 PTEs on both LS_PAGEOFF_SRC_VA and LS_PAGEOFF_DST_VA,
+ * guaranteeing zero black-screen fallback if any 2D Tiled surfshare surface is presented to scanout. */
+int ls_render_blit_tiled_shared_submit(ls_render_dev *d, uint32_t surf_id, uint64_t bytes,
+                                       uint64_t dst_vram_off,
+                                       uint64_t *target_fence_out, uint64_t *fence_vram_off_out) {
+    if (!d || !d->hw_inited || !d->gce_inited || !d->cmd_tmpl || !d->env.vram_cpu_base)
+        return -ENOTSUP;
+    if (!surf_id || bytes == 0ULL || (bytes & 3u) || bytes > LS_PAGEOFF_MAX_BYTES)
+        return -EINVAL;
+    if ((dst_vram_off & (LS_PAGE_SIZE - 1u)) != 0ULL || dst_vram_off + bytes > d->env.vram_reserve_low)
+        return -EINVAL;
+
+    int ss_idx = shared_surf_find_slot(d, surf_id, 0u);
+    if (ss_idx < 0) return -ENOENT;
+    const ls_shared_surf ss_copy = d->shared_surfs[ss_idx];
+    if (!ss_copy.is_tiled || !ss_copy.width || !ss_copy.height || !ss_copy.bpp ||
+        !ss_copy.row_pitch || !ss_copy.pru_gce_fmt)
+        return -EINVAL;
+    uint64_t ss_size = ss_copy.size;
+    if (ss_size == 0ULL || ss_size > LS_PAGEOFF_MAX_BYTES) return -EINVAL;
+    if ((uint64_t)ss_copy.row_pitch * (uint64_t)ss_copy.height != bytes) return -EINVAL;
+
+    int rc = blit_ensure_vm(d);
+    if (rc != 0) return rc;
+    ls_vm *vm = &d->vms[d->blit_vm_idx];
+
+    /* Drain producer Ring0 writes + any prior pageoff/tiled-scanout reusing LS_PAGEOFF_SRC/DST_VA */
+    if (d->last_fence > 0u) wait_ring0_fence(d, d->last_fence);
+    if (d->pageoff_last_fence > 0u) wait_ring0_fence(d, d->pageoff_last_fence);
+    if (d->pageoff_gce_last_fence > 0u) wait_ring1_fence(d, d->pageoff_gce_last_fence);
+
+    int pid = vm_acquire_hw_procid(d, vm, d->blit_vm_idx);
+    if (pid < 0) return pid;
+
+    uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(1u, false, LS_GF_CMD_TYPE_GCE);
+    uint32_t rb_bytes  = rb_dwords * 4u;
+    if (rb_bytes > 512u) return -EINVAL;
+
+    uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
+    if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
+        wait_ring1_fence(d, d->gce_cmd_slot_fence[slot]);
+        if (ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) return -EAGAIN;
+    }
+    int sp_rc = ring1_check_space(d, rb_bytes);
+    if (sp_rc != 0) {
+        if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
+        sp_rc = ring1_check_space(d, rb_bytes);
+        if (sp_rc != 0) return sp_rc;
+    }
+
+    /* Map 2D Tiled shared VRAM source -> LS_PAGEOFF_SRC_VA */
+    uint64_t src_npages = (ss_size + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
+    uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+    ls_pt_l2 *pt2 = NULL;
+    for (uint64_t p = 0; p < src_npages; p++) {
+        uint64_t pa = ss_copy.vram_off + p * LS_PAGE_SIZE;
+        uint64_t va = LS_PAGEOFF_SRC_VA + p * LS_PAGE_SIZE;
+        uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+        uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+        uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+        if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+            pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1, 0);
+            if (!pt2) return -ENOMEM;
+            prev_l0 = l0;
+            prev_l1 = l1;
+        }
+        uint32_t pte = 0;
+        uint32_t pa_enc = (uint32_t)(((pa >> LS_PAGE_SHIFT) << 2) & 0x7FFFFFCu);
+        ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
+        vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+    }
+
+    /* Map linear BAR0 scanout VRAM destination -> LS_PAGEOFF_DST_VA */
+    uint64_t dst_npages = (bytes + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
+    prev_l0 = 0xFFFFu;
+    prev_l1 = 0xFFFFu;
+    pt2 = NULL;
+    for (uint64_t p = 0; p < dst_npages; p++) {
+        uint64_t pa = dst_vram_off + p * LS_PAGE_SIZE;
+        uint64_t va = LS_PAGEOFF_DST_VA + p * LS_PAGE_SIZE;
+        uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+        uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+        uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+        if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+            pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1, 0);
+            if (!pt2) return -ENOMEM;
+            prev_l0 = l0;
+            prev_l1 = l1;
+        }
+        uint32_t pte = 0;
+        uint32_t pa_enc = (uint32_t)(((pa >> LS_PAGE_SHIFT) << 2) & 0x7FFFFFCu);
+        ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
+        vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+    }
+    vm->dirty_l2 = 1;
+
+    uint32_t cmd_off = slot * LS_GCE_CMD_SLOT_SIZE;
+    uint32_t *cp  = (uint32_t *)(d->env.vram_cpu_base + d->gce_cmd_vram_off + cmd_off);
+    uint32_t *cp0 = cp;
+    if (ls_gf_hw_get_gce_2d_detile_cmds(&cp, LS_PAGEOFF_SRC_VA, LS_PAGEOFF_DST_VA,
+                                        ss_copy.width, ss_copy.height, ss_copy.bpp,
+                                        ss_copy.pru_gce_fmt, ss_copy.row_pitch, false) != 0) {
+        return -EINVAL;
+    }
+    ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, true);
+    uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+    if (cmd_bytes == 0u || cmd_bytes > LS_GCE_CMD_SLOT_SIZE) return -EINVAL;
+
+    uint8_t buf[512];
+    memset(buf, 0, rb_bytes);
+    uint8_t *p = buf;
+    ls_gf_hw_get_job_run_begin_cmds(&p, pid, d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    {
+        uint32_t *dp = (uint32_t *)p;
+        ls_gf_get_tlb_inv_cmd(&dp, 1u /* RB_INDEX_GCE */, pid,
+                              vm->pt_l0_vram_off, d->dummy_bypass_va,
+                              1u, 1u, 1u, 0u);
+        p = (uint8_t *)dp;
+    }
+    ls_gf_hw_get_job_run_dma_cmds(&p, -1, 0u, cmd_bytes, d->gce_cmd_bypass_va + cmd_off, false, d->cmd_tmpl);
+    d->gce_last_fence++;
+    ls_gf_hw_get_job_run_fence_cmds(&p, false, d->gce_fence_bypass_va, d->gce_last_fence,
+                                    d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    ls_gf_hw_get_job_run_end_cmds(&p, pid, buf, rb_dwords, d->cmd_tmpl);
+
+    ring1_push_bytes(d, buf, rb_bytes);
+    d->gce_cmd_slot_fence[slot] = d->gce_last_fence;
+    d->gce_cmd_slot = (slot + 1u) & (LS_GCE_CMD_SLOTS - 1u);
+    d->hw_pid_fence_gce[pid]  = d->gce_last_fence;
+    d->pageoff_gce_last_fence = d->gce_last_fence;
+    d->gce_submits++;
+    if (target_fence_out)   *target_fence_out   = d->gce_last_fence;
+    if (fence_vram_off_out) *fence_vram_off_out = d->gce_fence_vram_off;
+    return 0;
+}
+
 void ls_render_blit_vram_invalidate(ls_render_dev *d, uint32_t surf_id) {
     if (!d || !surf_id) return;
     if (d->gce_inited && d->gce_last_fence > 0u) wait_ring1_fence(d, d->gce_last_fence);

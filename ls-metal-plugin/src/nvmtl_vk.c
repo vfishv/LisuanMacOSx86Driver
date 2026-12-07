@@ -10537,6 +10537,24 @@ int nvmtl_ls_scanout_has_slot(uint32_t surf_id)
     return found;
 }
 
+int nvmtl_ls_scanout_is_known(uint32_t surf_id, size_t need, uint32_t row_bytes)
+{
+    if (!surf_id || !need || !row_bytes) return 0;
+    if (atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) < 0) return 0;
+    pthread_mutex_lock(&g_zc_lock);
+    for (int i = 0; i < LS_ZC_SLOTS; i++) {
+        if (g_zc_slots[i].surf_id == surf_id &&
+            (g_zc_slots[i].valid || g_zc_slots[i].in_flight[0] > 0 || g_zc_slots[i].in_flight[1] > 0)) {
+            pthread_mutex_unlock(&g_zc_lock);
+            return 1;
+        }
+    }
+    io_connect_t conn = nvmtl_zc_connect();
+    int is_scan = (conn != IO_OBJECT_NULL) ? nvmtl_zc_query_scanout_locked(conn, surf_id, need, row_bytes) : 0;
+    pthread_mutex_unlock(&g_zc_lock);
+    return is_scan;
+}
+
 void nvmtl_ls_scanout_invalidate(uint32_t surf_id)
 {
     if (!surf_id || atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) <= 0) return;
@@ -10709,27 +10727,27 @@ int nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id,
                                 uint32_t surf_seed, size_t row_bytes, nvmtl_fused_out *out)
 {
     if (!c || !c->cb || c->in_rp || c->dead || !img || !img->img || !surf_id || !row_bytes || !out) return -1;
-    if (img->up_token != 0) return -1;
+    if (img->up_token != 0) return -2;
     const size_t bpp = img->bpp ? img->bpp : 4;
-    if (img->bw > 1 || img->bh > 1 || (row_bytes % bpp) != 0 || row_bytes < (size_t)img->w * bpp) return -1;
+    if (img->bw > 1 || img->bh > 1 || (row_bytes % bpp) != 0 || row_bytes < (size_t)img->w * bpp) return -3;
     const size_t need = row_bytes * (size_t)img->h;
-    if (need == 0 || need > (64u << 20)) return -1;
+    if (need == 0 || need > (64u << 20)) return -3;
 
-    if (atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) < 0) return -1;
+    if (atomic_load_explicit(&g_zc_conn_state, memory_order_acquire) < 0) return -4;
     pthread_mutex_lock(&g_zc_lock);
     io_connect_t conn = nvmtl_zc_connect();
-    if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -1; }
+    if (conn == IO_OBJECT_NULL) { pthread_mutex_unlock(&g_zc_lock); return -4; }
 
     if (!nvmtl_zc_query_scanout_locked(conn, surf_id, need, (uint32_t)row_bytes)) {
         pthread_mutex_unlock(&g_zc_lock);
-        return -1;
+        return -5;
     }
 
     int sub = 0;
     int idx = nvmtl_zc_prepare_slot_locked(conn, surf_id, need, (uint32_t)row_bytes, img->w, img->h, &sub);
     if (idx < 0) {
         pthread_mutex_unlock(&g_zc_lock);
-        return -1;
+        return -6;
     }
 
     ls_zc_slot *slot = &g_zc_slots[idx];

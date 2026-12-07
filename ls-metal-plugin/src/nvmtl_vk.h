@@ -360,6 +360,7 @@ int  nvmtl_ls_scanout_try_publish(nvk_queue *q, nvk_image *img, uint32_t surf_id
 int  nvmtl_ls_scanout_try_restore(nvk_queue *q, nvk_image *img, uint32_t surf_id, uint32_t surf_seed, size_t row_bytes, uint64_t *gen_out);
 uint64_t nvmtl_ls_scanout_current_gen(uint32_t surf_id, uint32_t surf_seed);
 int  nvmtl_ls_scanout_has_slot(uint32_t surf_id);
+int  nvmtl_ls_scanout_is_known(uint32_t surf_id, size_t need, uint32_t row_bytes);
 void nvmtl_ls_scanout_invalidate(uint32_t surf_id);
 /* Fused SurfaceOut (0x4c54): record scanout detile or HOST_CACHED readback into the main command buffer
  * before its single vkQueueSubmit + nvmtl_keep_verdict, halving submits & eliminating lock-held GPU waits. */
@@ -379,6 +380,7 @@ typedef struct {
     int       zc_already_pub; /* unused legacy field (kept zeroed) */
     int       zc_sub;         /* ping-pong sub-buffer index 0 or 1 (kind==2) */
     uint32_t  zc_seed;        /* IOSurfaceGetSeed() at fuse_begin (kind==2) */
+    int       scanout_rc;     /* diagnostic: nvmtl_ls_scanout_fuse_begin return code */
 } nvmtl_fused_out;
 int  nvmtl_ls_fuse_surfout_on(void);
 int  nvmtl_ls_scanout_fuse_begin(nvk_cmdbuf *c, nvk_image *img, uint32_t surf_id, uint32_t surf_seed, size_t row_bytes, nvmtl_fused_out *out);

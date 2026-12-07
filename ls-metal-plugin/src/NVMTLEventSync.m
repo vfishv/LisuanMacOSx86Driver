@@ -43,9 +43,115 @@ static void nvmtl_part_release_fused(NVMTLSubmissionPart *part, int quarantine) 
     part->fusedOutCount = 0;
     part->fusedTextures = nil;
 }
+#define NVMTL_WS_DIAG_SLOTS 24
+typedef struct {
+    uint32_t w, h, vkfmt, bpp, plane, fbo;
+    uint32_t mtl_fmt, planes, pru_fmt, row_eq_tight;
+    int      scanout_rc;
+    uint64_t usage;
+    uint32_t sample_sid;
+    size_t   row, tight, alloc_sz;
+    uint64_t hits, total_bytes, total_copy_us, in_use_hits;
+} nvmtl_ws_diag_slot;
+static os_unfair_lock g_ws_diag_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic int g_ws_diag_on = 0;
+static _Atomic uint64_t g_ws_diag_next_chk = 0;
+static uint64_t g_ws_diag_last_flush = 0;
+static uint64_t g_ws_diag_scanout_ok = 0;
+static uint64_t g_ws_diag_vram_skip = 0;
+static uint32_t g_ws_diag_count = 0;
+static nvmtl_ws_diag_slot g_ws_diag_slots[NVMTL_WS_DIAG_SLOTS];
+
+static int nvmtl_ws_diag_active(void) {
+    static int isWS = -1;
+    if (isWS < 0) { const char *me = getprogname(); isWS = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
+    if (!isWS) return 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= atomic_load_explicit(&g_ws_diag_next_chk, memory_order_relaxed)) {
+        atomic_store_explicit(&g_ws_diag_next_chk, now + 1000000000ull, memory_order_relaxed);
+        const int on = (access("/tmp/nvmtl_ws_diag", F_OK) == 0) ? 1 : 0;
+        const int prev = atomic_exchange_explicit(&g_ws_diag_on, on, memory_order_relaxed);
+        if (on && !prev) {
+            os_unfair_lock_lock(&g_ws_diag_lock);
+            g_ws_diag_scanout_ok = 0;
+            g_ws_diag_vram_skip = 0;
+            g_ws_diag_count = 0;
+            g_ws_diag_last_flush = now;
+            memset(g_ws_diag_slots, 0, sizeof g_ws_diag_slots);
+            os_unfair_lock_unlock(&g_ws_diag_lock);
+        }
+        return on;
+    }
+    return atomic_load_explicit(&g_ws_diag_on, memory_order_relaxed);
+}
+static void nvmtl_ws_diag_flush_locked(uint64_t now) {
+    if (now - g_ws_diag_last_flush < 2000000000ull) return;
+    g_ws_diag_last_flush = now;
+    FILE *fp = fopen("/tmp/nvmtl_ws_fused_report.txt.tmp", "w");
+    if (!fp) return;
+    fprintf(fp, "# WindowServer Fused SurfaceOut Diagnostic (scanout_ok=%llu, vramOn_skip=%llu, buckets=%u)\n",
+            (unsigned long long)g_ws_diag_scanout_ok, (unsigned long long)g_ws_diag_vram_skip, g_ws_diag_count);
+    fprintf(fp, "# scanout_rc: -1=args -2=up_token -3=align/size>64M -4=no_conn -5=not_scanout(LS_ZC_OP_QUERY=0) -6=slot/inflight_full -9=plane!=0\n");
+    for (uint32_t i = 0; i < g_ws_diag_count; i++) {
+        const nvmtl_ws_diag_slot *s = &g_ws_diag_slots[i];
+        fprintf(fp, "  [%2u] %ux%u bpp=%u vkfmt=%u mtlfmt=%u pru=0x%x pl=%u/%u fbo=%u usage=0x%llx rc=%d row=%zu tight=%zu(eq=%u) alloc=%zu sid=%u inUse=%llu/%llu hits=%llu bytes=%.1fMB copy=%.1fms(avg=%.2fms)\n",
+                i, s->w, s->h, s->bpp, s->vkfmt, s->mtl_fmt, s->pru_fmt, s->plane, s->planes,
+                s->fbo, (unsigned long long)s->usage, s->scanout_rc, s->row, s->tight, s->row_eq_tight,
+                s->alloc_sz, s->sample_sid, (unsigned long long)s->in_use_hits, (unsigned long long)s->hits,
+                (unsigned long long)s->hits, (double)s->total_bytes / (1024.0 * 1024.0),
+                (double)s->total_copy_us / 1000.0,
+                s->hits ? ((double)s->total_copy_us / 1000.0 / (double)s->hits) : 0.0);
+    }
+    fclose(fp);
+    chmod("/tmp/nvmtl_ws_fused_report.txt.tmp", 0644);
+    rename("/tmp/nvmtl_ws_fused_report.txt.tmp", "/tmp/nvmtl_ws_fused_report.txt");
+}
+static void nvmtl_ws_diag_note_readback(NVMTLTexture *r, int scanout_rc, size_t tight, uint32_t rows, uint64_t copy_us) {
+    if (!r || !r->_surf) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
+    const uint32_t row_eq = (row == tight) ? 1u : 0u;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+    const uint32_t planes = (uint32_t)IOSurfaceGetPlaneCount(r->_surf);
+    const size_t alloc_sz = IOSurfaceGetAllocSize(r->_surf);
+    const uint32_t in_use = IOSurfaceIsInUse(r->_surf) ? 1u : 0u;
+    const uint32_t pru = nvmtl_vk_pru_gce_fmt(r->_i.fmt);
+    const uint64_t bytes = (uint64_t)tight * (uint64_t)rows;
+    os_unfair_lock_lock(&g_ws_diag_lock);
+    nvmtl_ws_diag_slot *slot = NULL;
+    for (uint32_t i = 0; i < g_ws_diag_count; i++) {
+        nvmtl_ws_diag_slot *s = &g_ws_diag_slots[i];
+        if (s->w == r->_i.w && s->h == r->_i.h && s->vkfmt == r->_i.fmt && s->bpp == r->_i.bpp &&
+            s->plane == (uint32_t)r->_plane && s->usage == (uint64_t)r->_usage &&
+            s->fbo == (uint32_t)(r->_fbo ? 1u : 0u) && s->scanout_rc == scanout_rc &&
+            s->row_eq_tight == row_eq) {
+            slot = s;
+            break;
+        }
+    }
+    if (!slot && g_ws_diag_count < NVMTL_WS_DIAG_SLOTS) {
+        slot = &g_ws_diag_slots[g_ws_diag_count++];
+        memset(slot, 0, sizeof *slot);
+        slot->w = r->_i.w; slot->h = r->_i.h; slot->vkfmt = r->_i.fmt; slot->bpp = r->_i.bpp;
+        slot->mtl_fmt = (uint32_t)r->_fmt; slot->plane = (uint32_t)r->_plane; slot->planes = planes;
+        slot->fbo = r->_fbo ? 1u : 0u; slot->usage = (uint64_t)r->_usage;
+        slot->scanout_rc = scanout_rc; slot->row = row; slot->tight = tight;
+        slot->row_eq_tight = row_eq; slot->alloc_sz = alloc_sz; slot->pru_fmt = pru;
+    }
+    if (slot) {
+        slot->sample_sid = sid;
+        slot->hits++;
+        slot->total_bytes += bytes;
+        slot->total_copy_us += copy_us;
+        slot->in_use_hits += in_use;
+    }
+    nvmtl_ws_diag_flush_locked(now);
+    os_unfair_lock_unlock(&g_ws_diag_lock);
+}
 static void nvmtl_part_fuse_surface_outs(NVMTLSubmissionPart *part) {
     if (!part || !part->commands.cb || part->commands.in_rp || part->commands.dead) return;
     if (!part->surfaces.count || part->fusedOuts || !nvmtl_ls_fuse_surfout_on()) return;
+    const int diag = nvmtl_ws_diag_active();
     const NSUInteger cap = part->surfaces.count;
     nvmtl_fused_out *arr = calloc(cap, sizeof(*arr));
     if (!arr) return;
@@ -53,6 +159,9 @@ static void nvmtl_part_fuse_surface_outs(NVMTLSubmissionPart *part) {
     uint32_t n = 0;
     for (NVMTLTexture *t in part->surfaces) {
         NVMTLTexture *r = t->_parent ? t->_parent : t;
+        if (diag && r && r->_surf && r->_vramOn) {
+            os_unfair_lock_lock(&g_ws_diag_lock); g_ws_diag_vram_skip++; os_unfair_lock_unlock(&g_ws_diag_lock);
+        }
         if (!r || !r->_surf || r->_vramOn || ![r nvmtlSurfaceCopyable]) continue;
         BOOL dup = NO;
         for (NVMTLTexture *prev in texs) { if (prev == r) { dup = YES; break; } }
@@ -61,13 +170,15 @@ static void nvmtl_part_fuse_surface_outs(NVMTLSubmissionPart *part) {
         if (!row) continue;
         nvmtl_fused_out fo;
         memset(&fo, 0, sizeof fo);
-        int ok = -1;
+        int ok = -9;
         if (r->_plane == 0) {
             ok = nvmtl_ls_scanout_fuse_begin(&part->commands, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
                                              IOSurfaceGetSeed(r->_surf), row, &fo);
         }
+        const int scan_rc = ok;
         if (ok != 0) {
             ok = nvmtl_ls_readback_fuse_begin(&part->commands, &r->_i, row, &fo);
+            if (ok == 0) fo.scanout_rc = scan_rc;
         }
         if (ok == 0) {
             arr[n++] = fo;
@@ -93,6 +204,13 @@ static int nvmtl_part_consume_fused(NVMTLSubmissionPart *part, NVMTLTexture *t, 
             uint32_t curSeed = r->_surf ? IOSurfaceGetSeed(r->_surf) : 0;
             int rc = nvmtl_ls_scanout_fuse_end(fo, 1, 0, curSeed, &zgen);
             if (rc == 0) {
+                if (nvmtl_ws_diag_active()) {
+                    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    os_unfair_lock_lock(&g_ws_diag_lock);
+                    g_ws_diag_scanout_ok++;
+                    nvmtl_ws_diag_flush_locked(now);
+                    os_unfair_lock_unlock(&g_ws_diag_lock);
+                }
                 *outOk = [r nvmtlSurfaceOutFusedScanout:zgen];
                 return 1;
             }
@@ -102,7 +220,14 @@ static int nvmtl_part_consume_fused(NVMTLSubmissionPart *part, NVMTLTexture *t, 
             const void *src = fo->map;
             const size_t tight = fo->tight;
             const uint32_t rows = fo->rows;
+            const int scan_rc = fo->scanout_rc;
+            const int diag = nvmtl_ws_diag_active();
+            const uint64_t t0 = diag ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
             BOOL ok = [r nvmtlSurfaceOutFusedReadback:src tight:tight rows:rows];
+            if (diag) {
+                const uint64_t dt_us = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1000ull;
+                nvmtl_ws_diag_note_readback(r, scan_rc, tight, rows, dt_us);
+            }
             nvmtl_ls_readback_fuse_release(fo, 0);
             *outOk = ok;
             return 1;
