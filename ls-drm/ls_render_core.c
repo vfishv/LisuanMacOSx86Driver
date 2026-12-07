@@ -2488,10 +2488,16 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         uint64_t bo_size  = ci->sizeInByte;
         uint64_t bo_align = ci->align;
         /* lisuan_gem.c:225-234: align & size-round VRAM BOs to 64 KiB for compressed BOs and
-         * (>= 64 KiB) local huge-page candidates; keep < 64 KiB BOs at 4 KiB to avoid wasting 256 MiB BAR0. */
+         * (>= 64 KiB) local huge-page candidates; keep < 64 KiB BOs at 4 KiB to avoid wasting 256 MiB BAR0.
+         * 1.3.50: Also round SysMem BOs up to 64 KiB when caller requests >= 64 KiB alignment and
+         * size >= 64 KiB (e.g. VC9000D reference frames redirected from dom_invisual_vram to SysMem),
+         * so the entire 64 KiB-aligned GPUVA slot has backed L2 PTEs and tile/burst reads near
+         * non-64K-aligned tails cannot trigger MHB L2 page faults. */
         if (want_dom != 1 && (ci->compressFormat != 0u || (d->huge_page_enabled && bo_size >= LS_HUGE_PAGE_SIZE))) {
             if (bo_align < LS_HUGE_PAGE_SIZE) bo_align = LS_HUGE_PAGE_SIZE;
             bo_size = align_up(bo_size ? bo_size : LS_HUGE_PAGE_SIZE, LS_HUGE_PAGE_SIZE);
+        } else if (want_dom == 1 && bo_align >= LS_HUGE_PAGE_SIZE && bo_size >= LS_HUGE_PAGE_SIZE) {
+            bo_size = align_up(bo_size, LS_HUGE_PAGE_SIZE);
         }
         ls_bo *b = alloc_bo_slot(d, bo_size, bo_align, 0, want_dom);
         if (!b) return -ENOMEM;

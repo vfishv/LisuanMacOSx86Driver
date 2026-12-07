@@ -2904,6 +2904,50 @@ int main(void) {
         if (!oky) fails++;
     }
 
+    /* Check Z: 1.3.50 SysMem >=64K BO with align>=64K rounds up to 64 KiB (eliminates VC9000D L2 PF at +0x198200)
+     * while small 4K-aligned SysMem BOs stay 4 KiB-sized without waste. */
+    {
+        int okz = 1;
+        uint64_t owZ = 0x13500001ULL;
+        ls_render_set_owner(g_rdev, owZ);
+
+        /* 720p H.264 VC9000D reference frame geometry: sz=0x198000, align=0x10000, dom=3 (SysMem) */
+        ls_gem_create_uapi c720; memset(&c720, 0, sizeof c720);
+        c720.sizeInByte = 0x198000ULL; c720.align = 0x10000ULL; c720.preferredDomain = 3u;
+        if (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &c720) != 0 || c720.buffer == 0) okz = 0;
+        ls_gem_map_gpuva_uapi m720; memset(&m720, 0, sizeof m720);
+        m720.buffer = c720.buffer; m720.map_size = c720.sizeInByte;
+        if (okz && (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &m720) != 0 || m720.gpu_va == 0)) okz = 0;
+
+        uint64_t pa = 0; uint32_t pte = 0;
+        /* Start, requested tail, +0x198000, exact faulting +0x198200, and rounded end +0x19f000 must all walk */
+        static const uint64_t must_ok[5] = { 0x0ULL, 0x197000ULL, 0x198000ULL, 0x198200ULL, 0x19f000ULL };
+        for (int k = 0; okz && k < 5; k++) {
+            pa = 0; pte = 0;
+            if (ls_render_walk_pt_owner(g_rdev, owZ, m720.gpu_va + must_ok[k], &pa, &pte) != 0 ||
+                (pte & 4u) == 0u) {
+                okz = 0;
+            }
+        }
+        /* Page immediately past 0x1a0000 must remain unmapped */
+        if (okz && ls_render_walk_pt_owner(g_rdev, owZ, m720.gpu_va + 0x1a0000ULL, &pa, &pte) == 0) okz = 0;
+
+        /* Small 4K SysMem BO (sz=0x4000, align=0x1000) must NOT be rounded up to 64 KiB */
+        ls_gem_create_uapi c4k; memset(&c4k, 0, sizeof c4k);
+        c4k.sizeInByte = 0x4000ULL; c4k.align = 0x1000ULL; c4k.preferredDomain = 3u;
+        if (okz && (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_CREATE, &c4k) != 0 || c4k.buffer == 0)) okz = 0;
+        ls_gem_map_gpuva_uapi m4k; memset(&m4k, 0, sizeof m4k);
+        m4k.buffer = c4k.buffer; m4k.map_size = c4k.sizeInByte;
+        if (okz && (ls_render_gf_ioctl(g_rdev, LS_GF_GEM_MAP_VA, &m4k) != 0 || m4k.gpu_va == 0)) okz = 0;
+        if (okz && ls_render_walk_pt_owner(g_rdev, owZ, m4k.gpu_va + 0x3000ULL, &pa, &pte) != 0) okz = 0;
+        if (okz && ls_render_walk_pt_owner(g_rdev, owZ, m4k.gpu_va + 0x4000ULL, &pa, &pte) == 0) okz = 0;
+
+        ls_render_release_owner(g_rdev, owZ);
+        printf("  [CHECK Z] 1.3.50 SysMem >=64K align>=64K 64KiB tail PTE coverage (720p +0x198200 mapped, 4K BO unbloated): %s\n",
+               okz ? "PASS" : "FAIL");
+        if (!okz) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

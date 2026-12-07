@@ -463,11 +463,18 @@ static int my_drmIoctl(int fd, unsigned long req, void *arg) {
         /* dom_invisual_vram (2) cannot be CPU-mmapped on macOS without ReBAR:
          * - Encoder (g_vpu_prefer_vram=1): keep dom_visual_vram (1, BAR0) for VC9000E speed.
          * - Decoder (default): route to dom_system (3, cached SysMem) for faster CPU readback
-         *   and to avoid stealing 256 MiB BAR0 VRAM from WindowServer/Metal. */
+         *   and to avoid stealing 256 MiB BAR0 VRAM from WindowServer/Metal.
+         *   Match Linux dom_invisual_vram 64 KiB size rounding (lisuan_gem.c:225-234) when
+         *   routing to SysMem so VC9000D tile/burst reads near 4K-aligned tails never hit
+         *   unmapped L2 PTEs inside the 64 KiB VA slot. */
         uint32_t *ci = (uint32_t *)arg;
+        uint64_t *q  = (uint64_t *)arg;
         if ((ci[10] & 0x1fu) == 2u) {
             uint32_t target = g_vpu_prefer_vram ? 1u : vpu_dec_dom2_target();
             ci[10] = (ci[10] & ~0x1fu) | target;
+            if (target == 3u && q[0] > 0ULL && (q[0] >= 0x10000ULL || q[1] >= 0x10000ULL)) {
+                q[0] = (q[0] + 0xffffULL) & ~0xffffULL;
+            }
         }
     }
     if (nr == 0x46 && sz == 144 && arg) {

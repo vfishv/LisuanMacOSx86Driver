@@ -27,6 +27,12 @@
 #define VCMD_OPCODE_JMP           (0x19u << 27)
 #define VCMD_JMP_IE_1             (1u << 25)
 #define VCMD_EXEC_CMDBUF_ID_REG   26u     /* 0x68 */
+#define VCMD_RREG_MHB_FLUSH_OP    (VCMD_OPCODE_RREG | (46u << 16) | 0x800u)                 /* 0xb02e0800 */
+#define VCMD_RREG_EXEC_ID_OP      (VCMD_OPCODE_RREG | (1u << 16)  | (VCMD_EXEC_CMDBUF_ID_REG * 4u)) /* 0xb0010068 */
+#define VCMD_RREG_ALL_REGS_OP     (VCMD_OPCODE_RREG | (27u << 16) | 0x0u)                   /* 0xb01b0000 */
+#define VCMD_DEC_RESERVE_OFF      (64u * 1024u) /* 64 KiB slice inside 1 MiB dec reg_bus */
+#define VCMD_ENC_RESERVE_OFF      (2u * LS_VPU_ENC_REG_UNIT_SIZE) /* unused reg_pool[2] (+128 KiB) */
+#define VCMD_ENC_RT_REG_OFF       0x2000u       /* runtime VCMD regs inside core 64K slice, preserving +0x000..+0x873 init snapshot */
 #define VCMD_DEC_MAX_REG_COUNT    768u    /* subsys.h:98 */
 #define VCMD_ENC_MAX_REG_COUNT    512u    /* vcx_driver.h:131 */
 
@@ -146,6 +152,117 @@ static inline void v_w32(const ls_vpu_state *v, uint32_t off, uint32_t val) {
     v->env.w32(v->env.mmio_base + off, val);
 }
 
+/* Exact port of hantro_vcmd.c:3698-3751 / vcx_vcmd_driver.c:2204-2260 (reduce_xor + get_addr_2k).
+ * Operates in 256-byte (2048-bit = "2k") stripe units (base_2k = reserve_bus >> 8) so all 12
+ * addresses hit all 6 MHB partitions x 2 channels while landing strictly inside
+ * [reserve_bus, reserve_bus + 64 KiB) with zero 32-bit shift truncation. */
+#define VPU_GET_BITS(val, start, end) \
+    (((uint64_t)(val) >> (start)) & ((1ULL << ((end) - (start) + 1u)) - 1ULL))
+
+static uint32_t vpu_reduce_xor(uint32_t x) {
+    uint32_t ret = 0u;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        ret ^= (x & 1u);
+        x >>= 1;
+    }
+    return ret;
+}
+
+void ls_vpu_compute_reserve_offsets(uint64_t reserve_bus, uint32_t mhb_num, uint64_t out[12]) {
+    uint32_t ch_num      = (mhb_num == 6u || mhb_num == 3u || mhb_num == 4u || mhb_num == 1u) ? mhb_num : 6u;
+    uint32_t ch_mask     = (ch_num == 6u || ch_num == 3u) ? 0x550204u : 0x010204u;
+    uint32_t set_mask_0  = (ch_num == 6u || ch_num == 3u) ? 0x200802u : 0x10u;
+    uint32_t set_mask_1  = (ch_num == 6u || ch_num == 3u) ? 0x401004u : 0x20u;
+    uint32_t set_mask_10 = 0xaaaau;
+    uint64_t base_2k     = reserve_bus >> 8;
+    uint32_t idx         = 0u;
+
+    for (uint32_t aim_ptn = 0u; aim_ptn < 6u; aim_ptn++) {
+        for (uint32_t aim_ch = 0u; aim_ch < 2u; aim_ch++) {
+            uint64_t found = reserve_bus + (uint64_t)idx * 256ULL;
+            uint32_t want_ptn = (ch_num == 6u) ? aim_ptn : (aim_ptn % ch_num);
+            for (uint32_t i = 0u; i < 0x100u; i++) {
+                uint64_t addr_2k64 = base_2k + (uint64_t)i;
+                uint32_t addr_2k   = (uint32_t)addr_2k64;
+                uint32_t ptn;
+                if (ch_num == 6u) {
+                    ptn = (uint32_t)(VPU_GET_BITS(addr_2k, 1u, 7u) % 6u);
+                } else if (ch_num == 3u) {
+                    ptn = (uint32_t)(VPU_GET_BITS(addr_2k, 1u, 7u) % 3u);
+                } else if (ch_num == 4u) {
+                    uint32_t b0 = vpu_reduce_xor((uint32_t)(VPU_GET_BITS(addr_2k, 0u, 7u) & VPU_GET_BITS(ch_mask, 0u, 7u)));
+                    uint32_t b1 = vpu_reduce_xor((uint32_t)(VPU_GET_BITS(addr_2k, 0u, 7u) & VPU_GET_BITS(ch_mask, 8u, 15u)));
+                    ptn = (b0 << 1) | b1;
+                } else {
+                    ptn = 0u;
+                }
+                uint32_t ch = vpu_reduce_xor((uint32_t)(VPU_GET_BITS(addr_2k, 0u, 7u) & VPU_GET_BITS(ch_mask, 16u, 23u)));
+                uint32_t bits_value;
+                if (ch_num == 6u) {
+                    bits_value = (uint32_t)(VPU_GET_BITS(addr_2k, 8u, 31u) * 22ULL + (VPU_GET_BITS(addr_2k, 1u, 7u) / 6ULL));
+                } else if (ch_num == 3u) {
+                    bits_value = (uint32_t)(VPU_GET_BITS(addr_2k, 8u, 31u) * 43ULL + (VPU_GET_BITS(addr_2k, 1u, 7u) / 3ULL));
+                } else {
+                    bits_value = addr_2k;
+                }
+                uint32_t core_id = vpu_reduce_xor(bits_value & set_mask_0) ^ vpu_reduce_xor(addr_2k & set_mask_10);
+                uint32_t req_id  = vpu_reduce_xor(bits_value & set_mask_1);
+                if (core_id == 0u && req_id == 0u && want_ptn == ptn && aim_ch == ch) {
+                    uint64_t candidate = addr_2k64 << 8;
+                    if (candidate >= reserve_bus && candidate + 256ULL <= reserve_bus + 65536ULL) {
+                        found = candidate;
+                    }
+                    break;
+                }
+            }
+            out[idx++] = found;
+        }
+    }
+}
+
+/* Opcode-checked VCMD cmdbuf patcher for both VC9000D and VC9000E:
+ *   - cb[18..65]: 12x 0xb02e0800 (RREG 46 dw @ 0x800) -> 12-bank MHB flush reserve_offsets[0..11]
+ *   - cb[66..69]: 0xb0010068 (RREG 1 dw @ 0x68)       -> exec_id_dst (legacy cb[18] fallback)
+ *   - tail RREG : 0xb01b0000 (RREG 27 dw @ 0x000)     -> tail_reg_dst
+ *   - tail JMP  : RDY=0, IE=1, cmdbuf_id=id
+ * Grounding: hantro_vcmd.c:2151-2152,2236-2278 & vcx_vcmd_driver.c:962-992,2003-2004
+ *            + live pre-patch VC9000D (874 dw) & VC9000E (606 dw) captures. */
+static void vcmd_patch_rreg_and_jmp(uint32_t *cb, uint32_t nwords, uint16_t id,
+                                    const uint64_t reserve_offsets[12],
+                                    uint64_t exec_id_dst, uint64_t tail_reg_dst) {
+    if (nwords >= 70u && reserve_offsets) {
+        for (uint32_t i = 0u; i < 12u; i++) {
+            uint32_t off = 18u + i * 4u;
+            if (cb[off] == VCMD_RREG_MHB_FLUSH_OP) {
+                cb[off + 1u] = (uint32_t)(reserve_offsets[i] & 0xffffffffULL);
+                cb[off + 2u] = (uint32_t)(reserve_offsets[i] >> 32);
+            }
+        }
+    }
+    if (nwords >= 70u && cb[66u] == VCMD_RREG_EXEC_ID_OP) {
+        cb[66u + 1u] = (uint32_t)(exec_id_dst & 0xffffffffULL);
+        cb[66u + 2u] = (uint32_t)(exec_id_dst >> 32);
+    } else if (nwords >= 24u && cb[18u] == VCMD_RREG_EXEC_ID_OP) {
+        cb[18u + 1u] = (uint32_t)(exec_id_dst & 0xffffffffULL);
+        cb[18u + 2u] = (uint32_t)(exec_id_dst >> 32);
+    }
+    if (nwords >= 10u && (cb[nwords - 4u] & 0xf8000000u) == VCMD_OPCODE_JMP &&
+        cb[nwords - 10u] == VCMD_RREG_ALL_REGS_OP) {
+        cb[nwords - 9u] = (uint32_t)(tail_reg_dst & 0xffffffffULL);
+        cb[nwords - 8u] = (uint32_t)(tail_reg_dst >> 32);
+    } else if (nwords >= 8u && (cb[nwords - 2u] & 0xf8000000u) == VCMD_OPCODE_END &&
+               cb[nwords - 8u] == VCMD_RREG_ALL_REGS_OP) {
+        cb[nwords - 7u] = (uint32_t)(tail_reg_dst & 0xffffffffULL);
+        cb[nwords - 6u] = (uint32_t)(tail_reg_dst >> 32);
+    }
+    if (nwords >= 4u && (cb[nwords - 4u] & 0xf8000000u) == VCMD_OPCODE_JMP) {
+        cb[nwords - 4u] = (cb[nwords - 4u] & ~(1u << 26)) | VCMD_JMP_IE_1;
+        cb[nwords - 3u] = 0u;
+        cb[nwords - 2u] = 0u;
+        cb[nwords - 1u] = id;
+    }
+}
+
 /* Exact port of hantro_vcmd.c:5689-5725 (vcmd_reset_asic): reset core, clear regs, enable APB arbiter */
 static void vcmd_reset_core(const ls_vpu_state *v, uint32_t vcmd_off) {
     v_w32(v, vcmd_off + VCMD_REG_IRQ_EN, 0x0000u);
@@ -166,19 +283,24 @@ static void vcmd_reset_core(const ls_vpu_state *v, uint32_t vcmd_off) {
 void ls_vpu_reinit_hw(ls_vpu_state *v) {
     if (!v || !v->inited || !v->env.mmio_base) return;
     if (v->dec_core_num > 0 && v->dec_mmio_off) {
+        v_w32(v, v->dec_mmio_off + 0x400u + 0x2cu, 0x0u);
+        v_w32(v, v->dec_mmio_off + 0x400u + 0x28u, 0x2u);
         vcmd_reset_core(v, v->dec_mmio_off);
     }
     for (uint32_t i = 0; i < v->enc_core_num && i < 2u; i++) {
         if (v->enc_mmio_off[i]) {
+            v_w32(v, v->enc_mmio_off[i] + 0x1000u + 0x2cu, 0x0u);
+            v_w32(v, v->enc_mmio_off[i] + 0x1000u + 0x28u, 0x2u);
             vcmd_reset_core(v, v->enc_mmio_off[i]);
         }
     }
 }
 
 /* Execute one VCMD command buffer synchronously on `vcmd_off` with polling (no IRQ needed).
- * Matches hantro_vcmd.c:4118-4285 (vcmd_start). */
-static int vcmd_exec_sync(const ls_vpu_state *v, uint32_t vcmd_off,
-                          uint64_t cmd_bus_addr, uint32_t cmd_size,
+ * Matches hantro_vcmd.c:4118-4285 (vcmd_start). On timeout or BUSERR|TIMEOUT|CMDERR, resets
+ * the VCMD core cleanly back to IDLE and reports via env.log_err. */
+static int vcmd_exec_sync(const ls_vpu_state *v, const char *tag, uint32_t vcmd_off,
+                          uint32_t axife_off, uint64_t cmd_bus_addr, uint32_t cmd_size,
                           uint32_t cmdbuf_id, uint32_t timeout_ms,
                           uint32_t *irq_status_out) {
     /* Ensure VCMD is in clean IDLE state before launching */
@@ -277,9 +399,20 @@ static int vcmd_exec_sync(const ls_vpu_state *v, uint32_t vcmd_off,
     __sync_synchronize();
 
     if (irq_status_out) *irq_status_out = irq;
-    if (irq == 0u) return -ETIMEDOUT;
-    if (irq & 0x0eu) return -EINVAL; /* BUSERR | TIMEOUT | CMDERR */
-    return 0;
+    int rc = 0;
+    if (irq == 0u) rc = -ETIMEDOUT;
+    else if (irq & 0x0eu) rc = -EINVAL; /* BUSERR | TIMEOUT | CMDERR */
+    if (rc != 0) {
+        if (axife_off != 0u) {
+            v_w32(v, vcmd_off + axife_off + 0x2cu, 0x0u);
+            v_w32(v, vcmd_off + axife_off + 0x28u, 0x2u);
+        }
+        vcmd_reset_core(v, vcmd_off);
+        if (v->env.log_err) {
+            v->env.log_err(tag ? tag : "vcmd", vcmd_off, cmdbuf_id, irq, rc);
+        }
+    }
+    return rc;
 }
 
 int ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env) {
@@ -322,6 +455,7 @@ int ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env) {
         uint64_t pool_bus   = env->bypass_start + env->dec_vram_off;
         uint64_t status_bus = pool_bus + LS_VPU_CMDBUF_POOL_SIZE + 0x400u; /* + submodule_main_addr/2 */
         uint64_t reg_bus    = pool_bus + LS_VPU_CMDBUF_POOL_SIZE * 2u;
+        ls_vpu_compute_reserve_offsets(reg_bus + VCMD_DEC_RESERVE_OFF, env->mhb_num, v->dec_reserve_offsets);
 
         /* Build init cmdbuf[0] (exact match to hantro_vcmd.c:4329-4390) */
         uint32_t *cb = (uint32_t *)pool_cpu;
@@ -348,7 +482,7 @@ int ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env) {
         cb[15] = 0u;
 
         v->dec_slots[0].used = 1; /* slot 0 reserved for config_status_cmdbuf_id */
-        vcmd_exec_sync(v, v->dec_mmio_off, pool_bus, 16u * 4u, 0u, 200u, &v->dec_init_irq);
+        vcmd_exec_sync(v, "dec_init", v->dec_mmio_off, 0x400u, pool_bus, 16u * 4u, 0u, 200u, &v->dec_init_irq);
         const volatile uint32_t *st_regs = (const volatile uint32_t *)(pool_cpu + LS_VPU_CMDBUF_POOL_SIZE + 0x400u);
         v->dec_asic_id = st_regs[0];
     }
@@ -359,6 +493,7 @@ int ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env) {
         memset(pool_cpu, 0, LS_VPU_ENC_TOTAL_POOL_SIZE);
         uint64_t pool_bus = env->bypass_start + env->enc_vram_off;
         uint64_t regs_bus = pool_bus + LS_VPU_CMDBUF_POOL_SIZE * 2u;
+        ls_vpu_compute_reserve_offsets(regs_bus + VCMD_ENC_RESERVE_OFF, env->mhb_num, v->enc_reserve_offsets);
 
         for (int c = 0; c < 2; c++) {
             if (!v->enc_mmio_off[c]) continue;
@@ -397,7 +532,7 @@ int ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env) {
             cb[16] = VCMD_OPCODE_END;
             cb[17] = 0u;
 
-            vcmd_exec_sync(v, v->enc_mmio_off[c], pool_bus, 18u * 4u, 0u, 200u, &v->enc_init_irq[c]);
+            vcmd_exec_sync(v, "enc_init", v->enc_mmio_off[c], 0x1000u, pool_bus, 18u * 4u, 0u, 200u, &v->enc_init_irq[c]);
             const volatile uint32_t *er = (const volatile uint32_t *)(pool_cpu + LS_VPU_CMDBUF_POOL_SIZE * 2u + (uint64_t)c * LS_VPU_ENC_REG_UNIT_SIZE);
             v->enc_asic_id[c] = er[1]; /* [0]=exec_id, [1]=MAIN reg0 HWID */
         }
@@ -521,30 +656,19 @@ int ls_vpu_ioctl_ex(ls_vpu_state *v, uint32_t gf_cmd, void *data,
             }
         }
 
-        /* Patch VCMD register readback addresses (exact match to hantro_vcmd.c:2236-2278) */
-        if (nwords >= 24u) {
+        /* Patch 12-bank MHB flush (cb[18..65]), exec_id RREG (cb[66]), tail RREG (cb[nwords-10]), and JMP */
+        {
             uint64_t exec_id_dst = reg_bus + (VCMD_EXEC_CMDBUF_ID_REG + 1u) * 4u;
-            cb[18 + 1] = (uint32_t)(exec_id_dst & 0xffffffffULL);
-            cb[18 + 2] = (uint32_t)(exec_id_dst >> 32);
-        }
-        if (nwords >= 10u) {
-            cb[nwords - 9] = (uint32_t)(reg_bus & 0xffffffffULL);
-            cb[nwords - 8] = (uint32_t)(reg_bus >> 32);
-        }
-        /* Ensure trailing JMP stops cleanly in PEND with IE=1 (RDY=0) */
-        if ((cb[nwords - 4] & 0xf8000000u) == VCMD_OPCODE_JMP) {
-            cb[nwords - 4] = (cb[nwords - 4] & ~(1u << 26)) | VCMD_JMP_IE_1;
-            cb[nwords - 3] = 0u;
-            cb[nwords - 2] = 0u;
-            cb[nwords - 1] = id;
+            vcmd_patch_rreg_and_jmp(cb, nwords, id, v->dec_reserve_offsets, exec_id_dst, reg_bus);
         }
 
         uint32_t irq = 0;
-        int rc = vcmd_exec_sync(v, v->dec_mmio_off, cb_bus, p->cmdbuf_size, id, 2000u, &irq);
+        int rc = vcmd_exec_sync(v, "dec", v->dec_mmio_off, 0x400u, cb_bus, p->cmdbuf_size, id, 2000u, &irq);
         v->dec_slots[id].done       = 1;
         v->dec_slots[id].irq_status = irq;
         p->core_id = 0u;
         if (rc == 0) v->dec_jobs++;
+        else v->dec_err_resets++;
         return rc;
     }
     case LS_VCMD_DEC_WAIT_CMDBUF:
@@ -647,6 +771,7 @@ int ls_vpu_ioctl_ex(ls_vpu_state *v, uint32_t gf_cmd, void *data,
         uint64_t reg_bus  = pool_bus + LS_VPU_CMDBUF_POOL_SIZE * 2u;
         uint64_t cb_bus   = pool_bus + (uint64_t)id * LS_VPU_CMDBUF_UNIT_SIZE;
         uint32_t *cb      = (uint32_t *)(v->env.vram_cpu_base + v->env.enc_vram_off + (uint64_t)id * LS_VPU_CMDBUF_UNIT_SIZE);
+        uint32_t nwords   = p->cmdbuf_size / 4u;
         if (p->cmdbuf_size >= 96u) {
             int proc_id = 1;
             uint32_t l0_shr9 = 0;
@@ -669,12 +794,21 @@ int ls_vpu_ioctl_ex(ls_vpu_state *v, uint32_t gf_cmd, void *data,
                                                               fence_bus, ++v->enc_fence_seq);
             }
         }
+        /* Patch 12-bank MHB flush (cb[18..65]), exec_id RREG (cb[66]), tail RREG (cb[nwords-10]), and JMP.
+         * Route runtime VCMD register dumps to core_reg_bus + VCMD_ENC_RT_REG_OFF (+8 KiB) so
+         * reg_pool[0..1] +0x000..+0x873 init register snapshots (read by new processes) are never clobbered. */
+        {
+            uint64_t rt_reg_bus  = reg_bus + (uint64_t)core * LS_VPU_ENC_REG_UNIT_SIZE + VCMD_ENC_RT_REG_OFF;
+            uint64_t exec_id_dst = rt_reg_bus + (VCMD_EXEC_CMDBUF_ID_REG + 1u) * 4u;
+            vcmd_patch_rreg_and_jmp(cb, nwords, id, v->enc_reserve_offsets, exec_id_dst, rt_reg_bus);
+        }
         uint32_t irq = 0;
-        int rc = vcmd_exec_sync(v, v->enc_mmio_off[core], cb_bus, p->cmdbuf_size, id, 2000u, &irq);
+        int rc = vcmd_exec_sync(v, "enc", v->enc_mmio_off[core], 0x1000u, cb_bus, p->cmdbuf_size, id, 2000u, &irq);
         v->enc_slots[id].done       = 1;
         v->enc_slots[id].irq_status = irq;
         p->core_id = core;
         if (rc == 0) v->enc_jobs++;
+        else v->enc_err_resets++;
         return rc;
     }
     case LS_VCMD_ENC_WAIT_CMDBUF:

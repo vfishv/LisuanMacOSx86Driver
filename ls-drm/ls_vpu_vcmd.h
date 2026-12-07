@@ -67,6 +67,8 @@ typedef struct ls_vpu_env {
     void     (*note_wait_stage)(int stage);/* 1.3.37 wait stage telemetry: 0=spin, 1=200us, 2=1ms */
     int      (*get_vm_mmu)(void *ctx, uint64_t owner_id, int *proc_id, uint32_t *l0_off_shr9);
     void     *vm_ctx;
+    uint32_t  mhb_num;                     /* 1.3.50 MHB partition count (0 -> 6 on 7G100) for get_addr_2k */
+    void     (*log_err)(const char *tag, uint32_t mmio_off, uint32_t cmdbuf_id, uint32_t irq_status, int rc);
 } ls_vpu_env;
 
 typedef struct ls_vpu_mmu_info {
@@ -94,7 +96,9 @@ typedef struct ls_vpu_state {
     uint32_t   dec_asic_id;     /* VC9000D main HWID read by init cmdbuf */
     uint32_t   dec_init_irq;    /* IRQ status from init cmdbuf */
     uint32_t   dec_jobs;        /* total completed decoder cmdbufs */
+    uint32_t   dec_err_resets;  /* 1.3.50 VCMD error/timeout auto-resets */
     uint64_t   dec_fence_seq;   /* 1.3.37 dedicated DEC fence sequence (zero cross-talk with ENC) */
+    uint64_t   dec_reserve_offsets[12]; /* 1.3.50 6 MHB x 2 ch flush dsts (hantro_vcmd.c:3707) */
     ls_vpu_slot dec_slots[LS_VPU_MAX_SLOTS];
 
     /* Active encoder VCMD cores: [0]=venc0 @ 0x60000, [1]=cutree @ 0x62000 — guarded by gVpuEncLock */
@@ -104,10 +108,13 @@ typedef struct ls_vpu_state {
     uint32_t   enc_asic_id[2];
     uint32_t   enc_init_irq[2];
     uint32_t   enc_jobs;
+    uint32_t   enc_err_resets;  /* 1.3.50 VCMD error/timeout auto-resets */
     uint64_t   enc_fence_seq;   /* 1.3.37 dedicated ENC fence sequence (zero cross-talk with DEC) */
+    uint64_t   enc_reserve_offsets[12]; /* 1.3.50 6 MHB x 2 ch flush dsts (vcx_vcmd_driver.c:2216) */
     ls_vpu_slot enc_slots[LS_VPU_MAX_SLOTS];
 } ls_vpu_state;
 
+void ls_vpu_compute_reserve_offsets(uint64_t reserve_bus, uint32_t mhb_num, uint64_t out[12]);
 int  ls_vpu_init(ls_vpu_state *v, const ls_vpu_env *env);
 void ls_vpu_reinit_hw(ls_vpu_state *v);
 int  ls_vpu_is_dec_cmd(uint32_t gf_cmd);

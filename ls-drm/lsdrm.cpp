@@ -73,8 +73,8 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.49)";
+static const char kDriverDate[] = "20261208";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.50)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -357,12 +357,21 @@ static uint32_t  gVpuWaitSpinHits    = 0; /* RO sysctl debug.lsdrm_vpu_wait_spin
 static uint32_t  gVpuWaitUsHits      = 0; /* RO sysctl debug.lsdrm_vpu_wait_us */
 static uint32_t  gVpuWaitMsHits      = 0; /* RO sysctl debug.lsdrm_vpu_wait_ms */
 static uint32_t  gVpuParallelHits    = 0; /* RO sysctl debug.lsdrm_vpu_parallel (DEC & ENC executing simultaneously) */
+static uint32_t  gVpuErrResets       = 0; /* RO sysctl debug.lsdrm_vpu_err_resets (1.3.50 VCMD timeout/err auto-resets) */
 static uint32_t  gVpuActiveMask      = 0; /* bit0=DEC active, bit1=ENC active (atomic lock-free) */
 
 static void k_vpu_note_wait_stage(int stage) {
     if (stage == 0)      OSIncrementAtomic((volatile SInt32 *)&gVpuWaitSpinHits);
     else if (stage == 1) OSIncrementAtomic((volatile SInt32 *)&gVpuWaitUsHits);
     else                 OSIncrementAtomic((volatile SInt32 *)&gVpuWaitMsHits);
+}
+
+static void k_vpu_log_err(const char *tag, uint32_t mmio_off, uint32_t cmdbuf_id, uint32_t irq_status, int rc) {
+    uint32_t n = (uint32_t)OSIncrementAtomic((volatile SInt32 *)&gVpuErrResets) + 1u;
+    if (n <= 16u || (n & (n - 1u)) == 0u) {
+        LSDRM_ERR("WARNING: VPU VCMD %s error/reset #%u (mmio=0x%x id=%u irq=0x%x rc=%d)",
+                  tag ? tag : "vcmd", n, mmio_off, cmdbuf_id, irq_status, rc);
+    }
 }
 
 static IOPMPowerState kLsDrmPowerStates[2] = {
@@ -678,6 +687,8 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
                 venv.note_wait_stage  = k_vpu_note_wait_stage;
                 venv.get_vm_mmu       = k_vpu_get_vm_mmu;
                 venv.vm_ctx           = sl.rdev;
+                venv.mhb_num          = sl.cardInfo.mhb_num;
+                venv.log_err          = k_vpu_log_err;
                 ls_vpu_init(sl.vpu, &venv);
                 gVpuDecAsic = sl.vpu->dec_asic_id;
                 gVpuEncAsic = sl.vpu->enc_asic_id[0];
@@ -6055,7 +6066,7 @@ static int lsdrm_sysctl_pci_diag SYSCTL_HANDLER_ARGS {
         for (int i = 0; i < 6; i++) bar[i] = pci->configRead32(0x10u + (uint32_t)i * 4u);
         uint32_t romBar = pci->configRead32(0x30u);
 
-        APPEND_P("\nLsDRM 1.3.47 PCI RO-Diag (%s): vid=%04x did=%04x cmd=%04x pm@%x=%04x lnksta=%04x\n",
+        APPEND_P("\nLsDRM 1.3.50 PCI RO-Diag (%s): vid=%04x did=%04x cmd=%04x pm@%x=%04x lnksta=%04x\n",
                  uniq, vid, did, cmd, (unsigned)pmOff, pmcsr, lnksta);
         APPEND_P("  BAR0=%08x/%08x BAR2=%08x/%08x BAR4=%08x/%08x ROM=%08x\n",
                  bar[1], bar[0], bar[3], bar[2], bar[5], bar[4], romBar);
@@ -6199,6 +6210,7 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_spin, CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_us,   CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuWaitUsHits,     0, "VPU VCMD jobs completed in 200us sub-ms sleep");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_ms,   CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuWaitMsHits,     0, "VPU VCMD jobs completed in 1ms IOSleep");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_parallel,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuParallelHits,   0, "VPU VC9000D+VC9000E simultaneous parallel hardware executions");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_err_resets,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuErrResets,      0, "VPU VCMD timeout/BUSERR/CMDERR auto-resets");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sensors,     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_sensors, "S,ls_drm_sensors_v1", "LsDRM hardware telemetry snapshot");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,       CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_enable,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_ban_enable, "I", "Quarantine guilty non-WindowServer VM on GPU hang reset (0/1, default 1, -lsnoban overrides)");
@@ -6351,6 +6363,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_wait_us);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_wait_ms);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_parallel);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost);
         sysctl_register_oid(&sysctl__debug_lsdrm_ban_enable);
@@ -6386,7 +6399,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.49 LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.50 VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -6474,6 +6487,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_wait_us);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_wait_ms);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_parallel);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sensors);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ban_enable);
@@ -6519,4 +6533,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.49", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.50", lsdrm_kmod_start, lsdrm_kmod_stop) }
