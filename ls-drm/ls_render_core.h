@@ -345,6 +345,25 @@ void ls_render_drain_idle(ls_render_dev *dev, uint32_t max_ms);
 int  ls_render_recover_gpu_ex(ls_render_dev *dev, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out);
 int  ls_render_recover_gpu(ls_render_dev *dev, int do_hw_reset);
 
+/* 1.3.44 Phase 2 S3: enumerate live BAR0 ranges (pt_arena + allocated BAR0 BO spans) for CPU save/restore */
+typedef struct ls_s3_vram_span {
+    uint64_t off;
+    uint64_t size;
+} ls_s3_vram_span;
+
+uint32_t ls_render_get_s3_bar0_spans(const ls_render_dev *dev,
+                                     ls_s3_vram_span *out_spans, uint32_t max_spans,
+                                     uint64_t *pt_bytes_out, uint64_t *vis_bytes_out);
+
+/* 1.3.45 Phase 3 S3: enumerate CF/CL table + active Invisible VRAM spans & Ring1 GCE DMA transfer */
+#define LS_S3_DMA_MAX_CHUNK (16ULL << 20) /* 16 MiB per synchronous Ring1 GCE DMA slice */
+uint32_t ls_render_get_s3_invis_spans(const ls_render_dev *dev,
+                                      ls_s3_vram_span *out_spans, uint32_t max_spans,
+                                      uint64_t *cf_bytes_out, uint64_t *invis_bytes_out);
+int ls_render_s3_dma_chunk(ls_render_dev *dev, uint64_t vram_off, uint64_t bytes,
+                           int vram_to_sys, int pre_gl2_flush, int post_gl2_flush,
+                           ls_page_pa_cb page_pa_fn, void *page_ctx);
+
 /* Offline helper: read back a 4KB GPUVA's translated L0->L1->L2 VRAM physical offset */
 int ls_render_walk_pt(const ls_render_dev *dev, uint64_t gpu_va, uint64_t *vram_pa_out, uint32_t *pte_out);
 int ls_render_walk_pt_owner(const ls_render_dev *dev, uint64_t owner_id, uint64_t gpu_va,

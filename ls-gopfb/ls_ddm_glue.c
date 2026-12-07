@@ -764,6 +764,37 @@ int ls_ddm_dpms(LsDdmCtx *ctx, uint32_t port, int enable) {
     return (st == DISP_OK) ? 0 : -(int)st;
 }
 
+/* 1.2.20 Phase 1 S3 cold hardware resume (gf_kms.c:2744-2753 -> disp_device.c:173-221) */
+int ls_ddm_resume_hw(LsDdmCtx *ctx) {
+    if (!ctx || !ctx->dd) return -1;
+
+    IOLockLock(ctx->lock);
+    pdisp_device_t dd = ctx->dd;
+    uint8_t saved_fs_prefer[DISP_ENCODER_NUM];
+    uint8_t saved_range_type[DISP_ENCODER_NUM];
+    for (uint32_t i = 0; i < DISP_ENCODER_NUM; i++) {
+        saved_fs_prefer[i]  = dd->disp_encoder[i].policy.flag.bits.free_sync_prefer ? 1u : 0u;
+        saved_range_type[i] = (uint8_t)dd->disp_encoder[i].policy.custom.dp.range_type;
+    }
+
+    DISP_STATUS st = display_device_hw_init(dd);
+
+    for (uint32_t i = 0; i < DISP_ENCODER_NUM; i++) {
+        dd->disp_encoder[i].policy.flag.bits.free_sync_prefer = saved_fs_prefer[i];
+        dd->disp_encoder[i].policy.custom.dp.range_type       = saved_range_type[i];
+    }
+    ctx->unlocked        = (st == DISP_OK) ? 1u : 0u;
+    ctx->codec_hw_inited = (st == DISP_OK) ? 1u : 0u;
+    for (uint32_t i = 0; i < LS_DDM_MAX_PORTS; i++) {
+        ctx->port_hw_inited[i] = (st == DISP_OK) ? 1u : 0u;
+        ctx->port_drm_slot[i]  = 0xFFu;
+    }
+    IOLockUnlock(ctx->lock);
+
+    IOLog("LsGopFB/DDM: S3 display_device_hw_init -> st=%d\n", (int)st);
+    return (st == DISP_OK) ? 0 : -(int)st;
+}
+
 uint8_t ls_ddm_poll_hpd(LsDdmCtx *ctx, uint8_t hpd_states[LS_DDM_MAX_PORTS]) {
     if (!ctx || !ctx->dd) return 0;
     uint8_t mask = 0;

@@ -1,7 +1,7 @@
 # Lisuan 7G100 macOS 15 驱动 — 待办与优化清单
 
-> **最后更新**：2026-12-07 16:23  
-> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.40`** `C3A2D3A4` + **`LsAccel 1.1.14`** `99E871A6` + **`LsGopFB 1.2.19`** `76216D95` + **`LsAudio 1.0.2`** `6441283D` + **`libnvmtl_translate`** `2BE88768` + **`libvulkan_lisuan.dylib`** `41EDA54E` + **`NVMTLDriver`** `35410D6E` + **`liblsvt_h264.dylib`** `1B7C728C`：涵盖 **`LsDRM 1.3.40` + `LsGopFB 1.2.19` Vector 1 DPE 真硬件 VSync/HPD 中断开机默认启用（`-lsnodpeirq` 急停，60+120 Hz 双屏精确 `180/362` 次/3 s、硬件 HPD `2/2` 直达、切模期看门狗 `fallbacks=1` 平滑过渡后稳态 `+0`、`vbl_locks` 锁死 `+0`、`spurious=0`/`storm=0`、`--ws-preflight` 9/9 @ `860.2 FPS`）**、**全栈四 kext 默认日志静默（`-lsverbose` + RW `sysctl`）**、**`LsDRM 1.3.37` VPU 拆锁脱离全局 `gLock` 与 200 µs 亚毫秒 VCMD 等待**、3D Memoji `MTLAttributeFormatHalf3` 计算着色器支持、MCU Boost Lock、Guilty VM 隔离、双向量 PCIe MSI、A1 硬件时钟门控默认开启、`libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区修补、**阶段 1+2A 2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`、沙箱全通、`pub_cache_hits` `99.95%`）**、**纯用户态四波高 Draw-Call 优化 + `NVMTLDriver` 热路径瘦身（`2.70×`）**、**`ls-vpu` AVX2 SIMD 与编解码分域路由**、DP VRR、硬件光标、DP HDR10、DP VESA Full Range、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）！）  
+> **最后更新**：2026-12-07 19:46  
+> **当前分支 / 提交**：`main`（已冷启验通 **`LsDRM 1.3.45`** `935E84C5` + **`LsAccel 1.1.14`** `99E871A6` + **`LsGopFB 1.2.21`** `F2DB2657` + **`LsAudio 1.0.4`** `C3F83F72` + **`libnvmtl_translate`** `2BE88768` + **`libvulkan_lisuan.dylib`** `41EDA54E` + **`NVMTLDriver`** `35410D6E` + **`liblsvt_h264.dylib`** `1B7C728C`：涵盖 **全栈真机 S3 睡眠/唤醒全通（`LsDRM 1.3.45` + `LsGopFB 1.2.21` + `LsAudio 1.0.4`：ReBAR `0x940→0x840` + `BAR0..5` 恢复、PT+BAR0 CPU 备份 16 ms 写回、CF 80 MiB + Invisible VRAM Ring1 GCE DMA 425 ms 写回、总 GPU 唤醒 442 ms、`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`、双屏 4K@120 + 2K@60 零花屏亮屏、DP 音频 `eld_mask=9`/`published=9` + 纯 MSI 中断 `irq_cnt=308`/`timer_cnt=0` 73 ms 恢复）**、**`LsDRM 1.3.40` + `LsGopFB 1.2.19` Vector 1 DPE 真硬件 VSync/HPD 中断开机默认启用**、**全栈四 kext 默认日志静默（`-lsverbose` + RW `sysctl`）**、**`LsDRM 1.3.37` VPU 拆锁脱离全局 `gLock` 与 200 µs 亚毫秒 VCMD 等待**、3D Memoji `MTLAttributeFormatHalf3` 计算着色器支持、MCU Boost Lock、Guilty VM 隔离、双向量 PCIe MSI、A1 硬件时钟门控默认开启、`libvulkan_gf.so` `os_wait_from_cpu` 挂死盲区修补、**阶段 1+2A 2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`、沙箱全通、`pub_cache_hits` `99.95%`）**、**纯用户态四波高 Draw-Call 优化 + `NVMTLDriver` 热路径瘦身（`2.70×`）**、**`ls-vpu` AVX2 SIMD 与编解码分域路由**、DP VRR、硬件光标、DP HDR10、DP VESA Full Range、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）！）  
 > **关联文档**：[Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -10,9 +10,9 @@
 
 | 模块 | 当前已装机版本 | 当前磁盘最新构建 | 状态 |
 |---|---|---|---|
-| `LsDRM.kext` | **`1.3.40`** (`C3A2D3A4`) | **`1.3.40`** (`C3A2D3A4`) | ✅ 已冷启验通！在 `1.3.39` 基础上，**`1.3.40` 将 `debug.lsdrm_irq_dpe_en` 开机默认升为 `1`（新增 `-lsnodpeirq` 急停并与 `-lsnomiscirq`/`-lsnoirq` 联动）**；冷启零手动配置直接进入硬件 DPE VSync/HPD：`vsync=8590→8770(+180)/16653→17015(+362)` / 3 s、`hpd=2/0/0/0`、`170,152` 次 Vector 0 3D 围栏并发 0 伪中断 / 0 风暴、`reset_count=0`、`mhb_pf=0`、`mhb_cl_ill=0` |
-| `LsGopFB.kext` | **`1.2.19`** (`76216D95`) | **`1.2.19`** (`76216D95`) | ✅ 已冷启验通！在 `1.2.18` 基础上，**`1.2.19` 将 `debug.lsgopfb_hw_vsync` 与 `debug.lsgopfb_hw_hpd` 开机默认升为 `1`（响应 `-lsnodpeirq`/`-lsnohwvsync`/`-lsnohwhpd`）**；冷启实测 `hw_vbl_cnt` 3 s **`25007→25549 (+542 / 180.7 Hz)`**、`hw_hpd_cnt=2`（`2/2` 直达）、旧 `vbl_locks` 锁死 `326 (+0)`、开机切模期看门狗 `fallbacks=1` 平滑过渡后稳态 `+0` |
-| `LsAudio.kext` | **`1.0.2`** (`6441283D`) | **`1.0.2`** (`6441283D`) | ✅ 已冷启验通！在 `1.0.1`（独立原生 `IOAudioFamily`、按需热插拔动态发布、纯整数无 SSE 裁剪器 `fp_insns=0`、硬件 MSI）基础上，**`1.0.2` 接入全栈默认日志静默（`-lsverbose` + RW `debug.lsaudio_verbose`）** |
+| `LsDRM.kext` | **`1.3.45`** (`935E84C5`) | **`1.3.45`** (`935E84C5`) | ✅ 已冷启+真实 S3 验通！在 `1.3.40` 基础上完整实现 **S3 Phase 1+2+3**：跨 kext 唤醒屏障（`LsDRMS3WaitReady`/`LsDRMS3FbResumed`）、D3cold 后 `ExtCap 0x15` ReBAR（`0x940→0x840`）+ RootPort + `BAR0..5` + 同卡 `HDAU@0,1` 静音恢复、PT Arena + BAR0 BO CPU 备份/写回（16 ms）、以及 **Ring1 GCE DMA 保存/写回 80 MiB CF/CL 表 + 全部活跃 Invisible VRAM**（2.1–2.6 GiB 仅需 `425–524 ms`，唤醒总计 `442–539 ms`，`debug.lsdrm_s3_invis=1` 开关 + `debug.lsdrm_pci_diag` 只读诊断）；真机 S3 唤醒后 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`、无花屏** |
+| `LsGopFB.kext` | **`1.2.21`** (`F2DB2657`) | **`1.2.21`** (`F2DB2657`) | ✅ 已冷启+真实 S3 验通！在 `1.2.19` 基础上实现 **S3 显示管线完整恢复**：`sleepTap` 计数、`familyDidWake`（`kIOFBNotifyDidWake`/`DidPowerOn` + `pagingState=true` 唤醒 WindowServer）、Head 0 协调等待 `LsDRM` 屏障后执行 `ls_ddm_resume_hw()`（`display_device_hw_init` 仅 `4 ms`）、双屏全量 S3 modeset（`DP_D 4K@120` + `DP_A 2K@60` `LT PASS`）、硬件光标主机内存备份/恢复及 `fInS3` MMIO 护栏 |
+| `LsAudio.kext` | **`1.0.4`** (`C3F83F72`) | **`1.0.4`** (`C3F83F72`) | ✅ 已冷启+真实 S3 验通！在 `1.0.2` 基础上实现 **S3 异步延迟恢复**：同时覆盖 `Sleep(0)→Idle(1)` 与 `Sleep(0)→Active(2)`，避开共享 PM 线程在 `LsAudio` 自身 `IOWorkLoop` 等待 `LsDRMS3WaitReady`（防 `GFX0` ReBAR 未恢复前覆盖 `HDAU BAR0 0x84A00000`），恢复 PCI D0/BAR0、`resetController()`、AFG 上电 D0、配对 `fIntSrc` 重武装 PCIe MSI 及 30s 1Hz ELD 捕获；实机唤醒后 **73 ms 零重试恢复**，`eld_mask=9`、`published=9`、播放 `msi=1`/`irq_cnt=308`/`timer_cnt=0` |
 | `LsAccel.kext` | **`1.1.14`** (`99E871A6`) | **`1.1.14`** (`99E871A6`) | ✅ 已冷启验通！在 `1.1.13`（200/s 日志限速、`IOSurface::getLockSeed()` ABI v2、10-bit `l10r`/`BGRA`/`RGhA`）基础上，**`1.1.14` 接入全栈默认日志静默（`-lsverbose` + RW `debug.lsaccel_verbose`）** |
 | `libvulkan_lisuan.dylib` | **`41EDA54E`** | **`41EDA54E`** | ✅ 已实机验通！含真实 `drmSyncobj*`、IOKit-first 零泄漏、`libSC.so` `MVT::i8` 修复、`libvulkan_gf.so` `os_wait_from_cpu`（`0x1796c0`）三阶段单调墙钟 + `LS_GF_SYNC_WAIT` 升级修补、v4 导入元数据与 `LS_DRM_IOCTL_SURF_OPEN_V2` 2D Tiled/`EXISTING_ONLY` 适配，以及 **沙箱安全 `ls_nvk_surfshare_caps()` 零副作用 ioctl 探针** |
 | `libnvmtl_translate.dylib` | **`2BE88768`** | **`2BE88768`** | ✅ NullMoth `v3.2` + 单元素采样器数组补丁 + **`MTLAttributeFormatHalf3 (26)` 计算 `[[stage_in]]` 补丁**（登录页 3D Memoji 真实 GPU 变形计算） |
@@ -87,10 +87,14 @@
     - **单变量二分验通（`LsDRM 1.3.11` `B7B5CF7E`，已冷启验通！）**：仅将 `lsdrm.cpp:220` `gSurfShareEnabled` 默认回调为 `0`，完整保留 `1.3.10` 的 `fastwait`（实测 `wait_us=6550` / `wait_ms=11`，99.83% 在 200 µs 亚毫秒段命中）、`umaps`/`syncs`/`shared_surfs` O(1) 哈希（实测 `umaps=34329`）与 Ring0 `stack_buf[1024]`；7G100 一次冷启正常登录进桌面（`zc_blits=6545`, `reset_count=0`），100% 实锤 `1.3.10` 登录卡死唯一触发因素为开机默认 `surfshare=1`（登录期 `ControlCenter` submit #2），同时证实其余 4 项性能优化全部健康。安装脚本：[install-lsdrm-1.3.11-surfshare-default-off.sh](ls-drm/install-lsdrm-1.3.11-surfshare-default-off.sh)。
     - **后续专项排查（不阻塞日常使用）**：① 查明为何 `ControlCenter` 在 `surfshare=1` 下第 2 次提交会触发 3D 管线挂死（先只读检查 `ControlCenter` IOSurface 格式/尺寸/对齐，再可控复现）；② ~~修复 `libvulkan_gf.so` `os_wait_from_cpu` (`0x1796c0`)~~ **已于 2026-12-07 在 `libvulkan_lisuan.dylib`（`4F6545BE`）通过虚表槽 17 hook 完成修补**（改用 `CLOCK_MONOTONIC` 墙钟并在 ≥ 5 s / `UINT64_MAX` 时升级调用内核 `LS_GF_SYNC_WAIT`，8/8 单测 + 实机 `--ws-preflight` 9/9 PASS）。
   - **负结果记录（2026-12-02）**：尝试跳过 `nvmtl_wit_record()` / `nvmtl_keep_verdict()` 虽通过 `--ws-preflight`，但导致 `WindowServer` 注销与重启登录卡死（已回滚）。证明 witness barrier 不可绕过。
-- [ ] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.0` `0AE6F67A`：GPU 软复位已实机验通，S3 睡眠唤醒待测）**
-  - 已移植并逐 MMIO 验证 `ls_gf_reset_hw`（`misc.dis:0x1240..0x15ab`，92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数（`da478fb`）、补齐 MCU 邮箱 `0x22e004==0` 防毛刺与缓存（`0e66d29`）。
-  - **已实机验通**：`sudo sysctl -w debug.lsdrm_gpu_reset=1` 触发 `GPU soft-reset #1 complete (reason=sysctl)`，`debug.lsdrm_reset_count=1`，复位后桌面零卡死零花屏，`debug.lsdrm_zc_blits` 从 `7156` 平滑继续增至 `11097`。
-  - **待测项**：整机 S3 睡眠 / 唤醒（`pmset sleepnow` 后核对 `debug.lsdrm_wake_count`）。
+- [x] **整机 S3 睡眠 / 唤醒 + GPU Hang 软复位（`LsDRM 1.3.45` `935E84C5` + `LsGopFB 1.2.21` `F2DB2657` + `LsAudio 1.0.4` `C3F83F72`，2026-12-07 全栈实机验通！）**
+  - **GPU Hang 软复位（`LsDRM 1.3.0`）**：移植并逐 MMIO 验证 `ls_gf_reset_hw`（92 MMIO ops 一致）、修复 `ls_render_recover_gpu` 4 处 MMU bypass / MHB / Ring0 恢复参数，实机 `debug.lsdrm_gpu_reset=1` 零卡死零花屏恢复。
+  - **关键根因突破（S3 Phase 0–4 全链实证）**：
+    1. **ReBAR 掉电复位根治（Phase 1.2，`1.3.43`）**：7G100 D3cold 唤醒后 `ExtCap 0x15 @ 0x188` 从 `0x00000840`（256 MiB）重置回 `0x00000940`（512 MiB），导致 `BAR0` 锁为 `0x8000000c` 吞掉 `BAR2`（`0x84000000`）与 `HDAU BAR0`（`0x84A00000`）；唤醒时先静音 `HDAU@0,1` 与 `GFX0` Mem 解码再按序恢复 RootPort/ReBAR/`BAR0..5`，DMC `0x22cc28=0xdeadbeef` **0 ms 即就绪**；
+    2. **PT Arena + BAR0 CPU 备份（Phase 2，`1.3.44`）**：解决 D3cold 后 GDDR6 全 `0xFFFFFFFF` 导致 PTE 被硬件误判为 `valid=1, fb_pcie=1` 野 PCIe DMA 以及 `ls_render_walk_pt_owner` 越界问题（加边界检查 + ASan 验通），102–107 MiB 唤醒 **14–16 ms** 写回；
+    3. **CF/CL + Invisible VRAM Ring1 GCE DMA 备份（Phase 3，`1.3.45`）**：对齐 Linux `lisuan_drv.c:961-966,1132-1155` 与 `gf_trans.c:93-218`，休眠先用 Ring1 GCE DMA（`blit_vm` 16 MiB 分片，首片 pre-GL2 flush）保存 **80 MiB 硬件 CF/CL 压缩表 + 全部活跃 Invisible VRAM**，再保存 `pt_arena`；唤醒先 CPU 写回 PT+BAR0 → `ls_render_recover_gpu(0)` → Ring1 GCE DMA 先写回 CF/CL 再写回全部 Invisible VRAM（末片 post-GL2 flush+drain）并立即释放临时内存（支持 `debug.lsdrm_s3_invis=0/1` 热切与 OOM 安全回退 Phase 2）；
+    4. **显示与 DP 音频全恢复（`LsGopFB 1.2.21` + `LsAudio 1.0.4`）**：`LsGopFB` 经 `LsDRMS3WaitReady` 屏障后跑 `display_device_hw_init`（4 ms）+ 双屏 S3 modeset + `familyDidWake`（唤醒 WindowServer）+ 光标主机备份恢复；`LsAudio` 修复 `Sleep(0)→Idle(1)` 漏判并在独立 `IOWorkLoop` 等待 `LsDRMS3WaitReady` 后恢复 `HDAU` PCI/BAR0、`resetController()`、AFG D0 与 MSI；
+  - **实机全栈 S3 验收（2026-12-07）**：休眠保存 `2,109–2,571 MiB` 耗时 `546–672 ms`，唤醒写回 **`425–524 ms`**（~4.9 GB/s），`LsDRM` 总唤醒 **`442–539 ms`**；双屏 `DP_D 3840×2160@120Hz` + `DP_A 2560×1440@60Hz` **彻底无花屏**、`debug.lsdrm_mhb_pf=0`、`debug.lsdrm_mhb_cl_ill=0`、`debug.lsdrm_reset_count=0`、`LsAudio` 唤醒后 **73 ms 零重试恢复**（`eld_mask=9`、`published=9`、实播 `msi=1`/`irq_cnt=308`/`timer_cnt=0`）。安装脚本：[install-kexts.sh](ls-drm/install-kexts.sh)。
 - [ ] **切换 Dell 显示器分辨率时出现闪烁（显示管线稳定性排查）**
   - 现象：在 Dell 显示器切换分辨率 / 缩放模式时画面闪烁（及偶发黑屏）。
   - 排查方向：检查 `LsGopFB` DDM 模式切换（`ddm_modeset` / `PLNS` / `Sw_Flip_En` / `DP` 链路重训练时序）与 `LsAccel` `displayModeWillChange` / `displayModeDidChange` / 双缓冲 Flip 偏移重置是否未先静音扫描或未等 vblank 对齐。
@@ -219,6 +223,12 @@
   - **依据与安全架构**：严格对照 Linux `disp_reg.h:37`（`INTR_OFFSET=0xad20`）、`INTR_register.h:42-382`、`disp_intr.c:95-194`、`gf_irq.c:351-360,416-450`；`LsDRM` 新增 `ls_gf_dpe_set_intr_enable()` / `ls_gf_dpe_decode_vsync_hpd()`（仅 RMW 写 `0xad20`/`0xad24` 8 个 VSync+HPD 位、清 `0xad34[0]` `En_Multi_Msi=0`、W1C `0xad2c`，严格不碰 `0xad28` MCU 掩码与 `Int_Codec1`）；Vector 1 硬中断过滤器内零锁 W1C 读清 + 原子掩码合并，`IOWorkLoop` 无 `gLock` 下经 `callPlatformFunction("LsGopFBDpeIrq")` 派发至注册的 `LsGopFB` Head 0；`LsGopFB` 硬件 VSync 直驱 `fVbl.proc` 并保留 `Rback_Vcounter` 锁相定时器作为 `max(2.5 帧, 50 ms)` 自动看门狗，硬件 HPD 即时唤醒既有 `hpdPollFire` 线程；**`1.3.40` + `1.2.19` 已正式将三项默认开关升为 `1`（`debug.lsdrm_irq_dpe_en=1`、`debug.lsgopfb_hw_vsync=1`、`debug.lsgopfb_hw_hpd=1`，保留 `-lsnodpeirq` / `-lsnomiscirq` / `-lsnoirq` 启动急停与运行期热切）**；
   - **离线与真机双屏冷启验收**：`verify_hw_primitives` **69/69 PASS**、`test_render_core_offline` **CHECK A~W 0 failures**、`NEW_EXT_SYMS=0`（`LsDRM 393/393`、`LsGopFB 414/414`）、`sysctl` 对称（`104/104`、`38/38`）；`1.3.40`+`1.2.19` 冷启零手动配置直接生效：`sink=1`/`dpe_bound=1`/`armed=1`、60+120 Hz 双屏 3 s 精确 **`+180 / +362` 次（`hw_vbl_cnt 25007→25549 / +542 / 180.7 Hz`）**、硬件 HPD **`2/2` 直达**、开机切模期看门狗 `fallbacks=1` 平滑过渡后稳态 `+0`、旧软件 `vbl_locks` 锁死 `326 (+0)`、并发 3D `--ws-preflight` **9/9 PASS（`[WS-5]` `860.2 FPS`）**，双向量 **0 伪中断 / 0 风暴 / `reset_count=0` / `mhb_pf=0` / `mhb_cl_ill=0`**。安装脚本：[install-lsdrm-1.3.39-dpe-vsync-hpd.sh](ls-drm/install-lsdrm-1.3.39-dpe-vsync-hpd.sh) + [install-lsdrm-1.3.40-dpe-default-on.sh](ls-drm/install-lsdrm-1.3.40-dpe-default-on.sh)。
 - [x] **超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`，2026-12-06 已验通！）**：已接入 7G100 MCU 邮箱 Boost Lock 与 Guilty VM 故障隔离（`64e0688`），并在 `LisuanMonitor.app` 集成交互开关。
+- [ ] **（暂搁置）`libvulkan_gf.so` `nir_to_dxil` / `dxil_module` 偶发空指针崩溃（2026-12-07 初步定位记录，暂未离线稳定复现）**
+  - **现象与范围**：12-02 至 12-07 共 15 份同源 `EXC_BAD_ACCESS (SIGSEGV, 0x0)`，跨 3 个进程与 3 套管线，与近期 kext 改动无关：`Activity Monitor` ×9（`com.apple.coreanimation.pipelines`，含 `17:17:57` 打开 `LisuanMonitor` 时触发的新现场）、`iconservicesagent` ×4（CoreImage `CI::KernelCompileQueue` / `workloop`，最小现场仅 422 DXIL 值 / 361 MB MALLOC）、`mediaanalysisd` ×2（CoreML/Vision）。
+  - **已确认的精确崩点（逐字节吻合 `libvulkan_gf.so` 反汇编，实测基址 `libstdc++.6.dylib.__TEXT_end + 0x91a000`）**：`0x399dab` `dxil_value_type_equal_to+0x1b` ×8（`val->type == NULL`）、`0x3a1a37` `dxil_emit_module+0x1ce7` ×4（`instr->cast.value == NULL`）、`0x399ef8` `dxil_value_type_bitsize_equal_to+0x8` ×1（`val->type == NULL`）、`0x399ed4` `dxil_type_to_nir_type+0x4` ×1（`emit_cf_list` `phi` 路径在 `dxil_emit_phi` 后立刻读出 `val->type == NULL`）、`0x3a1430` `dxil_emit_module+0x16e0` ×1（`dxil_emit_store` 的 `value` 与 `addr` 同时为 `NULL`）。
+  - **已排除项**：① 四份 Lisuan kext 均 `0` 条 `xmm/ymm` 指令；② `LisuanMonitor` 运行期间用户态 4 线程 `xmm_watch` 8,700 万次循环 `0` 损坏；③ `Activity Monitor` 触发的 `fixed_vert_lpf_gen` (`9348 B`) + `fixed_frag_lpf_cpf` (`Xgc`, `599956 B` → 降级后 `619256 B` / `56674` DXIL 值) 在单线程、512 KB GCD 栈、4 线程并发压测（402 次）及命令行拉起真实 `Activity Monitor`（9/9）中均未复现。
+  - **独立小项**：`LisuanMonitor` 另有 5 份不相关的崩溃（12-02–12-06），栈在 `-[LisuanMonitorApp applicationShouldHandleReopen:hasVisibleWindows:]` 的 `objc_msgSend`。
+  - **后续方向**：待需要深挖时，可在 `ls-vk-bridge/ls_vk_icd.c` 增加无副作用诊断探针（或在 `vkCreate{Graphics,Compute}Pipelines` 做串行化 A/B）捕获自然复现现场。
 
 ---
 
@@ -232,8 +242,9 @@ kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
        debug.lsaccel_gpu_util debug.lsaccel_proc_submitters
 
-# 查看 LsDRM 1.3.40 DPE VSync/HPD、VPU 并行与亚毫秒等待、时钟门控、双向量 MSI 中断、2D Tiled 跨进程共享、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
-sysctl debug.lsdrm_vpu_fastwait debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs \
+# 查看 LsDRM 1.3.45 S3 状态/预估、DPE VSync/HPD、VPU 并行与亚毫秒等待、时钟门控、双向量 MSI 中断、2D Tiled 跨进程共享、64K 大页、Ring1 GCE、CF/DCC、调度、syncobj 与资源池实时水位
+sysctl debug.lsdrm_pci_diag debug.lsdrm_s3_invis debug.lsdrm_wake_count \
+       debug.lsdrm_vpu_fastwait debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs \
        debug.lsdrm_vpu_wait_spin debug.lsdrm_vpu_wait_us debug.lsdrm_vpu_wait_ms debug.lsdrm_vpu_parallel \
        debug.lsdrm_cg debug.lsdrm_msi_vecs debug.lsdrm_irq_active debug.lsdrm_irq_wait \
        debug.lsdrm_irq_phb debug.lsdrm_irq_storm debug.lsdrm_irq_misc debug.lsdrm_irq_misc_storm \
@@ -251,7 +262,7 @@ sysctl debug.lsdrm_vpu_fastwait debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_job
        debug.lsdrm_vram_mb debug.lsdrm_invis_mb debug.lsdrm_invis_spans debug.lsdrm_umaps \
        debug.lsdrm_reset_count
 
-# 查看 LsGopFB 1.2.19 硬件 DPE VSync/HPD、VRR / DP Range / Gamma / HDR10 / HAU 音频诊断状态
+# 查看 LsGopFB 1.2.21 硬件 DPE VSync/HPD、VRR / DP Range / Gamma / HDR10 / HAU 音频诊断状态
 sysctl debug.lsgopfb_dpe_bound debug.lsgopfb_hw_vsync debug.lsgopfb_hw_hpd \
        debug.lsgopfb_hw_vbl_cnt debug.lsgopfb_hw_hpd_cnt debug.lsgopfb_vbl_fallbacks debug.lsgopfb_vbl_locks \
        debug.lsgopfb_vrr debug.lsgopfb_vrr_cap debug.lsgopfb_dp_range debug.lsgopfb_gamma \
@@ -259,7 +270,7 @@ sysctl debug.lsgopfb_dpe_bound debug.lsgopfb_hw_vsync debug.lsgopfb_hw_hpd \
        debug.lsgopfb_hdr_edid_nits debug.lsgopfb_hdr_active debug.lsgopfb_hdr_meta_cnt \
        debug.lsgopfb_audio_mask
 
-# 查看 LsAudio 1.0.1 DP/HDMI 硬件音频控制器、Codec、热插拔发布与 MSI 中断状态
+# 查看 LsAudio 1.0.4 DP/HDMI 硬件音频控制器、Codec、热插拔发布与 MSI 中断状态
 sysctl debug.lsaudio_gcap debug.lsaudio_statests debug.lsaudio_codec_id \
        debug.lsaudio_pins debug.lsaudio_eld_mask debug.lsaudio_published debug.lsaudio_active \
        debug.lsaudio_msi debug.lsaudio_irq_cnt debug.lsaudio_timer_cnt \

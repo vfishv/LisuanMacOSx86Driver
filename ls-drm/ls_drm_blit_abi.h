@@ -26,6 +26,8 @@
 #define LS_ACCEL_SURF_PIN_FN_NAME    "LsAccelSurfPin"
 #define LS_DRM_REG_DPE_SINK_FN       "LsDRMRegisterDpeSink"
 #define LS_GOPFB_DPE_IRQ_FN          "LsGopFBDpeIrq"
+#define LS_DRM_S3_WAIT_READY_FN      "LsDRMS3WaitReady"
+#define LS_DRM_S3_FB_RESUMED_FN      "LsDRMS3FbResumed"
 
 #define LS_SS_STATUS_OK              0u
 #define LS_SS_STATUS_OFF             0x80000002u

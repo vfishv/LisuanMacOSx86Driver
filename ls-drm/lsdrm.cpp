@@ -59,7 +59,8 @@ void   clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint
 void   clock_delay_until(uint64_t deadline);
 }
 
-static int gLsDrmVerbose = 0;
+static int       gLsDrmVerbose = 0;
+static int       gS3InvisEnabled = 1; /* 1.3.45 RW sysctl debug.lsdrm_s3_invis (1=Phase 3 CF+Invis GCE DMA save/restore, 0=Phase 2 only) */
 #define LSDRM_ERR(fmt, ...) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__)
 #define LSDRM_LOG(fmt, ...) do { if (gLsDrmVerbose) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__); } while (0)
 
@@ -72,7 +73,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.40)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.45)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -362,7 +363,7 @@ static void k_vpu_note_wait_stage(int stage) {
 
 static IOPMPowerState kLsDrmPowerStates[2] = {
     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-    { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+    { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
 static void lsdrm_wake_fence_waiters(void) {
@@ -2256,6 +2257,71 @@ class LsDRMDevice : public IOService {
     volatile SInt32               fMiscIrqArmed = 0;
     volatile SInt32               fDpeHwArmed = 0;
     volatile SInt32               fDpeSinkPresent = 0;
+    volatile SInt32               fDpeS3Hold = 0;       /* 1.3.41: hold Vec1 DPE IRQ masked across S3 until LsGopFB finishes display_device_hw_init */
+    IOLock                       *fS3WaitLock = nullptr; /* Leaf lock only: guards fS3HwState / fS3WakeGen / sleep-wakeup channel */
+    int                           fS3WaitChan = 0;
+    volatile SInt32               fS3HwState = 1;       /* 1 = ready, 0 = suspended/resuming, -1 = resume failed */
+    uint32_t                      fS3WakeGen = 0u;
+    uint32_t                      fS3SuspendCount = 0u;
+    static constexpr uint32_t kS3Bar0MaxSpans  = 512u;
+    static constexpr uint32_t kS3Bar0MaxChunks = 64u;
+    static constexpr size_t   kS3Bar0ChunkSize = 4u * 1024u * 1024u; /* 4 MiB per wired chunk (max 256 MiB) */
+    struct S3Bar0Backup {
+        bool                      valid;
+        bool                      ptRequired;
+        uint32_t                  spanCount;
+        ls_s3_vram_span          *spans;
+        uint64_t                  totalBytes;
+        uint64_t                  ptBytes;
+        uint64_t                  visBytes;
+        uint32_t                  chunkCount;
+        IOBufferMemoryDescriptor *chunks[kS3Bar0MaxChunks];
+        uint32_t                  chunkLens[kS3Bar0MaxChunks];
+    } fS3Bar0 = {};
+
+    void releaseS3Bar0Backup();
+    bool saveS3Bar0Backup(IOMemoryMap *bar0Map, const ls_s3_vram_span *spans, uint32_t nspans,
+                          uint64_t ptBytes, uint64_t visBytes);
+    bool restoreS3Bar0Backup(IOMemoryMap *bar0Map);
+
+    static constexpr uint32_t kS3InvisMaxSpans  = 4096u;
+    static constexpr uint32_t kS3InvisMaxChunks = 768u; /* up to 12 GiB @ 16 MiB/chunk */
+    static constexpr size_t   kS3InvisChunkSize = 16u * 1024u * 1024u;
+    struct S3InvisBackup {
+        bool                       valid;
+        uint32_t                   spanCount;
+        uint32_t                   spanCap;
+        ls_s3_vram_span           *spans;
+        uint64_t                   totalBytes;
+        uint64_t                   cfBytes;
+        uint64_t                   invisBytes;
+        uint32_t                   chunkCount;
+        uint32_t                   chunkCap;
+        IOBufferMemoryDescriptor **chunks;
+        uint32_t                  *chunkLens;
+    } fS3Invis = {};
+
+    void releaseS3InvisBackup();
+    bool saveS3InvisBackup(const ls_s3_vram_span *spans, uint32_t nspans,
+                           uint64_t cfBytes, uint64_t invisBytes,
+                           uint32_t *slicesOut, int *errOut);
+    bool restoreS3InvisBackup(uint64_t *bytesOut, uint64_t *cfBytesOut, uint64_t *invisBytesOut,
+                              uint32_t *slicesOut, int *errOut);
+
+    struct S3PciSave {
+        bool     valid;
+        uint32_t pmCapOff;
+        uint32_t pcieCapOff;
+        uint16_t cmd;
+        uint16_t pmcsr;
+        uint32_t bar[6];
+        uint32_t rbOff[6];
+        uint32_t rbCtl[6];
+        uint32_t rbCount;
+        bool     rpValid;
+        uint32_t rpWin[6];
+        uint16_t rpCmd;
+    } fS3PciSave = {};
     volatile SInt32               fPendingDpeVsync = 0;
     volatile SInt32               fPendingDpeHpd = 0;
     volatile uint64_t             fLastDpeTsAbs = 0ULL;
@@ -2292,6 +2358,7 @@ public:
     void disarmHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev);
     void refreshMiscIrqMaskLocked(uint8_t *mmio);
     int slotIndex() const { return fSlot; }
+    IOPCIDevice *pciDevice() const { return fPci; }
 };
 
 static inline void lsdrm_atomic_or32(volatile SInt32 *dst, uint32_t bits) {
@@ -2326,7 +2393,7 @@ uint32_t LsDRMDevice::computeActiveIrqMaskLocked() const {
     uint32_t mask1 = LS_GF_IRQ_BIT_PHB;
     if (fMsiVecNum >= 2 && fMiscIntSrc != nullptr && gIrqMiscBootOff == 0 && gIrqMiscStorm == 0) {
         mask1 |= LS_GF_IRQ_BIT_MHU_PAGEERR | LS_GF_IRQ_BIT_MAILBOX;
-        if (gIrqDpeEnabled != 0 && gIrqDpeBootOff == 0) {
+        if (gIrqDpeEnabled != 0 && gIrqDpeBootOff == 0 && fDpeS3Hold == 0) {
             mask1 |= LS_GF_IRQ_BIT_DPE;
         }
     }
@@ -2803,6 +2870,42 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         if (oldSink) oldSink->release();
         LSDRM_LOG("DPE IRQ sink %s (dpe_en=%d vecs=%d)",
                   newSink ? "registered" : "unregistered", gIrqDpeEnabled, fMsiVecNum);
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo(LS_DRM_S3_WAIT_READY_FN)) {
+        /* 1.3.41 Phase 1 S3 barrier: LsGopFB waits for LsDRM to complete PCI D0 + DMC 0xdeadbeef + MHB/Ring0/VPU */
+        uint32_t timeoutMs = (uint32_t)(uintptr_t)param1;
+        if (timeoutMs == 0u || timeoutMs > 10000u) timeoutMs = 3000u;
+        auto *wakeGenOut = (uint32_t *)param2;
+        if (!fS3WaitLock) {
+            if (wakeGenOut) *wakeGenOut = fS3WakeGen;
+            return kIOReturnSuccess;
+        }
+        AbsoluteTime deadline = 0;
+        clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+        IOLockLock(fS3WaitLock);
+        while (fS3HwState == 0) {
+            int wr = IOLockSleepDeadline(fS3WaitLock, &fS3WaitChan, deadline, THREAD_UNINT);
+            if (wr == THREAD_TIMED_OUT) break;
+        }
+        SInt32 st = fS3HwState;
+        uint32_t gen = fS3WakeGen;
+        IOLockUnlock(fS3WaitLock);
+        if (wakeGenOut) *wakeGenOut = gen;
+        return (st > 0) ? kIOReturnSuccess : kIOReturnNotReady;
+    }
+    if (functionName && functionName->isEqualTo(LS_DRM_S3_FB_RESUMED_FN)) {
+        /* 1.3.41 Phase 1: LsGopFB completed display_device_hw_init() + modeset; safe to unmask Vec1 DPE IRQ (lisuan_drv.c:1127-1128) */
+        if (fSlot < 0 || fSlot >= kMaxDevices || !gLock) return kIOReturnNotReady;
+        IOLockLock(gLock);
+        fDpeS3Hold = 0;
+        LsDRMSlot &sl = gSlots[fSlot];
+        if (sl.used && !sl.gone && !sl.suspended && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+            refreshMiscIrqMaskLocked((uint8_t *)sl.bar2Map->getVirtualAddress());
+        }
+        IOLockUnlock(gLock);
+        IOLog("LsDRM: S3 FB resumed: DPE Vec1 IRQ hold released (dpe_en=%d dpe_armed=%d)\n",
+              gIrqDpeEnabled, (int)fDpeHwArmed);
         return kIOReturnSuccess;
     }
     if (functionName && functionName->isEqualTo(LS_DRM_NEW_ACCEL_CLIENT_FN)) {
@@ -3542,6 +3645,10 @@ bool LsDRMDevice::start(IOService *provider) {
     fPci    = pci;
     fMhbNum = (mhbNum > 0u && mhbNum <= 6u) ? mhbNum : 6u;
     fDpeSinkLock = IOLockAlloc();
+    fS3WaitLock  = IOLockAlloc();
+    fS3HwState   = 1;
+    fS3WakeGen   = 0u;
+    fDpeS3Hold   = 0;
     nanoseconds_to_absolutetime(100000000ULL, &fRateWinDurAbs); /* 100 ms storm guard window */
 
     /* 1.3.32 Request 2-vector PCIe MSI via IOPCIDevice::configureInterrupts (BootKC 0xffffff800289a316):
@@ -3624,6 +3731,7 @@ bool LsDRMDevice::start(IOService *provider) {
     PMinit();
     provider->joinPMtree(this);
     registerPowerDriver(this, kLsDrmPowerStates, 2);
+    changePowerStateTo(1);
 
     pci->setProperty("lsdrm-claimed", kOSBooleanTrue);
     if (!effectiveRO && gBoostLockEnabled && !gBoostBootOff && gMailboxLock) {
@@ -3654,12 +3762,460 @@ bool LsDRMDevice::start(IOService *provider) {
     return true;
 }
 
+static uint32_t lsdrm_quiet_pci_siblings(IOPCIDevice *self, IOPCIDevice *sibs[4], uint16_t sibCmds[4]) {
+    if (!self) return 0u;
+    IOService *pp = self->getProvider();
+    OSIterator *kids = pp ? pp->getChildIterator(gIOServicePlane) : nullptr;
+    if (!kids) return 0u;
+    const UInt8 sb = self->getBusNumber(), sd = self->getDeviceNumber(), sf = self->getFunctionNumber();
+    uint32_t n = 0u;
+    while (OSObject *e = kids->getNextObject()) {
+        IOPCIDevice *d = OSDynamicCast(IOPCIDevice, e);
+        if (!d || d == self || n >= 4u) continue;
+        if (d->getBusNumber() != sb || d->getDeviceNumber() != sd || d->getFunctionNumber() == sf) continue;
+        d->retain();
+        uint16_t c = d->configRead16(kIOPCIConfigCommand);
+        d->configWrite16(kIOPCIConfigCommand, (uint16_t)(c & ~0x0007u)); /* I/O + Mem + BusMaster off (NVRM.cpp:668) */
+        sibs[n]    = d;
+        sibCmds[n] = c;
+        n++;
+    }
+    kids->release();
+    return n;
+}
+
+static void lsdrm_restore_pci_siblings(IOPCIDevice *sibs[4], const uint16_t sibCmds[4], uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (!sibs[i]) continue;
+        uint16_t cur = sibs[i]->configRead16(kIOPCIConfigCommand);
+        sibs[i]->configWrite16(kIOPCIConfigCommand, (uint16_t)((cur & ~0x0007u) | (sibCmds[i] & 0x0007u)));
+        sibs[i]->release();
+        sibs[i] = nullptr;
+    }
+}
+
+void LsDRMDevice::releaseS3Bar0Backup() {
+    for (uint32_t i = 0u; i < kS3Bar0MaxChunks; i++) {
+        OSSafeReleaseNULL(fS3Bar0.chunks[i]);
+        fS3Bar0.chunkLens[i] = 0u;
+    }
+    if (fS3Bar0.spans) {
+        IOFree(fS3Bar0.spans, (size_t)fS3Bar0.spanCount * sizeof(ls_s3_vram_span));
+        fS3Bar0.spans = nullptr;
+    }
+    fS3Bar0.valid      = false;
+    fS3Bar0.ptRequired = false;
+    fS3Bar0.spanCount  = 0u;
+    fS3Bar0.totalBytes = 0ULL;
+    fS3Bar0.ptBytes    = 0ULL;
+    fS3Bar0.visBytes   = 0ULL;
+    fS3Bar0.chunkCount = 0u;
+}
+
+bool LsDRMDevice::saveS3Bar0Backup(IOMemoryMap *bar0Map, const ls_s3_vram_span *spans, uint32_t nspans,
+                                   uint64_t ptBytes, uint64_t visBytes) {
+    releaseS3Bar0Backup();
+    fS3Bar0.ptRequired = (ptBytes > 0ULL);
+    if (!bar0Map || !spans || nspans == 0u) {
+        fS3Bar0.valid = !fS3Bar0.ptRequired;
+        return fS3Bar0.valid;
+    }
+
+    const uint8_t *vramBase = (const uint8_t *)bar0Map->getVirtualAddress();
+    const uint64_t vramLen  = (uint64_t)bar0Map->getLength();
+    if (!vramBase || vramLen == 0ULL) return false;
+
+    uint64_t total = 0ULL;
+    for (uint32_t i = 0u; i < nspans; i++) {
+        if (spans[i].size == 0ULL || spans[i].off > vramLen || spans[i].size > vramLen - spans[i].off) {
+            return false;
+        }
+        total += spans[i].size;
+    }
+    if (total == 0ULL) {
+        fS3Bar0.valid = true;
+        return true;
+    }
+    if (total > (uint64_t)kS3Bar0MaxChunks * (uint64_t)kS3Bar0ChunkSize) return false;
+
+    fS3Bar0.spans = (ls_s3_vram_span *)IOMalloc((size_t)nspans * sizeof(ls_s3_vram_span));
+    if (!fS3Bar0.spans) return false;
+    memcpy(fS3Bar0.spans, spans, (size_t)nspans * sizeof(ls_s3_vram_span));
+    fS3Bar0.spanCount  = nspans;
+    fS3Bar0.totalBytes = total;
+    fS3Bar0.ptBytes    = ptBytes;
+    fS3Bar0.visBytes   = visBytes;
+
+    /* Allocate chunked wired non-contiguous host RAM (4 MiB/chunk avoids kernel VA fragmentation) */
+    uint64_t remAlloc = total;
+    uint32_t nc = 0u;
+    while (remAlloc > 0ULL && nc < kS3Bar0MaxChunks) {
+        size_t clen = (remAlloc > (uint64_t)kS3Bar0ChunkSize) ? kS3Bar0ChunkSize : (size_t)remAlloc;
+        IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut, (vm_size_t)clen, 4096);
+        if (!md || !md->getBytesNoCopy()) {
+            OSSafeReleaseNULL(md);
+            bool req = fS3Bar0.ptRequired;
+            releaseS3Bar0Backup();
+            fS3Bar0.ptRequired = req;
+            return false;
+        }
+        fS3Bar0.chunks[nc]    = md;
+        fS3Bar0.chunkLens[nc] = (uint32_t)clen;
+        remAlloc -= (uint64_t)clen;
+        nc++;
+    }
+    fS3Bar0.chunkCount = nc;
+
+    /* Stream-copy every span from WC BAR0 VRAM into wired host RAM chunks */
+    uint32_t ci = 0u;
+    size_t   co = 0u;
+    for (uint32_t i = 0u; i < nspans; i++) {
+        const uint8_t *src = vramBase + spans[i].off;
+        uint64_t left = spans[i].size;
+        while (left > 0ULL && ci < nc) {
+            size_t avail = (size_t)fS3Bar0.chunkLens[ci] - co;
+            size_t take  = (left < (uint64_t)avail) ? (size_t)left : avail;
+            uint8_t *dst = (uint8_t *)fS3Bar0.chunks[ci]->getBytesNoCopy() + co;
+            memcpy(dst, src, take);
+            src  += take;
+            left -= (uint64_t)take;
+            co   += take;
+            if (co >= (size_t)fS3Bar0.chunkLens[ci]) { ci++; co = 0u; }
+        }
+    }
+    fS3Bar0.valid = true;
+    return true;
+}
+
+bool LsDRMDevice::restoreS3Bar0Backup(IOMemoryMap *bar0Map) {
+    if (!fS3Bar0.valid) {
+        bool ok = !fS3Bar0.ptRequired;
+        releaseS3Bar0Backup();
+        return ok;
+    }
+    if (fS3Bar0.totalBytes == 0ULL) {
+        releaseS3Bar0Backup();
+        return true;
+    }
+    if (!bar0Map || !bar0Map->getVirtualAddress()) {
+        releaseS3Bar0Backup();
+        return false;
+    }
+    uint8_t *vramBase      = (uint8_t *)bar0Map->getVirtualAddress();
+    const uint64_t vramLen = (uint64_t)bar0Map->getLength();
+    uint32_t ci = 0u;
+    size_t   co = 0u;
+    for (uint32_t i = 0u; i < fS3Bar0.spanCount; i++) {
+        uint64_t off  = fS3Bar0.spans[i].off;
+        uint64_t left = fS3Bar0.spans[i].size;
+        if (off > vramLen || left > vramLen - off) {
+            releaseS3Bar0Backup();
+            return false;
+        }
+        uint8_t *dst = vramBase + off;
+        while (left > 0ULL && ci < fS3Bar0.chunkCount) {
+            size_t avail = (size_t)fS3Bar0.chunkLens[ci] - co;
+            size_t take  = (left < (uint64_t)avail) ? (size_t)left : avail;
+            const uint8_t *src = (const uint8_t *)fS3Bar0.chunks[ci]->getBytesNoCopy() + co;
+            memcpy(dst, src, take);
+            dst  += take;
+            left -= (uint64_t)take;
+            co   += take;
+            if (co >= (size_t)fS3Bar0.chunkLens[ci]) { ci++; co = 0u; }
+        }
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
+    releaseS3Bar0Backup();
+    return true;
+}
+
+struct S3ChunkPageCtx {
+    IOBufferMemoryDescriptor *md;
+    uint64_t                  baseOff;
+};
+
+static uint64_t s3_chunk_page_pa(void *ctx, uint64_t page_index) {
+    const auto *c = (const S3ChunkPageCtx *)ctx;
+    if (!c || !c->md) return 0ULL;
+    IOByteCount segLen = 0;
+    addr64_t pa = c->md->getPhysicalSegment((IOByteCount)(c->baseOff + (page_index << 12)),
+                                            &segLen, kIOMemoryMapperNone);
+    return (uint64_t)pa;
+}
+
+void LsDRMDevice::releaseS3InvisBackup() {
+    if (fS3Invis.chunks) {
+        for (uint32_t i = 0u; i < fS3Invis.chunkCount; i++) {
+            if (fS3Invis.chunks[i]) {
+                fS3Invis.chunks[i]->complete(kIODirectionInOut);
+                fS3Invis.chunks[i]->release();
+                fS3Invis.chunks[i] = nullptr;
+            }
+        }
+        IOFree(fS3Invis.chunks, (size_t)fS3Invis.chunkCap * sizeof(IOBufferMemoryDescriptor *));
+        fS3Invis.chunks = nullptr;
+    }
+    if (fS3Invis.chunkLens) {
+        IOFree(fS3Invis.chunkLens, (size_t)fS3Invis.chunkCap * sizeof(uint32_t));
+        fS3Invis.chunkLens = nullptr;
+    }
+    if (fS3Invis.spans) {
+        IOFree(fS3Invis.spans, (size_t)fS3Invis.spanCap * sizeof(ls_s3_vram_span));
+        fS3Invis.spans = nullptr;
+    }
+    fS3Invis.valid      = false;
+    fS3Invis.spanCount  = 0u;
+    fS3Invis.spanCap    = 0u;
+    fS3Invis.totalBytes = 0ULL;
+    fS3Invis.cfBytes    = 0ULL;
+    fS3Invis.invisBytes = 0ULL;
+    fS3Invis.chunkCount = 0u;
+    fS3Invis.chunkCap   = 0u;
+}
+
+bool LsDRMDevice::saveS3InvisBackup(const ls_s3_vram_span *spans, uint32_t nspans,
+                                    uint64_t cfBytes, uint64_t invisBytes,
+                                    uint32_t *slicesOut, int *errOut) {
+    if (slicesOut) *slicesOut = 0u;
+    if (errOut)    *errOut    = 0;
+    releaseS3InvisBackup();
+    if (!spans || nspans == 0u) {
+        fS3Invis.valid = true;
+        return true;
+    }
+
+    uint64_t total = 0ULL;
+    for (uint32_t i = 0u; i < nspans; i++) {
+        if (spans[i].size == 0ULL || (spans[i].off & 0xfffULL) != 0ULL ||
+            (spans[i].size & 0xfffULL) != 0ULL) {
+            if (errOut) *errOut = -EINVAL;
+            return false;
+        }
+        total += spans[i].size;
+    }
+    if (total == 0ULL) {
+        fS3Invis.valid = true;
+        return true;
+    }
+    if (total > (uint64_t)kS3InvisMaxChunks * (uint64_t)kS3InvisChunkSize) {
+        if (errOut) *errOut = -E2BIG;
+        return false;
+    }
+
+    uint32_t needChunks = (uint32_t)((total + (uint64_t)kS3InvisChunkSize - 1ULL) / (uint64_t)kS3InvisChunkSize);
+    fS3Invis.spans     = (ls_s3_vram_span *)IOMalloc((size_t)nspans * sizeof(ls_s3_vram_span));
+    fS3Invis.chunks    = (IOBufferMemoryDescriptor **)IOMalloc((size_t)needChunks * sizeof(IOBufferMemoryDescriptor *));
+    fS3Invis.chunkLens = (uint32_t *)IOMalloc((size_t)needChunks * sizeof(uint32_t));
+    if (!fS3Invis.spans || !fS3Invis.chunks || !fS3Invis.chunkLens) {
+        if (fS3Invis.spans)     { IOFree(fS3Invis.spans,     (size_t)nspans * sizeof(ls_s3_vram_span)); fS3Invis.spans = nullptr; }
+        if (fS3Invis.chunks)    { IOFree(fS3Invis.chunks,    (size_t)needChunks * sizeof(IOBufferMemoryDescriptor *)); fS3Invis.chunks = nullptr; }
+        if (fS3Invis.chunkLens) { IOFree(fS3Invis.chunkLens, (size_t)needChunks * sizeof(uint32_t)); fS3Invis.chunkLens = nullptr; }
+        if (errOut) *errOut = -ENOMEM;
+        return false;
+    }
+    fS3Invis.spanCap    = nspans;
+    fS3Invis.spanCount  = nspans;
+    fS3Invis.chunkCap   = needChunks;
+    fS3Invis.totalBytes = total;
+    fS3Invis.cfBytes    = cfBytes;
+    fS3Invis.invisBytes = invisBytes;
+    memcpy(fS3Invis.spans, spans, (size_t)nspans * sizeof(ls_s3_vram_span));
+    bzero(fS3Invis.chunks, (size_t)needChunks * sizeof(IOBufferMemoryDescriptor *));
+    bzero(fS3Invis.chunkLens, (size_t)needChunks * sizeof(uint32_t));
+
+    /* Allocate & wire 16 MiB non-contiguous host RAM chunks outside gLock */
+    uint64_t remAlloc = total;
+    uint32_t nc = 0u;
+    while (remAlloc > 0ULL && nc < needChunks) {
+        size_t clen = (remAlloc > (uint64_t)kS3InvisChunkSize) ? kS3InvisChunkSize : (size_t)remAlloc;
+        IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut, (vm_size_t)clen, 4096);
+        if (!md || md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(md);
+            releaseS3InvisBackup();
+            if (errOut) *errOut = -ENOMEM;
+            return false;
+        }
+        fS3Invis.chunks[nc]    = md;
+        fS3Invis.chunkLens[nc] = (uint32_t)clen;
+        fS3Invis.chunkCount    = nc + 1u;
+        remAlloc -= (uint64_t)clen;
+        nc++;
+    }
+
+    /* Stream every CF/CL + Invisible VRAM span via Ring1 GCE DMA (per-slice gLock, pre-GL2 flush on slice 0) */
+    uint32_t ci = 0u;
+    uint64_t co = 0ULL;
+    uint32_t sliceIdx = 0u;
+    for (uint32_t i = 0u; i < nspans; i++) {
+        uint64_t voff = spans[i].off;
+        uint64_t left = spans[i].size;
+        while (left > 0ULL && ci < nc) {
+            uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+            uint64_t take  = (left < avail) ? left : avail;
+            if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+            S3ChunkPageCtx pctx = { fS3Invis.chunks[ci], co };
+            int rc = -ENODEV;
+            IOLockLock(gLock);
+            if (fSlot >= 0 && fSlot < kMaxDevices) {
+                LsDRMSlot &sl = gSlots[fSlot];
+                if (sl.used && !sl.gone && sl.suspended && sl.hwInited && sl.rdev && !sl.readOnly) {
+                    rc = ls_render_s3_dma_chunk(sl.rdev, voff, take,
+                                                1 /* VRAM -> SysMem */,
+                                                (sliceIdx == 0u) ? 1 : 0 /* pre-GL2 flush once */,
+                                                0, s3_chunk_page_pa, &pctx);
+                }
+            }
+            IOLockUnlock(gLock);
+            if (rc != 0) {
+                IOLog("LsDRM: WARNING S3 suspend invis DMA failed at slice=%u voff=0x%llx len=%lluKiB rc=%d — falling back to Phase 2\n",
+                      sliceIdx, (unsigned long long)voff, (unsigned long long)(take >> 10), rc);
+                releaseS3InvisBackup();
+                if (slicesOut) *slicesOut = sliceIdx;
+                if (errOut)    *errOut    = rc;
+                return false;
+            }
+            voff += take;
+            left -= take;
+            co   += take;
+            sliceIdx++;
+            if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
+        }
+    }
+
+    if (slicesOut) *slicesOut = sliceIdx;
+    fS3Invis.valid = true;
+    return true;
+}
+
+bool LsDRMDevice::restoreS3InvisBackup(uint64_t *bytesOut, uint64_t *cfBytesOut, uint64_t *invisBytesOut,
+                                       uint32_t *slicesOut, int *errOut) {
+    if (bytesOut)      *bytesOut      = 0ULL;
+    if (cfBytesOut)    *cfBytesOut    = 0ULL;
+    if (invisBytesOut) *invisBytesOut = 0ULL;
+    if (slicesOut)     *slicesOut     = 0u;
+    if (errOut)        *errOut        = 0;
+
+    if (!fS3Invis.valid || fS3Invis.totalBytes == 0ULL) {
+        releaseS3InvisBackup();
+        return true;
+    }
+
+    if (bytesOut)      *bytesOut      = fS3Invis.totalBytes;
+    if (cfBytesOut)    *cfBytesOut    = fS3Invis.cfBytes;
+    if (invisBytesOut) *invisBytesOut = fS3Invis.invisBytes;
+
+    /* Count exact DMA slices first so final slice emits full GL2 flush + 4-stage GCE drain */
+    uint32_t totalSlices = 0u;
+    {
+        uint32_t ci = 0u;
+        uint64_t co = 0ULL;
+        for (uint32_t i = 0u; i < fS3Invis.spanCount; i++) {
+            uint64_t left = fS3Invis.spans[i].size;
+            while (left > 0ULL && ci < fS3Invis.chunkCount) {
+                uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+                uint64_t take  = (left < avail) ? left : avail;
+                if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+                left -= take;
+                co   += take;
+                totalSlices++;
+                if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
+            }
+        }
+    }
+
+    bool ok = true;
+    uint32_t ci = 0u;
+    uint64_t co = 0ULL;
+    uint32_t sliceIdx = 0u;
+    for (uint32_t i = 0u; i < fS3Invis.spanCount && ok; i++) {
+        uint64_t voff = fS3Invis.spans[i].off;
+        uint64_t left = fS3Invis.spans[i].size;
+        while (left > 0ULL && ci < fS3Invis.chunkCount) {
+            uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+            uint64_t take  = (left < avail) ? left : avail;
+            if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+            int isLast = (sliceIdx + 1u == totalSlices) ? 1 : 0;
+            S3ChunkPageCtx pctx = { fS3Invis.chunks[ci], co };
+            int rc = -ENODEV;
+            IOLockLock(gLock);
+            if (fSlot >= 0 && fSlot < kMaxDevices) {
+                LsDRMSlot &sl = gSlots[fSlot];
+                if (sl.used && !sl.gone && sl.suspended && sl.hwInited && sl.rdev && !sl.readOnly) {
+                    rc = ls_render_s3_dma_chunk(sl.rdev, voff, take,
+                                                0 /* SysMem -> VRAM */,
+                                                0, isLast /* final GL2 flush+drain */,
+                                                s3_chunk_page_pa, &pctx);
+                }
+            }
+            IOLockUnlock(gLock);
+            if (rc != 0) {
+                IOLog("LsDRM: WARNING S3 resume invis DMA failed at slice=%u/%u voff=0x%llx len=%lluKiB rc=%d\n",
+                      sliceIdx, totalSlices, (unsigned long long)voff, (unsigned long long)(take >> 10), rc);
+                if (errOut) *errOut = rc;
+                ok = false;
+                break;
+            }
+            voff += take;
+            left -= take;
+            co   += take;
+            sliceIdx++;
+            if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
+        }
+    }
+
+    if (slicesOut) *slicesOut = sliceIdx;
+    /* Always return temporary wired host RAM back to macOS immediately after restore */
+    releaseS3InvisBackup();
+    return ok;
+}
+
+static void lsdrm_log_s3_mmio_snapshot(const char *tag, int slot, const uint8_t *mmio) {
+    if (!mmio) return;
+    uint32_t r04   = k_mmio_r32(mmio + 0x22cc04u);
+    uint32_t r08   = k_mmio_r32(mmio + 0x22cc08u);
+    uint32_t r28   = k_mmio_r32(mmio + 0x22cc28u);
+    uint32_t r2c   = k_mmio_r32(mmio + 0x22cc2cu);
+    uint32_t r30   = k_mmio_r32(mmio + 0x22cc30u);
+    uint32_t r80   = k_mmio_r32(mmio + 0x22cc80u);
+    uint32_t dmc0  = k_mmio_r32(mmio + 0x31801cu);
+    uint32_t mhb   = k_mmio_r32(mmio + 0x0101a8u);
+    uint32_t mb0   = k_mmio_r32(mmio + 0x22e000u);
+    uint32_t mb4   = k_mmio_r32(mmio + 0x22e004u);
+    uint32_t fwW[4];
+    char fwAsc[17];
+    for (int i = 0; i < 4; i++) {
+        fwW[i] = k_mmio_r32(mmio + 0x70030u + (uint32_t)i * 4u);
+        for (int b = 0; b < 4; b++) {
+            unsigned char ch = (unsigned char)((fwW[i] >> (b * 8)) & 0xffu);
+            fwAsc[i * 4 + b] = (ch >= 0x20u && ch <= 0x7eu) ? (char)ch : '.';
+        }
+    }
+    fwAsc[16] = '\0';
+    IOLog("LsDRM: S3 snap[%s] slot %d: 22cc04=%08x 22cc08=%08x 22cc28=%08x 22cc2c=%08x 22cc30=%08x 22cc80=%08x | dmc0=%08x mhb=%08x mb=%08x/%08x | fw70030=%08x/%08x \"%s\"\n",
+          tag, slot, r04, r08, r28, r2c, r30, r80, dmc0, mhb, mb0, mb4, fwW[0], fwW[1], fwAsc);
+}
+
 IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice) {
     (void)whatDevice;
     if (fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock || !gVpuDecLock || !gVpuEncLock) return kIOPMAckImplied;
 
     if (ordinal == 0) {
-        /* S3 Suspend (D0 -> D3): quiesce VPU + GPU & mark suspended so no MMIO touches hardware in D3 */
+        /* S3 Suspend (D0 -> D3): quiesce Ring0 + Ring1(GCE) + VPU, disarm HW MSI/DPE IRQ, disable OS MSI sources,
+         * Phase 3 Ring1 GCE DMA save of CF/CL (80 MiB) + active Invisible VRAM FIRST (lisuan_drv.c:962),
+         * then Phase 2 CPU save of PT Arena (including blit_vm's L2 pages!) + BAR0 BO pool LAST (lisuan_drv.c:965),
+         * then save PCI/ReBAR/RP config (NVRM.cpp:2455). */
+        bool didSuspend = false;
+        uint32_t suspNum = 0u;
+        IOMemoryMap *bar0SnapMap = nullptr;
+        ls_s3_vram_span *invisSpans = gS3InvisEnabled
+                                    ? (ls_s3_vram_span *)IOMalloc((size_t)kS3InvisMaxSpans * sizeof(ls_s3_vram_span))
+                                    : nullptr;
+        ls_s3_vram_span *bar0Spans  = (ls_s3_vram_span *)IOMalloc((size_t)kS3Bar0MaxSpans * sizeof(ls_s3_vram_span));
+        uint32_t nInvisSpans = 0u, nBar0Spans = 0u;
+        uint64_t cfBytes = 0ULL, invisBytes = 0ULL;
+        uint64_t ptBytes = 0ULL, visBytes = 0ULL;
         IOLockLock(gMailboxLock);
         IOLockLock(gVpuDecLock);
         IOLockLock(gVpuEncLock);
@@ -3667,46 +4223,408 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
         LsDRMSlot &sl = gSlots[fSlot];
         if (sl.used && !sl.gone && !sl.suspended) {
             sl.suspended = true;
+            if (fDpeSinkPresent != 0) {
+                fDpeS3Hold = 1; /* Hold Vec1 DPE IRQ masked until LsGopFB completes display_device_hw_init() */
+            }
+            if (fS3WaitLock) {
+                IOLockLock(fS3WaitLock);
+                fS3HwState = 0;
+                IOLockUnlock(fS3WaitLock);
+            }
             if (sl.hwInited && sl.rdev) {
-                ls_render_drain_idle(sl.rdev, 200u);
+                ls_render_drain_idle(sl.rdev, 200u); /* drains both Ring0 GFX and Ring1 GCE */
+                if (invisSpans && !sl.readOnly) {
+                    nInvisSpans = ls_render_get_s3_invis_spans(sl.rdev, invisSpans, kS3InvisMaxSpans, &cfBytes, &invisBytes);
+                }
             }
             uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
                           ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
             disarmHwMsiIrqLocked(mmio, sl.rdev);
-            lsdrm_wake_fence_waiters();
-            LSDRM_LOG("S3 suspend: slot %d drained, MSI IRQ disarmed & paused", fSlot);
+            fS3SuspendCount++;
+            suspNum    = fS3SuspendCount;
+            didSuspend = true;
         }
         IOLockUnlock(gLock);
         IOLockUnlock(gVpuEncLock);
         IOLockUnlock(gVpuDecLock);
         IOLockUnlock(gMailboxLock);
+        if (didSuspend) {
+            lsdrm_wake_fence_waiters();
+            /* Disable OS interrupt sources outside gLock (prevents fWorkLoop lock inversion, NVRM.cpp:2338) */
+            if (fMiscIntSrc) fMiscIntSrc->disable();
+            if (fIntSrc)     fIntSrc->disable();
+
+            /* Phase 3 FIRST: Ring1 GCE DMA save of CF/CL (80 MiB) + active Invisible VRAM -> Host RAM */
+            uint64_t i0Abs = 0ULL, i1Abs = 0ULL, iDurNs = 0ULL;
+            uint32_t invisSlices = 0u;
+            int invisErr = 0;
+            bool invisSaved = false;
+            clock_get_uptime(&i0Abs);
+            if (gS3InvisEnabled && invisSpans && nInvisSpans > 0u) {
+                invisSaved = saveS3InvisBackup(invisSpans, nInvisSpans, cfBytes, invisBytes, &invisSlices, &invisErr);
+            } else {
+                releaseS3InvisBackup();
+                invisSaved = true;
+            }
+            clock_get_uptime(&i1Abs);
+            absolutetime_to_nanoseconds(i1Abs - i0Abs, &iDurNs);
+
+            /* Phase 2 LAST: query BAR0 spans AFTER Phase 3 DMA so pt_arena_cur includes blit_vm's L2 pages! */
+            IOLockLock(gLock);
+            {
+                LsDRMSlot &sl2 = gSlots[fSlot];
+                if (sl2.used && !sl2.gone && sl2.hwInited && sl2.rdev && bar0Spans && sl2.bar0Map && !sl2.readOnly) {
+                    nBar0Spans  = ls_render_get_s3_bar0_spans(sl2.rdev, bar0Spans, kS3Bar0MaxSpans, &ptBytes, &visBytes);
+                    bar0SnapMap = sl2.bar0Map;
+                    bar0SnapMap->retain();
+                }
+            }
+            IOLockUnlock(gLock);
+
+            uint64_t b0Abs = 0ULL, b1Abs = 0ULL, bDurNs = 0ULL;
+            clock_get_uptime(&b0Abs);
+            bool bar0Saved = saveS3Bar0Backup(bar0SnapMap, bar0Spans, nBar0Spans, ptBytes, visBytes);
+            clock_get_uptime(&b1Abs);
+            absolutetime_to_nanoseconds(b1Abs - b0Abs, &bDurNs);
+
+            /* Save PCI command/BAR/PMCSR + ReBAR ExtCap 0x15 + upstream Root Port windows (NVRM.cpp:2455-2481) */
+            fS3PciSave = {};
+            if (fPci) {
+                IOByteCount pmOff = 0, pcieOff = 0;
+                if (fPci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &pmOff) != 0)
+                    fS3PciSave.pmCapOff = (uint32_t)pmOff;
+                if (fPci->extendedFindPCICapability(kIOPCIPCIExpressCapability, &pcieOff) != 0)
+                    fS3PciSave.pcieCapOff = (uint32_t)pcieOff;
+                fS3PciSave.cmd   = fPci->configRead16(kIOPCIConfigCommand);
+                fS3PciSave.pmcsr = fS3PciSave.pmCapOff ? fPci->configRead16(fS3PciSave.pmCapOff + 4u) : 0u;
+                for (int i = 0; i < 6; i++) {
+                    fS3PciSave.bar[i] = fPci->configRead32(0x10u + (uint32_t)i * 4u);
+                }
+                for (uint32_t off = 0x100u, n = 0u; off >= 0x100u && off < 0x1000u && n < 64u; n++) {
+                    uint32_t h = fPci->extendedConfigRead32(off);
+                    if (h == 0u || h == 0xffffffffu) break;
+                    if ((h & 0xffffu) == 0x15u) { /* Resizable BAR Extended Capability (PCIe 7.8.6) */
+                        uint32_t nbars = (fPci->extendedConfigRead32(off + 8u) >> 5) & 7u;
+                        if (nbars > 6u) nbars = 6u;
+                        for (uint32_t i = 0u; i < nbars; i++) {
+                            fS3PciSave.rbOff[i] = off + 8u + i * 8u;
+                            fS3PciSave.rbCtl[i] = fPci->extendedConfigRead32(fS3PciSave.rbOff[i]);
+                        }
+                        fS3PciSave.rbCount = nbars;
+                        break;
+                    }
+                    off = (h >> 20) & 0xfffu;
+                }
+                IOService *pp = fPci->getProvider();
+                IOPCIDevice *rp = pp ? OSDynamicCast(IOPCIDevice, pp->getProvider()) : nullptr;
+                if (rp) {
+                    fS3PciSave.rpCmd = rp->configRead16(kIOPCIConfigCommand);
+                    for (int i = 0; i < 6; i++) {
+                        fS3PciSave.rpWin[i] = rp->configRead32(0x18u + (uint32_t)i * 4u);
+                    }
+                    fS3PciSave.rpValid = true;
+                }
+                fS3PciSave.valid = true;
+            }
+            IOLog("LsDRM: S3 suspend #%u: slot %d drained, invis save ok=%d (en=%d cf=%lluMiB invis=%lluMiB spans=%u slices=%u rc=%d in %llu ms), BAR0 save ok=%d (pt=%lluKiB vis=%lluKiB spans=%u in %llu ms) pci[cmd=%04x pm@%x=%04x bar0=%08x/%08x bar2=%08x/%08x rebar=%u(%x:%08x,%x:%08x) rp=%d(%08x)]\n",
+                  suspNum, fSlot, invisSaved ? 1 : 0, gS3InvisEnabled,
+                  (unsigned long long)(cfBytes >> 20), (unsigned long long)(invisBytes >> 20),
+                  nInvisSpans, invisSlices, invisErr, (unsigned long long)(iDurNs / 1000000ULL),
+                  bar0Saved ? 1 : 0,
+                  (unsigned long long)(ptBytes >> 10), (unsigned long long)(visBytes >> 10),
+                  nBar0Spans, (unsigned long long)(bDurNs / 1000000ULL),
+                  fS3PciSave.cmd, fS3PciSave.pmCapOff, fS3PciSave.pmcsr,
+                  fS3PciSave.bar[1], fS3PciSave.bar[0], fS3PciSave.bar[3], fS3PciSave.bar[2],
+                  fS3PciSave.rbCount,
+                  fS3PciSave.rbCount > 0 ? fS3PciSave.rbOff[0] : 0u,
+                  fS3PciSave.rbCount > 0 ? fS3PciSave.rbCtl[0] : 0u,
+                  fS3PciSave.rbCount > 1 ? fS3PciSave.rbOff[1] : 0u,
+                  fS3PciSave.rbCount > 1 ? fS3PciSave.rbCtl[1] : 0u,
+                  fS3PciSave.rpValid ? 1 : 0,
+                  fS3PciSave.rpValid ? fS3PciSave.rpWin[3] : 0u);
+        }
+        OSSafeReleaseNULL(bar0SnapMap);
+        if (invisSpans) IOFree(invisSpans, (size_t)kS3InvisMaxSpans * sizeof(ls_s3_vram_span));
+        if (bar0Spans)  IOFree(bar0Spans,  (size_t)kS3Bar0MaxSpans  * sizeof(ls_s3_vram_span));
     } else {
-        /* S3 Resume (D3 -> D0): re-enable PCI, wait DMC 0xdeadbeef (lisuan_drv.c:1087), reinit MHB/MMU/Ring0/VPU */
+        /* S3 Resume (D3 -> D0): verify PCI VID == 0x4c54, quiet sibling HDAU@0,1 during RP/ReBAR/BAR restore (NVRM.cpp:652,2497),
+         * force PMCSR -> D0 (lisuan_drv.c:1075), wait DMC 0xdeadbeef up to 3000 ms, CPU-restore PT Arena + BAR0 BO pool
+         * BEFORE ls_render_recover_gpu & BEFORE sl.suspended=false (prevents 0xffffffff PTE wild PCIe DMA!), then VPU/MSI/FB barrier. */
+        bool needResume = false;
+        IOLockLock(gLock);
+        {
+            LsDRMSlot &sl = gSlots[fSlot];
+            needResume = (sl.used && !sl.gone && sl.suspended);
+        }
+        IOLockUnlock(gLock);
+        if (!needResume) return kIOPMAckImplied;
+
+        uint64_t t0Abs = 0ULL;
+        clock_get_uptime(&t0Abs);
+
+        /* Phase A: verify card is alive on PCIe, ensure D0 + RP windows + ReBAR ExtCap 0x15 + saved BARs */
+        uint16_t vid = fPci ? fPci->configRead16(kIOPCIConfigVendorID) : 0u;
+        uint16_t cmd = fPci ? fPci->configRead16(kIOPCIConfigCommand) : 0u;
+        if (vid != 0x4c54u) {
+            IOLog("LsDRM: ERROR S3 resume: slot %d PCI VID=0x%04x cmd=0x%04x (GPU not answering on bus) — aborting HW restore\n",
+                  fSlot, vid, cmd);
+            releaseS3Bar0Backup();
+            releaseS3InvisBackup();
+            if (fS3WaitLock) {
+                IOLockLock(fS3WaitLock);
+                fS3HwState = -1;
+                IOLockWakeup(fS3WaitLock, &fS3WaitChan, false);
+                IOLockUnlock(fS3WaitLock);
+            }
+            return kIOPMAckImplied;
+        }
+
+        if (fPci) {
+            uint32_t pmOff   = fS3PciSave.pmCapOff;
+            uint32_t pcieOff = fS3PciSave.pcieCapOff;
+            if (!pmOff) {
+                IOByteCount off = 0;
+                if (fPci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &off) != 0) pmOff = (uint32_t)off;
+            }
+            if (!pcieOff) {
+                IOByteCount off = 0;
+                if (fPci->extendedFindPCICapability(kIOPCIPCIExpressCapability, &off) != 0) pcieOff = (uint32_t)off;
+            }
+            uint16_t pmcsr  = pmOff   ? fPci->configRead16(pmOff + 4u)     : 0u;
+            uint16_t lnksta = pcieOff ? fPci->configRead16(pcieOff + 0x12u) : 0u;
+
+            IOService *pp = fPci->getProvider();
+            IOPCIDevice *rp = (fS3PciSave.valid && fS3PciSave.rpValid && pp)
+                            ? OSDynamicCast(IOPCIDevice, pp->getProvider()) : nullptr;
+            bool winDiff = false;
+            if (rp) {
+                for (int i = 0; i < 6; i++) {
+                    uint32_t mask = (i == 1) ? 0x0000ffffu : 0xffffffffu; /* upper 16b of 0x1c is Secondary Status W1C */
+                    uint32_t cur = rp->configRead32(0x18u + (uint32_t)i * 4u);
+                    if (((cur ^ fS3PciSave.rpWin[i]) & mask) != 0u) winDiff = true;
+                }
+            }
+
+            uint32_t curBar[6] = {};
+            uint32_t curRb[6]  = {};
+            bool barDiff = false;
+            bool rbDiff  = false;
+            for (int i = 0; i < 6; i++) {
+                curBar[i] = fPci->configRead32(0x10u + (uint32_t)i * 4u);
+                if (fS3PciSave.valid && curBar[i] != fS3PciSave.bar[i]) barDiff = true;
+            }
+            for (uint32_t i = 0u; i < fS3PciSave.rbCount && i < 6u; i++) {
+                curRb[i] = fPci->extendedConfigRead32(fS3PciSave.rbOff[i]);
+                if (((curRb[i] ^ fS3PciSave.rbCtl[i]) & 0x3f00u) != 0u) rbDiff = true;
+            }
+            IOLog("LsDRM: S3 resume pci: slot %d vid=%04x cmd=%04x pm@%x=%04x lnksta=%04x bar0=%08x/%08x bar2=%08x/%08x rebar=%u(%08x->%08x) winDiff=%d rbDiff=%d barDiff=%d\n",
+                  fSlot, vid, cmd, pmOff, pmcsr, lnksta, curBar[1], curBar[0], curBar[3], curBar[2],
+                  fS3PciSave.rbCount,
+                  fS3PciSave.rbCount > 0 ? curRb[0] : 0u,
+                  fS3PciSave.rbCount > 0 ? fS3PciSave.rbCtl[0] : 0u,
+                  winDiff ? 1 : 0, rbDiff ? 1 : 0, barDiff ? 1 : 0);
+
+            /* Step A1: explicit PMCSR -> D0 if IOPCIFamily left device in D1/D2/D3hot (lisuan_drv.c:1075) */
+            if (pmOff && (pmcsr & 0x3u) != 0u) {
+                uint16_t d0 = (uint16_t)(pmcsr & ~0x3u);
+                fPci->configWrite16(pmOff + 4u, d0);
+                IOSleep(10);
+                uint16_t pmAfter = fPci->configRead16(pmOff + 4u);
+                IOLog("LsDRM: S3 resume: forced PCI PMCSR D%u->D0 (0x%04x -> 0x%04x)\n",
+                      (unsigned)(pmcsr & 0x3u), pmcsr, pmAfter);
+            }
+
+            /* Step A2: PCIe 7.8.6 & NVRM.cpp:652-682,2499-2542 — quiet sibling HDAU + GFX0 Mem decode OFF before RP/ReBAR/BAR writes */
+            if (fS3PciSave.valid && (winDiff || rbDiff || barDiff)) {
+                IOPCIDevice *sibs[4] = {};
+                uint16_t sibCmds[4]  = {};
+                uint32_t sibN = lsdrm_quiet_pci_siblings(fPci, sibs, sibCmds);
+
+                uint16_t curCmd = fPci->configRead16(kIOPCIConfigCommand);
+                fPci->configWrite16(kIOPCIConfigCommand, (uint16_t)(curCmd & ~0x2u));
+
+                if (rp && winDiff) {
+                    rp->configWrite32(0x18u, fS3PciSave.rpWin[0]);
+                    rp->configWrite16(0x1cu, (uint16_t)fS3PciSave.rpWin[1]);
+                    rp->configWrite32(0x20u, fS3PciSave.rpWin[2]);
+                    rp->configWrite32(0x24u, 0x0000fff0u);
+                    rp->configWrite32(0x28u, fS3PciSave.rpWin[4]);
+                    rp->configWrite32(0x2cu, fS3PciSave.rpWin[5]);
+                    rp->configWrite32(0x24u, fS3PciSave.rpWin[3]);
+                    IOLog("LsDRM: S3 resume: restored Root Port %s windows (mem=%08x pref=%08x)\n",
+                          rp->getName(), fS3PciSave.rpWin[2], fS3PciSave.rpWin[3]);
+                }
+                if (rp) {
+                    uint16_t rc = rp->configRead16(kIOPCIConfigCommand);
+                    if ((rc & 0x6u) != (fS3PciSave.rpCmd & 0x6u)) {
+                        rp->configWrite16(kIOPCIConfigCommand, (uint16_t)(rc | (fS3PciSave.rpCmd & 0x6u)));
+                    }
+                }
+                if (rbDiff || barDiff) {
+                    for (uint32_t i = 0u; i < fS3PciSave.rbCount && i < 6u; i++) {
+                        fPci->extendedConfigWrite32(fS3PciSave.rbOff[i], fS3PciSave.rbCtl[i]);
+                    }
+                    for (int i = 0; i < 6; i++) {
+                        fPci->configWrite32(0x10u + (uint32_t)i * 4u, fS3PciSave.bar[i]);
+                    }
+                }
+
+                fPci->setMemoryEnable(true);
+                fPci->setBusMasterEnable(true);
+                lsdrm_restore_pci_siblings(sibs, sibCmds, sibN);
+
+                /* Read back & verify ReBAR + BAR0..5 truly latched (serializes config writes before MMIO!) */
+                bool verifyOk = true;
+                uint32_t rbVer0 = 0u;
+                for (uint32_t i = 0u; i < fS3PciSave.rbCount && i < 6u; i++) {
+                    uint32_t v = fPci->extendedConfigRead32(fS3PciSave.rbOff[i]);
+                    if (i == 0u) rbVer0 = v;
+                    if (((v ^ fS3PciSave.rbCtl[i]) & 0x3f00u) != 0u) verifyOk = false;
+                }
+                uint32_t vBar[6] = {};
+                for (int i = 0; i < 6; i++) {
+                    vBar[i] = fPci->configRead32(0x10u + (uint32_t)i * 4u);
+                    if (vBar[i] != fS3PciSave.bar[i]) verifyOk = false;
+                }
+                IOLog("LsDRM: S3 resume: ReBAR+BAR0..5 restore verify ok=%d sibs=%u rb0=%08x bar0=%08x/%08x bar2=%08x/%08x cmd=%04x\n",
+                      verifyOk ? 1 : 0, sibN, rbVer0, vBar[1], vBar[0], vBar[3], vBar[2],
+                      fPci->configRead16(kIOPCIConfigCommand));
+            } else {
+                fPci->setMemoryEnable(true);
+                fPci->setBusMasterEnable(true);
+            }
+        }
+
+        uint32_t dmcMs = 0u;
+        uint32_t lastDmc = 0u;
+        uint32_t fbCfg = 0u;
+        bool dmcReady = false;
+        bool dmcFallback = false;
+        IOMemoryMap *bar0RestMap = nullptr;
+        IOLockLock(gLock);
+        const uint8_t *dmcMmio = (gSlots[fSlot].used && !gSlots[fSlot].gone &&
+                                  gSlots[fSlot].bar2Map && gSlots[fSlot].bar2Map->getLength() >= kMinMmioLen)
+                               ? (const uint8_t *)gSlots[fSlot].bar2Map->getVirtualAddress() : nullptr;
+        if (gSlots[fSlot].used && !gSlots[fSlot].gone && gSlots[fSlot].bar0Map) {
+            bar0RestMap = gSlots[fSlot].bar0Map;
+            bar0RestMap->retain();
+        }
+        IOLockUnlock(gLock);
+        if (dmcMmio) {
+            lsdrm_log_s3_mmio_snapshot("pre-poll", fSlot, dmcMmio);
+            for (dmcMs = 0u; dmcMs < 3000u; dmcMs++) {
+                lastDmc = k_mmio_r32(dmcMmio + 0x22cc28u);
+                if (lastDmc == 0xdeadbeefu) { dmcReady = true; break; }
+                IOSleep(1);
+            }
+            fbCfg = k_mmio_r32(dmcMmio + 0x22cc2cu);
+            if (!dmcReady) {
+                lsdrm_log_s3_mmio_snapshot("post-3000ms", fSlot, dmcMmio);
+                if (fbCfg == 0x12121212u || fbCfg == 0x24242424u) {
+                    IOLog("LsDRM: WARNING S3 resume: slot %d DMC 0x22cc28=0x%08x timeout after %u ms, but 0x22cc2c=0x%08x valid — proceeding with HW restore\n",
+                          fSlot, lastDmc, dmcMs, fbCfg);
+                    dmcReady = true;
+                    dmcFallback = true;
+                }
+            }
+        }
+        if (!dmcReady) {
+            IOLog("LsDRM: ERROR S3 resume: slot %d vid=0x%04x DMC 0x22cc28=0x%08x fbCfg=0x%08x timeout after %u ms — aborting HW restore\n",
+                  fSlot, vid, lastDmc, fbCfg, dmcMs);
+            OSSafeReleaseNULL(bar0RestMap);
+            releaseS3Bar0Backup();
+            releaseS3InvisBackup();
+            if (fS3WaitLock) {
+                IOLockLock(fS3WaitLock);
+                fS3HwState = -1;
+                IOLockWakeup(fS3WaitLock, &fS3WaitChan, false);
+                IOLockUnlock(fS3WaitLock);
+            }
+            return kIOPMAckImplied;
+        }
+
+        /* Phase A4: CPU-restore PT Arena [128..160 MiB) + BAR0 visible BO pool [160..256 MiB) STRICTLY BEFORE
+         * ls_render_recover_gpu() and BEFORE sl.suspended=false (lisuan_drv.c:985,1132; LSGKMD.sys:0x140017b91).
+         * Without this, wiped 0xffffffff PTEs have valid=1 + fb_pcie=1 -> wild host PCIe DMA! */
+        uint64_t restBytes = fS3Bar0.totalBytes;
+        uint64_t restPtB   = fS3Bar0.ptBytes;
+        uint64_t restVisB  = fS3Bar0.visBytes;
+        uint64_t r0Abs = 0ULL, r1Abs = 0ULL, rDurNs = 0ULL;
+        clock_get_uptime(&r0Abs);
+        bool bar0RestOk = restoreS3Bar0Backup(bar0RestMap);
+        clock_get_uptime(&r1Abs);
+        absolutetime_to_nanoseconds(r1Abs - r0Abs, &rDurNs);
+        OSSafeReleaseNULL(bar0RestMap);
+        if (!bar0RestOk) {
+            IOLog("LsDRM: ERROR S3 resume: slot %d PT+BAR0 restore FAILED — refusing to run against wiped 0xffffffff PTEs\n", fSlot);
+            releaseS3InvisBackup();
+            if (fS3WaitLock) {
+                IOLockLock(fS3WaitLock);
+                fS3HwState = -1;
+                IOLockWakeup(fS3WaitLock, &fS3WaitChan, false);
+                IOLockUnlock(fS3WaitLock);
+            }
+            return kIOPMAckImplied;
+        }
+        IOLog("LsDRM: S3 resume: restored PT+BAR0 (%llu KiB: pt=%lluKiB vis=%lluKiB in %llu ms)\n",
+              (unsigned long long)(restBytes >> 10), (unsigned long long)(restPtB >> 10),
+              (unsigned long long)(restVisB >> 10), (unsigned long long)(rDurNs / 1000000ULL));
+
+        /* Phase B: re-enable OS MSI event sources outside gLock BEFORE armHwMsiIrqLocked reads PCI MSI cap (NVRM.cpp:2354).
+         * fIrqArmed/fMiscIrqArmed are still 0 so filters safely ignore any early edge. */
+        if (fIntSrc)     fIntSrc->enable();
+        if (fMiscIntSrc) fMiscIntSrc->enable();
+
+        /* Phase C1: reinit MHB + CF mapping + PCIe + MMU + Ring0 + Ring1 while sl.suspended is still true
+         * (matches Linux lisuan_drv.c:1132-1142: CPU PT restore -> GPU/Ring reinit -> Ring1 GCE resident_all!) */
+        bool gpuReadyForInvis = false;
+        IOLockLock(gLock);
+        {
+            LsDRMSlot &sl1 = gSlots[fSlot];
+            if (sl1.used && !sl1.gone && sl1.suspended && sl1.hwInited && sl1.rdev && !sl1.readOnly) {
+                ls_render_recover_gpu(sl1.rdev, 0 /* S3 resume: full MHB+CF+PCIe+MMU+Ring0+Ring1 reinit */);
+                gpuReadyForInvis = true;
+            }
+        }
+        IOLockUnlock(gLock);
+
+        /* Phase C2: Ring1 GCE DMA restore of CF/CL (80 MiB) FIRST, then active Invisible VRAM spans -> GDDR6,
+         * then immediately release temporary host RAM chunks before waking WindowServer / displays! */
+        uint64_t invisRestB = 0ULL, invisRestCfB = 0ULL, invisRestInvisB = 0ULL;
+        uint32_t invisRestSlices = 0u;
+        int invisRestErr = 0;
+        bool invisRestOk = true;
+        uint64_t ir0Abs = 0ULL, ir1Abs = 0ULL, irDurNs = 0ULL;
+        clock_get_uptime(&ir0Abs);
+        if (gpuReadyForInvis) {
+            invisRestOk = restoreS3InvisBackup(&invisRestB, &invisRestCfB, &invisRestInvisB,
+                                               &invisRestSlices, &invisRestErr);
+        } else {
+            releaseS3InvisBackup();
+        }
+        clock_get_uptime(&ir1Abs);
+        absolutetime_to_nanoseconds(ir1Abs - ir0Abs, &irDurNs);
+        if (invisRestB > 0ULL || !invisRestOk) {
+            IOLog("LsDRM: S3 resume: restored invis ok=%d (%llu MiB: cf=%lluMiB invis=%lluMiB slices=%u rc=%d in %llu ms)\n",
+                  invisRestOk ? 1 : 0, (unsigned long long)(invisRestB >> 20),
+                  (unsigned long long)(invisRestCfB >> 20), (unsigned long long)(invisRestInvisB >> 20),
+                  invisRestSlices, invisRestErr, (unsigned long long)(irDurNs / 1000000ULL));
+        }
+
+        /* Phase C3: VPU/MSI HW restore, un-suspend slot, wake LsGopFB barrier */
         IOLockLock(gMailboxLock);
         IOLockLock(gVpuDecLock);
         IOLockLock(gVpuEncLock);
         IOLockLock(gLock);
         LsDRMSlot &sl = gSlots[fSlot];
         uint8_t *boostMmio = nullptr;
+        bool msiArmed = false;
+        uint32_t wakeGen = 0u;
         if (sl.used && !sl.gone && sl.suspended) {
-            if (fPci) {
-                fPci->setMemoryEnable(true);
-                fPci->setBusMasterEnable(true);
-            }
-            uint32_t dmcMs = 0;
-            bool dmcReady = false;
-            if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
-                const uint8_t *mmio = (const uint8_t *)sl.bar2Map->getVirtualAddress();
-                for (dmcMs = 0; dmcMs < 1500u; dmcMs++) {
-                    if (k_mmio_r32(mmio + 0x22cc28u) == 0xdeadbeefu) { dmcReady = true; break; }
-                    IOSleep(1);
-                }
-            }
             if (sl.hwInited && sl.rdev && !sl.readOnly) {
-                ls_render_recover_gpu(sl.rdev, 0 /* S3 resume: full MHB+CF+PCIe+MMU+Ring0 reinit */);
                 if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
                 if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
-                    armHwMsiIrqLocked((uint8_t *)sl.bar2Map->getVirtualAddress(), sl.rdev);
+                    msiArmed = armHwMsiIrqLocked((uint8_t *)sl.bar2Map->getVirtualAddress(), sl.rdev);
                 }
             }
             sl.suspended = false;
@@ -3715,8 +4633,14 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
                 boostMmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
             }
             gWakeCount++;
-            LSDRM_LOG("S3 resume #%u: slot %d dmc=%s (%u ms), MHB/MMU/Ring0/VPU restored",
-                      gWakeCount, fSlot, dmcReady ? "ready" : "timeout", dmcMs);
+            wakeGen = gWakeCount;
+            if (fS3WaitLock) {
+                IOLockLock(fS3WaitLock);
+                fS3WakeGen = wakeGen;
+                fS3HwState = 1;
+                IOLockWakeup(fS3WaitLock, &fS3WaitChan, false);
+                IOLockUnlock(fS3WaitLock);
+            }
         }
         IOLockUnlock(gLock);
         IOLockUnlock(gVpuEncLock);
@@ -3724,15 +4648,24 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
         if (boostMmio) {
             ls_gf_set_boost_lock(boostMmio, 1u);
             IOSleep(10);
-            LSDRM_LOG("MCU Boost Lock re-applied after S3 resume (arg0=3)");
         }
         IOLockUnlock(gMailboxLock);
+
+        uint64_t t1Abs = 0ULL, durNs = 0ULL;
+        clock_get_uptime(&t1Abs);
+        absolutetime_to_nanoseconds(t1Abs - t0Abs, &durNs);
+        IOLog("LsDRM: S3 resume #%u: slot %d vid=0x%04x dmc=%s(%u ms, fb=%08x) invisOk=%d total=%llu ms msi=%d dpe_hold=%d boost=%d\n",
+              wakeGen, fSlot, vid, dmcFallback ? "fbcfg-fallback" : "ready", dmcMs, fbCfg,
+              invisRestOk ? 1 : 0, (unsigned long long)(durNs / 1000000ULL),
+              msiArmed ? 1 : 0, (int)fDpeS3Hold, boostMmio ? 1 : 0);
     }
     return kIOPMAckImplied;
 }
 
 void LsDRMDevice::stop(IOService *provider) {
     PMstop();
+    releaseS3Bar0Backup();
+    releaseS3InvisBackup();
     IOMemoryMap *bar2ToFree = nullptr;
     ls_vpu_state *vpuFree = nullptr;
     if (fSlot >= 0) {
@@ -3782,6 +4715,14 @@ void LsDRMDevice::stop(IOService *provider) {
         fMsiVecNum = 0;
         gMsiVecNum = 0;
         OSSafeReleaseNULL(fWorkLoop);
+        if (fS3WaitLock) {
+            IOLockLock(fS3WaitLock);
+            fS3HwState = -1;
+            IOLockWakeup(fS3WaitLock, &fS3WaitChan, false);
+            IOLockUnlock(fS3WaitLock);
+            IOLockFree(fS3WaitLock);
+            fS3WaitLock = nullptr;
+        }
         if (fDpeSinkLock) {
             IOService *oldSink = nullptr;
             IOLockLock(fDpeSinkLock);
@@ -4597,6 +5538,138 @@ static int lsdrm_sysctl_mmio_dump SYSCTL_HANDLER_ARGS {
     return err;
 }
 
+/* 1.3.44 read-only PCIe / ReBAR / Root Port / Sibling / S3 BAR0 save estimate diagnostic */
+static int lsdrm_sysctl_pci_diag SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    const size_t kBufSz = 2048u;
+    if (!req->oldptr) {
+        return SYSCTL_OUT(req, nullptr, kBufSz);
+    }
+    char *out = (char *)k_zalloc(kBufSz);
+    if (!out) return ENOMEM;
+
+    IOPCIDevice *pci = nullptr;
+    uint32_t estSpans = 0u, estInvisSpans = 0u;
+    uint64_t estPt = 0ULL, estVis = 0ULL;
+    uint64_t estCf = 0ULL, estInvis = 0ULL;
+    char uniq[32] = "";
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (!sl.used || sl.gone || !sl.dev) continue;
+            pci = sl.dev->pciDevice();
+            if (pci) pci->retain();
+            strlcpy(uniq, sl.unique, sizeof(uniq));
+            if (sl.rdev) {
+                estSpans      = ls_render_get_s3_bar0_spans(sl.rdev, nullptr, 0u, &estPt, &estVis);
+                estInvisSpans = ls_render_get_s3_invis_spans(sl.rdev, nullptr, 0u, &estCf, &estInvis);
+            }
+            break;
+        }
+        IOLockUnlock(gLock);
+    }
+
+    size_t pos = 0u;
+#define APPEND_P(...) do { \
+        if (pos + 1u < kBufSz) { \
+            size_t rem = kBufSz - pos; \
+            int n = snprintf(out + pos, rem, __VA_ARGS__); \
+            if (n > 0) pos += ((size_t)n < rem) ? (size_t)n : (rem - 1u); \
+        } \
+    } while (0)
+
+    if (!pci) {
+        APPEND_P("\nLsDRM PCI RO-Diag: no active device\n");
+    } else {
+        IOByteCount pmOff = 0, pcieOff = 0;
+        pci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &pmOff);
+        pci->extendedFindPCICapability(kIOPCIPCIExpressCapability, &pcieOff);
+        uint16_t vid    = pci->configRead16(kIOPCIConfigVendorID);
+        uint16_t did    = pci->configRead16(kIOPCIConfigDeviceID);
+        uint16_t cmd    = pci->configRead16(kIOPCIConfigCommand);
+        uint16_t pmcsr  = pmOff   ? pci->configRead16(pmOff + 4u)     : 0u;
+        uint16_t lnksta = pcieOff ? pci->configRead16(pcieOff + 0x12u) : 0u;
+        uint32_t bar[6] = {};
+        for (int i = 0; i < 6; i++) bar[i] = pci->configRead32(0x10u + (uint32_t)i * 4u);
+        uint32_t romBar = pci->configRead32(0x30u);
+
+        APPEND_P("\nLsDRM 1.3.45 PCI RO-Diag (%s): vid=%04x did=%04x cmd=%04x pm@%x=%04x lnksta=%04x\n",
+                 uniq, vid, did, cmd, (unsigned)pmOff, pmcsr, lnksta);
+        APPEND_P("  BAR0=%08x/%08x BAR2=%08x/%08x BAR4=%08x/%08x ROM=%08x\n",
+                 bar[1], bar[0], bar[3], bar[2], bar[5], bar[4], romBar);
+
+        uint32_t rbOff[6] = {}, rbCap[6] = {}, rbCtl[6] = {}, rbCount = 0u;
+        for (uint32_t off = 0x100u, n = 0u; off >= 0x100u && off < 0x1000u && n < 64u; n++) {
+            uint32_t h = pci->extendedConfigRead32(off);
+            if (h == 0u || h == 0xffffffffu) break;
+            if ((h & 0xffffu) == 0x15u) {
+                uint32_t nbars = (pci->extendedConfigRead32(off + 8u) >> 5) & 7u;
+                if (nbars > 6u) nbars = 6u;
+                for (uint32_t i = 0u; i < nbars; i++) {
+                    rbOff[i] = off + 8u + i * 8u;
+                    rbCap[i] = pci->extendedConfigRead32(off + 4u + i * 8u);
+                    rbCtl[i] = pci->extendedConfigRead32(rbOff[i]);
+                }
+                rbCount = nbars;
+                break;
+            }
+            off = (h >> 20) & 0xfffu;
+        }
+        APPEND_P("  ReBAR(n=%u):", rbCount);
+        for (uint32_t i = 0u; i < rbCount; i++) {
+            uint32_t szExp = (rbCtl[i] >> 8) & 0x3fu;
+            uint32_t szMb  = (szExp < 20u) ? (1u << szExp) : 0u;
+            APPEND_P(" @%x=%08x(BAR%u=%uMiB,cap=%08x)", rbOff[i], rbCtl[i], rbCtl[i] & 7u, szMb, rbCap[i]);
+        }
+        APPEND_P("\n");
+
+        IOService *pp = pci->getProvider();
+        IOPCIDevice *rp = pp ? OSDynamicCast(IOPCIDevice, pp->getProvider()) : nullptr;
+        if (rp) {
+            uint32_t w[6] = {};
+            for (int i = 0; i < 6; i++) w[i] = rp->configRead32(0x18u + (uint32_t)i * 4u);
+            APPEND_P("  RootPort %s cmd=%04x win18..2c=%08x %08x %08x %08x %08x %08x\n",
+                     rp->getName(), rp->configRead16(kIOPCIConfigCommand),
+                     w[0], w[1], w[2], w[3], w[4], w[5]);
+        } else {
+            APPEND_P("  RootPort: (none)\n");
+        }
+
+        APPEND_P("  Siblings:");
+        OSIterator *kids = pp ? pp->getChildIterator(gIOServicePlane) : nullptr;
+        int sibCnt = 0;
+        if (kids) {
+            const UInt8 sb = pci->getBusNumber(), sd = pci->getDeviceNumber(), sf = pci->getFunctionNumber();
+            while (OSObject *e = kids->getNextObject()) {
+                IOPCIDevice *d = OSDynamicCast(IOPCIDevice, e);
+                if (!d || d == pci) continue;
+                if (d->getBusNumber() != sb || d->getDeviceNumber() != sd || d->getFunctionNumber() == sf) continue;
+                APPEND_P(" %s(%u:%u:%u %04x:%04x cmd=%04x)",
+                         d->getName(), d->getBusNumber(), d->getDeviceNumber(), d->getFunctionNumber(),
+                         d->configRead16(kIOPCIConfigVendorID), d->configRead16(kIOPCIConfigDeviceID),
+                         d->configRead16(kIOPCIConfigCommand));
+                sibCnt++;
+            }
+            kids->release();
+        }
+        if (sibCnt == 0) APPEND_P(" (none)");
+        APPEND_P("\n  S3 BAR0 save est: pt=%llu KiB + vis=%llu KiB = %llu KiB (%u spans)\n",
+                 (unsigned long long)(estPt >> 10), (unsigned long long)(estVis >> 10),
+                 (unsigned long long)((estPt + estVis) >> 10), estSpans);
+        APPEND_P("  S3 invis save est: cf=%llu MiB + invis=%llu MiB = %llu MiB (%u spans, s3_invis=%d)\n",
+                 (unsigned long long)(estCf >> 20), (unsigned long long)(estInvis >> 20),
+                 (unsigned long long)((estCf + estInvis) >> 20), estInvisSpans, gS3InvisEnabled);
+        pci->release();
+    }
+#undef APPEND_P
+
+    out[pos] = '\0';
+    int err = SYSCTL_OUT(req, out, pos + 1u);
+    k_zfree(out);
+    return err;
+}
+
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_submits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 9,  lsdrm_sysctl_stat, "IU", "LsDRM total Ring0 submits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 10, lsdrm_sysctl_stat, "IU", "LsDRM active cross-process shared VRAM IOSurfaces");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ring_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 11, lsdrm_sysctl_stat, "IU", "LsDRM Ring0 head space backpressure waits");
@@ -4636,6 +5709,8 @@ SYSCTL_INT (_debug, OID_AUTO, lsdrm_cf_probe_gl2,   CTLFLAG_RW | CTLFLAG_LOCKED,
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_probe,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cf_probe, "A", "LsDRM 1.3.26 read-only 6-MHB+Cl_illegal+DMC+PTE+512B VRAM probe");
 SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_mmio_addr,      CTLFLAG_RW | CTLFLAG_LOCKED, &gMmioDumpAddr, "Generic BAR2 MMIO RO-dump 4B-aligned byte offset");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mmio_dump,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mmio_dump, "A", "LsDRM 1.3.26 read-only 256B BAR2 MMIO dumper");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pci_diag,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_pci_diag,  "A", "LsDRM 1.3.45 read-only PCIe/ReBAR/RootPort/S3-save diagnostic");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_invis,       CTLFLAG_RW | CTLFLAG_LOCKED, &gS3InvisEnabled, 0, "Enable S3 Phase 3 Ring1 GCE DMA save/restore of CF/CL + Invisible VRAM (1=on, 0=Phase 2 only)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_page,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_huge_page,"I",  "Enable 7G100 64 KiB VRAM huge pages (0/1, default 1, -lsnohugepage overrides)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pt_l2_64k,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 23, lsdrm_sysctl_stat,     "IU", "LsDRM active 64 KiB huge-page L2 PT pages");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_bos,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 24, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative VRAM BOs mapped with 64 KiB huge pages");
@@ -4772,6 +5847,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cf_probe);
         sysctl_register_oid(&sysctl__debug_lsdrm_mmio_addr);
         sysctl_register_oid(&sysctl__debug_lsdrm_mmio_dump);
+        sysctl_register_oid(&sysctl__debug_lsdrm_pci_diag);
+        sysctl_register_oid(&sysctl__debug_lsdrm_s3_invis);
         sysctl_register_oid(&sysctl__debug_lsdrm_huge_page);
         sysctl_register_oid(&sysctl__debug_lsdrm_pt_l2_64k);
         sysctl_register_oid(&sysctl__debug_lsdrm_huge_bos);
@@ -4830,7 +5907,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.40 DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.45 S3-Phase3-Invis+CF-GCE-DMA + Phase2-PT+BAR0 + ReBAR-Restore + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -4889,6 +5966,8 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cf_probe);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_addr);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_dump);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_pci_diag);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_s3_invis);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_page);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pt_l2_64k);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_bos);
@@ -4957,4 +6036,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.40", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.44", lsdrm_kmod_start, lsdrm_kmod_stop) }

@@ -1,5 +1,5 @@
 /*
- * LsAudio v1.0.2 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
+ * LsAudio v1.0.4 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
  *
  * Architecture:
  *   - Pure standalone IOAudioDevice + IOAudioEngine kext linking ONLY Apple public KPIs
@@ -55,10 +55,11 @@
 #include <sys/sysctl.h>
 
 #include "lsaudio_hda.h"
+#include "../ls-drm/ls_drm_blit_abi.h"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.2", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.4", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -314,6 +315,17 @@ class LsAudioDevice : public IOAudioDevice {
 
     bool                          fSysctlInstalled = false;
     volatile bool                 fStopping        = false;
+    volatile bool                 fInS3            = false;
+    volatile bool                 fNeedsWakeReinit = false;
+    bool                          fIntDisabledForS3 = false;
+    uint32_t                      fWakeRetryTicks  = 0;
+    IOReturn                      fLastWakeDrmRc   = kIOReturnSuccess;
+    uint16_t                      fLastWakeVid     = 0;
+    uint16_t                      fLastWakeGcap    = 0;
+    bool                          fS3PciSaved      = false;
+    uint32_t                      fS3PmOff         = 0;
+    uint32_t                      fS3Bar0Lo        = 0;
+    uint32_t                      fS3Bar0Hi        = 0;
 
     uint8_t mmioR8(uint32_t off) const {
         return *(volatile const uint8_t *)(fMmio + off);
@@ -880,7 +892,7 @@ private:
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *src) {
         (void)src;
         LsAudioDevice *me = (LsAudioDevice *)owner;
-        if (!me || me->fStopping || !me->fMmio) return false;
+        if (!me || me->fStopping || me->fInS3 || me->fNeedsWakeReinit || !me->fMmio) return false;
 
         uint32_t intsts = me->mmioR32(HDA_REG_INTSTS);
         if ((intsts & HDA_INTSTS_GIS) == 0u) return false;
@@ -929,17 +941,117 @@ private:
         }
     }
 
-    /* Periodic hotplug poller: 1 Hz during first 10s after boot/wake (fast catch-up with LsGopFB),
+    /* 1.0.3 Deferred S3 wake recovery running asynchronously on LsAudio's own IOWorkLoop (never on the
+     * shared PM thread where HDAU@0,1 wakes before GFX0@0,0 restores ReBAR 0x940->0x840 and un-swallows
+     * HDAU BAR0 0x84A00000). Waits for LsDRM barrier, restores PCI D0/BAR0, resets HDA + CORB/RIRB,
+     * powers up codec AFG to D0, and re-enables PCIe MSI via fIntSrc->enable(). */
+    bool performDeferredWakeReinit() {
+        if (fStopping || fInS3) return false;
+
+        /* 1. Synchronize with LsDRM S3 resume barrier (safe off PM thread) */
+        bool drmReady = true;
+        uint32_t wakeGen = 0u;
+        fLastWakeDrmRc = kIOReturnSuccess;
+        OSDictionary *match = IOService::serviceMatching("LsDRMDevice");
+        if (match) {
+            IOService *drm = IOService::copyMatchingService(match);
+            match->release();
+            if (drm) {
+                IOReturn wr = drm->callPlatformFunction(LS_DRM_S3_WAIT_READY_FN, false,
+                                                        (void *)(uintptr_t)2000u,
+                                                        &wakeGen, nullptr, nullptr);
+                fLastWakeDrmRc = wr;
+                /* Accept kIOReturnUnsupported fallback for older LsDRM builds without S3 barrier */
+                drmReady = (wr == kIOReturnSuccess || wr == kIOReturnUnsupported);
+                drm->release();
+            }
+        }
+        if (!drmReady) {
+            fWakeRetryTicks++;
+            return false;
+        }
+
+        /* 2. Verify HDAU@0,1 PCI VID, ensure D0 + saved BAR0 + Mem/BusMaster */
+        fLastWakeVid = fPci ? fPci->configRead16(kIOPCIConfigVendorID) : 0u;
+        if (!fPci || fLastWakeVid != LSAUDIO_PCI_VENDOR_ID) {
+            fWakeRetryTicks++;
+            return false;
+        }
+        if (fS3PmOff != 0u) {
+            uint16_t pmcsr = fPci->configRead16(fS3PmOff + 4u);
+            if ((pmcsr & 0x3u) != 0u) {
+                fPci->configWrite16(fS3PmOff + 4u, (uint16_t)(pmcsr & ~0x3u));
+                IOSleep(10);
+            }
+        }
+        if (fS3PciSaved) {
+            uint32_t curLo = fPci->configRead32(0x10u);
+            uint32_t curHi = fPci->configRead32(0x14u);
+            if (curLo != fS3Bar0Lo || curHi != fS3Bar0Hi) {
+                uint16_t cmd = fPci->configRead16(kIOPCIConfigCommand);
+                fPci->configWrite16(kIOPCIConfigCommand, (uint16_t)(cmd & ~0x2u));
+                fPci->configWrite32(0x10u, fS3Bar0Lo);
+                fPci->configWrite32(0x14u, fS3Bar0Hi);
+            }
+        }
+        fPci->setMemoryEnable(true);
+        fPci->setBusMasterEnable(true);
+
+        /* 3. Verify HDA MMIO is live (not 0xFFFF swallowed/offline) & reset controller + CORB/RIRB */
+        fLastWakeGcap = fMmio ? mmioR16(HDA_REG_GCAP) : 0xFFFFu;
+        if (!fMmio || fLastWakeGcap == 0xFFFFu || !resetController() || fGcap == 0xFFFFu) {
+            fWakeRetryTicks++;
+            return false;
+        }
+
+        /* 4. Power up codec AFG to D0 (mirrors discoverCodecAndRoutes line 658) */
+        if (fRouteCount > 0u && fCodecAddr != 0xFFu) {
+            sendVerb12(fCodecAddr, fRoutes[0].afgNid, HDA_VERB_SET_POWER_STATE, 0x00u);
+            IODelay(500);
+        }
+
+        __atomic_store_n(&fPendingIrqMask, 0u, __ATOMIC_RELEASE);
+        fNeedsWakeReinit = false;
+        fBootPollTicks   = 0u;
+
+        /* 5. Re-enable OS MSI interrupt source so IOPCIFamily reprograms HDAU PCIe MSI cap */
+        if (fIntSrc && fIntDisabledForS3) {
+            fIntSrc->enable();
+            fIntDisabledForS3 = false;
+        }
+
+        LSAUD_LOG("S3 wake HW restore OK (drmGen=%u gcap=0x%04x statests=0x%04x corb=%d retries=%u)",
+                  wakeGen, (unsigned)fGcap, (unsigned)fStatests, fUseCorbRirb ? 1 : 0, fWakeRetryTicks);
+        return true;
+    }
+
+    /* Periodic hotplug poller: 1 Hz during first 20s after boot/wake (catches LsGopFB ELD writes),
      * then 2s steady-state to publish newly plugged monitors and unpublish unplugged ones. */
     static void eldRefreshFired(OSObject *owner, IOTimerEventSource *sender) {
         LsAudioDevice *me = OSDynamicCast(LsAudioDevice, owner);
-        if (!me || me->fStopping) return;
+        if (!me || me->fStopping || me->fInS3) return;
+
+        if (me->fNeedsWakeReinit) {
+            if (!me->performDeferredWakeReinit()) {
+                if (!me->fStopping && !me->fInS3 && sender) {
+                    if (me->fWakeRetryTicks < 20u) {
+                        sender->setTimeoutMS(500u);
+                    } else {
+                        LSAUD_LOG("WARNING: S3 wake HW restore timed out after %u retries (drmRc=0x%x vid=0x%04x gcap=0x%04x)",
+                                  me->fWakeRetryTicks, (unsigned)me->fLastWakeDrmRc,
+                                  (unsigned)me->fLastWakeVid, (unsigned)me->fLastWakeGcap);
+                        me->fNeedsWakeReinit = false;
+                    }
+                }
+                return;
+            }
+        }
 
         const bool fast = me->syncHotplugEngines();
 
-        if (!me->fStopping && sender) {
+        if (!me->fStopping && !me->fInS3 && sender) {
             me->fBootPollTicks++;
-            const uint32_t nextMs = fast ? 500u : ((me->fBootPollTicks < 10u) ? 1000u : 2000u);
+            const uint32_t nextMs = fast ? 500u : ((me->fBootPollTicks < 30u) ? 1000u : 2000u);
             sender->setTimeoutMS(nextMs);
         }
     }
@@ -1093,7 +1205,7 @@ public:
         }
 
         registerSysctls();
-        LSAUD_DBG("v1.0.2 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
+        LSAUD_DBG("v1.0.4 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
                   fRouteCount, (unsigned)gLsAudioPublished, (unsigned)gLsAudioEldMask,
                   fCodecVendorId, gLsAudioMsi, fExposeAllPins ? 1 : 0);
         return true;
@@ -1104,20 +1216,40 @@ public:
                                      UInt32 *microsecondsUntilComplete) override {
         (void)microsecondsUntilComplete;
         if (newPowerState == kIOAudioDeviceSleep && oldPowerState != kIOAudioDeviceSleep) {
+            fInS3            = true;
+            fNeedsWakeReinit = true;
+            fWakeRetryTicks  = 0u;
             if (fEldTimer) fEldTimer->cancelTimeout();
+            if (fIntSrc && !fIntDisabledForS3) {
+                fIntSrc->disable();
+                fIntDisabledForS3 = true;
+            }
+            if (fPci) {
+                IOByteCount pmOff = 0;
+                fS3PmOff    = (fPci->extendedFindPCICapability(kIOPCIPowerManagementCapability, &pmOff) != 0)
+                            ? (uint32_t)pmOff : 0u;
+                fS3Bar0Lo   = fPci->configRead32(0x10u);
+                fS3Bar0Hi   = fPci->configRead32(0x14u);
+                fS3PciSaved = true;
+            }
             if (fMmio) {
                 mmioW32(HDA_REG_INTCTL, 0u);
                 mmioW8(HDA_REG_CORBCTL, 0u);
                 mmioW8(HDA_REG_RIRBCTL, 0u);
             }
-        } else if (newPowerState == kIOAudioDeviceActive && oldPowerState == kIOAudioDeviceSleep) {
-            if (fPci) {
-                fPci->setMemoryEnable(true);
-                fPci->setBusMasterEnable(true);
-            }
-            resetController();
-            fBootPollTicks = 0u;
-            if (fEldTimer) fEldTimer->setTimeoutMS(1000u);
+            LSAUD_LOG("S3 suspend: HDA quiesced (old=%u bar0=%08x/%08x)",
+                      (unsigned)oldPowerState, fS3Bar0Hi, fS3Bar0Lo);
+        } else if (oldPowerState == kIOAudioDeviceSleep && newPowerState != kIOAudioDeviceSleep) {
+            /* 1.0.3: Handle BOTH Sleep(0)->Idle(1) AND Sleep(0)->Active(2), and defer all MMIO/reset
+             * off the shared PM thread onto our own IOWorkLoop timer so LsDRM restores GFX0 ReBAR
+             * (0x940->0x840) and un-swallows HDAU BAR0 (0x84A00000) first with zero deadlock. */
+            fInS3            = false;
+            fNeedsWakeReinit = true;
+            fBootPollTicks   = 0u;
+            fWakeRetryTicks  = 0u;
+            if (fEldTimer) fEldTimer->setTimeoutMS(500u);
+            LSAUD_LOG("S3 wake (%u->%u): scheduled deferred HDA restore on workloop",
+                      (unsigned)oldPowerState, (unsigned)newPowerState);
         }
         return kIOReturnSuccess;
     }
@@ -1351,7 +1483,7 @@ IOReturn LsAudioEngine::performFormatChange(IOAudioStream *audioStream,
 }
 
 IOReturn LsAudioEngine::performAudioEngineStart() {
-    if (!fDev || !fDev->fMmio || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
+    if (!fDev || !fDev->fMmio || fDev->fInS3 || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
 
     const uint16_t sdFmt = lsaudio_encode_fmt(fSampleRate, fBitDepth, 2u);
     if (sdFmt == 0u) {

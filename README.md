@@ -45,7 +45,7 @@
 | ✅ | 稳定性 | GPU Hang 硬件软复位、Guilty VM 故障隔离 & VPU 恢复（`LsDRM 1.3.28`） | 完整移植 `gf_reset_hw`（92 步 MMIO 逐位校验），软复位后自动重建 VC9000D/E VCMD；`1.3.28` 新增 **Guilty VM 故障隔离**（失控进程断路保护桌面不连坐）与 `LsDRMGetTelemetry` 遥测接口 |
 | ✅ | 中断/节能 | 双向量 PCIe MSI（Vector 0 围栏快路径 + Vector 1 杂项故障/热告警）+ A1 硬件时钟门控（`LsDRM 1.3.32`） | `1.3.29–1.3.31` 接入 PCIe MSI 围栏中断默认开启（`debug.lsdrm_irq_wait=1`）与 A1 硬件时钟门控（`debug.lsdrm_cg=1`，`-lscgoff`）；**`1.3.32` 启用 2-Vector MSI**（`configureInterrupts(2,2)` 取末尾 2 槽，实机 `debug.lsdrm_msi_vecs=2`）：Vector 0 走 `ls_gf_clear_fence_irq()` 围栏快路径，Vector 1 接管 MHB 页错误/`Cl_illegal`（`debug.lsdrm_mhb_{pf,cl_ill}`）、MCU 高温告警（`debug.lsdrm_irq_therm`）与可选 DPE 显示中断（`debug.lsdrm_irq_dpe_en=0/1`），VPU VCMD `0x3c000000` 强制屏蔽，双向量独立风暴熔断，`-lsnomiscirq` 急停 |
 | ✅ | 监控 | 活动监视器整卡 + 逐进程 GPU 统计 & `LisuanMonitor.app`（`LsDRM 1.3.16` + `LsAccel 1.1.10`） | 系统活动监视器 GPU 标签页 / `⌘4` 历史曲线支持整卡占用率、温度、风扇、VRAM 与**逐进程 `% GPU` / `GPU 时间`**（经 `LsVkProcSubmitter : IOAccelSubmitter2` 实时发布，实机 11 进程验通，支持 `-lsprocstatsoff`）；`LisuanMonitor.app`（`1.0.1` 金色 7G 图标）提供 6 路片上温度、功耗、电压、7 路频率与 25 Hz 占用率 |
-| ⬜ | 电源 | 整机 S3 睡眠 / 唤醒实机验收 | `LsDRM 1.3.0` `setPowerState` 框架已合入，待实机完成 `pmset sleepnow` 唤醒验证 |
+| ✅ | 电源 | 整机 S3 睡眠 / 唤醒全栈支持（`LsDRM 1.3.45` + `LsGopFB 1.2.21` + `LsAudio 1.0.4`） | 完整支持真机 ACPI S3 睡眠与唤醒：休眠前由 Ring1 GCE DMA 保存 80 MiB 硬件 CF/CL 压缩表 + 全部活跃 Invisible VRAM（2.1–2.6 GiB 约 `546–672 ms`）并 CPU 保存 PT Arena + BAR0 显存；唤醒时先静音 `HDAU@0,1` 恢复 7G100 `ExtCap 0x15` ReBAR（`0x940→0x840`）与 `BAR0..5`（DMC 0 ms 就绪），14–16 ms 写回 PT+BAR0、`425–524 ms` GCE DMA 写回全部 CF/CL 与显存并立即释放临时内存（支持 `debug.lsdrm_s3_invis=0/1` 热开关与 OOM 安全回退）；`LsGopFB 1.2.21` 经 `LsDRMS3WaitReady` 屏障执行 `display_device_hw_init`（4 ms）+ 双屏 S3 modeset（4K@120Hz + 2K@60Hz 零花屏）+ `familyDidWake` + 光标恢复；`LsAudio 1.0.4` 异步恢复 HDA 控制器、AFG D0 与 PCIe MSI（73 ms 零重试、`eld_mask=9`/`published=9`、纯 MSI 播放零掉线），全程 `mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0` |
 | ✅ | 性能 | 4K@120Hz 桌面提交与 `WindowServer` 合成开销优化（P1-A + P1-B + P3） | 已完成 Compute PSO 缓存（`6.9×`）、异步上传池与查询缓存（`2.71×`）、独立硬件拷贝环 Ring1（`RB_INDEX_GCE`，`WindowServer` Ring0 GPU **`-59.6%`**）、内核 `pa0`/`OSSymbol` 预缓存及 2D Tiled 跨进程共享显存 + GCE 硬件 2D 解块（`debug.lsdrm_surfshare=1` 可热开） |
 | ✅ | 音频 | DP / HDMI 原生硬件音频输出与按需热插拔发布（PCI `4c54:5010`，`LsAudio 1.0.1` + `LsGopFB 1.2.16`） | 独立原生 `IOAudioFamily` 驱动（零 Lilu / 零 AppleALC / 零 AppleHDA 补丁，与板载 Realtek 声卡完全共存），直驱 7G100 HDA 控制器（`GCAP=0x4001` 4 路 OSS / 64OK、Codec `0x4c545020` @ CAD 1）与 GPU HAU ELD FIFO；`1.0.1` 支持**按需热插拔动态发布**（仅在声音设置显示已接显示器 `DELL U2725QE` / `HD270 DP`，未接空 DP 口自动隐藏，按端口分配稳定 `GlobalUniqueID`，`-lsaudioallpins` 可强制显示全 4 口），支持 44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器（0 LSB 误差）+ 原生系统音量滑块/静音、纯 MSI 硬件中断（`msi=1`、`timer_cnt=0`），支持 `-lsaudiooff` 急停 |
 | ✅ | 媒体 | 硬件视频解码引擎（VC9000D VCMD + `gf_drv_video.so`） | 已在 macOS 15 真机跑通 22 个硬件 Profile，H.264 128×128 首帧硬件解码 NV12 像素与 FFmpeg 软解 **0 误差（`max_diff=0`）** |
@@ -57,7 +57,7 @@
 | ✅ | 稳定性 | `LsDRM` Ring0 流控 / `kcmd` 防覆写 / 真 `drm_syncobj` / 高 DMA 上限与 WindowServer 40s Watchdog 根治（`LsDRM 1.3.26` + `libvulkan_lisuan 6ED78880`） | 补齐 Ring0 `mmio_head` 空间校验、64 KiB `kcmd`（2048 槽）退休保护、非强抢无锁 `procid` 驱逐、真实 `LS_GF_CS` `signal_objects` + `DRM_IOCTL_SYNCOBJ_WAIT`、WindowServer/Blit 高优直通与 `hw_limit=4`（普通应用双在途防串行限流）；`1.3.21+` 进一步将 `LS_MAX_DMA_PER_CS` 提至 `1000`、`LS_MAX_CS_SYNCOBJS` 提至 `256`（`>16` 堆路径降栈）、保护 VPU `dma_count==0` 分发不误劫持 GFX 围栏、新增 `LS_GF_CS` 错误日志与 `WAIT_SUBMIT >5s` 二进制 syncobj 排空兜底，实机 `reset_count=0`、`syncobj_timeouts=0`、`--ws-preflight 9/9 PASS` |
 | ✅ | 进阶 | 超频模式开关（MCU Boost Lock：1836 → 1998 MHz，`LsDRM 1.3.28` + `LisuanMonitor`） | 已接入 7G100 MCU 邮箱 Boost 锁定接口并在 `LisuanMonitor.app` 提供交互开关 |
 | ✅ | 中断 | MSI 杂项向量（Vector 1：MHB 故障 / 热告警 / 可选显示 IRQ，`LsDRM 1.3.32`） | 已冷启实机验通（`debug.lsdrm_msi_vecs=2`，`ioreg` 连续双向量 `0x0a/0x0b`，`verify_hw_primitives` 55/55 逐 MMIO 一致，`spurious=0`/`storm=0`/`mhb_pf=0`/`reset_count=0`） |
-| ⬜ | 体验 | 全栈内核日志默认静默（`-lsverbose` 开关） | 日常运行零多余内核日志 |
+| ✅ | 体验 | 全栈内核日志默认静默（`-lsverbose` 启动参数 + 运行期 RW `sysctl`，`LsDRM 1.3.38+` / `LsAccel 1.1.14` / `LsGopFB 1.2.17+` / `LsAudio 1.0.2+`） | 日常运行零多余内核日志，故障/告警/复位始终保留，支持 `-lsverbose` 与运行期 `debug.ls*_verbose=0/1` 热切 |
 
 ---
 
@@ -73,12 +73,12 @@
 |   libvulkan_lisuan.dylib (ls-vk-bridge)          |                |
 |   -> ELF Host: libvulkan_gf.so + libSC.so        | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.13)         |   LsAudio.kext (1.0.1)          |
-|   IOAccelerator 代理/遥测/限速  |   按需热插拔 IOAudioFamily 音频 |
+|   LsAccel.kext (1.1.14)         |   LsAudio.kext (1.0.4)          |
+|   IOAccelerator 代理/遥测/限速  |   按需热插拔 + S3 恢复 DP 音频  |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.37)                      |
-| (1.2.16)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE 2D) · MSI2|
-| VRR/HDR/HAU/RGB|  Clock Gating · Boost · Guilty VM · VPU并锁 · 遥测|
+| LsGopFB.kext   |         LsDRM.kext (1.3.45)                      |
+| (1.2.21)       |  MMU/PT(64K) · DCC/CF · Ring0+Ring1(GCE 2D) · MSI2|
+| VRR/HDR/HAU/S3 |  Clock Gating · Boost · Guilty VM · VPU并锁 · S3  |
 +----------------+--------------------------------------------------+
 |     Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006 & 4c54:5010)   |
 +-------------------------------------------------------------------+

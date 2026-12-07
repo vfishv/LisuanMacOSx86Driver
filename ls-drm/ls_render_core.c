@@ -288,6 +288,7 @@ struct ls_render_dev {
     /* Invisible VRAM free-list [cf_vram_off + cf_reserve .. vram_total - gap_size) for dom_invisual_vram (dom=2) */
     vram_span     invis_spans[LS_MAX_VRAM_SPANS];
     uint32_t      invis_nspans;
+    uint64_t      invis_vram_base;
     uint64_t      invis_vram_size;
     uint64_t      invis_vram_used;
 
@@ -1386,13 +1387,16 @@ int ls_render_walk_pt_owner(const ls_render_dev *d, uint64_t owner_id, uint64_t 
     uint16_t l0 = (uint16_t)((gpu_va >> 32) & 0xffu);
     uint16_t l1 = (uint16_t)((gpu_va >> 22) & 0x3ffu);
 
+    if (vm->pt_l0_vram_off + LS_PAGE_SIZE > d->env.visual_vram_size) return -EFAULT;
     uint32_t e0 = vram_u32_ptr(d, vm->pt_l0_vram_off)[l0];
     if (!(e0 & 1u)) return -ENOENT;
     uint64_t l1_off = (uint64_t)(e0 >> 6) << LS_PAGE_SHIFT;
+    if (l1_off + LS_PAGE_SIZE > d->env.visual_vram_size) return -EFAULT;
 
     uint32_t e1 = vram_u32_ptr(d, l1_off)[l1];
     if (!(e1 & 1u)) return -ENOENT;
     uint64_t l2_off = (uint64_t)(e1 >> 6) << LS_PAGE_SHIFT;
+    if (l2_off + LS_PAGE_SIZE > d->env.visual_vram_size) return -EFAULT;
 
     int is_64k = (e1 & 0x20u) != 0u; /* L1 PDE bit5 = Page_size (MEM_TYPE_64KB, lisuan_vm_cpu.c:61) */
     uint16_t l2 = is_64k ? (uint16_t)((gpu_va >> LS_HUGE_PAGE_SHIFT) & 0x3fu)
@@ -2205,6 +2209,7 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
         d->cf_slot_num     = (uint32_t)(cf_sz / (uint64_t)cf_cell_sz);
         d->cf_spans[0]     = (vram_span){ 0ULL, (uint64_t)d->cf_slot_num, 1 };
         d->cf_nspans       = 1u;
+        d->invis_vram_base = invis_start;
         d->invis_vram_size = usable_top - invis_start;
         d->invis_spans[0]  = (vram_span){ invis_start, d->invis_vram_size, 1 };
         d->invis_nspans    = 1;
@@ -2216,6 +2221,7 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
         d->cf_cell_size    = cf_cell_sz;
         d->cf_slot_num     = 0;
         d->cf_nspans       = 0;
+        d->invis_vram_base = 0;
         d->invis_vram_size = 0;
         d->invis_nspans    = 0;
     }
@@ -3330,7 +3336,10 @@ int ls_render_cf_probe_read(ls_render_dev *d, uint64_t src_vram_off, uint32_t by
     int sp_rc = ring1_check_space(d, rb_bytes);
     if (sp_rc != 0) {
         if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
-        sp_rc = ring1_check_space(d, rb_bytes);
+        for (uint32_t rw = 0u; rw < 100u && sp_rc == -EAGAIN; rw++) {
+            if (d->env.udelay_fn) d->env.udelay_fn(10u);
+            sp_rc = ring1_check_space(d, rb_bytes);
+        }
         if (sp_rc != 0) return sp_rc;
     }
 
@@ -4597,5 +4606,359 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
     d->pageoff_last_fence = d->last_fence;
     if (target_fence_out)   *target_fence_out   = d->last_fence;
     if (fence_vram_off_out) *fence_vram_off_out = d->fence_vram_off;
+    return 0;
+}
+
+uint32_t ls_render_get_s3_bar0_spans(const ls_render_dev *d,
+                                     ls_s3_vram_span *out_spans, uint32_t max_spans,
+                                     uint64_t *pt_bytes_out, uint64_t *vis_bytes_out) {
+    if (pt_bytes_out)  *pt_bytes_out  = 0ULL;
+    if (vis_bytes_out) *vis_bytes_out = 0ULL;
+    if (!d || !d->hw_inited) return 0u;
+
+    uint32_t count     = 0u;
+    uint64_t pt_bytes  = 0ULL;
+    uint64_t vis_bytes = 0ULL;
+
+    /* 1. PT Arena [vram_reserve_low .. pt_arena_cur) — mandatory L0/L1/L2 page tables & Ring0/Ring1 buffers */
+    uint64_t pt_off = d->env.vram_reserve_low;
+    uint64_t pt_lim = d->pt_arena_end;
+    if (pt_lim > d->env.visual_vram_size) pt_lim = d->env.visual_vram_size;
+    uint64_t pt_cur = d->pt_arena_cur;
+    if (pt_cur > pt_lim) pt_cur = pt_lim;
+    if (pt_cur > pt_off) {
+        pt_bytes = pt_cur - pt_off;
+        if (out_spans) {
+            if (count < max_spans) {
+                out_spans[count].off  = pt_off;
+                out_spans[count].size = pt_bytes;
+                count++;
+            }
+        } else {
+            count++;
+        }
+    }
+
+    /* 2. BAR0 CPU-visible BO pool [pt_arena_end .. visual_vram_size): exact complement of free-list d->spans[] */
+    uint64_t pool_lo = d->pt_arena_end;
+    uint64_t pool_hi = d->env.visual_vram_size;
+    if (pool_hi > pool_lo) {
+        uint64_t last_used_end = pool_lo;
+        uint64_t cur = pool_lo;
+        for (uint32_t i = 0u; i < d->nspans; i++) {
+            uint64_t f_off = d->spans[i].off;
+            uint64_t f_end = f_off + d->spans[i].size;
+            if (f_off < cur)     f_off = cur;
+            if (f_off > pool_hi) f_off = pool_hi;
+            if (f_off > cur)     last_used_end = f_off;
+            if (f_end > cur)     cur = f_end;
+            if (cur >= pool_hi)  break;
+        }
+        if (cur < pool_hi) last_used_end = pool_hi;
+
+        cur = pool_lo;
+        for (uint32_t i = 0u; i < d->nspans; i++) {
+            uint64_t f_off = d->spans[i].off;
+            uint64_t f_end = f_off + d->spans[i].size;
+            if (f_off < cur)     f_off = cur;
+            if (f_off > pool_hi) f_off = pool_hi;
+            if (f_off > cur) {
+                uint64_t len = f_off - cur;
+                if (out_spans && max_spans > 0u) {
+                    if (count + 1u < max_spans) {
+                        out_spans[count].off  = cur;
+                        out_spans[count].size = len;
+                        count++;
+                        vis_bytes += len;
+                    } else if (count < max_spans) {
+                        /* Overflow fallback: merge remaining active spans into one bounding span so zero live bytes drop */
+                        uint64_t tail_len = (last_used_end > cur) ? (last_used_end - cur) : len;
+                        out_spans[count].off  = cur;
+                        out_spans[count].size = tail_len;
+                        count++;
+                        vis_bytes += tail_len;
+                        cur = last_used_end;
+                        break;
+                    }
+                } else {
+                    count++;
+                    vis_bytes += len;
+                }
+            }
+            if (f_end > cur)    cur = f_end;
+            if (cur >= pool_hi) break;
+        }
+        if (cur < last_used_end) {
+            uint64_t len = last_used_end - cur;
+            if (out_spans) {
+                if (count < max_spans) {
+                    out_spans[count].off  = cur;
+                    out_spans[count].size = len;
+                    count++;
+                    vis_bytes += len;
+                }
+            } else {
+                count++;
+                vis_bytes += len;
+            }
+        }
+    }
+
+    if (pt_bytes_out)  *pt_bytes_out  = pt_bytes;
+    if (vis_bytes_out) *vis_bytes_out = vis_bytes;
+    return count;
+}
+
+uint32_t ls_render_get_s3_invis_spans(const ls_render_dev *d,
+                                      ls_s3_vram_span *out_spans, uint32_t max_spans,
+                                      uint64_t *cf_bytes_out, uint64_t *invis_bytes_out) {
+    if (cf_bytes_out)    *cf_bytes_out    = 0ULL;
+    if (invis_bytes_out) *invis_bytes_out = 0ULL;
+    if (!d || !d->hw_inited) return 0u;
+
+    uint32_t count       = 0u;
+    uint64_t cf_bytes    = 0ULL;
+    uint64_t invis_bytes = 0ULL;
+
+    /* 1. Hardware CF/CL DCC compression region [cf_vram_off .. invis_vram_base) (80 MiB on 6-MHB 7G100:
+     *    100% encloses all 262,144 22/21-interleaved CF cells in [0x10c30c30..0x14f3cf3c)).
+     *    Always emitted FIRST so resume restores CF/CL metadata before any compressed BO is read
+     *    (matches Linux lisuan_drv.c:1030-1046 bypass-first order). */
+    if (d->cf_vram_size > 0ULL && d->invis_vram_base > d->cf_vram_off) {
+        cf_bytes = d->invis_vram_base - d->cf_vram_off;
+        if (out_spans) {
+            if (count < max_spans) {
+                out_spans[count].off  = d->cf_vram_off;
+                out_spans[count].size = cf_bytes;
+                count++;
+            }
+        } else {
+            count++;
+        }
+    }
+
+    /* 2. Active Invisible VRAM pool [invis_vram_base .. invis_vram_base + invis_vram_size):
+     *    exact complement of free-list d->invis_spans[] with tail-merge overflow protection. */
+    uint64_t pool_lo = d->invis_vram_base;
+    uint64_t pool_hi = d->invis_vram_base + d->invis_vram_size;
+    if (pool_hi > pool_lo) {
+        uint64_t last_used_end = pool_lo;
+        uint64_t cur = pool_lo;
+        for (uint32_t i = 0u; i < d->invis_nspans; i++) {
+            uint64_t f_off = d->invis_spans[i].off;
+            uint64_t f_end = f_off + d->invis_spans[i].size;
+            if (f_off < cur)     f_off = cur;
+            if (f_off > pool_hi) f_off = pool_hi;
+            if (f_off > cur)     last_used_end = f_off;
+            if (f_end > cur)     cur = f_end;
+            if (cur >= pool_hi)  break;
+        }
+        if (cur < pool_hi) last_used_end = pool_hi;
+
+        cur = pool_lo;
+        for (uint32_t i = 0u; i < d->invis_nspans; i++) {
+            uint64_t f_off = d->invis_spans[i].off;
+            uint64_t f_end = f_off + d->invis_spans[i].size;
+            if (f_off < cur)     f_off = cur;
+            if (f_off > pool_hi) f_off = pool_hi;
+            if (f_off > cur) {
+                uint64_t len = f_off - cur;
+                if (out_spans && max_spans > 0u) {
+                    if (count + 1u < max_spans) {
+                        out_spans[count].off  = cur;
+                        out_spans[count].size = len;
+                        count++;
+                        invis_bytes += len;
+                    } else if (count < max_spans) {
+                        uint64_t tail_len = (last_used_end > cur) ? (last_used_end - cur) : len;
+                        out_spans[count].off  = cur;
+                        out_spans[count].size = tail_len;
+                        count++;
+                        invis_bytes += tail_len;
+                        cur = last_used_end;
+                        break;
+                    }
+                } else {
+                    count++;
+                    invis_bytes += len;
+                }
+            }
+            if (f_end > cur)    cur = f_end;
+            if (cur >= pool_hi) break;
+        }
+        if (cur < last_used_end) {
+            uint64_t len = last_used_end - cur;
+            if (out_spans) {
+                if (count < max_spans) {
+                    out_spans[count].off  = cur;
+                    out_spans[count].size = len;
+                    count++;
+                    invis_bytes += len;
+                }
+            } else {
+                count++;
+                invis_bytes += len;
+            }
+        }
+    }
+
+    if (cf_bytes_out)    *cf_bytes_out    = cf_bytes;
+    if (invis_bytes_out) *invis_bytes_out = invis_bytes;
+    return count;
+}
+
+/* 1.3.45 Phase 3 S3: synchronous <=16 MiB Ring1 GCE DMA copy between raw GDDR6 (CF/CL or Invisible VRAM)
+ * and non-contiguous host SysMem pages via blit_vm's dedicated LS_PAGEOFF_{SRC,DST}_VA windows.
+ * Grounded in Linux lisuan_gem.c:1973-2150, gf_trans.c:93-159, and ls_render_pageoff_submit (Ring1 GCE + non-zero pid). */
+int ls_render_s3_dma_chunk(ls_render_dev *d, uint64_t vram_off, uint64_t bytes,
+                           int vram_to_sys, int pre_gl2_flush, int post_gl2_flush,
+                           ls_page_pa_cb page_pa_fn, void *page_ctx) {
+    if (!d || !d->hw_inited || !d->gce_inited || !d->gce_blt_tmpl || !d->cmd_tmpl ||
+        !d->env.vram_cpu_base || !page_pa_fn) {
+        return -ENOTSUP;
+    }
+    if (bytes == 0ULL || (bytes & (LS_PAGE_SIZE - 1ULL)) != 0ULL ||
+        bytes > LS_S3_DMA_MAX_CHUNK || bytes > LS_PAGEOFF_MAX_BYTES) {
+        return -EINVAL;
+    }
+    if ((vram_off & (LS_PAGE_SIZE - 1ULL)) != 0ULL) return -EINVAL;
+    uint64_t vram_lim = d->env.total_vram_size ? d->env.total_vram_size : (12ULL << 30);
+    if (vram_off > vram_lim || bytes > vram_lim - vram_off) return -EINVAL;
+
+    int rc = blit_ensure_vm(d);
+    if (rc != 0) return rc;
+    ls_vm *vm = &d->vms[d->blit_vm_idx];
+
+    /* Drain any prior pageoff / Ring1 work before rewriting LS_PAGEOFF_{SRC,DST}_VA PTEs */
+    if (d->pageoff_last_fence > 0ULL) wait_ring0_fence(d, d->pageoff_last_fence);
+    if (d->pageoff_gce_last_fence > 0ULL) wait_ring1_fence(d, d->pageoff_gce_last_fence);
+
+    int pid = vm_acquire_hw_procid(d, vm, d->blit_vm_idx);
+    if (pid == -EAGAIN) {
+        if (d->last_fence > 0ULL) wait_ring0_fence(d, d->last_fence);
+        if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
+        pid = vm_acquire_hw_procid(d, vm, d->blit_vm_idx);
+    }
+    if (pid < 0) return pid;
+
+    uint32_t rb_dwords = ls_gf_hw_get_job_run_rb_size(1u, false, LS_GF_CMD_TYPE_GCE);
+    uint32_t rb_bytes  = rb_dwords * 4u;
+    if (rb_bytes > 512u) return -EINVAL;
+
+    uint32_t slot = d->gce_cmd_slot & (LS_GCE_CMD_SLOTS - 1u);
+    if (d->gce_cmd_slot_fence[slot] > 0ULL && ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) {
+        wait_ring1_fence(d, d->gce_cmd_slot_fence[slot]);
+        if (ls_gce_fence_now(d) < d->gce_cmd_slot_fence[slot]) return -ETIMEDOUT;
+    }
+    int sp_rc = ring1_check_space(d, rb_bytes);
+    if (sp_rc != 0) {
+        if (d->gce_last_fence > 0ULL) wait_ring1_fence(d, d->gce_last_fence);
+        for (uint32_t rw = 0u; rw < 100u && sp_rc == -EAGAIN; rw++) {
+            if (d->env.udelay_fn) d->env.udelay_fn(10u);
+            sp_rc = ring1_check_space(d, rb_bytes);
+        }
+        if (sp_rc != 0) return sp_rc;
+    }
+
+    uint64_t npages = bytes >> LS_PAGE_SHIFT;
+
+    /* Map raw GDDR6 VRAM slice -> LS_PAGEOFF_SRC_VA (4 KiB VRAM PTEs, fb_pcie=0, snoop=0) */
+    uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+    ls_pt_l2 *pt2 = NULL;
+    for (uint64_t p = 0ULL; p < npages; p++) {
+        uint64_t pa = vram_off + (p << LS_PAGE_SHIFT);
+        uint64_t va = LS_PAGEOFF_SRC_VA + (p << LS_PAGE_SHIFT);
+        uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+        uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+        uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+        if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+            pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1, 0);
+            if (!pt2) return -ENOMEM;
+            prev_l0 = l0;
+            prev_l1 = l1;
+        }
+        uint32_t pte = 0u;
+        uint32_t pa_enc = (uint32_t)(((pa >> LS_PAGE_SHIFT) << 2) & 0x7FFFFFCu);
+        ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
+        vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+    }
+
+    /* Map non-contiguous Host SysMem pages -> LS_PAGEOFF_DST_VA (4 KiB SysMem PTEs, fb_pcie=1, snoop=1) */
+    prev_l0 = 0xFFFFu;
+    prev_l1 = 0xFFFFu;
+    pt2 = NULL;
+    for (uint64_t p = 0ULL; p < npages; p++) {
+        uint64_t pa = page_pa_fn(page_ctx, p);
+        if (!pa || (pa & (LS_PAGE_SIZE - 1ULL)) != 0ULL || (pa >> 40) != 0ULL) return -EFAULT;
+        uint64_t va = LS_PAGEOFF_DST_VA + (p << LS_PAGE_SHIFT);
+        uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
+        uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
+        uint16_t l2 = (uint16_t)((va >> 12) & 0x3ffu);
+        if (!pt2 || l0 != prev_l0 || l1 != prev_l1) {
+            pt2 = get_or_alloc_l2(d, vm, d->blit_vm_idx, l0, l1, 0);
+            if (!pt2) return -ENOMEM;
+            prev_l0 = l0;
+            prev_l1 = l1;
+        }
+        uint32_t pte = 0u;
+        ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 1 /* sysmem */, 1 /* snoop */,
+                                     (uint32_t)((pa >> LS_PAGE_SHIFT) & 0xFFFFFFFu));
+        vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+    }
+    vm->dirty_l2 = 1;
+
+    /* Emit GCE raw_blit IDB inside <= 512 B slot:
+     *   - pre_gl2_flush + raw_blit (<=176 B) + ifence(false, 112 B) <= 476 B <= 512 B
+     *   - raw_blit (<=176 B) + ifence(true, 188 B) <= 364 B <= 512 B */
+    if (pre_gl2_flush && post_gl2_flush) post_gl2_flush = 0;
+    uint32_t cmd_off = slot * LS_GCE_CMD_SLOT_SIZE;
+    uint32_t *cp  = (uint32_t *)(d->env.vram_cpu_base + d->gce_cmd_vram_off + cmd_off);
+    uint32_t *cp0 = cp;
+    if (pre_gl2_flush) {
+        ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, true);
+    }
+    uint64_t src_va = vram_to_sys ? LS_PAGEOFF_SRC_VA : LS_PAGEOFF_DST_VA;
+    uint64_t dst_va = vram_to_sys ? LS_PAGEOFF_DST_VA : LS_PAGEOFF_SRC_VA;
+    ls_gf_hw_get_raw_blit_cmds(&cp, 1u, src_va, dst_va, (uint32_t)bytes, d->gce_blt_tmpl, false);
+    ls_gf_hw_get_ifence_wait_cmds(&cp, 1u, d->dummy_bypass_va, post_gl2_flush != 0);
+    uint32_t cmd_bytes = (uint32_t)((uint8_t *)cp - (uint8_t *)cp0);
+    if (cmd_bytes == 0u || cmd_bytes > LS_GCE_CMD_SLOT_SIZE) return -EINVAL;
+
+    uint8_t buf[512];
+    memset(buf, 0, rb_bytes);
+    uint8_t *p = buf;
+    ls_gf_hw_get_job_run_begin_cmds(&p, pid, d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    {
+        uint32_t *dp = (uint32_t *)p;
+        ls_gf_get_tlb_inv_cmd(&dp, 1u /* RB_INDEX_GCE */, pid,
+                              vm->pt_l0_vram_off, d->dummy_bypass_va,
+                              1u, 1u, 1u, 0u);
+        p = (uint8_t *)dp;
+    }
+    ls_gf_hw_get_job_run_dma_cmds(&p, -1, 0u, cmd_bytes, d->gce_cmd_bypass_va + cmd_off, false, d->cmd_tmpl);
+    d->gce_last_fence++;
+    uint64_t target = d->gce_last_fence;
+    ls_gf_hw_get_job_run_fence_cmds(&p, false, d->gce_fence_bypass_va, target,
+                                    d->cmd_tmpl, LS_GF_CMD_TYPE_GCE);
+    ls_gf_hw_get_job_run_end_cmds(&p, pid, buf, rb_dwords, d->cmd_tmpl);
+
+    ring1_push_bytes(d, buf, rb_bytes);
+    d->gce_cmd_slot_fence[slot] = target;
+    d->gce_cmd_slot = (slot + 1u) & (LS_GCE_CMD_SLOTS - 1u);
+    d->hw_pid_fence_gce[pid]  = target;
+    d->pageoff_gce_last_fence = target;
+    d->gce_submits++;
+
+    /* Synchronously wait for Ring1 GCE completion (10 us fast poll up to 5 ms, then 100 us up to 500 ms) */
+    volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->gce_fence_vram_off);
+    if (d->env.udelay_fn) {
+        for (uint32_t tries = 0u; tries < 500u && *fp < target; tries++) {
+            d->env.udelay_fn(10u);
+        }
+        for (uint32_t tries = 0u; tries < 5000u && *fp < target; tries++) {
+            d->env.udelay_fn(100u);
+        }
+        if (*fp < target) return -ETIMEDOUT;
+    }
     return 0;
 }

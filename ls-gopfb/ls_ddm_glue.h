@@ -130,6 +130,11 @@ int ls_ddm_update_hdr_sdp(LsDdmCtx *ctx, uint32_t port, const LsDdmHdrStaticMeta
 /* Per-port DPMS power control (enable=0: sleep/blank, enable=1: wake/re-train). */
 int ls_ddm_dpms(LsDdmCtx *ctx, uint32_t port, int enable);
 
+/* 1.2.20 Phase 1 S3 cold hardware resume (gf_kms.c:2744-2753 gf_kms_resume -> disp_device.c:173-221):
+ * Runs display_device_hw_init() (register unlock + DHI + 4x CRTC/Encoder + HAU Codec), preserves
+ * VESA/CEA range_type & FreeSync preferences, and refreshes cached init/SDP-slot flags after D3cold. */
+int ls_ddm_resume_hw(LsDdmCtx *ctx);
+
 /* Read current HPD state for all 4 DP ports (zero writes).
  * hpd_states[i]: 0=unplugged, 1=plugged, 2=IRQ_HPD event. Returns bitmask of connected ports. */
 uint8_t ls_ddm_poll_hpd(LsDdmCtx *ctx, uint8_t hpd_states[LS_DDM_MAX_PORTS]);
