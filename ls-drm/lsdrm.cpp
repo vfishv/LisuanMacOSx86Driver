@@ -61,7 +61,7 @@ void   clock_delay_until(uint64_t deadline);
 
 static int       gLsDrmVerbose = 0;
 static int       gS3InvisEnabled = 1;    /* 1.3.45 RW sysctl debug.lsdrm_s3_invis (1=Phase 3 CF+Invis GCE DMA save/restore, 0=Phase 2 only) */
-static int       gS3PageableEnabled = 0; /* 1.3.46 RW sysctl debug.lsdrm_s3_pageable (0=default 16 MiB wired direct DMA, 1=16 MiB bounce + 4 MiB IOMallocPageable) */
+static int       gS3PageableEnabled = 1; /* 1.3.47 RW sysctl debug.lsdrm_s3_pageable (1=default 16 MiB bounce + 4 MiB IOMallocPageable, 0=16 MiB wired direct DMA; -lss3wired / lss3pageable=0) */
 #define LSDRM_ERR(fmt, ...) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__)
 #define LSDRM_LOG(fmt, ...) do { if (gLsDrmVerbose) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__); } while (0)
 
@@ -74,7 +74,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.46)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.47)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -4232,7 +4232,7 @@ bool LsDRMDevice::saveS3InvisBackup(const ls_s3_vram_span *spans, uint32_t nspan
         return true;
     }
 
-    /* Opt-in memory-saving path (debug.lsdrm_s3_pageable=1 / -lss3pageable, NVIDIA os-xnu2.cpp:1375-1457):
+    /* Default memory-saving path (debug.lsdrm_s3_pageable=1 default; -lss3wired / lss3pageable=0 opts out, NVIDIA os-xnu2.cpp:1375-1457):
      * Single transient <=16 MiB wired DMA bounce buffer + lazy 4 MiB IOMallocPageable chunks (auto-fallback IOMallocAligned).
      * Bounce buffer is freed immediately when save completes so S3 sleep holds 0 MiB of wired DMA bounce RAM. */
     if (total > (uint64_t)kS3InvisMaxPageChunks * (uint64_t)kS3InvisPageChunkSize) {
@@ -5970,7 +5970,7 @@ static int lsdrm_sysctl_pci_diag SYSCTL_HANDLER_ARGS {
         for (int i = 0; i < 6; i++) bar[i] = pci->configRead32(0x10u + (uint32_t)i * 4u);
         uint32_t romBar = pci->configRead32(0x30u);
 
-        APPEND_P("\nLsDRM 1.3.45 PCI RO-Diag (%s): vid=%04x did=%04x cmd=%04x pm@%x=%04x lnksta=%04x\n",
+        APPEND_P("\nLsDRM 1.3.47 PCI RO-Diag (%s): vid=%04x did=%04x cmd=%04x pm@%x=%04x lnksta=%04x\n",
                  uniq, vid, did, cmd, (unsigned)pmOff, pmcsr, lnksta);
         APPEND_P("  BAR0=%08x/%08x BAR2=%08x/%08x BAR4=%08x/%08x ROM=%08x\n",
                  bar[1], bar[0], bar[3], bar[2], bar[5], bar[4], romBar);
@@ -6085,9 +6085,9 @@ SYSCTL_INT (_debug, OID_AUTO, lsdrm_cf_probe_gl2,   CTLFLAG_RW | CTLFLAG_LOCKED,
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_probe,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cf_probe, "A", "LsDRM 1.3.26 read-only 6-MHB+Cl_illegal+DMC+PTE+512B VRAM probe");
 SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_mmio_addr,      CTLFLAG_RW | CTLFLAG_LOCKED, &gMmioDumpAddr, "Generic BAR2 MMIO RO-dump 4B-aligned byte offset");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mmio_dump,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mmio_dump, "A", "LsDRM 1.3.26 read-only 256B BAR2 MMIO dumper");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pci_diag,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_pci_diag,  "A", "LsDRM 1.3.46 read-only PCIe/ReBAR/RootPort/S3-save diagnostic");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pci_diag,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_pci_diag,  "A", "LsDRM 1.3.47 read-only PCIe/ReBAR/RootPort/S3-save diagnostic");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_invis,       CTLFLAG_RW | CTLFLAG_LOCKED, &gS3InvisEnabled,    0, "Enable S3 Phase 3 Ring1 GCE DMA save/restore of CF/CL + Invisible VRAM (1=on, 0=Phase 2 only)");
-SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_pageable,    CTLFLAG_RW | CTLFLAG_LOCKED, &gS3PageableEnabled, 0, "Use 16 MiB DMA bounce + 4 MiB IOMallocPageable (VM-compressible) for S3 Phase 3 (0=wired direct default, 1=pageable; -lss3pageable)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_pageable,    CTLFLAG_RW | CTLFLAG_LOCKED, &gS3PageableEnabled, 0, "Use 16 MiB DMA bounce + 4 MiB IOMallocPageable (VM-compressible) for S3 Phase 3 (1=pageable default, 0=wired direct; -lss3wired / lss3pageable=0)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_page,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_huge_page,"I",  "Enable 7G100 64 KiB VRAM huge pages (0/1, default 1, -lsnohugepage overrides)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pt_l2_64k,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 23, lsdrm_sysctl_stat,     "IU", "LsDRM active 64 KiB huge-page L2 PT pages");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_bos,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 24, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative VRAM BOs mapped with 64 KiB huge pages");
@@ -6150,10 +6150,12 @@ static bool gSysctlRegistered = false;
 extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
     if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsDrmVerbose = 1;
-    if (PE_parse_boot_argn("-lss3pageable", nullptr, 0)) {
+    if (PE_parse_boot_argn("-lss3wired", nullptr, 0)) {
+        gS3PageableEnabled = 0;
+    } else if (PE_parse_boot_argn("-lss3pageable", nullptr, 0)) {
         gS3PageableEnabled = 1;
     } else {
-        int pgFlag = 0;
+        int pgFlag = 1;
         if (PE_parse_boot_argn("lss3pageable", &pgFlag, sizeof pgFlag)) {
             gS3PageableEnabled = (pgFlag != 0) ? 1 : 0;
         }
