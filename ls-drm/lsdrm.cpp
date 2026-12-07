@@ -60,7 +60,8 @@ void   clock_delay_until(uint64_t deadline);
 }
 
 static int       gLsDrmVerbose = 0;
-static int       gS3InvisEnabled = 1; /* 1.3.45 RW sysctl debug.lsdrm_s3_invis (1=Phase 3 CF+Invis GCE DMA save/restore, 0=Phase 2 only) */
+static int       gS3InvisEnabled = 1;    /* 1.3.45 RW sysctl debug.lsdrm_s3_invis (1=Phase 3 CF+Invis GCE DMA save/restore, 0=Phase 2 only) */
+static int       gS3PageableEnabled = 0; /* 1.3.46 RW sysctl debug.lsdrm_s3_pageable (0=default 16 MiB wired direct DMA, 1=16 MiB bounce + 4 MiB IOMallocPageable) */
 #define LSDRM_ERR(fmt, ...) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__)
 #define LSDRM_LOG(fmt, ...) do { if (gLsDrmVerbose) IOLog("LsDRM: " fmt "\n", ##__VA_ARGS__); } while (0)
 
@@ -73,7 +74,7 @@ static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBuffer
 
 static const char kDriverName[] = "gf";
 static const char kDriverDate[] = "20261207";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.45)";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.46)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -2284,29 +2285,49 @@ class LsDRMDevice : public IOService {
                           uint64_t ptBytes, uint64_t visBytes);
     bool restoreS3Bar0Backup(IOMemoryMap *bar0Map);
 
-    static constexpr uint32_t kS3InvisMaxSpans  = 4096u;
-    static constexpr uint32_t kS3InvisMaxChunks = 768u; /* up to 12 GiB @ 16 MiB/chunk */
-    static constexpr size_t   kS3InvisChunkSize = 16u * 1024u * 1024u;
+    static constexpr uint32_t kS3InvisMaxSpans       = 4096u;
+    static constexpr uint32_t kS3InvisMaxWiredChunks = 768u;  /* up to 12 GiB @ 16 MiB/chunk (default wired-direct mode) */
+    static constexpr size_t   kS3InvisWiredChunkSize = 16u * 1024u * 1024u;
+    static constexpr uint32_t kS3InvisMaxPageChunks  = 4096u; /* up to 16 GiB @ 4 MiB/chunk (NVIDIA os-xnu2.cpp:1375 pageable mode) */
+    static constexpr size_t   kS3InvisPageChunkSize  = 4u * 1024u * 1024u;
+    static constexpr size_t   kS3InvisBounceSize     = 16u * 1024u * 1024u;
+    static_assert(kS3InvisWiredChunkSize <= LS_S3_DMA_MAX_CHUNK, "S3 wired chunk exceeds GCE DMA window");
+    static_assert(kS3InvisBounceSize <= LS_S3_DMA_MAX_CHUNK, "S3 bounce exceeds GCE DMA window");
+    struct S3InvisStats {
+        bool     pageableMode;
+        uint64_t totalBytes;
+        uint64_t cfBytes;
+        uint64_t invisBytes;
+        uint64_t pageableBytes;
+        uint64_t wiredBytes;
+        uint32_t bounceBytes;
+        uint32_t slices;
+        int      err;
+    };
     struct S3InvisBackup {
         bool                       valid;
+        bool                       pageableMode; /* locked at suspend time so mid-sleep sysctl toggles cannot mismatch restore/free */
         uint32_t                   spanCount;
         uint32_t                   spanCap;
         ls_s3_vram_span           *spans;
         uint64_t                   totalBytes;
         uint64_t                   cfBytes;
         uint64_t                   invisBytes;
+        uint64_t                   pageableBytes;
+        uint64_t                   wiredBytes;
         uint32_t                   chunkCount;
         uint32_t                   chunkCap;
-        IOBufferMemoryDescriptor **chunks;
+        IOBufferMemoryDescriptor **wiredMds;   /* pageableMode == false: 16 MiB direct wired DMA chunks */
+        void                     **pageChunks; /* pageableMode == true:  4 MiB IOMallocPageable / IOMallocAligned chunks */
+        uint8_t                   *chunkIsPg;  /* pageableMode == true:  1=IOFreePageable, 0=IOFreeAligned */
         uint32_t                  *chunkLens;
     } fS3Invis = {};
 
     void releaseS3InvisBackup();
     bool saveS3InvisBackup(const ls_s3_vram_span *spans, uint32_t nspans,
                            uint64_t cfBytes, uint64_t invisBytes,
-                           uint32_t *slicesOut, int *errOut);
-    bool restoreS3InvisBackup(uint64_t *bytesOut, uint64_t *cfBytesOut, uint64_t *invisBytesOut,
-                              uint32_t *slicesOut, int *errOut);
+                           bool usePageable, S3InvisStats *statsOut);
+    bool restoreS3InvisBackup(S3InvisStats *statsOut);
 
     struct S3PciSave {
         bool     valid;
@@ -3944,17 +3965,125 @@ static uint64_t s3_chunk_page_pa(void *ctx, uint64_t page_index) {
     return (uint64_t)pa;
 }
 
+struct S3DmaBounce {
+    IOBufferMemoryDescriptor *md;
+    uint8_t                  *vaddr;
+    uint64_t                 *pagePAs;
+    size_t                    len;
+    uint32_t                  pageCount;
+};
+
+static void s3_bounce_free(S3DmaBounce *b) {
+    if (!b) return;
+    if (b->pagePAs && b->pageCount > 0u) {
+        IOFree(b->pagePAs, (size_t)b->pageCount * sizeof(uint64_t));
+        b->pagePAs = nullptr;
+    }
+    if (b->md) {
+        b->md->complete(kIODirectionInOut);
+        b->md->release();
+        b->md = nullptr;
+    }
+    b->vaddr     = nullptr;
+    b->len       = 0u;
+    b->pageCount = 0u;
+}
+
+static bool s3_bounce_alloc(S3DmaBounce *b, uint64_t totalBytes, size_t maxBytes) {
+    if (!b || totalBytes == 0ULL || maxBytes < 4096u) return false;
+    *b = {};
+    size_t want = (totalBytes < (uint64_t)maxBytes) ? (size_t)totalBytes : maxBytes;
+    want &= ~(size_t)0xfffu;
+    if (want < 4096u) return false;
+
+    /* Step down 16 MiB -> 8 MiB -> 4 MiB on tight kernel VA/RAM */
+    size_t tryLen = want;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, kIODirectionInOut, (vm_size_t)tryLen, 4096);
+        if (md) {
+            uint8_t *va = (uint8_t *)md->getBytesNoCopy();
+            if (va && md->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+                uint32_t npages = (uint32_t)(tryLen >> 12);
+                uint64_t *pas = (uint64_t *)IOMalloc((size_t)npages * sizeof(uint64_t));
+                bool paOk = (pas != nullptr);
+                if (paOk) {
+                    uint32_t p = 0u;
+                    while (p < npages) {
+                        IOByteCount segLen = 0;
+                        addr64_t pa = md->getPhysicalSegment((IOByteCount)((uint64_t)p << 12),
+                                                             &segLen, kIOMemoryMapperNone);
+                        if (!pa || (pa & 0xfffULL) != 0ULL || segLen < 4096u || (segLen & 0xfffu) != 0u) {
+                            paOk = false;
+                            break;
+                        }
+                        uint32_t run = (uint32_t)(segLen >> 12);
+                        if (run > npages - p) run = npages - p;
+                        for (uint32_t r = 0u; r < run; r++) {
+                            uint64_t pagePa = (uint64_t)pa + ((uint64_t)r << 12);
+                            if ((pagePa >> 40) != 0ULL) { paOk = false; break; }
+                            pas[p + r] = pagePa;
+                        }
+                        if (!paOk) break;
+                        p += run;
+                    }
+                }
+                if (paOk) {
+                    b->md        = md;
+                    b->vaddr     = va;
+                    b->pagePAs   = pas;
+                    b->len       = tryLen;
+                    b->pageCount = npages;
+                    return true;
+                }
+                if (pas) IOFree(pas, (size_t)npages * sizeof(uint64_t));
+                md->complete(kIODirectionInOut);
+            }
+            md->release();
+        }
+        if (tryLen <= 4u * 1024u * 1024u) break;
+        tryLen >>= 1;
+        tryLen &= ~(size_t)0xfffu;
+    }
+    return false;
+}
+
+static uint64_t s3_bounce_page_pa(void *ctx, uint64_t page_index) {
+    const auto *b = (const S3DmaBounce *)ctx;
+    if (!b || !b->pagePAs || page_index >= (uint64_t)b->pageCount) return 0ULL;
+    return b->pagePAs[page_index];
+}
+
 void LsDRMDevice::releaseS3InvisBackup() {
-    if (fS3Invis.chunks) {
+    if (fS3Invis.wiredMds) {
         for (uint32_t i = 0u; i < fS3Invis.chunkCount; i++) {
-            if (fS3Invis.chunks[i]) {
-                fS3Invis.chunks[i]->complete(kIODirectionInOut);
-                fS3Invis.chunks[i]->release();
-                fS3Invis.chunks[i] = nullptr;
+            if (fS3Invis.wiredMds[i]) {
+                fS3Invis.wiredMds[i]->complete(kIODirectionInOut);
+                fS3Invis.wiredMds[i]->release();
+                fS3Invis.wiredMds[i] = nullptr;
             }
         }
-        IOFree(fS3Invis.chunks, (size_t)fS3Invis.chunkCap * sizeof(IOBufferMemoryDescriptor *));
-        fS3Invis.chunks = nullptr;
+        IOFree(fS3Invis.wiredMds, (size_t)fS3Invis.chunkCap * sizeof(IOBufferMemoryDescriptor *));
+        fS3Invis.wiredMds = nullptr;
+    }
+    if (fS3Invis.pageChunks) {
+        for (uint32_t i = 0u; i < fS3Invis.chunkCount; i++) {
+            if (fS3Invis.pageChunks[i]) {
+                vm_size_t clen = fS3Invis.chunkLens ? (vm_size_t)fS3Invis.chunkLens[i] : 0u;
+                bool isPg = fS3Invis.chunkIsPg ? (fS3Invis.chunkIsPg[i] != 0u) : false;
+                if (clen > 0u) {
+                    if (isPg) IOFreePageable(fS3Invis.pageChunks[i], clen);
+                    else      IOFreeAligned(fS3Invis.pageChunks[i], clen);
+                }
+                fS3Invis.pageChunks[i] = nullptr;
+            }
+        }
+        IOFree(fS3Invis.pageChunks, (size_t)fS3Invis.chunkCap * sizeof(void *));
+        fS3Invis.pageChunks = nullptr;
+    }
+    if (fS3Invis.chunkIsPg) {
+        IOFree(fS3Invis.chunkIsPg, (size_t)fS3Invis.chunkCap * sizeof(uint8_t));
+        fS3Invis.chunkIsPg = nullptr;
     }
     if (fS3Invis.chunkLens) {
         IOFree(fS3Invis.chunkLens, (size_t)fS3Invis.chunkCap * sizeof(uint32_t));
@@ -3964,21 +4093,28 @@ void LsDRMDevice::releaseS3InvisBackup() {
         IOFree(fS3Invis.spans, (size_t)fS3Invis.spanCap * sizeof(ls_s3_vram_span));
         fS3Invis.spans = nullptr;
     }
-    fS3Invis.valid      = false;
-    fS3Invis.spanCount  = 0u;
-    fS3Invis.spanCap    = 0u;
-    fS3Invis.totalBytes = 0ULL;
-    fS3Invis.cfBytes    = 0ULL;
-    fS3Invis.invisBytes = 0ULL;
-    fS3Invis.chunkCount = 0u;
-    fS3Invis.chunkCap   = 0u;
+    fS3Invis.valid         = false;
+    fS3Invis.pageableMode  = false;
+    fS3Invis.spanCount     = 0u;
+    fS3Invis.spanCap       = 0u;
+    fS3Invis.totalBytes    = 0ULL;
+    fS3Invis.cfBytes       = 0ULL;
+    fS3Invis.invisBytes    = 0ULL;
+    fS3Invis.pageableBytes = 0ULL;
+    fS3Invis.wiredBytes    = 0ULL;
+    fS3Invis.chunkCount    = 0u;
+    fS3Invis.chunkCap      = 0u;
 }
 
 bool LsDRMDevice::saveS3InvisBackup(const ls_s3_vram_span *spans, uint32_t nspans,
                                     uint64_t cfBytes, uint64_t invisBytes,
-                                    uint32_t *slicesOut, int *errOut) {
-    if (slicesOut) *slicesOut = 0u;
-    if (errOut)    *errOut    = 0;
+                                    bool usePageable, S3InvisStats *statsOut) {
+    if (statsOut) {
+        *statsOut = {};
+        statsOut->pageableMode = usePageable;
+        statsOut->cfBytes      = cfBytes;
+        statsOut->invisBytes   = invisBytes;
+    }
     releaseS3InvisBackup();
     if (!spans || nspans == 0u) {
         fS3Invis.valid = true;
@@ -3989,140 +4125,343 @@ bool LsDRMDevice::saveS3InvisBackup(const ls_s3_vram_span *spans, uint32_t nspan
     for (uint32_t i = 0u; i < nspans; i++) {
         if (spans[i].size == 0ULL || (spans[i].off & 0xfffULL) != 0ULL ||
             (spans[i].size & 0xfffULL) != 0ULL) {
-            if (errOut) *errOut = -EINVAL;
+            if (statsOut) statsOut->err = -EINVAL;
             return false;
         }
         total += spans[i].size;
     }
+    if (statsOut) statsOut->totalBytes = total;
     if (total == 0ULL) {
         fS3Invis.valid = true;
         return true;
     }
-    if (total > (uint64_t)kS3InvisMaxChunks * (uint64_t)kS3InvisChunkSize) {
-        if (errOut) *errOut = -E2BIG;
-        return false;
-    }
 
-    uint32_t needChunks = (uint32_t)((total + (uint64_t)kS3InvisChunkSize - 1ULL) / (uint64_t)kS3InvisChunkSize);
-    fS3Invis.spans     = (ls_s3_vram_span *)IOMalloc((size_t)nspans * sizeof(ls_s3_vram_span));
-    fS3Invis.chunks    = (IOBufferMemoryDescriptor **)IOMalloc((size_t)needChunks * sizeof(IOBufferMemoryDescriptor *));
-    fS3Invis.chunkLens = (uint32_t *)IOMalloc((size_t)needChunks * sizeof(uint32_t));
-    if (!fS3Invis.spans || !fS3Invis.chunks || !fS3Invis.chunkLens) {
-        if (fS3Invis.spans)     { IOFree(fS3Invis.spans,     (size_t)nspans * sizeof(ls_s3_vram_span)); fS3Invis.spans = nullptr; }
-        if (fS3Invis.chunks)    { IOFree(fS3Invis.chunks,    (size_t)needChunks * sizeof(IOBufferMemoryDescriptor *)); fS3Invis.chunks = nullptr; }
-        if (fS3Invis.chunkLens) { IOFree(fS3Invis.chunkLens, (size_t)needChunks * sizeof(uint32_t)); fS3Invis.chunkLens = nullptr; }
-        if (errOut) *errOut = -ENOMEM;
-        return false;
-    }
-    fS3Invis.spanCap    = nspans;
-    fS3Invis.spanCount  = nspans;
-    fS3Invis.chunkCap   = needChunks;
-    fS3Invis.totalBytes = total;
-    fS3Invis.cfBytes    = cfBytes;
-    fS3Invis.invisBytes = invisBytes;
-    memcpy(fS3Invis.spans, spans, (size_t)nspans * sizeof(ls_s3_vram_span));
-    bzero(fS3Invis.chunks, (size_t)needChunks * sizeof(IOBufferMemoryDescriptor *));
-    bzero(fS3Invis.chunkLens, (size_t)needChunks * sizeof(uint32_t));
-
-    /* Allocate & wire 16 MiB non-contiguous host RAM chunks outside gLock */
-    uint64_t remAlloc = total;
-    uint32_t nc = 0u;
-    while (remAlloc > 0ULL && nc < needChunks) {
-        size_t clen = (remAlloc > (uint64_t)kS3InvisChunkSize) ? kS3InvisChunkSize : (size_t)remAlloc;
-        IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
-            kernel_task, kIODirectionInOut, (vm_size_t)clen, 4096);
-        if (!md || md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
-            OSSafeReleaseNULL(md);
-            releaseS3InvisBackup();
-            if (errOut) *errOut = -ENOMEM;
+    if (!usePageable) {
+        /* Default fast path (1.3.45): direct Ring1 GCE DMA into 16 MiB wired non-contiguous chunks */
+        if (total > (uint64_t)kS3InvisMaxWiredChunks * (uint64_t)kS3InvisWiredChunkSize) {
+            if (statsOut) statsOut->err = -E2BIG;
             return false;
         }
-        fS3Invis.chunks[nc]    = md;
-        fS3Invis.chunkLens[nc] = (uint32_t)clen;
-        fS3Invis.chunkCount    = nc + 1u;
-        remAlloc -= (uint64_t)clen;
-        nc++;
+        uint32_t needChunks = (uint32_t)((total + (uint64_t)kS3InvisWiredChunkSize - 1ULL) / (uint64_t)kS3InvisWiredChunkSize);
+        fS3Invis.spans     = (ls_s3_vram_span *)IOMalloc((size_t)nspans * sizeof(ls_s3_vram_span));
+        fS3Invis.wiredMds  = (IOBufferMemoryDescriptor **)IOMalloc((size_t)needChunks * sizeof(IOBufferMemoryDescriptor *));
+        fS3Invis.chunkLens = (uint32_t *)IOMalloc((size_t)needChunks * sizeof(uint32_t));
+        if (!fS3Invis.spans || !fS3Invis.wiredMds || !fS3Invis.chunkLens) {
+            if (fS3Invis.spans)     { IOFree(fS3Invis.spans,     (size_t)nspans * sizeof(ls_s3_vram_span)); fS3Invis.spans = nullptr; }
+            if (fS3Invis.wiredMds)  { IOFree(fS3Invis.wiredMds,  (size_t)needChunks * sizeof(IOBufferMemoryDescriptor *)); fS3Invis.wiredMds = nullptr; }
+            if (fS3Invis.chunkLens) { IOFree(fS3Invis.chunkLens, (size_t)needChunks * sizeof(uint32_t)); fS3Invis.chunkLens = nullptr; }
+            if (statsOut) statsOut->err = -ENOMEM;
+            return false;
+        }
+        fS3Invis.pageableMode  = false;
+        fS3Invis.spanCap       = nspans;
+        fS3Invis.spanCount     = nspans;
+        fS3Invis.chunkCap      = needChunks;
+        fS3Invis.totalBytes    = total;
+        fS3Invis.cfBytes       = cfBytes;
+        fS3Invis.invisBytes    = invisBytes;
+        fS3Invis.pageableBytes = 0ULL;
+        fS3Invis.wiredBytes    = 0ULL;
+        memcpy(fS3Invis.spans, spans, (size_t)nspans * sizeof(ls_s3_vram_span));
+        bzero(fS3Invis.wiredMds,  (size_t)needChunks * sizeof(IOBufferMemoryDescriptor *));
+        bzero(fS3Invis.chunkLens, (size_t)needChunks * sizeof(uint32_t));
+
+        uint64_t remAlloc = total;
+        uint32_t nc = 0u;
+        while (remAlloc > 0ULL && nc < needChunks) {
+            size_t clen = (remAlloc > (uint64_t)kS3InvisWiredChunkSize) ? kS3InvisWiredChunkSize : (size_t)remAlloc;
+            IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
+                kernel_task, kIODirectionInOut, (vm_size_t)clen, 4096);
+            if (!md || md->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+                OSSafeReleaseNULL(md);
+                releaseS3InvisBackup();
+                if (statsOut) statsOut->err = -ENOMEM;
+                return false;
+            }
+            fS3Invis.wiredMds[nc]  = md;
+            fS3Invis.chunkLens[nc] = (uint32_t)clen;
+            fS3Invis.chunkCount    = nc + 1u;
+            fS3Invis.wiredBytes   += (uint64_t)clen;
+            remAlloc -= (uint64_t)clen;
+            nc++;
+        }
+
+        uint32_t ci = 0u;
+        uint64_t co = 0ULL;
+        uint32_t sliceIdx = 0u;
+        for (uint32_t i = 0u; i < nspans; i++) {
+            uint64_t voff = spans[i].off;
+            uint64_t left = spans[i].size;
+            while (left > 0ULL && ci < nc) {
+                uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+                uint64_t take  = (left < avail) ? left : avail;
+                if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+                S3ChunkPageCtx pctx = { fS3Invis.wiredMds[ci], co };
+                int rc = -ENODEV;
+                IOLockLock(gLock);
+                if (fSlot >= 0 && fSlot < kMaxDevices) {
+                    LsDRMSlot &sl = gSlots[fSlot];
+                    if (sl.used && !sl.gone && sl.suspended && sl.hwInited && sl.rdev && !sl.readOnly) {
+                        rc = ls_render_s3_dma_chunk(sl.rdev, voff, take,
+                                                    1 /* VRAM -> SysMem */,
+                                                    (sliceIdx == 0u) ? 1 : 0 /* pre-GL2 flush once */,
+                                                    0, s3_chunk_page_pa, &pctx);
+                    }
+                }
+                IOLockUnlock(gLock);
+                if (rc != 0) {
+                    IOLog("LsDRM: WARNING S3 suspend invis DMA failed at slice=%u voff=0x%llx len=%lluKiB rc=%d — falling back to Phase 2\n",
+                          sliceIdx, (unsigned long long)voff, (unsigned long long)(take >> 10), rc);
+                    releaseS3InvisBackup();
+                    if (statsOut) { statsOut->slices = sliceIdx; statsOut->err = rc; }
+                    return false;
+                }
+                voff += take;
+                left -= take;
+                co   += take;
+                sliceIdx++;
+                if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
+            }
+        }
+
+        if (statsOut) {
+            statsOut->wiredBytes = fS3Invis.wiredBytes;
+            statsOut->slices     = sliceIdx;
+        }
+        fS3Invis.valid = true;
+        return true;
     }
 
-    /* Stream every CF/CL + Invisible VRAM span via Ring1 GCE DMA (per-slice gLock, pre-GL2 flush on slice 0) */
+    /* Opt-in memory-saving path (debug.lsdrm_s3_pageable=1 / -lss3pageable, NVIDIA os-xnu2.cpp:1375-1457):
+     * Single transient <=16 MiB wired DMA bounce buffer + lazy 4 MiB IOMallocPageable chunks (auto-fallback IOMallocAligned).
+     * Bounce buffer is freed immediately when save completes so S3 sleep holds 0 MiB of wired DMA bounce RAM. */
+    if (total > (uint64_t)kS3InvisMaxPageChunks * (uint64_t)kS3InvisPageChunkSize) {
+        if (statsOut) statsOut->err = -E2BIG;
+        return false;
+    }
+
+    S3DmaBounce bounce = {};
+    if (!s3_bounce_alloc(&bounce, total, kS3InvisBounceSize)) {
+        IOLog("LsDRM: WARNING S3 suspend invis bounce alloc failed (total=%lluMiB) — falling back to Phase 2\n",
+              (unsigned long long)(total >> 20));
+        if (statsOut) statsOut->err = -ENOMEM;
+        return false;
+    }
+    if (statsOut) statsOut->bounceBytes = (uint32_t)bounce.len;
+
+    uint32_t needChunks = (uint32_t)((total + (uint64_t)kS3InvisPageChunkSize - 1ULL) / (uint64_t)kS3InvisPageChunkSize);
+    fS3Invis.spans      = (ls_s3_vram_span *)IOMalloc((size_t)nspans * sizeof(ls_s3_vram_span));
+    fS3Invis.pageChunks = (void **)IOMalloc((size_t)needChunks * sizeof(void *));
+    fS3Invis.chunkIsPg  = (uint8_t *)IOMalloc((size_t)needChunks * sizeof(uint8_t));
+    fS3Invis.chunkLens  = (uint32_t *)IOMalloc((size_t)needChunks * sizeof(uint32_t));
+    if (!fS3Invis.spans || !fS3Invis.pageChunks || !fS3Invis.chunkIsPg || !fS3Invis.chunkLens) {
+        if (fS3Invis.spans)      { IOFree(fS3Invis.spans,      (size_t)nspans * sizeof(ls_s3_vram_span)); fS3Invis.spans = nullptr; }
+        if (fS3Invis.pageChunks) { IOFree(fS3Invis.pageChunks, (size_t)needChunks * sizeof(void *)); fS3Invis.pageChunks = nullptr; }
+        if (fS3Invis.chunkIsPg)  { IOFree(fS3Invis.chunkIsPg,  (size_t)needChunks * sizeof(uint8_t)); fS3Invis.chunkIsPg = nullptr; }
+        if (fS3Invis.chunkLens)  { IOFree(fS3Invis.chunkLens,  (size_t)needChunks * sizeof(uint32_t)); fS3Invis.chunkLens = nullptr; }
+        s3_bounce_free(&bounce);
+        if (statsOut) statsOut->err = -ENOMEM;
+        return false;
+    }
+    fS3Invis.pageableMode  = true;
+    fS3Invis.spanCap       = nspans;
+    fS3Invis.spanCount     = nspans;
+    fS3Invis.chunkCap      = needChunks;
+    fS3Invis.totalBytes    = total;
+    fS3Invis.cfBytes       = cfBytes;
+    fS3Invis.invisBytes    = invisBytes;
+    fS3Invis.pageableBytes = 0ULL;
+    fS3Invis.wiredBytes    = 0ULL;
+    memcpy(fS3Invis.spans, spans, (size_t)nspans * sizeof(ls_s3_vram_span));
+    bzero(fS3Invis.pageChunks, (size_t)needChunks * sizeof(void *));
+    bzero(fS3Invis.chunkIsPg,  (size_t)needChunks * sizeof(uint8_t));
+    bzero(fS3Invis.chunkLens,  (size_t)needChunks * sizeof(uint32_t));
+
     uint32_t ci = 0u;
     uint64_t co = 0ULL;
     uint32_t sliceIdx = 0u;
     for (uint32_t i = 0u; i < nspans; i++) {
         uint64_t voff = spans[i].off;
         uint64_t left = spans[i].size;
-        while (left > 0ULL && ci < nc) {
-            uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
-            uint64_t take  = (left < avail) ? left : avail;
-            if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
-            S3ChunkPageCtx pctx = { fS3Invis.chunks[ci], co };
+        while (left > 0ULL) {
+            uint64_t take = (left < (uint64_t)bounce.len) ? left : (uint64_t)bounce.len;
             int rc = -ENODEV;
             IOLockLock(gLock);
             if (fSlot >= 0 && fSlot < kMaxDevices) {
                 LsDRMSlot &sl = gSlots[fSlot];
                 if (sl.used && !sl.gone && sl.suspended && sl.hwInited && sl.rdev && !sl.readOnly) {
                     rc = ls_render_s3_dma_chunk(sl.rdev, voff, take,
-                                                1 /* VRAM -> SysMem */,
+                                                1 /* VRAM -> bounce */,
                                                 (sliceIdx == 0u) ? 1 : 0 /* pre-GL2 flush once */,
-                                                0, s3_chunk_page_pa, &pctx);
+                                                0, s3_bounce_page_pa, &bounce);
                 }
             }
             IOLockUnlock(gLock);
             if (rc != 0) {
-                IOLog("LsDRM: WARNING S3 suspend invis DMA failed at slice=%u voff=0x%llx len=%lluKiB rc=%d — falling back to Phase 2\n",
+                IOLog("LsDRM: WARNING S3 suspend invis DMA (pageable) failed at slice=%u voff=0x%llx len=%lluKiB rc=%d — falling back to Phase 2\n",
                       sliceIdx, (unsigned long long)voff, (unsigned long long)(take >> 10), rc);
+                s3_bounce_free(&bounce);
                 releaseS3InvisBackup();
-                if (slicesOut) *slicesOut = sliceIdx;
-                if (errOut)    *errOut    = rc;
+                if (statsOut) { statsOut->slices = sliceIdx; statsOut->err = rc; }
                 return false;
             }
+
+            /* Strictly outside gLock: lazy-allocate 4 MiB pageable (or wired fallback) chunks and copy from bounce */
+            const uint8_t *src = bounce.vaddr;
+            uint64_t remCopy = take;
+            while (remCopy > 0ULL) {
+                if (ci >= needChunks) { rc = -ENOSPC; break; }
+                if (!fS3Invis.pageChunks[ci]) {
+                    uint64_t bytesBefore = (uint64_t)ci * (uint64_t)kS3InvisPageChunkSize;
+                    uint64_t remTotal    = (total > bytesBefore) ? (total - bytesBefore) : 0ULL;
+                    size_t   clen        = (remTotal > (uint64_t)kS3InvisPageChunkSize) ? kS3InvisPageChunkSize : (size_t)remTotal;
+                    if (clen == 0u) { rc = -ENOSPC; break; }
+                    void *c = IOMallocPageable((vm_size_t)clen, PAGE_SIZE);
+                    bool isPg = (c != nullptr);
+                    if (!c) c = IOMallocAligned((vm_size_t)clen, PAGE_SIZE);
+                    if (!c) {
+                        IOLog("LsDRM: WARNING S3 suspend invis pageable OOM at chunk %u/%u (pg=%lluMiB wired=%lluMiB) — falling back to Phase 2\n",
+                              ci, needChunks,
+                              (unsigned long long)(fS3Invis.pageableBytes >> 20),
+                              (unsigned long long)(fS3Invis.wiredBytes >> 20));
+                        rc = -ENOMEM;
+                        break;
+                    }
+                    fS3Invis.pageChunks[ci] = c;
+                    fS3Invis.chunkIsPg[ci]  = isPg ? 1u : 0u;
+                    fS3Invis.chunkLens[ci]  = (uint32_t)clen;
+                    if (ci + 1u > fS3Invis.chunkCount) fS3Invis.chunkCount = ci + 1u;
+                    if (isPg) fS3Invis.pageableBytes += (uint64_t)clen;
+                    else      fS3Invis.wiredBytes    += (uint64_t)clen;
+                }
+                uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+                uint64_t n     = (remCopy < avail) ? remCopy : avail;
+                memcpy((uint8_t *)fS3Invis.pageChunks[ci] + co, src, (size_t)n);
+                src     += n;
+                remCopy -= n;
+                co      += n;
+                if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
+            }
+            if (rc != 0) {
+                s3_bounce_free(&bounce);
+                releaseS3InvisBackup();
+                if (statsOut) { statsOut->slices = sliceIdx; statsOut->err = rc; }
+                return false;
+            }
+
             voff += take;
             left -= take;
-            co   += take;
             sliceIdx++;
-            if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
         }
     }
 
-    if (slicesOut) *slicesOut = sliceIdx;
+    s3_bounce_free(&bounce);
+    if (statsOut) {
+        statsOut->pageableBytes = fS3Invis.pageableBytes;
+        statsOut->wiredBytes    = fS3Invis.wiredBytes;
+        statsOut->slices        = sliceIdx;
+    }
     fS3Invis.valid = true;
     return true;
 }
 
-bool LsDRMDevice::restoreS3InvisBackup(uint64_t *bytesOut, uint64_t *cfBytesOut, uint64_t *invisBytesOut,
-                                       uint32_t *slicesOut, int *errOut) {
-    if (bytesOut)      *bytesOut      = 0ULL;
-    if (cfBytesOut)    *cfBytesOut    = 0ULL;
-    if (invisBytesOut) *invisBytesOut = 0ULL;
-    if (slicesOut)     *slicesOut     = 0u;
-    if (errOut)        *errOut        = 0;
+bool LsDRMDevice::restoreS3InvisBackup(S3InvisStats *statsOut) {
+    if (statsOut) *statsOut = {};
 
     if (!fS3Invis.valid || fS3Invis.totalBytes == 0ULL) {
         releaseS3InvisBackup();
         return true;
     }
 
-    if (bytesOut)      *bytesOut      = fS3Invis.totalBytes;
-    if (cfBytesOut)    *cfBytesOut    = fS3Invis.cfBytes;
-    if (invisBytesOut) *invisBytesOut = fS3Invis.invisBytes;
+    if (statsOut) {
+        statsOut->pageableMode  = fS3Invis.pageableMode;
+        statsOut->totalBytes    = fS3Invis.totalBytes;
+        statsOut->cfBytes       = fS3Invis.cfBytes;
+        statsOut->invisBytes    = fS3Invis.invisBytes;
+        statsOut->pageableBytes = fS3Invis.pageableBytes;
+        statsOut->wiredBytes    = fS3Invis.wiredBytes;
+    }
 
-    /* Count exact DMA slices first so final slice emits full GL2 flush + 4-stage GCE drain */
-    uint32_t totalSlices = 0u;
-    {
+    if (!fS3Invis.pageableMode) {
+        /* Default wired-direct path (1.3.45): count exact DMA slices first so final slice emits full GL2 flush + GCE drain */
+        uint32_t totalSlices = 0u;
+        {
+            uint32_t ci = 0u;
+            uint64_t co = 0ULL;
+            for (uint32_t i = 0u; i < fS3Invis.spanCount; i++) {
+                uint64_t left = fS3Invis.spans[i].size;
+                while (left > 0ULL && ci < fS3Invis.chunkCount) {
+                    uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+                    uint64_t take  = (left < avail) ? left : avail;
+                    if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+                    left -= take;
+                    co   += take;
+                    totalSlices++;
+                    if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
+                }
+            }
+        }
+
+        bool ok = true;
         uint32_t ci = 0u;
         uint64_t co = 0ULL;
-        for (uint32_t i = 0u; i < fS3Invis.spanCount; i++) {
+        uint32_t sliceIdx = 0u;
+        for (uint32_t i = 0u; i < fS3Invis.spanCount && ok; i++) {
+            uint64_t voff = fS3Invis.spans[i].off;
             uint64_t left = fS3Invis.spans[i].size;
             while (left > 0ULL && ci < fS3Invis.chunkCount) {
                 uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
                 uint64_t take  = (left < avail) ? left : avail;
                 if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+                int isLast = (sliceIdx + 1u == totalSlices) ? 1 : 0;
+                S3ChunkPageCtx pctx = { fS3Invis.wiredMds[ci], co };
+                int rc = -ENODEV;
+                IOLockLock(gLock);
+                if (fSlot >= 0 && fSlot < kMaxDevices) {
+                    LsDRMSlot &sl = gSlots[fSlot];
+                    if (sl.used && !sl.gone && sl.suspended && sl.hwInited && sl.rdev && !sl.readOnly) {
+                        rc = ls_render_s3_dma_chunk(sl.rdev, voff, take,
+                                                    0 /* SysMem -> VRAM */,
+                                                    0, isLast /* final GL2 flush+drain */,
+                                                    s3_chunk_page_pa, &pctx);
+                    }
+                }
+                IOLockUnlock(gLock);
+                if (rc != 0) {
+                    IOLog("LsDRM: WARNING S3 resume invis DMA failed at slice=%u/%u voff=0x%llx len=%lluKiB rc=%d\n",
+                          sliceIdx, totalSlices, (unsigned long long)voff, (unsigned long long)(take >> 10), rc);
+                    if (statsOut) statsOut->err = rc;
+                    ok = false;
+                    break;
+                }
+                voff += take;
                 left -= take;
                 co   += take;
-                totalSlices++;
+                sliceIdx++;
                 if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
             }
         }
+
+        if (statsOut) statsOut->slices = sliceIdx;
+        releaseS3InvisBackup();
+        return ok;
+    }
+
+    /* Opt-in pageable restore path: transient <=16 MiB wired bounce + streaming-free of each 4 MiB chunk as consumed */
+    S3DmaBounce bounce = {};
+    if (!s3_bounce_alloc(&bounce, fS3Invis.totalBytes, kS3InvisBounceSize)) {
+        IOLog("LsDRM: WARNING S3 resume invis bounce alloc failed (total=%lluMiB)\n",
+              (unsigned long long)(fS3Invis.totalBytes >> 20));
+        if (statsOut) statsOut->err = -ENOMEM;
+        releaseS3InvisBackup();
+        return false;
+    }
+    if (statsOut) statsOut->bounceBytes = (uint32_t)bounce.len;
+
+    uint32_t totalSlices = 0u;
+    for (uint32_t i = 0u; i < fS3Invis.spanCount; i++) {
+        uint64_t sz = fS3Invis.spans[i].size;
+        totalSlices += (uint32_t)((sz + (uint64_t)bounce.len - 1ULL) / (uint64_t)bounce.len);
     }
 
     bool ok = true;
@@ -4132,41 +4471,71 @@ bool LsDRMDevice::restoreS3InvisBackup(uint64_t *bytesOut, uint64_t *cfBytesOut,
     for (uint32_t i = 0u; i < fS3Invis.spanCount && ok; i++) {
         uint64_t voff = fS3Invis.spans[i].off;
         uint64_t left = fS3Invis.spans[i].size;
-        while (left > 0ULL && ci < fS3Invis.chunkCount) {
-            uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
-            uint64_t take  = (left < avail) ? left : avail;
-            if (take > LS_S3_DMA_MAX_CHUNK) take = LS_S3_DMA_MAX_CHUNK;
+        while (left > 0ULL) {
+            uint64_t take = (left < (uint64_t)bounce.len) ? left : (uint64_t)bounce.len;
             int isLast = (sliceIdx + 1u == totalSlices) ? 1 : 0;
-            S3ChunkPageCtx pctx = { fS3Invis.chunks[ci], co };
+
+            /* Strictly outside gLock: read 4 MiB pageable/wired chunks into bounce and immediately free completed chunks */
+            uint8_t *dst = bounce.vaddr;
+            uint64_t remCopy = take;
+            int copyErr = 0;
+            while (remCopy > 0ULL) {
+                if (ci >= fS3Invis.chunkCount || !fS3Invis.pageChunks || !fS3Invis.pageChunks[ci]) {
+                    copyErr = -EFAULT;
+                    break;
+                }
+                uint64_t avail = (uint64_t)fS3Invis.chunkLens[ci] - co;
+                uint64_t n     = (remCopy < avail) ? remCopy : avail;
+                memcpy(dst, (const uint8_t *)fS3Invis.pageChunks[ci] + co, (size_t)n);
+                dst     += n;
+                remCopy -= n;
+                co      += n;
+                if (co >= (uint64_t)fS3Invis.chunkLens[ci]) {
+                    if (fS3Invis.chunkIsPg[ci]) {
+                        IOFreePageable(fS3Invis.pageChunks[ci], (vm_size_t)fS3Invis.chunkLens[ci]);
+                    } else {
+                        IOFreeAligned(fS3Invis.pageChunks[ci], (vm_size_t)fS3Invis.chunkLens[ci]);
+                    }
+                    fS3Invis.pageChunks[ci] = nullptr;
+                    ci++;
+                    co = 0ULL;
+                }
+            }
+            if (copyErr != 0) {
+                IOLog("LsDRM: WARNING S3 resume invis pageable copy failed at slice=%u/%u chunk=%u rc=%d\n",
+                      sliceIdx, totalSlices, ci, copyErr);
+                if (statsOut) statsOut->err = copyErr;
+                ok = false;
+                break;
+            }
+
             int rc = -ENODEV;
             IOLockLock(gLock);
             if (fSlot >= 0 && fSlot < kMaxDevices) {
                 LsDRMSlot &sl = gSlots[fSlot];
                 if (sl.used && !sl.gone && sl.suspended && sl.hwInited && sl.rdev && !sl.readOnly) {
                     rc = ls_render_s3_dma_chunk(sl.rdev, voff, take,
-                                                0 /* SysMem -> VRAM */,
+                                                0 /* bounce -> VRAM */,
                                                 0, isLast /* final GL2 flush+drain */,
-                                                s3_chunk_page_pa, &pctx);
+                                                s3_bounce_page_pa, &bounce);
                 }
             }
             IOLockUnlock(gLock);
             if (rc != 0) {
-                IOLog("LsDRM: WARNING S3 resume invis DMA failed at slice=%u/%u voff=0x%llx len=%lluKiB rc=%d\n",
+                IOLog("LsDRM: WARNING S3 resume invis DMA (pageable) failed at slice=%u/%u voff=0x%llx len=%lluKiB rc=%d\n",
                       sliceIdx, totalSlices, (unsigned long long)voff, (unsigned long long)(take >> 10), rc);
-                if (errOut) *errOut = rc;
+                if (statsOut) statsOut->err = rc;
                 ok = false;
                 break;
             }
             voff += take;
             left -= take;
-            co   += take;
             sliceIdx++;
-            if (co >= (uint64_t)fS3Invis.chunkLens[ci]) { ci++; co = 0ULL; }
         }
     }
 
-    if (slicesOut) *slicesOut = sliceIdx;
-    /* Always return temporary wired host RAM back to macOS immediately after restore */
+    s3_bounce_free(&bounce);
+    if (statsOut) statsOut->slices = sliceIdx;
     releaseS3InvisBackup();
     return ok;
 }
@@ -4256,14 +4625,15 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
 
             /* Phase 3 FIRST: Ring1 GCE DMA save of CF/CL (80 MiB) + active Invisible VRAM -> Host RAM */
             uint64_t i0Abs = 0ULL, i1Abs = 0ULL, iDurNs = 0ULL;
-            uint32_t invisSlices = 0u;
-            int invisErr = 0;
+            S3InvisStats invisSaveSt = {};
+            bool usePageable = (gS3PageableEnabled != 0);
             bool invisSaved = false;
             clock_get_uptime(&i0Abs);
             if (gS3InvisEnabled && invisSpans && nInvisSpans > 0u) {
-                invisSaved = saveS3InvisBackup(invisSpans, nInvisSpans, cfBytes, invisBytes, &invisSlices, &invisErr);
+                invisSaved = saveS3InvisBackup(invisSpans, nInvisSpans, cfBytes, invisBytes, usePageable, &invisSaveSt);
             } else {
                 releaseS3InvisBackup();
+                invisSaveSt.pageableMode = usePageable;
                 invisSaved = true;
             }
             clock_get_uptime(&i1Abs);
@@ -4326,10 +4696,14 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
                 }
                 fS3PciSave.valid = true;
             }
-            IOLog("LsDRM: S3 suspend #%u: slot %d drained, invis save ok=%d (en=%d cf=%lluMiB invis=%lluMiB spans=%u slices=%u rc=%d in %llu ms), BAR0 save ok=%d (pt=%lluKiB vis=%lluKiB spans=%u in %llu ms) pci[cmd=%04x pm@%x=%04x bar0=%08x/%08x bar2=%08x/%08x rebar=%u(%x:%08x,%x:%08x) rp=%d(%08x)]\n",
+            IOLog("LsDRM: S3 suspend #%u: slot %d drained, invis save ok=%d (en=%d mode=%s cf=%lluMiB invis=%lluMiB pg=%lluMiB wired=%lluMiB bounce=%uMiB spans=%u slices=%u rc=%d in %llu ms), BAR0 save ok=%d (pt=%lluKiB vis=%lluKiB spans=%u in %llu ms) pci[cmd=%04x pm@%x=%04x bar0=%08x/%08x bar2=%08x/%08x rebar=%u(%x:%08x,%x:%08x) rp=%d(%08x)]\n",
                   suspNum, fSlot, invisSaved ? 1 : 0, gS3InvisEnabled,
+                  invisSaveSt.pageableMode ? "pageable" : "wired",
                   (unsigned long long)(cfBytes >> 20), (unsigned long long)(invisBytes >> 20),
-                  nInvisSpans, invisSlices, invisErr, (unsigned long long)(iDurNs / 1000000ULL),
+                  (unsigned long long)(invisSaveSt.pageableBytes >> 20),
+                  (unsigned long long)(invisSaveSt.wiredBytes >> 20),
+                  (unsigned)(invisSaveSt.bounceBytes >> 20),
+                  nInvisSpans, invisSaveSt.slices, invisSaveSt.err, (unsigned long long)(iDurNs / 1000000ULL),
                   bar0Saved ? 1 : 0,
                   (unsigned long long)(ptBytes >> 10), (unsigned long long)(visBytes >> 10),
                   nBar0Spans, (unsigned long long)(bDurNs / 1000000ULL),
@@ -4590,25 +4964,27 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
 
         /* Phase C2: Ring1 GCE DMA restore of CF/CL (80 MiB) FIRST, then active Invisible VRAM spans -> GDDR6,
          * then immediately release temporary host RAM chunks before waking WindowServer / displays! */
-        uint64_t invisRestB = 0ULL, invisRestCfB = 0ULL, invisRestInvisB = 0ULL;
-        uint32_t invisRestSlices = 0u;
-        int invisRestErr = 0;
+        S3InvisStats invisRestSt = {};
         bool invisRestOk = true;
         uint64_t ir0Abs = 0ULL, ir1Abs = 0ULL, irDurNs = 0ULL;
         clock_get_uptime(&ir0Abs);
         if (gpuReadyForInvis) {
-            invisRestOk = restoreS3InvisBackup(&invisRestB, &invisRestCfB, &invisRestInvisB,
-                                               &invisRestSlices, &invisRestErr);
+            invisRestOk = restoreS3InvisBackup(&invisRestSt);
         } else {
             releaseS3InvisBackup();
         }
         clock_get_uptime(&ir1Abs);
         absolutetime_to_nanoseconds(ir1Abs - ir0Abs, &irDurNs);
-        if (invisRestB > 0ULL || !invisRestOk) {
-            IOLog("LsDRM: S3 resume: restored invis ok=%d (%llu MiB: cf=%lluMiB invis=%lluMiB slices=%u rc=%d in %llu ms)\n",
-                  invisRestOk ? 1 : 0, (unsigned long long)(invisRestB >> 20),
-                  (unsigned long long)(invisRestCfB >> 20), (unsigned long long)(invisRestInvisB >> 20),
-                  invisRestSlices, invisRestErr, (unsigned long long)(irDurNs / 1000000ULL));
+        if (invisRestSt.totalBytes > 0ULL || !invisRestOk) {
+            IOLog("LsDRM: S3 resume: restored invis ok=%d (mode=%s %llu MiB: cf=%lluMiB invis=%lluMiB pg=%lluMiB wired=%lluMiB bounce=%uMiB slices=%u rc=%d in %llu ms)\n",
+                  invisRestOk ? 1 : 0, invisRestSt.pageableMode ? "pageable" : "wired",
+                  (unsigned long long)(invisRestSt.totalBytes >> 20),
+                  (unsigned long long)(invisRestSt.cfBytes >> 20),
+                  (unsigned long long)(invisRestSt.invisBytes >> 20),
+                  (unsigned long long)(invisRestSt.pageableBytes >> 20),
+                  (unsigned long long)(invisRestSt.wiredBytes >> 20),
+                  (unsigned)(invisRestSt.bounceBytes >> 20),
+                  invisRestSt.slices, invisRestSt.err, (unsigned long long)(irDurNs / 1000000ULL));
         }
 
         /* Phase C3: VPU/MSI HW restore, un-suspend slot, wake LsGopFB barrier */
@@ -5657,9 +6033,9 @@ static int lsdrm_sysctl_pci_diag SYSCTL_HANDLER_ARGS {
         APPEND_P("\n  S3 BAR0 save est: pt=%llu KiB + vis=%llu KiB = %llu KiB (%u spans)\n",
                  (unsigned long long)(estPt >> 10), (unsigned long long)(estVis >> 10),
                  (unsigned long long)((estPt + estVis) >> 10), estSpans);
-        APPEND_P("  S3 invis save est: cf=%llu MiB + invis=%llu MiB = %llu MiB (%u spans, s3_invis=%d)\n",
+        APPEND_P("  S3 invis save est: cf=%llu MiB + invis=%llu MiB = %llu MiB (%u spans, s3_invis=%d, s3_pageable=%d)\n",
                  (unsigned long long)(estCf >> 20), (unsigned long long)(estInvis >> 20),
-                 (unsigned long long)((estCf + estInvis) >> 20), estInvisSpans, gS3InvisEnabled);
+                 (unsigned long long)((estCf + estInvis) >> 20), estInvisSpans, gS3InvisEnabled, gS3PageableEnabled);
         pci->release();
     }
 #undef APPEND_P
@@ -5709,8 +6085,9 @@ SYSCTL_INT (_debug, OID_AUTO, lsdrm_cf_probe_gl2,   CTLFLAG_RW | CTLFLAG_LOCKED,
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cf_probe,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cf_probe, "A", "LsDRM 1.3.26 read-only 6-MHB+Cl_illegal+DMC+PTE+512B VRAM probe");
 SYSCTL_QUAD(_debug, OID_AUTO, lsdrm_mmio_addr,      CTLFLAG_RW | CTLFLAG_LOCKED, &gMmioDumpAddr, "Generic BAR2 MMIO RO-dump 4B-aligned byte offset");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mmio_dump,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mmio_dump, "A", "LsDRM 1.3.26 read-only 256B BAR2 MMIO dumper");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pci_diag,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_pci_diag,  "A", "LsDRM 1.3.45 read-only PCIe/ReBAR/RootPort/S3-save diagnostic");
-SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_invis,       CTLFLAG_RW | CTLFLAG_LOCKED, &gS3InvisEnabled, 0, "Enable S3 Phase 3 Ring1 GCE DMA save/restore of CF/CL + Invisible VRAM (1=on, 0=Phase 2 only)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pci_diag,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_pci_diag,  "A", "LsDRM 1.3.46 read-only PCIe/ReBAR/RootPort/S3-save diagnostic");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_invis,       CTLFLAG_RW | CTLFLAG_LOCKED, &gS3InvisEnabled,    0, "Enable S3 Phase 3 Ring1 GCE DMA save/restore of CF/CL + Invisible VRAM (1=on, 0=Phase 2 only)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_s3_pageable,    CTLFLAG_RW | CTLFLAG_LOCKED, &gS3PageableEnabled, 0, "Use 16 MiB DMA bounce + 4 MiB IOMallocPageable (VM-compressible) for S3 Phase 3 (0=wired direct default, 1=pageable; -lss3pageable)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_page,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_huge_page,"I",  "Enable 7G100 64 KiB VRAM huge pages (0/1, default 1, -lsnohugepage overrides)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pt_l2_64k,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 23, lsdrm_sysctl_stat,     "IU", "LsDRM active 64 KiB huge-page L2 PT pages");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_bos,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 24, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative VRAM BOs mapped with 64 KiB huge pages");
@@ -5773,6 +6150,14 @@ static bool gSysctlRegistered = false;
 extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
     if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsDrmVerbose = 1;
+    if (PE_parse_boot_argn("-lss3pageable", nullptr, 0)) {
+        gS3PageableEnabled = 1;
+    } else {
+        int pgFlag = 0;
+        if (PE_parse_boot_argn("lss3pageable", &pgFlag, sizeof pgFlag)) {
+            gS3PageableEnabled = (pgFlag != 0) ? 1 : 0;
+        }
+    }
     gLock = IOLockAlloc();
     gMailboxLock = IOLockAlloc();
     gVpuDecLock = IOLockAlloc();
@@ -5849,6 +6234,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_mmio_dump);
         sysctl_register_oid(&sysctl__debug_lsdrm_pci_diag);
         sysctl_register_oid(&sysctl__debug_lsdrm_s3_invis);
+        sysctl_register_oid(&sysctl__debug_lsdrm_s3_pageable);
         sysctl_register_oid(&sysctl__debug_lsdrm_huge_page);
         sysctl_register_oid(&sysctl__debug_lsdrm_pt_l2_64k);
         sysctl_register_oid(&sysctl__debug_lsdrm_huge_bos);
@@ -5968,6 +6354,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_mmio_dump);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pci_diag);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_s3_invis);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_s3_pageable);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_page);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pt_l2_64k);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_bos);
