@@ -1789,7 +1789,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
     const int isLisuan = (nvmtl_vk_vendor() == 0x4c54);
-    const size_t alignReq = isLisuan ? 256u : 32u;
+    const size_t linAlignReq = isLisuan ? 256u : 32u;
     static int isWS = -1;
     if (isWS < 0) { const char *me = getprogname(); isWS = (me && !strcmp(me, "WindowServer")) ? 1 : 0; }
     static size_t minBytes = (size_t)-1;
@@ -1809,7 +1809,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
             skippedScanout = 1;
         } else if (isLisuan && linBytes < minBytes) {
             skippedSmall = 1;
-        } else if ((size_t)w * effBpp <= row && h <= sh && row % alignReq == 0 &&
+        } else if ((size_t)w * effBpp <= row && h <= sh && row % 32u == 0 &&
                    (!isLisuan || (w == sw && h == sh && (row % effBpp) == 0 && w <= 16384u && h <= 16384u))) {
             const uint32_t openFlags = (isLisuan && isWS) ? NVMTL_SURF_OPEN_IN_EXISTING_ONLY : 0u;
             const uint32_t pruFmt = isLisuan ? nvmtl_vk_pru_gce_fmt(vkf) : 0u;
@@ -1835,9 +1835,9 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                 }
                 if (isWS) wsExistingMiss = 1;
             }
-            /* Linear fallback: non-Lisuan, debug.lsdrm_surfshare_tiled=0, or unsupported pru_gce_fmt.
+            /* Linear fallback: non-Lisuan (32B), or Lisuan (strict 256B) when tiled is off/unsupported.
              * WindowServer already probed EXISTING_ONLY above when tryTiled=1; don't issue a second ioctl. */
-            if (!(isLisuan && isWS && tryTiled)) {
+            if ((row % linAlignReq == 0) && !(isLisuan && isWS && tryTiled)) {
                 size_t linNeed = isLisuan ? ((linBytes + 65535u) & ~(size_t)65535u) : linBytes;
                 nvk_buffer vb;
                 if (!nvmtl_ic_get_ex(surf, linNeed, openFlags, w, h, (uint32_t)row, effBpp, 0u, &vb)) {
@@ -1865,10 +1865,12 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
     if (surf && !skippedScanout && !skippedSmall && !wsExistingMiss) {
         const size_t prow = IOSurfaceGetBytesPerRow(surf), pplanes = IOSurfaceGetPlaneCount(surf);
+        const int tiledEligible = isLisuan && nvmtl_vk_surface_share_tiled_on() && nvmtl_vk_pru_gce_fmt(vkf) != 0u;
+        const size_t effAlignReq = tiledEligible ? 32u : linAlignReq;
         nvlog("item 7: surface %u %ux%u plane %lu -> a private image, copied in and out (%s; row %zu bytes, %zu plane(s))",
               (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane,
               (plane != 0 || pplanes > 1) ? "more than one plane" : ((size_t)w * (bpp ? bpp : 4) > prow || h > IOSurfaceGetHeight(surf)) ? "image larger than the surface"
-              : (prow % alignReq) ? (alignReq == 256 ? "the row is not a multiple of 256 bytes" : "the row is not a multiple of 32 bytes") : "the family VRAM could not be used", prow, pplanes);
+              : (prow % effAlignReq) ? (effAlignReq == 256 ? "the row is not a multiple of 256 bytes" : "the row is not a multiple of 32 bytes") : "the family VRAM could not be used", prow, pplanes);
     }
     return nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
 }

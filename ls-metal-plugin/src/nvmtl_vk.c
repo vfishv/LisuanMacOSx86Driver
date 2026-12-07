@@ -12746,7 +12746,7 @@ static int nvmtl_vk_image_create_tiled_share_lifetime_body(
     { uint32_t bw = 0, bh = 0, bb = 0;
       if (nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb)) return -1; }
     if (!bpp) bpp = 4;
-    if (row_pitch < (size_t)w * bpp || row_pitch > UINT32_MAX || (row_pitch % bpp) != 0 || (row_pitch % 256u) != 0)
+    if (row_pitch < (size_t)w * bpp || row_pitch > UINT32_MAX || (row_pitch % bpp) != 0 || (row_pitch % 32u) != 0)
         return -1;
 
     PFN_vkGetPhysicalDeviceFormatProperties gfp = (PFN_vkGetPhysicalDeviceFormatProperties)

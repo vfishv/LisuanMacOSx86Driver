@@ -72,6 +72,44 @@ static struct { uint64_t gpu_va; uint32_t size; } g_sub_dmas[MAX_CAPTURED_DMAS];
 static size_t g_nsub_dmas = 0;
 static uint32_t g_ioctl_counts[64] = {0};
 
+typedef struct {
+    uint64_t owner;
+    uint64_t va;
+    uint64_t bytes;
+    int      valid;
+} test_v_pt_slot;
+
+typedef struct {
+    test_v_pt_slot slots[3]; /* 0: owA ping, 1: owA pong, 2: owB */
+    uint32_t       inv_hits;
+    uint32_t       cb_calls;
+    uint32_t       global_resets;
+} test_v_inv_state;
+
+static void test_v_va_inv_cb(void *ctx, uint64_t owner_id, uint64_t va_start, uint64_t va_size, int is_unmap) {
+    (void)is_unmap;
+    test_v_inv_state *st = (test_v_inv_state *)ctx;
+    st->cb_calls++;
+    if (owner_id == 0ULL && va_size == 0ULL) st->global_resets++;
+    for (int i = 0; i < 3; i++) {
+        if (!st->slots[i].valid) continue;
+        if (owner_id != 0ULL && st->slots[i].owner != owner_id) continue;
+        if (va_size == 0ULL) {
+            st->slots[i].valid = 0;
+            st->inv_hits++;
+            continue;
+        }
+        uint64_t a0 = st->slots[i].va;
+        uint64_t alen = (st->slots[i].bytes + 4095ULL) & ~4095ULL;
+        uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
+        uint64_t b1 = (va_start <= UINT64_MAX - va_size) ? (va_start + va_size) : UINT64_MAX;
+        if (a0 < b1 && va_start < a1) {
+            st->slots[i].valid = 0;
+            st->inv_hits++;
+        }
+    }
+}
+
 /* ---- Linux libdrm ABI shims routing straight into ls_render_core.c ---- */
 typedef struct { uint16_t domain; uint8_t bus, dev, func; } l_drmPciBusInfo;
 typedef struct { uint16_t vendor_id, device_id, subvendor_id, subdevice_id; uint8_t revision_id; } l_drmPciDeviceInfo;
@@ -2465,6 +2503,122 @@ int main(void) {
                prod_tiled_q, cons_tiled_q, gce_sub_delta, r0_sub_delta, po_tiled_cnt,
                oku ? "PASS" : "FAIL");
         if (!oku) fails++;
+    }
+
+    /* Check V (1.3.35): 2D Tiled SurfShare 32B row_pitch (dst_sub256) + exact VA-range PT cache invalidation callback */
+    {
+        ls_render_env envV = env;
+        envV.vram_reserve_low = 32ULL << 20;
+        envV.visual_vram_size = 256ULL << 20;
+        envV.total_vram_size  = 1024ULL << 20;
+        ls_render_dev *rV = ls_render_create(&envV);
+        int okv = 1;
+        uint32_t sub256_dw7 = 0u;
+        test_v_inv_state vst;
+        memset(&vst, 0, sizeof vst);
+        uint64_t vgen_before = 0ULL, vgen_after_unrelated = 0ULL;
+        if (!rV || ls_render_hw_init(rV) != 0) {
+            okv = 0;
+        } else {
+            /* Part 1: 1008x512 BGRA8 row=4032 (4032 % 256 == 192, dst_sub256 = 6) opens tiled & emits exact GCE detile */
+            const uint64_t owProd = 0x55133501ULL;
+            const uint32_t sid32  = 0x7335u;
+            ls_render_set_owner(rV, owProd);
+            ls_surf_open_meta m32 = { LS_SURF_OPEN_IN_TILED, 1008u, 512u, 4032u, 4u, 0x0ccu };
+            uint32_t h32 = 0, fl32 = 0; uint64_t asz32 = 0;
+            if (ls_render_surf_open_ex(rV, sid32, 0, 2097152ULL, 1u, &m32, &h32, &asz32, &fl32) != 0 ||
+                h32 == 0u || asz32 != 2097152ULL ||
+                fl32 != (LS_SURF_OPEN_OUT_CREATED | LS_SURF_OPEN_OUT_TILED)) okv = 0;
+            uint64_t po_f = 0, po_foff = 0, dst_pa = 0x250000000ULL;
+            if (ls_render_pageoff_submit(rV, sid32, 0, 4032ULL * 512ULL, fake_blit_pa, &dst_pa, &po_f, &po_foff) != 0)
+                okv = 0;
+            const uint32_t *idb = (const uint32_t *)(g_vram_base + po_foff + 4096ULL);
+            sub256_dw7 = idb[7];
+            if (idb[5] != 0x010003f0u || idb[7] != 0x01003f40u || idb[12] != 0x01000400u ||
+                idb[24] != 0x000003efu || idb[25] != 0x000001ffu) okv = 0;
+            ls_render_diag dv_po; ls_render_get_diag(rV, &dv_po);
+            *(volatile uint64_t *)(g_vram_base + po_foff) = po_f;
+            memcpy(g_mmio_base + 0x10014, &dv_po.ring1_tail_bytes, 4);
+            ls_render_surf_unpin(rV, sid32, 0);
+
+            /* Non-32B row_pitch=4048 (% 32 == 16) MUST still be rejected with -EINVAL */
+            ls_surf_open_meta m16 = { LS_SURF_OPEN_IN_TILED, 1004u, 512u, 4048u, 4u, 0x0ccu };
+            uint32_t h16 = 0, fl16 = 0; uint64_t asz16 = 0;
+            if (ls_render_surf_open_ex(rV, sid32 + 1u, 0, 2097152ULL, 1u, &m16, &h16, &asz16, &fl16) != -EINVAL) okv = 0;
+            ls_render_release_owner(rV, owProd);
+
+            /* Part 2: Exact VA-range invalidation callback (unrelated unmaps MUST NOT evict scanout ping-pong PT cache) */
+            const uint64_t owA = 0x55133510ULL;
+            const uint64_t owB = 0x55133520ULL;
+            ls_render_set_va_inv_cb(rV, test_v_va_inv_cb, &vst);
+
+            ls_render_set_owner(rV, owA);
+            ls_gem_create_uapi cPing = { .sizeInByte = 262144, .align = 65536, .preferredDomain = 2 };
+            ls_gem_create_uapi cPong = { .sizeInByte = 262144, .align = 65536, .preferredDomain = 2 };
+            ls_gem_map_gpuva_uapi mPing = { 0 }, mPong = { 0 };
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_CREATE, &cPing) != 0) okv = 0;
+            mPing.buffer = cPing.buffer;
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_MAP_VA, &mPing) != 0) okv = 0;
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_CREATE, &cPong) != 0) okv = 0;
+            mPong.buffer = cPong.buffer;
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_MAP_VA, &mPong) != 0) okv = 0;
+
+            ls_render_set_owner(rV, owB);
+            ls_gem_create_uapi cB = { .sizeInByte = 131072, .align = 65536, .preferredDomain = 2 };
+            ls_gem_map_gpuva_uapi mB = { 0 };
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_CREATE, &cB) != 0) okv = 0;
+            mB.buffer = cB.buffer;
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_MAP_VA, &mB) != 0) okv = 0;
+
+            vst.slots[0] = (test_v_pt_slot){ owA, mPing.gpu_va, 250000ULL, 1 };
+            vst.slots[1] = (test_v_pt_slot){ owA, mPong.gpu_va, 250000ULL, 1 };
+            vst.slots[2] = (test_v_pt_slot){ owB, mB.gpu_va,    128000ULL, 1 };
+            vst.inv_hits = 0;
+
+            /* Unmap/close 8 unrelated transient BOs (both 4K & 64K) in owA -> va_unmap_gen bumps, PT cache inv_hits == 0! */
+            ls_render_set_owner(rV, owA);
+            vgen_before = ls_render_owner_va_gen(rV, owA);
+            for (int t = 0; t < 8; t++) {
+                ls_gem_create_uapi ct = { .sizeInByte = (t & 1) ? 65536u : 4096u, .align = 4096u, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi mt = { 0 };
+                if (ls_render_gf_ioctl(rV, LS_GF_GEM_CREATE, &ct) != 0) okv = 0;
+                mt.buffer = ct.buffer;
+                if (ls_render_gf_ioctl(rV, LS_GF_GEM_MAP_VA, &mt) != 0) okv = 0;
+                if (t & 1) {
+                    ls_gem_free_gpuva_uapi ft = { .map_buffer = ct.buffer };
+                    if (ls_render_gf_ioctl(rV, LS_GF_GEM_FREE_VA, &ft) != 0) okv = 0;
+                }
+                ls_render_gem_close(rV, ct.buffer);
+            }
+            vgen_after_unrelated = ls_render_owner_va_gen(rV, owA);
+            if (vgen_after_unrelated < vgen_before + 8ULL) okv = 0;
+            if (vst.inv_hits != 0u || !vst.slots[0].valid || !vst.slots[1].valid || !vst.slots[2].valid) okv = 0;
+
+            /* FREE_VA on cPing MUST invalidate ONLY slot 0 (slot 1 & owB slot 2 remain valid) */
+            ls_gem_free_gpuva_uapi fPing = { .map_buffer = cPing.buffer };
+            if (ls_render_gf_ioctl(rV, LS_GF_GEM_FREE_VA, &fPing) != 0) okv = 0;
+            if (vst.slots[0].valid || !vst.slots[1].valid || !vst.slots[2].valid || vst.inv_hits != 1u) okv = 0;
+
+            /* GEM_CLOSE on cPong MUST invalidate ONLY slot 1 (owB slot 2 remains valid) */
+            ls_render_gem_close(rV, cPong.buffer);
+            if (vst.slots[1].valid || !vst.slots[2].valid || vst.inv_hits != 2u) okv = 0;
+
+            /* Re-arm slot 0 for owA, then release_owner(owA) -> invalidates owA only, NOT owB */
+            vst.slots[0].valid = 1;
+            ls_render_release_owner(rV, owA);
+            if (vst.slots[0].valid || !vst.slots[2].valid || vst.inv_hits != 3u) okv = 0;
+
+            /* GPU recover MUST fire global wildcard invalidation -> clears owB slot 2 too */
+            if (ls_render_recover_gpu(rV, 0) != 0) okv = 0;
+            if (vst.slots[2].valid || vst.global_resets < 1u || vst.inv_hits != 4u) okv = 0;
+
+            ls_render_release_owner(rV, owB);
+            ls_render_destroy(rV);
+        }
+        printf("  [CHECK V] 1.3.35 32B Tiled SurfShare (dw7=0x%08x) + exact VA-range PT invalidation (vgen=%llu->%llu inv=%u cb=%u): %s\n",
+               sub256_dw7, (unsigned long long)vgen_before, (unsigned long long)vgen_after_unrelated,
+               vst.inv_hits, vst.cb_calls, okv ? "PASS" : "FAIL");
+        if (!okv) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

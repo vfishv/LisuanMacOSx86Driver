@@ -192,9 +192,12 @@ void ls_render_bind_high_waiters(ls_render_dev *dev, const volatile int32_t *wai
 void ls_render_set_high_waiters(ls_render_dev *dev, int32_t waiters);
 int  ls_render_is_ws_owner(const ls_render_dev *dev, uint64_t owner_id);
 
-/* 1.3.19 Independent GCE Copy Ring1 (RB_INDEX_GCE) toggle & per-VM VA unmap generation */
+/* 1.3.19 Independent GCE Copy Ring1 (RB_INDEX_GCE) toggle & per-VM VA unmap generation
+ * 1.3.35 Exact VA-range invalidation callback (va_size==0 -> full-owner or owner_id==0 global reset) */
+typedef void (*ls_va_inv_cb)(void *ctx, uint64_t owner_id, uint64_t va_start, uint64_t va_size, int is_unmap);
 void     ls_render_set_gce_blit(ls_render_dev *dev, int enabled);
 uint64_t ls_render_owner_va_gen(const ls_render_dev *dev, uint64_t owner_id);
+void     ls_render_set_va_inv_cb(ls_render_dev *dev, ls_va_inv_cb fn, void *ctx);
 
 /* 1.3.20 Hardware DCC/CF compression pool toggle & pending Ring1 auto_clear fence handoff
  * (lisuan_vm.c:662-763, lisuan_gem.c:247-266,807-924, gf_trans.c:16-72) */

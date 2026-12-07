@@ -168,16 +168,17 @@ struct TaskRef {
 static constexpr int kMaxScanoutSurfs = 16;
 
 struct ScanoutPtCache {
+    bool     valid;
     uint64_t gpuVa;
     uint64_t bytes;
     uint64_t pa0;
-    uint64_t vaGen;
 };
 
 struct ScanoutVramSurf {
     bool           used;
     uint32_t       surfaceId;
     uint64_t       ownerId;
+    uint64_t       gpuVa;
     uint64_t       vramOff;
     uint64_t       bytes;
     uint32_t       surfSeed;
@@ -188,6 +189,7 @@ struct ScanoutVramSurf {
 
 static inline void lsdrm_clear_vram_surf_locked(ScanoutVramSurf &e) {
     e.used = false;
+    e.gpuVa = 0;
     e.ptNext = 0;
     bzero(e.ptCache, sizeof(e.ptCache));
 }
@@ -266,6 +268,8 @@ static int64_t   gCfProbeAddr         = -1; /* RW sysctl debug.lsdrm_cf_probe_ad
 static int       gCfProbeGl2          = 0;  /* RW sysctl debug.lsdrm_cf_probe_gl2 (0=direct GCE DRAM, 1=pre-GL2-flush 0xb7851004) */
 static int64_t   gMmioDumpAddr        = 0x18000; /* RW sysctl debug.lsdrm_mmio_addr (4B-aligned BAR2 RO dump offset) */
 static uint32_t  gPubCacheHits        = 0; /* RO sysctl debug.lsdrm_pub_cache_hits (SURF_PUBLISH ping-pong PT cache hits) */
+static uint32_t  gPubCacheMisses      = 0; /* RO sysctl debug.lsdrm_pub_cache_misses (SURF_PUBLISH PT cache misses -> PT walk) */
+static uint32_t  gPubCacheInvs        = 0; /* RO sysctl debug.lsdrm_pub_cache_invs (exact VA-range overlap PT cache invalidations) */
 static int       gSurfShareEnabled = 0; /* RW sysctl debug.lsdrm_surfshare (default 0: live RW 0/1 A/B) */
 static int       gSurfShareTiledEnabled = 1; /* RW sysctl debug.lsdrm_surfshare_tiled (1=2D Tiled + Ring1 GCE detile, 0=Linear) */
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
@@ -336,6 +340,41 @@ static void lsdrm_wake_fence_waiters(void) {
     IOLockLock(gFenceWaitLock);
     IOLockWakeup(gFenceWaitLock, (void *)&gFenceWaitChan, false);
     IOLockUnlock(gFenceWaitLock);
+}
+
+static inline bool lsdrm_va_ranges_overlap(uint64_t a0, uint64_t alen, uint64_t b0, uint64_t blen) {
+    if (alen == 0ULL || blen == 0ULL) return true;
+    const uint64_t a1 = (a0 <= UINT64_MAX - alen) ? (a0 + alen) : UINT64_MAX;
+    const uint64_t b1 = (b0 <= UINT64_MAX - blen) ? (b0 + blen) : UINT64_MAX;
+    return (a0 < b1) && (b0 < a1);
+}
+
+/* 1.3.35 Exact VA-range invalidation hook (always called under gLock from pt_map_bo_range /
+ * ls_render_release_owner / ls_render_recover_gpu_ex). Unrelated BO unmaps never evict
+ * WindowServer's long-lived scanout ping-pong PT cache entries. */
+static void lsdrm_on_va_invalidate_locked(void *ctx, uint64_t ownerId,
+                                          uint64_t vaStart, uint64_t vaSize, int isUnmap) {
+    LsDRMSlot *sl = (LsDRMSlot *)ctx;
+    if (!sl) return;
+    for (int i = 0; i < kMaxScanoutSurfs; i++) {
+        ScanoutVramSurf &e = sl->vramSurfs[i];
+        if (!e.used) continue;
+        if (ownerId != 0ULL && e.ownerId != ownerId) continue;
+        for (int k = 0; k < 2; k++) {
+            if (!e.ptCache[k].valid) continue;
+            uint64_t cLen = (e.ptCache[k].bytes + 4095ULL) & ~4095ULL;
+            if (vaSize == 0ULL || lsdrm_va_ranges_overlap(e.ptCache[k].gpuVa, cLen, vaStart, vaSize)) {
+                bzero(&e.ptCache[k], sizeof(e.ptCache[k]));
+                gPubCacheInvs++;
+            }
+        }
+        if (isUnmap && ownerId != 0ULL && vaSize != 0ULL && e.gpuVa != 0ULL) {
+            uint64_t eLen = (e.bytes + 4095ULL) & ~4095ULL;
+            if (lsdrm_va_ranges_overlap(e.gpuVa, eLen, vaStart, vaSize)) {
+                lsdrm_clear_vram_surf_locked(e);
+            }
+        }
+    }
 }
 
 static void lsdrm_arm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
@@ -546,6 +585,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_set_huge_page(sl.rdev, (gHugePageBootOff == 0) ? gHugePageEnabled : 0);
     ls_render_set_ban_config(sl.rdev, (gBanBootOff == 0) ? gBanEnabled : 0, gBanThreshold);
     ls_render_set_cg_enable(sl.rdev, (gCgBootOff == 0) ? gCgEnabled : 0);
+    ls_render_set_va_inv_cb(sl.rdev, lsdrm_on_va_invalidate_locked, &sl);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
         LSDRM_LOG("ls_render_hw_init failed (%d)", rc);
@@ -1630,14 +1670,13 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
 
         ScanoutVramSurf &entry = sl.vramSurfs[dstIdx];
         const bool sameSurfOwner = entry.used && entry.surfaceId == req->surface_id && entry.ownerId == oid;
-        const uint64_t vaGen = ls_render_owner_va_gen(sl.rdev, oid);
         uint64_t pa0 = 0;
         bool ptCacheHit = false;
-        if (sameSurfOwner && vaGen != 0ULL) {
+        if (sameSurfOwner) {
             for (int k = 0; k < 2; k++) {
-                if (entry.ptCache[k].gpuVa == req->gpu_va &&
-                    entry.ptCache[k].bytes == req->bytes &&
-                    entry.ptCache[k].vaGen == vaGen) {
+                if (entry.ptCache[k].valid &&
+                    entry.ptCache[k].gpuVa == req->gpu_va &&
+                    entry.ptCache[k].bytes == req->bytes) {
                     pa0 = entry.ptCache[k].pa0;
                     ptCacheHit = true;
                     gPubCacheHits++;
@@ -1646,6 +1685,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             }
         }
         if (!ptCacheHit) {
+            gPubCacheMisses++;
             uint64_t alignedBytes = (req->bytes + 4095ULL) & ~4095ULL;
             uint64_t paMid = 0, paEnd = 0;
             uint32_t pte0 = 0, pteMid = 0, pteEnd = 0;
@@ -1663,15 +1703,14 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
                 bzero(entry.ptCache, sizeof(entry.ptCache));
                 entry.ptNext = 0;
             }
-            if (vaGen != 0ULL) {
-                uint8_t cslot = entry.ptNext & 1u;
-                entry.ptCache[cslot] = { req->gpu_va, req->bytes, pa0, vaGen };
-                entry.ptNext = (uint8_t)(cslot ^ 1u);
-            }
+            uint8_t cslot = entry.ptNext & 1u;
+            entry.ptCache[cslot] = { true, req->gpu_va, req->bytes, pa0 };
+            entry.ptNext = (uint8_t)(cslot ^ 1u);
         }
         entry.used      = true;
         entry.surfaceId = req->surface_id;
         entry.ownerId   = oid;
+        entry.gpuVa     = req->gpu_va;
         entry.vramOff   = pa0;
         entry.bytes     = req->bytes;
         entry.surfSeed  = pubSeed;
@@ -4252,6 +4291,8 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pt_l2_64k,      CTLTYPE_INT | CTLFLAG_RD | C
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_bos,       CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 24, lsdrm_sysctl_stat,     "IU", "LsDRM cumulative VRAM BOs mapped with 64 KiB huge pages");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_active,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 25, lsdrm_sysctl_stat,     "IU", "LsDRM currently mapped 64 KiB huge-page VRAM BOs");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheHits,        0, "LsDRM SURF_PUBLISH ping-pong PT cache hits");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_misses, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheMisses,    0, "LsDRM SURF_PUBLISH ping-pong PT cache misses (full 3-point PT walk)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_invs, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheInvs,        0, "LsDRM SURF_PUBLISH PT cache entries invalidated by overlapping VA unmap/remap/reset");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_auto_reset,  CTLFLAG_RW | CTLFLAG_LOCKED, &gAutoResetOnHang, 0, "Auto soft-reset GPU on fence/blit hang timeout (0/1)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_reset_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gResetCount,      0, "LsDRM total GPU soft-resets");
@@ -4369,6 +4410,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_huge_bos);
         sysctl_register_oid(&sysctl__debug_lsdrm_huge_active);
         sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_hits);
+        sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_misses);
+        sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_invs);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_reset_count);
@@ -4410,7 +4453,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.34 2D-Tiled-SurfShare+GCE-SubTile-Detile surfshare=%d(tiled=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.35 SurfShare-32B+Exact-VA-PubCache surfshare=%d(tiled=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gSurfShareEnabled, gSurfShareTiledEnabled, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -4474,6 +4517,8 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_bos);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_huge_active);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_hits);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_misses);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_invs);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_reset_count);

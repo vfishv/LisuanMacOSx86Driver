@@ -199,6 +199,14 @@ static int run_case(const char *selfPath, const char *label, uint32_t w, uint32_
     IOSurfaceLock(surf, 0, NULL);
     uint8_t *base0 = (uint8_t *)IOSurfaceGetBaseAddress(surf);
     size_t actualRow = IOSurfaceGetBytesPerRow(surf);
+    printf("  [IOSurface] sid=%u actualRow=%zu (mod256=%zu sub256=%zu)\n",
+           sid, actualRow, actualRow & 255u, (actualRow >> 5) & 7u);
+    if (actualRow != rowBytes) {
+        printf("  !!! WARN: macOS rounded bytesPerRow %u -> %zu (test target not exercised!)\n", rowBytes, actualRow);
+        IOSurfaceUnlock(surf, 0, NULL);
+        CFRelease(surf);
+        return 1;
+    }
     for (uint32_t y = 0; y < h; y++) {
         if (is_f16) {
             uint64_t *rp = (uint64_t *)(base0 + y * actualRow);
@@ -553,14 +561,25 @@ int main(int argc, char **argv) {
         int expectShared = (ssOn == 1);
         int expectTiled  = (ssOn == 1 && tiledOn == 1);
 
-        int rc1 = run_case(argv[0], "2560x1440 BGRA8 跨进程零拷贝+GCE解块", 2560, 1440, 10240, 0, expectShared, expectTiled, 60);
-        int rc2 = run_case(argv[0], "777x555 BGRA8 奇数尺寸+256B对齐GCE解块", 777,  555,  3328, 0, expectShared, expectTiled, 0);
-        int rc3 = run_case(argv[0], "512x256 RGBA16F 8BPP 跨进程+GCE解块",   512,  256,  4096, 1, expectShared, expectTiled, 0);
-        int rc4 = run_case(argv[0], "非256B对齐自动回退",                    1008,  512,  4032, 0, 0, 0, 0);
-        int rc5 = run_case(argv[0], "小尺寸门控回退(<256KiB)",                128,  128,   512, 0, 0, 0, 0);
-        int rc6 = run_transient_release_case(argv[0], expectShared);
+        int rc1  = run_case(argv[0], "2560x1440 BGRA8 跨进程零拷贝+GCE解块",     2560, 1440, 10240, 0, expectShared, expectTiled, 60);
+        int rc2  = run_case(argv[0], "777x555 BGRA8 奇数尺寸+256B对齐GCE解块",     777,  555,  3328, 0, expectShared, expectTiled, 0);
+        int rc3  = run_case(argv[0], "512x256 RGBA16F 8BPP 跨进程+GCE解块",       512,  256,  4096, 1, expectShared, expectTiled, 0);
+        /* 1.3.35: All 7 non-zero dst_sub256 remainders (+32..+224 mod 256) in 2D Tiled GCE detile */
+        int rc4a = run_case(argv[0], "1.3.35 32B对齐 sub256=1 (+32B, row=4128)",  1032,  256,  4128, 0, expectTiled,  expectTiled, 0);
+        int rc4b = run_case(argv[0], "1.3.35 32B对齐 sub256=2 (+64B, row=4160)",  1040,  256,  4160, 0, expectTiled,  expectTiled, 0);
+        int rc4c = run_case(argv[0], "1.3.35 32B对齐 sub256=3 (+96B, row=4192)",  1048,  256,  4192, 0, expectTiled,  expectTiled, 0);
+        int rc4d = run_case(argv[0], "1.3.35 32B对齐 sub256=4 (+128B, row=4224)", 1056,  256,  4224, 0, expectTiled,  expectTiled, 0);
+        int rc4e = run_case(argv[0], "1.3.35 32B对齐 sub256=5 (+160B, row=4256)", 1064,  256,  4256, 0, expectTiled,  expectTiled, 0);
+        int rc4f = run_case(argv[0], "1.3.35 32B对齐 sub256=6 (+192B, row=4032)", 1008,  512,  4032, 0, expectTiled,  expectTiled, 0);
+        int rc4g = run_case(argv[0], "1.3.35 32B对齐 sub256=7 (+224B, row=4320)", 1080,  256,  4320, 0, expectTiled,  expectTiled, 0);
+        int rc4h = run_case(argv[0], "非32B对齐自动回退 (row=4016, mod32=16)",    1004,  512,  4016, 0, 0,            0,           0);
+        int rc5  = run_case(argv[0], "小尺寸门控回退(<256KiB)",                    128,  128,   512, 0, 0,            0,           0);
+        int rc6  = run_transient_release_case(argv[0], expectShared);
 
-        int all_ok = (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0);
+        int all_ok = (rc1 == 0 && rc2 == 0 && rc3 == 0 &&
+                      rc4a == 0 && rc4b == 0 && rc4c == 0 && rc4d == 0 &&
+                      rc4e == 0 && rc4f == 0 && rc4g == 0 && rc4h == 0 &&
+                      rc5 == 0 && rc6 == 0);
         printf("\n=== 总结：%s ===\n", all_ok ? "ALL PASS" : "FAILED");
         return all_ok ? 0 : 1;
     }

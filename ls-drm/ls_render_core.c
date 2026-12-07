@@ -344,6 +344,8 @@ struct ls_render_dev {
     int           huge_page_enabled; /* 1.3.26: 64 KiB VRAM huge pages (lisuan_drv.c:310, default 1) */
     uint32_t      huge_bos;          /* cumulative VRAM BOs mapped via MEM_TYPE_64KB */
     uint32_t      huge_active;       /* currently mapped MEM_TYPE_64KB VRAM BOs */
+    ls_va_inv_cb  va_inv_cb;         /* 1.3.35 exact VA-range invalidation hook for SURF_PUBLISH PT cache */
+    void         *va_inv_ctx;
 
     /* Dedicated kernel Blit VM surface cache + 16x256B command ring */
     int           blit_vm_ready;
@@ -1232,6 +1234,13 @@ static ls_pt_l2 *get_or_alloc_l2(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
     return NULL;
 }
 
+static inline void notify_va_inv(ls_render_dev *d, uint64_t owner_id,
+                                 uint64_t va_start, uint64_t va_size, int is_unmap) {
+    if (d && d->va_inv_cb) {
+        d->va_inv_cb(d->va_inv_ctx, owner_id, va_start, va_size, is_unmap);
+    }
+}
+
 static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
                            uint64_t gpu_va, const ls_bo *b, uint64_t size, int is_64k, int unmap) {
     if (is_64k) {
@@ -1294,6 +1303,7 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
             vm->va_unmap_gen++;
             if (vm->va_unmap_gen == 0ULL) vm->va_unmap_gen = 1ULL;
         }
+        notify_va_inv(d, vm->owner_id, gpu_va, size, unmap);
         return 0;
     }
 
@@ -1331,7 +1341,10 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
             if (b->is_sysmem) {
                 /* Exact host system-RAM L2 encoding from lisuan_vm_cpu.c:201-211 */
                 uint64_t pa = d->env.sysmem_page_pa_fn(b->sys_handle, p);
-                if (!pa) return -EFAULT;
+                if (!pa) {
+                    if (p > 0ULL) notify_va_inv(d, vm->owner_id, gpu_va, p * LS_PAGE_SIZE, 0);
+                    return -EFAULT;
+                }
                 uint64_t pfn = pa >> LS_PAGE_SHIFT;
                 ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 1 /* sysmem */, 1 /* snoop */,
                                              (uint32_t)(pfn & 0xFFFFFFFu));
@@ -1359,6 +1372,7 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
         vm->va_unmap_gen++;
         if (vm->va_unmap_gen == 0ULL) vm->va_unmap_gen = 1ULL;
     }
+    notify_va_inv(d, vm->owner_id, gpu_va, npages * LS_PAGE_SIZE, unmap);
     return 0;
 }
 
@@ -1410,6 +1424,12 @@ uint64_t ls_render_owner_va_gen(const ls_render_dev *d, uint64_t owner_id) {
     if (!d) return 0ULL;
     const ls_vm *vm = vm_find_const(d, owner_id, NULL);
     return vm ? vm->va_unmap_gen : 0ULL;
+}
+
+void ls_render_set_va_inv_cb(ls_render_dev *d, ls_va_inv_cb fn, void *ctx) {
+    if (!d) return;
+    d->va_inv_cb  = fn;
+    d->va_inv_ctx = ctx;
 }
 
 /* ---- Ring0 free-space check & tail push (gf_ringbuffer.c:263-310) ---- */
@@ -3121,6 +3141,7 @@ void ls_render_release_owner(ls_render_dev *d, uint64_t owner_id) {
             d->hw_pid_fence[vm->procid]     = 0;
             d->hw_pid_fence_gce[vm->procid] = 0;
         }
+        notify_va_inv(d, owner_id, 0ULL, 0ULL, 1);
         vm->procid     = 0;
         vm->hang_count = 0;
         vm->banned     = 0;
@@ -3804,6 +3825,7 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
             if (d->vms[i].va_unmap_gen == 0ULL) d->vms[i].va_unmap_gen = 1ULL;
         }
     }
+    notify_va_inv(d, 0ULL, 0ULL, 0ULL, 1);
 
     /* Re-init GFX Ring0 & GCE Copy Ring1 (lisuan_ring.c:259-262, gf_ringbuffer.c:257-261) */
     memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
@@ -4154,7 +4176,7 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
             ls_gf_hw_tile_2d_aligned_dims(meta->width, meta->height, meta->bpp, &tiled_w, &tiled_h) != 0 ||
             meta->pru_gce_fmt == 0u || meta->pru_gce_fmt > 0x1ffu ||
             meta->row_pitch < meta->width * meta->bpp ||
-            (meta->row_pitch % meta->bpp) != 0u || (meta->row_pitch & 255u) != 0u) {
+            (meta->row_pitch % meta->bpp) != 0u || (meta->row_pitch & 31u) != 0u) {
             return -EINVAL;
         }
         uint64_t tiled_bytes = (uint64_t)tiled_w * (uint64_t)tiled_h * (uint64_t)meta->bpp;

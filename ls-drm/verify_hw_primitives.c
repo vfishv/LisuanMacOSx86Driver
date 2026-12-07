@@ -900,15 +900,48 @@ int main(void) {
             check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (R8 300x38 subtile)", exp_r8_strip, sizeof exp_r8_strip,
                         got, (rc8 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
 
-            /* Invalid args MUST be rejected (-1) without advancing *ppCmd */
+            /* 1.3.35 Non-256B 32B-aligned linear DST pitch (dst_sub256 = ((row >> 5) & 7) << 7, libvulkan_gf.so:0x1977fb..0x197819) */
+            const uint32_t exp_1008x512[28] = {
+                0xb0600000u, 0x18800001u, 0x00000000u, 0x18801806u,
+                0x01130000u, 0x010003f0u, 0x00004000u, 0x01003f40u,
+                0x00000000u, 0x00006600u, 0x18803006u, 0x01120000u,
+                0x01000400u, 0x00004000u, 0x01003c40u, 0x00000000u,
+                0x00006640u, 0x18801401u, 0x00000000u, 0x18800c01u,
+                0x00000000u, 0x18801001u, 0x00000000u, 0xb8820003u,
+                0x000003efu, 0x000001ffu, 0x00000000u, 0xb0700000u,
+            };
             cp = got;
-            int bad[4] = {
+            int rc9 = ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x112000000ULL, 0x113000000ULL,
+                                                      1008u, 512u, 4u, 0x0ccu, 4032u, false);
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (BGRA8 1008x512 row=4032 sub256=6)", exp_1008x512, sizeof exp_1008x512,
+                        got, (rc9 == 0) ? (size_t)((uint8_t *)cp - (uint8_t *)got) : 0u);
+
+            int sub256_ok = 1;
+            for (uint32_t s = 1u; s <= 7u; s++) {
+                uint32_t row_s = 4096u + s * 32u;
+                uint32_t w_s = row_s / 4u;
+                cp = got;
+                if (ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x112000000ULL, 0x113000000ULL,
+                                                    w_s, 256u, 4u, 0x0ccu, row_s, false) != 0 ||
+                    got[5] != ((256u << 15) | w_s) ||
+                    got[7] != (0x01003c40u | (s << 7))) {
+                    sub256_ok = 0;
+                }
+            }
+            int exp_sub256_ok = 1;
+            check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (all 7 dst_sub256 remainders +32..+224)", &exp_sub256_ok, sizeof exp_sub256_ok,
+                        &sub256_ok, sizeof sub256_ok);
+
+            /* Invalid args MUST be rejected (-1) without advancing *ppCmd (incl. non-32B row_pitch=4048) */
+            cp = got;
+            int bad[5] = {
                 ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1004ULL, 0x2000ULL, 64u, 64u, 4u, 0x0ccu, 256u, false),
                 ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 64u, 64u, 3u, 0x0ccu, 256u, false),
                 ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 100u, 64u, 4u, 0x0ccu, 256u, false),
                 ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 0u, 64u, 4u, 0x0ccu, 256u, false),
+                ls_gf_hw_get_gce_2d_detile_cmds(&cp, 0x1000ULL, 0x2000ULL, 1004u, 512u, 4u, 0x0ccu, 4048u, false),
             };
-            int exp_bad[4] = { -1, -1, -1, -1 };
+            int exp_bad[5] = { -1, -1, -1, -1, -1 };
             check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (invalid arg rejection)", exp_bad, sizeof exp_bad, bad, sizeof bad);
         }
 
