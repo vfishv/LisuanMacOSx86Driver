@@ -15,7 +15,17 @@ void nvlog_every(const char *fmt, ...);   // a periodic census line, never dropp
 #import "NVMTLObjects.h"
 #import <objc/runtime.h>
 #import <objc/message.h>
-static int nvmtl_trace_on(void);
+static int g_trace_on;
+static int g_trace_cap = 2500;
+static int g_trace_lines;
+static int g_trace_bigonly, g_trace_mute;
+static inline int nvmtl_trace_on(void) {
+#if NVMTL_RELEASE
+    return 0;
+#endif
+    return __builtin_expect(g_trace_on, 0) && !g_trace_mute && g_trace_lines < g_trace_cap;
+}
+static void nvmtl_trace_refresh(void);
 // NVMTL_CB_TIME=1 (dev builds): one line per command buffer with its host and GPU timeline, so an app's idle GPU time can
 // be split into: not yet committed (app), committed but not started (driver submit), done but not reported (completion).
 #if !NVMTL_RELEASE
@@ -1277,21 +1287,26 @@ static void nvmtl_storage_twins_out(NVMTLCommandBuffer *cb) {
         nvmtl_surf_dirty(cb, t);
     }
 }
-static int g_trace_lines;
-static int g_trace_bigonly, g_trace_mute;
-static int nvmtl_trace_on(void) {
+static void nvmtl_trace_refresh(void) {
 #if NVMTL_RELEASE
-    return 0;   // the request files are refused in release builds (nvmtl_rel_access), so tracing never turns on
+    return;
 #endif
-    static uint64_t next; static int on;
+    static uint64_t next;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    static int cap = 2500;
-    if (now >= next) { next = now + 250000000ull; int was = on; on = access("/tmp/nvmtl-trace-request", F_OK) == 0;
-        g_trace_bigonly = on && access("/tmp/nvmtl-trace-big", F_OK) == 0; if (!g_trace_bigonly) g_trace_mute = 0;
-        if (on && !was) { g_trace_lines = 0; cap = access("/tmp/nvmtl-trace-huge", F_OK) == 0 ? 600000 : access("/tmp/nvmtl-trace-long", F_OK) == 0 ? 20000 : 2500; } }
-    return on && !g_trace_mute && g_trace_lines < cap;
+    if (now >= next) {
+        next = now + 250000000ull;
+        int was = g_trace_on;
+        int on = access("/tmp/nvmtl-trace-request", F_OK) == 0;
+        g_trace_bigonly = on && access("/tmp/nvmtl-trace-big", F_OK) == 0;
+        if (!g_trace_bigonly) g_trace_mute = 0;
+        if (on && !was) {
+            g_trace_lines = 0;
+            g_trace_cap = access("/tmp/nvmtl-trace-huge", F_OK) == 0 ? 600000 : access("/tmp/nvmtl-trace-long", F_OK) == 0 ? 20000 : 2500;
+        }
+        g_trace_on = on;
+    }
 }
-static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_trace_mute = 0; (void)nvmtl_trace_on();
+static int nvtrace_scope(uint32_t w, uint32_t h) { int was = g_trace_mute; g_trace_mute = 0; nvmtl_trace_refresh();
     g_trace_mute = g_trace_bigonly && (w < 1000 || h < 100); return was; }
 static void nvtrace_emit(const char *fmt, ...) {
     if (!nvmtl_trace_on()) return;
@@ -4606,13 +4621,14 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     }
     if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
     if (nvmtl_hz_bind_buffer(&_cb->_c, 1, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
-    nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
+    if (__builtin_expect(nvmtl_trace_on(), 0))
+        nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
     if (!ring) {
         if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
         [_cb->_scratch addObject:nb];
     }
-    if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { _vbufAt[i] = nb; _vbufOff[i] = roff; }
-    else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { _fbufAt[i] = nb; _fbufOff[i] = roff; }
+    if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { if (_vbufAt[i] != nb) _vbufAt[i] = nb; _vbufOff[i] = roff; }
+    else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { if (_fbufAt[i] != nb) _fbufAt[i] = nb; _fbufOff[i] = roff; }
 }
 - (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
 - (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
@@ -5090,7 +5106,10 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     if (!_begun) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
     NVMTLBuffer *b = (NVMTLBuffer *)ib;
     if (!b) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
-    nvmtl_retain_resource(_cb, b);
+    if (b != _lastRetainedIb) {
+        nvmtl_retain_resource(_cb, b);
+        _lastRetainedIb = b;
+    }
     if (nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
     if (![self nvmtlBindSamplerPipeline]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
@@ -6282,8 +6301,10 @@ static NVMTLBuffer *nvmtl_bytes_ring(NVMTLCommandBuffer *cb, NSUInteger len, siz
     if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return nil;
     size_t at = (cb->_e78RingOff + NVMTL_E78_RING_ALIGN - 1) & ~(size_t)(NVMTL_E78_RING_ALIGN - 1);
     if (!cb->_e78Ring || at + need > cb->_e78Ring->_b.size) {
+        /* First chunk stays 64 KiB (small CBs like WindowServer); overflow chunks step up to 256 KiB (4x fewer BO allocs in high-draw WebGL). */
+        const size_t chunkSize = cb->_e78Ring ? (256 * 1024) : NVMTL_E78_RING;
         NVMTLBuffer *r = [NVMTLBuffer new];
-        if (nvmtl_vk_buffer_create(NVMTL_E78_RING, 1, &r->_b) || !r->_b.map) {
+        if (nvmtl_vk_buffer_create(chunkSize, 1, &r->_b) || !r->_b.map) {
             static int said; if (!said++) nvlog("denc: setBytes ring chunk create failed - per-call buffers instead");
             return nil;
         }
@@ -7994,6 +8015,7 @@ static void nvmtl_late_present(void) {
     // store released the set the first was adding to, and the app died in -[NVMTLResSet addObject:] (__rehash on a freed
     // member) or in its -dealloc - about 14 Macs from 1.15 to 2.0.1 (NotificationCenter, Music, mediaanalysisd, games).
     // The set itself takes a lock for every operation; only its creation was unguarded. The first-use checks now never fire.
+    nvmtl_trace_refresh();
     cb->_resources = [NVMTLResSet new];
     if (nvmtl_vk_cmd_begin(&_q, &cb->_c)) {
         // WindowServer asserts on this nil ("Failed to get a MTLCommandBuffer"); the cause is the "vk: command buffer

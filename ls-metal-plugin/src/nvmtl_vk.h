@@ -134,6 +134,9 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  /* Vulkan graphics bindings persist until changed; compute has its own bind point. */
                  void *graphics_pipeline, *graphics_layout, *graphics_sets[3];
                  uint32_t graphics_set_count, graphics_offset_count, graphics_offsets[4], gl_uniform_dyn[2];
+                 void *vb_buf[32]; uint64_t vb_off[32]; uint32_t vb_stride[32]; uint32_t vb_valid;
+                 void *ib_buf; uint64_t ib_off; uint8_t ib_is32;
+                 uint8_t topo_valid, topo_restart;
                  uint32_t gl_uniform_result; /* optional diagnostics for the next recorded draw */
                  /* hazard model inputs (nvmtl_hazard.h): writable buffer slots and storage textures per stage, the
                     sampled textures each stage's SPIR-V names; hz_dyn = the open pass began with vkCmdBeginRendering */

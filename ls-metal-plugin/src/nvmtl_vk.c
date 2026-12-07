@@ -3465,6 +3465,58 @@ static int nvmtl_table_ubo(void)
     }
     return v;
 }
+static inline uint32_t nvmtl_tier_binding_number(uint8_t tier, uint32_t i)
+{
+    if (tier == NVMTL_DESC_TIER_UBO || tier == NVMTL_DESC_TIER_UBO_GL) {
+        if (i == NVMTL_ADDRESS_BINDING) return 0u;
+    } else if (tier == NVMTL_DESC_TIER_TEX16 || tier == NVMTL_DESC_TIER_TEX16_GL) {
+        if (i == NVMTL_ADDRESS_BINDING) return 0u;
+        if (i >= NVMTL_NBUF && i < NVMTL_NBUF + 16u) return 2u + (i - NVMTL_NBUF);
+        if (i >= NVMTL_NBUF + NVMTL_NTEX && i < NVMTL_NBUF + NVMTL_NTEX + 16u)
+            return 18u + (i - (NVMTL_NBUF + NVMTL_NTEX));
+    }
+    return NVMTL_BINDING_NUMBER(i);
+}
+static inline uint32_t nvmtl_tier_gl_uniform_binding(uint8_t tier)
+{
+    return (tier >= NVMTL_DESC_TIER_UBO) ? 1u : NVMTL_GL_UNIFORM_BINDING;
+}
+static int nvmtl_spirv_remap_bindings(uint32_t *w, size_t nw, uint32_t targetSet, uint8_t tier)
+{
+    if (tier < NVMTL_DESC_TIER_UBO) return 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) return -1;
+    const uint32_t bound = w[3];
+    if (!bound || bound >= (1u << 24)) return -1;
+    int32_t *vset = (int32_t *)malloc(bound * sizeof *vset);
+    if (!vset) return -1;
+    for (uint32_t k = 0; k < bound; k++) vset[k] = -1;
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!wc || i + wc > nw) { free(vset); return -1; }
+        if (op == 71 && wc == 4 && w[i + 2] == 34 && w[i + 1] < bound)
+            vset[w[i + 1]] = (int32_t)w[i + 3];
+        i += wc;
+    }
+    const int is_tex16 = (tier == NVMTL_DESC_TIER_TEX16 || tier == NVMTL_DESC_TIER_TEX16_GL);
+    for (size_t i = 5; i < nw; ) {
+        const uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
+        if (op == 71 && wc == 4 && w[i + 2] == 33 && w[i + 1] < bound) {
+            const int32_t s = vset[w[i + 1]];
+            if (s == (int32_t)targetSet || (targetSet == 0u && s == -1)) {
+                const uint32_t b = w[i + 3];
+                if (b == NVMTL_ADDRESS_BINDING_NUMBER) w[i + 3] = 0u;
+                else if (b == NVMTL_GL_UNIFORM_BINDING) w[i + 3] = 1u;
+                else if (is_tex16 && b >= NVMTL_NBUF && b < NVMTL_NBUF + 16u)
+                    w[i + 3] = 2u + (b - NVMTL_NBUF);
+                else if (is_tex16 && b >= NVMTL_NBUF + NVMTL_NTEX && b < NVMTL_NBUF + NVMTL_NTEX + 16u)
+                    w[i + 3] = 18u + (b - (NVMTL_NBUF + NVMTL_NTEX));
+            }
+        }
+        i += wc;
+    }
+    free(vset);
+    return 0;
+}
 static int nvmtl_compact_desc_on(void)
 {
     static int on = -1;
@@ -3648,9 +3700,12 @@ static int ensure_descriptors_locked(void)
     }
     g_tierLayouts[NVMTL_DESC_TIER_FULL_GL] = g_glUniformLayout;
     if (nvmtl_compact_desc_on()) {
+        /* Compact binding numbers: 0 = address UBO (was 640), 1 = GL uniform UBO (was 641),
+         * 2..17 = sampled images 0..15, 18..33 = samplers 0..15. Keeps max_binding <= 0/1 (UBO) or 33 (TEX16)
+         * so libvulkan_gf.so gf_bind_descriptor_sets_internal avoids 641-iter prefix-sum & 2.5 KiB memset per draw! */
         VkDescriptorSetLayoutBinding ub[2] = {
-            { NVMTL_ADDRESS_BINDING_NUMBER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL },
-            { NVMTL_GL_UNIFORM_BINDING,     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL }
+            { 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL },
+            { 1u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL }
         };
         VkDescriptorSetLayoutCreateInfo ulci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, ub };
         if (pvkCreateDescriptorSetLayout(g_dev, &ulci, NULL, &g_tierLayouts[NVMTL_DESC_TIER_UBO]) != VK_SUCCESS)
@@ -3663,15 +3718,15 @@ static int ensure_descriptors_locked(void)
         VkDescriptorSetLayoutBinding tb16[34];
         static VkMutableDescriptorTypeListEXT t16mlists[34];
         VkMutableDescriptorTypeCreateInfoEXT t16mci = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 33, t16mlists };
+        tb16[0] = ub[0]; t16mlists[0] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
         for (uint32_t k = 0; k < 16; k++) {
-            tb16[k] = (VkDescriptorSetLayoutBinding){ NVMTL_NBUF + k,
+            tb16[1 + k] = (VkDescriptorSetLayoutBinding){ 2u + k,
                 g_mutable_layout ? VK_DESCRIPTOR_TYPE_MUTABLE_EXT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_ALL, NULL };
-            t16mlists[k] = g_mutable_layout ? (VkMutableDescriptorTypeListEXT){ 2, texTypes } : (VkMutableDescriptorTypeListEXT){ 0, NULL };
-            tb16[16 + k] = (VkDescriptorSetLayoutBinding){ NVMTL_NBUF + NVMTL_NTEX + k,
+            t16mlists[1 + k] = g_mutable_layout ? (VkMutableDescriptorTypeListEXT){ 2, texTypes } : (VkMutableDescriptorTypeListEXT){ 0, NULL };
+            tb16[17 + k] = (VkDescriptorSetLayoutBinding){ 18u + k,
                 VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, NULL };
-            t16mlists[16 + k] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
+            t16mlists[17 + k] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
         }
-        tb16[32] = ub[0]; t16mlists[32] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
         tb16[33] = ub[1]; t16mlists[33] = (VkMutableDescriptorTypeListEXT){ 0, NULL };
         VkDescriptorSetLayoutCreateInfo tlci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             g_mutable_layout ? &t16mci : NULL, 0, 33, tb16 };
@@ -4645,10 +4700,10 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
             const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
             if (wantT) {
                 tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
-                w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[i] };
+                w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, nvmtl_tier_binding_number(tier, i), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, NULL, NULL, &tv[i] };
                 continue;
             }
-            if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+            if (NVMTL_COPY_HAS(copym, i)) { const uint32_t bn = nvmtl_tier_binding_number(tier, i); cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, bn, 0, set, bn, 0, 1 }; continue; }
             // A texture slot whose sampled view could not be built is recorded with a null handle. The descriptor
             // written for it is the dummy image, never the null handle: a null view reads as zero in NVK, and a
             // debug NVK asserts on any handle that is not a live image view.
@@ -4658,7 +4713,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
                 pi = &dummyI;
             }
         } else {
-            if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+            if (NVMTL_COPY_HAS(copym, i)) { const uint32_t bn = nvmtl_tier_binding_number(tier, i); cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, bn, 0, set, bn, 0, 1 }; continue; }
             // Same for a sampler slot: a sampler state whose VkSampler was never created binds the dummy sampler.
             if (sl && sl->kind == NVMTL_SLOT_SAMP && sl->h) { ii[i] = (VkDescriptorImageInfo){ (VkSampler)sl->h, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED }; pi = &ii[i]; }
             else {
@@ -4666,7 +4721,7 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
                 pi = &dummyS;
             }
         }
-        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, ty, pi, pb, NULL };
+        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, nvmtl_tier_binding_number(tier, i), 0, 1, ty, pi, pb, NULL };
     }
     if (stex_hi > NVMTL_NSTEX) stex_hi = NVMTL_NSTEX;
     for (uint32_t j = 0; j < stex_hi; j++) {
@@ -4674,20 +4729,20 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
         const nvmtl_slot *sl = nvmtl_slot_checked(t ? &t->s[which][i] : NULL, which, i);
         if (tb && ((tb[2 + (j >> 6)] >> (j & 63)) & 1)) {
             tv[i] = (VkBufferView)(sl && sl->kind == NVMTL_SLOT_TEXBUF && sl->h ? sl->h : g_dummyTexView);
-            w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv[i] };
+            w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, nvmtl_tier_binding_number(tier, i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, NULL, NULL, &tv[i] };
             continue;
         }
-        if (NVMTL_COPY_HAS(copym, i)) { cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, NVMTL_BINDING_NUMBER(i), 0, set, NVMTL_BINDING_NUMBER(i), 0, 1 }; continue; }
+        if (NVMTL_COPY_HAS(copym, i)) { const uint32_t bn = nvmtl_tier_binding_number(tier, i); cp[ncp++] = (VkCopyDescriptorSet){ VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET, NULL, from, bn, 0, set, bn, 0, 1 }; continue; }
         int bound = sl && sl->kind == NVMTL_SLOT_TEX && sl->h;
         void *view = bound ? sl->h : g_dummyStex.view;
         if (!bound) { static int said; if (!said++) nvlog("vk: storage texture %u is declared by the shader (through %u) but nothing writable is bound there — %s", j, stex_hi - 1, view ? "dummy" : "left UNWRITTEN"); }
         if (!view) continue;
         ii[i] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, (VkImageView)view, VK_IMAGE_LAYOUT_GENERAL };
-        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, NVMTL_BINDING_NUMBER(i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], NULL, NULL };
+        w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set, nvmtl_tier_binding_number(tier, i), 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii[i], NULL, NULL };
     }
     if (uniform)
         w[nw++] = (VkWriteDescriptorSet){ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, set,
-            NVMTL_GL_UNIFORM_BINDING, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, NULL, uniform, NULL };
+            nvmtl_tier_gl_uniform_binding(tier), 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, NULL, uniform, NULL };
     nvmtl_enc78_count(E78C_WRITES, nw);
     pvkUpdateDescriptorSets(g_dev, nw, w, ncp, cp);
     return set;
@@ -6203,7 +6258,6 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     if (!nvmtl_spirv_ok(vs, vn, "vertex module") || !nvmtl_spirv_ok(fs, fn, "fragment module")) return -1;
     if (!td) out->gmask_ok = (uint32_t)(nvmtl_spirv_bmask(vs, vn, out->gmask[0]) && nvmtl_spirv_bmask(fs, fn, out->gmask[1]));
     if (!td) out->gmask2_ok = (uint32_t)(nvmtl_spirv_bmask_x(vs, vn, out->gmask2[0], 1) && nvmtl_spirv_bmask_x(fs, fn, out->gmask2[1], 1));
-    VkShaderModuleCreateInfo vsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vn, (const uint32_t *)vs };
     uint32_t *fcopy = (uint32_t *)malloc(fn);
     if (!fcopy) { nvlog("vk: out of memory copying the fragment module"); return -1; }
     memcpy(fcopy, fs, fn);
@@ -6211,6 +6265,34 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     if (!g_heapSet && (nvmtl_spirv_uses_set(vs, vn / 4, 2) || nvmtl_spirv_uses_set(fs, fn / 4, 2))) {
         free(fcopy); nvlog("vk: render pipeline REFUSED - a shader indexes the bindless heap (set 2) and this device has none"); return -1; }
     nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
+    {
+        const int m2 = nvmtl_desc_mask_on();
+        const int mask_ok = !td && ((m2 && out->gmask2_ok) || out->gmask_ok);
+        const uint64_t *pm0 = (m2 && out->gmask2_ok) ? out->gmask2[0] : out->gmask[0];
+        const uint64_t *pm1 = (m2 && out->gmask2_ok) ? out->gmask2[1] : out->gmask[1];
+        out->set_tier[0] = nvmtl_pick_desc_tier(pm0, out->stex_hi[0], mask_ok, uniform_layout);
+        out->set_tier[1] = nvmtl_pick_desc_tier(pm1, out->stex_hi[1], mask_ok, uniform_layout);
+    }
+    uint32_t *vcopy = NULL;
+    if (out->set_tier[0] >= NVMTL_DESC_TIER_UBO) {
+        vcopy = (uint32_t *)malloc(vn);
+        if (vcopy) {
+            memcpy(vcopy, vs, vn);
+            if (nvmtl_spirv_remap_bindings(vcopy, vn / 4, 0u, out->set_tier[0])) {
+                free(vcopy); vcopy = NULL;
+                out->set_tier[0] = uniform_layout ? NVMTL_DESC_TIER_FULL_GL : NVMTL_DESC_TIER_FULL;
+            }
+        } else {
+            out->set_tier[0] = uniform_layout ? NVMTL_DESC_TIER_FULL_GL : NVMTL_DESC_TIER_FULL;
+        }
+    }
+    if (out->set_tier[1] >= NVMTL_DESC_TIER_UBO) {
+        if (nvmtl_spirv_remap_bindings(fcopy, fn / 4, 1u, out->set_tier[1])) {
+            memcpy(fcopy, fs, fn);
+            nvmtl_spirv_retarget_set(fcopy, fn / 4, 1);
+            out->set_tier[1] = uniform_layout ? NVMTL_DESC_TIER_FULL_GL : NVMTL_DESC_TIER_FULL;
+        }
+    }
     size_t fbytes = fn; uint32_t fetch_copy_mask = 0;
     if (!nvmtl_fbfetch_on() && nvmtl_fetch_copy_on()) {   /* a colour-reading fragment shader: its reads become texel fetches of copies */
         const uint32_t m = nvmtl_spirv_fetch_mask(fs, fn);
@@ -6219,9 +6301,14 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
                   static int said; if (said++ < 8) nvlog("vk: fragment shader reads colour 0x%x through copies", m); }
         else if (m) { static int said; if (said++ < 8) nvlog("vk: could not rewrite a colour-reading fragment shader - it keeps the dummy image"); }
     }
+    VkShaderModuleCreateInfo vsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, vn, vcopy ? (const uint32_t *)vcopy : (const uint32_t *)vs };
     VkShaderModuleCreateInfo fsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fbytes, fcopy };
     VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE, tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
-    NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &vsm, NULL, &vmod), "vkCreateShaderModule(vertex)");
+    {
+        VkResult vr = pvkCreateShaderModule(g_dev, &vsm, NULL, &vmod);
+        free(vcopy); vcopy = NULL;
+        NVMTL_PIPELINE_STAGE(vr, "vkCreateShaderModule(vertex)");
+    }
     NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &fsm, NULL, &fmod), "vkCreateShaderModule(fragment)");
     VkPipelineShaderStageCreateInfo stages[4] = {
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, td ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT, vmod, "main", NULL },
@@ -6238,14 +6325,6 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
 
     if (ensure_descriptors()) goto pipeline_failed;
     VkDescriptorSetLayout resourceLayout = uniform_layout ? g_glUniformLayout : g_setLayout;
-    {
-        const int m2 = nvmtl_desc_mask_on();
-        const int mask_ok = !td && ((m2 && out->gmask2_ok) || out->gmask_ok);
-        const uint64_t *pm0 = (m2 && out->gmask2_ok) ? out->gmask2[0] : out->gmask[0];
-        const uint64_t *pm1 = (m2 && out->gmask2_ok) ? out->gmask2[1] : out->gmask[1];
-        out->set_tier[0] = nvmtl_pick_desc_tier(pm0, out->stex_hi[0], mask_ok, uniform_layout);
-        out->set_tier[1] = nvmtl_pick_desc_tier(pm1, out->stex_hi[1], mask_ok, uniform_layout);
-    }
     VkDescriptorSetLayout sl2[4] = {
         g_tierLayouts[out->set_tier[0]] ? g_tierLayouts[out->set_tier[0]] : resourceLayout,
         g_tierLayouts[out->set_tier[1]] ? g_tierLayouts[out->set_tier[1]] : resourceLayout,
@@ -8453,9 +8532,11 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     if (mtlType > 4) { static int said; if (said++ < 4) nvlog("G14 draw: unknown MTLPrimitiveType %u — NOT drawn", mtlType); return -1; }
     if (mtlType < 3 && !g_topo_any) { static int said2; if (said2++ < 4) nvlog("G14 draw: point/line primitives need "
         "dynamicPrimitiveTopologyUnrestricted, which this device does not report — NOT drawn (was: rasterised as triangles)"); return -1; }
-    c->topo = mtlType;
+    const uint8_t want_restart = (uint8_t)((mtlType == 2 || mtlType == 4) && !c->restart_off ? 1u : 0u);
+    if (c->topo_valid && c->topo == mtlType && c->topo_restart == want_restart) return 0;
+    c->topo = mtlType; c->topo_valid = 1u; c->topo_restart = want_restart;
     pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
-    pvkCmdSetPrimitiveRestartEnable(c->cb, (mtlType == 2 || mtlType == 4) && !c->restart_off ? VK_TRUE : VK_FALSE);
+    pvkCmdSetPrimitiveRestartEnable(c->cb, want_restart ? VK_TRUE : VK_FALSE);
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
@@ -8463,12 +8544,18 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
 {
     if (c->nobind || !p || !p->vin_mask) return 0;
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
-    for (uint32_t i = 0; i < NVMTL_NVIN; i++) if (p->vin_mask & (1u << i)) {
+    for (uint32_t m = p->vin_mask; m; m &= m - 1) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
         nvmtl_slot *sl = t ? &t->s[0][i] : NULL;
         if (!sl || sl->kind != NVMTL_SLOT_BUF || !sl->h) { static int said; if (said++ < 8) nvlog("G16 draw: the pipeline fetches vertex "
             "attributes from buffer index %u and nothing is bound there — NOT drawn", i); return -1; }
         VkBuffer b = (VkBuffer)sl->h; VkDeviceSize off = sl->off;
-        if (!p->vin_dyn) { pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off); continue; }
+        if (!p->vin_dyn) {
+            if ((c->vb_valid & (1u << i)) && c->vb_buf[i] == (void *)b && c->vb_off[i] == off) continue;
+            pvkCmdBindVertexBuffers(c->cb, i, 1, &b, &off);
+            c->vb_buf[i] = (void *)b; c->vb_off[i] = off; c->vb_stride[i] = UINT32_MAX; c->vb_valid |= (1u << i);
+            continue;
+        }
         VkDeviceSize st = p->vin_stride[i];
         if (p->vin_dyn & (1u << i)) {
             if (!vstride || !(vset & (1u << i))) { static int said; if (said++ < 8) nvlog("apps-dyn draw: buffer index %u has a dynamic stride "
@@ -8477,7 +8564,9 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
             if (st > g_lim.maxVertexInputBindingStride) { static int said; if (said++ < 8) nvlog("apps-dyn draw: attributeStride %llu at "
                 "buffer index %u is past maxVertexInputBindingStride %u — NOT drawn", (unsigned long long)st, i, g_lim.maxVertexInputBindingStride); return -1; }
         }
+        if ((c->vb_valid & (1u << i)) && c->vb_buf[i] == (void *)b && c->vb_off[i] == off && c->vb_stride[i] == (uint32_t)st) continue;
         pvkCmdBindVertexBuffers2(c->cb, i, 1, &b, &off, NULL, &st);
+        c->vb_buf[i] = (void *)b; c->vb_off[i] = off; c->vb_stride[i] = (uint32_t)st; c->vb_valid |= (1u << i);
     }
     return 0;
 }
@@ -8497,6 +8586,14 @@ static int nvmtl_index_range_ok(const nvk_buffer *idx, size_t offset)
                                         (unsigned long long)(idx ? idx->size : 0));
     return 0;
 }
+static inline void nvmtl_bind_index_buffer(nvk_cmdbuf *c, const nvk_buffer *idx, size_t offset, int is32)
+{
+    const uint8_t want32 = is32 ? 2u : 1u;
+    if (c->ib_buf != idx->buf || c->ib_off != offset || c->ib_is32 != want32) {
+        pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        c->ib_buf = idx->buf; c->ib_off = offset; c->ib_is32 = want32;
+    }
+}
 void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, uint32_t count, int is32,
                                uint32_t instances, int32_t baseVertex, uint32_t baseInstance)
 {
@@ -8506,7 +8603,7 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
         else if (idx->bar1) atomic_fetch_add_explicit(&g_idx_bar1_draws, 1, memory_order_relaxed);
         else atomic_fetch_add_explicit(&g_idx_sys_draws, 1, memory_order_relaxed);
     }
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, offset, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    nvmtl_bind_index_buffer(c, idx, offset, is32);
     if (c->nobind) return;
     const uint32_t n = instances ? instances : 1;
     if (nvmtl_fetch_split(c, count, n)) {
@@ -11042,6 +11139,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
             "4-byte aligned — NOT drawn (the TESC loads whole words)", i); return -1; }
     }
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof pc, &pc);
+    c->topo_valid = 0u;
     pvkCmdSetPrimitiveTopology(c->cb, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     pvkCmdSetPrimitiveRestartEnable(c->cb, VK_FALSE);
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
@@ -11052,7 +11150,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
 void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t idxOff, int is32, nvk_buffer *b, size_t off)
 {
     if (!nvmtl_index_range_ok(idx, idxOff)) return;
-    pvkCmdBindIndexBuffer(c->cb, (VkBuffer)idx->buf, idxOff, is32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    nvmtl_bind_index_buffer(c, idx, idxOff, is32);
     if (c->nobind) return;
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
 }
