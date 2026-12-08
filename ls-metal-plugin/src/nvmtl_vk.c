@@ -9728,39 +9728,169 @@ static nvmtl_upstage *nvmtl_upstage_get(size_t size)
     return st;
 }
 
-// Streaming loads avoid serial PCIe reads from write-combining IOSurface pages.
-// Ordinary memory, unaligned sources, short rows, and other CPUs retain memcpy.
+// Streaming loads avoid serial PCIe reads from write-combining IOSurface pages;
+// non-temporal stores into the write-only upload staging buffer eliminate RFO DRAM
+// reads and avoid thrashing WindowServer's L3 cache on 2K/4K uploads.
+// Fences are bracketed once per stripe rather than per row, and >= 2 MiB surfaces
+// fan out across 4 GCD stripes (NVMTL_NO_MT_UPLOAD=1 disables multi-thread copy).
+static int nvmtl_mt_upload_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("NVMTL_NO_MT_UPLOAD");
+        on = !(e && e[0] == '1');
+    }
+    return on;
+}
 #if defined(__x86_64__)
 #include <immintrin.h>
-__attribute__((target("sse4.1")))
-static void nvmtl_copy_surface_stream(void *dst, const void *src, size_t n)
+static int nvmtl_cpu_copy_isa(void)
 {
-    const __m128i *s = (const __m128i *)src;
-    char *d = (char *)dst;
-    const size_t blocks = n / 64;
-    _mm_mfence();
-    for (size_t i = 0; i < blocks; i++, s += 4, d += 64) {
-        const __m128i a = _mm_stream_load_si128((__m128i *)s);
-        const __m128i b = _mm_stream_load_si128((__m128i *)s + 1);
-        const __m128i c = _mm_stream_load_si128((__m128i *)s + 2);
-        const __m128i e = _mm_stream_load_si128((__m128i *)s + 3);
-        _mm_storeu_si128((__m128i *)d, a);
-        _mm_storeu_si128((__m128i *)(d + 16), b);
-        _mm_storeu_si128((__m128i *)(d + 32), c);
-        _mm_storeu_si128((__m128i *)(d + 48), e);
+    static int isa = -1;
+    if (__builtin_expect(isa < 0, 0)) {
+        if (__builtin_cpu_supports("avx2")) isa = 2;
+        else if (__builtin_cpu_supports("sse4.1")) isa = 1;
+        else isa = 0;
     }
-    _mm_mfence();
-    memcpy(d, s, n - blocks * 64);
+    return isa;
+}
+__attribute__((target("avx2")))
+static void nvmtl_copy_surface_avx2_row(uint8_t *d, const uint8_t *s, size_t n, int nt_store)
+{
+    size_t rem = n;
+    /* Align src up to 32B when 16B-aligned so vmovntdqa stays strictly aligned */
+    if (((uintptr_t)s & 31) && rem >= 16) {
+        const __m128i h = _mm_stream_load_si128((__m128i *)s);
+        _mm_storeu_si128((__m128i *)d, h);
+        s += 16; d += 16; rem -= 16;
+    }
+    if (nt_store && !((uintptr_t)d & 31)) {
+        const size_t blocks = rem / 128;
+        for (size_t i = 0; i < blocks; i++, s += 128, d += 128) {
+            const __m256i a = _mm256_stream_load_si256((const __m256i *)s);
+            const __m256i b = _mm256_stream_load_si256((const __m256i *)(s + 32));
+            const __m256i c = _mm256_stream_load_si256((const __m256i *)(s + 64));
+            const __m256i e = _mm256_stream_load_si256((const __m256i *)(s + 96));
+            _mm256_stream_si256((__m256i *)d, a);
+            _mm256_stream_si256((__m256i *)(d + 32), b);
+            _mm256_stream_si256((__m256i *)(d + 64), c);
+            _mm256_stream_si256((__m256i *)(d + 96), e);
+        }
+        rem -= blocks * 128;
+        while (rem >= 32) {
+            _mm256_stream_si256((__m256i *)d, _mm256_stream_load_si256((const __m256i *)s));
+            s += 32; d += 32; rem -= 32;
+        }
+    } else {
+        const size_t blocks = rem / 128;
+        for (size_t i = 0; i < blocks; i++, s += 128, d += 128) {
+            const __m256i a = _mm256_stream_load_si256((const __m256i *)s);
+            const __m256i b = _mm256_stream_load_si256((const __m256i *)(s + 32));
+            const __m256i c = _mm256_stream_load_si256((const __m256i *)(s + 64));
+            const __m256i e = _mm256_stream_load_si256((const __m256i *)(s + 96));
+            _mm256_storeu_si256((__m256i *)d, a);
+            _mm256_storeu_si256((__m256i *)(d + 32), b);
+            _mm256_storeu_si256((__m256i *)(d + 64), c);
+            _mm256_storeu_si256((__m256i *)(d + 96), e);
+        }
+        rem -= blocks * 128;
+        while (rem >= 32) {
+            _mm256_storeu_si256((__m256i *)d, _mm256_stream_load_si256((const __m256i *)s));
+            s += 32; d += 32; rem -= 32;
+        }
+    }
+    if (rem) memcpy(d, s, rem);
+}
+__attribute__((target("sse4.1")))
+static void nvmtl_copy_surface_sse41_row(uint8_t *d, const uint8_t *s, size_t n, int nt_store)
+{
+    const size_t blocks = n / 64;
+    if (nt_store && !((uintptr_t)d & 15)) {
+        for (size_t i = 0; i < blocks; i++, s += 64, d += 64) {
+            const __m128i a = _mm_stream_load_si128((__m128i *)s);
+            const __m128i b = _mm_stream_load_si128((__m128i *)(s + 16));
+            const __m128i c = _mm_stream_load_si128((__m128i *)(s + 32));
+            const __m128i e = _mm_stream_load_si128((__m128i *)(s + 48));
+            _mm_stream_si128((__m128i *)d, a);
+            _mm_stream_si128((__m128i *)(d + 16), b);
+            _mm_stream_si128((__m128i *)(d + 32), c);
+            _mm_stream_si128((__m128i *)(d + 48), e);
+        }
+    } else {
+        for (size_t i = 0; i < blocks; i++, s += 64, d += 64) {
+            const __m128i a = _mm_stream_load_si128((__m128i *)s);
+            const __m128i b = _mm_stream_load_si128((__m128i *)(s + 16));
+            const __m128i c = _mm_stream_load_si128((__m128i *)(s + 32));
+            const __m128i e = _mm_stream_load_si128((__m128i *)(s + 48));
+            _mm_storeu_si128((__m128i *)d, a);
+            _mm_storeu_si128((__m128i *)(d + 16), b);
+            _mm_storeu_si128((__m128i *)(d + 32), c);
+            _mm_storeu_si128((__m128i *)(d + 48), e);
+        }
+    }
+    const size_t rem = n - blocks * 64;
+    if (rem) memcpy(d, s, rem);
 }
 #endif
-static void nvmtl_copy_from_surface(void *dst, const void *src, size_t n)
+static void nvmtl_copy_surface_2d_stripe(uint8_t *dst, const uint8_t *src, size_t row_bytes, size_t tight, uint32_t rows, int nt_store)
 {
+    if (!rows || !tight) return;
+    const size_t total = tight * (size_t)rows;
 #if defined(__x86_64__)
-    if (n >= 4096 && !((uintptr_t)src & 15) && __builtin_cpu_supports("sse4.1")) {
-        nvmtl_copy_surface_stream(dst, src, n); return;
+    const int isa = (total >= 4096) ? nvmtl_cpu_copy_isa() : 0;
+    if (isa > 0) {
+        if (row_bytes == tight) {
+            if (!((uintptr_t)src & 15)) {
+                _mm_mfence();
+                if (isa == 2) nvmtl_copy_surface_avx2_row(dst, src, total, nt_store);
+                else nvmtl_copy_surface_sse41_row(dst, src, total, nt_store);
+                _mm_mfence();
+                return;
+            }
+            memcpy(dst, src, total);
+            return;
+        }
+        if (tight >= 64) {
+            _mm_mfence();
+            for (uint32_t y = 0; y < rows; y++) {
+                uint8_t *d = dst + (size_t)y * tight;
+                const uint8_t *s = src + (size_t)y * row_bytes;
+                if (!((uintptr_t)s & 15)) {
+                    if (isa == 2) nvmtl_copy_surface_avx2_row(d, s, tight, nt_store);
+                    else nvmtl_copy_surface_sse41_row(d, s, tight, nt_store);
+                } else {
+                    memcpy(d, s, tight);
+                }
+            }
+            _mm_mfence();
+            return;
+        }
     }
+#else
+    (void)nt_store;
 #endif
-    memcpy(dst, src, n);
+    if (row_bytes == tight) memcpy(dst, src, total);
+    else for (uint32_t y = 0; y < rows; y++) memcpy(dst + (size_t)y * tight, src + (size_t)y * row_bytes, tight);
+}
+static void nvmtl_copy_surface_2d(uint8_t *dst, const void *src_v, size_t row_bytes, size_t tight, uint32_t rows)
+{
+    if (!rows || !tight) return;
+    const uint8_t *src = (const uint8_t *)src_v;
+    const size_t total = tight * (size_t)rows;
+    const int nt_store = total >= (256u << 10);
+    if (total >= (2u << 20) && rows >= 16 && nvmtl_mt_upload_on()) {
+        const size_t stripes = 4;
+        const uint32_t rows_per = rows / (uint32_t)stripes;
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_apply(stripes, q, ^(size_t c) {
+            const uint32_t y0 = (uint32_t)c * rows_per;
+            const uint32_t yn = (c + 1 == stripes) ? rows : (y0 + rows_per);
+            nvmtl_copy_surface_2d_stripe(dst + (size_t)y0 * tight, src + (size_t)y0 * row_bytes,
+                                         row_bytes, tight, yn - y0, nt_store);
+        });
+        return;
+    }
+    nvmtl_copy_surface_2d_stripe(dst, src, row_bytes, tight, rows, nt_store);
 }
 
 // Surface-in from the IOSurface's own pages. nvmtl_vk_image_write reads every byte of the surface with the CPU, and
@@ -9946,9 +10076,7 @@ int nvmtl_vk_image_write(nvk_queue *q, nvk_image *img, const void *src, size_t r
     nvmtl_upstage *sl = nvmtl_upstage_get(tight * (size_t)rows);
     if (!sl) return -1;
     uint8_t *dst = (uint8_t *)sl->buf.map;
-    if (row_bytes == tight) nvmtl_copy_from_surface(dst, src, tight * (size_t)rows);   /* a 4K surface is 2160 rows of 15 KB: one pass, not 2160 calls */
-    else for (uint32_t y = 0; y < rows; y++)
-        nvmtl_copy_from_surface(dst + (size_t)y * tight, (const uint8_t *)src + (size_t)y * row_bytes, tight);
+    nvmtl_copy_surface_2d(dst, src, row_bytes, tight, rows);
     nvk_cmdbuf *const c = &sl->cb;
     if (nvmtl_vk_cmd_begin(q, c)) return -1;
     VkImageSubresourceRange range = { nvmtl_barrier_aspect(img), 0, 1, 0, 1 };
@@ -11190,9 +11318,7 @@ int nvmtl_vk_image_write_region_level_layer(nvk_queue *q, nvk_image *img, const 
         stageb = &stage_sync; c = &local_cb;
     }
     uint8_t *dst = (uint8_t *)stageb->map;
-    if (row_bytes == tight) nvmtl_copy_from_surface(dst, src, bytes);
-    else for (uint32_t r = 0; r < rows; r++)
-        nvmtl_copy_from_surface(dst + (size_t)r * tight, (const uint8_t *)src + (size_t)r * row_bytes, tight);
+    nvmtl_copy_surface_2d(dst, src, row_bytes, tight, rows);
     if (nvmtl_vk_cmd_begin(q, c)) { if (au) { nvmtl_up_pool_release(au->pool_slot, &au->stage); free(au); } return -1; }
     const VkAccessFlags war_src_access = nvmtl_surfin_ordered_on()
         ? (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT) : 0;

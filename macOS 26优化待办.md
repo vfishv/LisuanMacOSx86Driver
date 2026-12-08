@@ -29,10 +29,10 @@
 | `LsAudio.kext` | `1.0.4` (`C3F83F72-BA84-392C-B2FB-3774478536C4`) | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
-| Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`failures=0`)**，`[WS-5]` **`2063.3 FPS`**（此前 `26.5.2` `3240.4 FPS`） | ✅ 通过 |
-| VPU 硬件解码（VC9000D） | `26.5.2` 实测 H.264 720p (`285.3 FPS`) · HEVC Main10 720p (`203.9 FPS`) · AV1 8-bit (`685.4 FPS`)，vs FFmpeg 软解 **Y/UV `max_diff=0`** | ✅ 通过 |
-| VPU 硬件编解码闭环（VC9000E+D） | `26.5.2` 实测 `test_vt_enc` **10/10 ALL PASS**（H.264 / HEVC Main / HEVC Main10 720p/1080p/4K / `l10r` / BGRA，Y-PSNR `58.27–60.74 dB`） | ✅ 通过 |
-| 内核健康计数器 | `26.7.3` 实测 `frames_ok=3737` · `zc_blits=3691` · `msi_vecs=2` · **`mhb_pf=0`** · **`mhb_cl_ill=0`** · **`reset_count=0`**（`LisuanMonitor` `41 °C` / `43 W` / `1435 RPM`） | ✅ 零错误 |
+| Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
+| VPU 硬件解码（VC9000D） | `26.7.3` 实测 H.264 720p (**`499.5 FPS`**) · HEVC Main10 720p (**`536.2 FPS`**) · AV1 8-bit (**`539.2 FPS`**)，`IOSurface 90/90` 全通 | ✅ 通过 |
+| VPU 硬件编解码闭环（VC9000E+D） | `26.7.3` 实测 `test_vt_enc` **10/10 ALL PASS**（全命中 `VC9000E`，H.264 / HEVC Main / HEVC Main10 720p/1080p/4K / `l10r` / BGRA，Y-PSNR `58.27–60.74 dB`） | ✅ 通过 |
+| 内核健康计数器 | `26.7.3` 全套压测后 `vpu_dec_jobs=495` · `vpu_enc_jobs=225` · `vpu_err_resets=0` · `msi_vecs=2` · **`mhb_pf=0`** · **`mhb_cl_ill=0`** · **`reset_count=0`**（`LisuanMonitor` `41 °C` / `58 W` / `1352 RPM`） | ✅ 零错误 |
 
 ---
 
@@ -124,11 +124,12 @@
     3. [nvmtl_live.h](ls-metal-plugin/src/nvmtl_live.h)：对超过 `16384` 条已死记录做保句柄 FIFO 复用，修正 `nvmtl_lv_find_ever()` 按存活/最新 `seq` 选取。
   - **验收**：20 万次压力单测全过（`cap` 均封顶 `32768`，50 万次 `g_mm` 未命中查找仅 `5.30 ms`）；`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；`_nvmtl_commit_image` 反汇编确认已变为 O(1) 哈希查表；热装 `NVMTLDriver`（UUID `A0AD44D1-3B17-399F-AC9A-1297BDAA56D3`）后 `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 3240.4 FPS`)**，`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`。
 
-- [ ] **P1-2（最大单点 CPU 热点：`1,402` samples / `43.8%` `ws_main_thread`）：定位 `nvmtlSurfaceIn` 触发源并优化 `nvmtl_copy_surface_stream`**
-  - **依据**：`sample WindowServer` `IOSurfaceClientLock`（`751`）+ `nvmtl_vk_image_write`（`604`），`ls-metal-plugin/src/nvmtl_vk.c:9731-9754, 9918-9941`。
-  - **方案**：
-    1. **先查源头（零盲猜）**：验证单卡 7G100（拔除 RX 6600）或加一行只读诊断统计哪个客户端/哪种 `IOSurface`（跨卡 RX 6600 渲染、非 `surfshare` 客户端、还是 `Android Studio` / 某系统 UI）触发了 `nvmtlSurfaceIn` 的 `IOSurfaceClientLock`（751 ms）+ CPU 上传（604 ms）；若属跨卡页面搬运，单卡下即自然归零，若属 7G100 本地客户端则针对性打通 `surfshare` 零拷贝；
-    2. **同步优化 `nvmtl_copy_surface_stream`（`nvmtl_vk.c:9731-9754, 9939-9941`）**：把 `_mm_mfence()` 从每行循环移到整张纹理拷贝首尾（每帧由数千次降至 2 次），并在 x86_64 AVX2 机器上使用 256-bit `_mm256_stream_load_si256`，直接将不可避免的 CPU 纹理上传带宽翻倍。
+- [x] **P1-2（2026-12-09 已归因修复并实机验收，`NVMTLDriver 8ED20F35`！）：定位 `nvmtlSurfaceIn` 触发源并升级 2D AVX2 非时态多线程上传**
+  - **依据与源头实锤**：`sample WindowServer` `IOSurfaceClientLock`（`751`）+ `nvmtl_vk_image_write +848/+854`（`604`）；`ioreg` 实测确认双卡环境下 `Google Chrome`、`WebKit/Safari`、`WeChat`、`Antigravity` 的 `CommandQueue` 跑在 `AMDRadeonX6000`（RX 6600，因 `MTLCopyAllDevices()[0]`），其窗口显示在 7G100 4K@120Hz 主屏时每帧触发跨卡 `IOSurfaceClientLock`（page-off）+ CPU 拷贝上传。
+  - **实现**：
+    1. [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L9731-L9882)：将 `nvmtl_copy_surface_stream` 升级为 `nvmtl_copy_surface_2d`（同时服务 `nvmtl_vk_image_write` 与 `nvmtl_vk_image_write_region_level_layer`）——运行期按 CPU 自动分派 **AVX2 256-bit `vmovntdqa + vmovntdq`**（`>= 256 KiB` 旁路 L3 缓存、消除写分配 RFO 回读）→ SSE4.1 → `memcpy`；将 `_mm_mfence()` 从逐行循环外提到每条带首尾各 1 次；对 `>= 2 MiB`（`>= 1080p/2K/4K`）大表面默认启用 **4 路 GCD (`QOS_CLASS_USER_INTERACTIVE`) 并行分条带拷贝**（保留 `NVMTL_NO_MT_UPLOAD=1` 回退开关）；
+    2. [NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m#L55-L215) & [NVMTLObjects.m](ls-metal-plugin/src/NVMTLObjects.m#L1676-L1755)：扩展 `/tmp/nvmtl_ws_diag`（未开启零开销），同步统计 `SurfaceIn` 各分辨率/格式桶的 `lock_ms` 与 `upload_ms`。
+  - **验收**：2,930 组对齐/奇偶行宽/strided/多线程逐字节单测全过；本机 i9-12900K 33 MB 4K 拷贝吞吐由 `10.0–13.0 GB/s` 升至 **`33.7 GB/s`（`0.99 ms/f`，提速 2.6–3.4×）**；`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；热装 `NVMTLDriver`（UUID `8ED20F35-759D-3E78-89B2-A73B8A60D6C2`）后 `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 2255.8 FPS`)**，真实 **4K strided (`row=15424`) `IOSurface`→7G100 全链路端到端上传**实测 **`3.35 ms/f`（`298.4 FPS`、`9.90 GB/s`，vs 1T-AVX2 `4.37 ms/f` +30%，像素逐字节精确）**，`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`。
 
 - [ ] **P1-3（`450` samples / `14.1%` `ws_main_thread`）：评估并接入 7G100 `nvmtl_ws_kernel_waits`**
   - **依据**：`ls-metal-plugin/src/NVMTLObjects.m:7916-7923`（`commitAndWaitUntilSubmitted` 当前因 `!nvmtl_ws_kernel_waits()` 退化为 `waitUntilCompleted`，阻塞 `443` samples）。

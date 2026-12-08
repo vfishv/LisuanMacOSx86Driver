@@ -53,14 +53,22 @@ typedef struct {
     size_t   row, tight, alloc_sz;
     uint64_t hits, total_bytes, total_copy_us, in_use_hits;
 } nvmtl_ws_diag_slot;
+typedef struct {
+    uint32_t w, h, bpp, plane, vram_on, row_eq_tight, sample_sid;
+    size_t   row, tight;
+    uint64_t hits, total_bytes, total_lock_us, total_upload_us;
+} nvmtl_ws_surfin_slot;
 static os_unfair_lock g_ws_diag_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic int g_ws_diag_on = 0;
 static _Atomic uint64_t g_ws_diag_next_chk = 0;
 static uint64_t g_ws_diag_last_flush = 0;
 static uint64_t g_ws_diag_scanout_ok = 0;
 static uint64_t g_ws_diag_vram_skip = 0;
+static uint64_t g_ws_diag_surfin_skip = 0;
 static uint32_t g_ws_diag_count = 0;
+static uint32_t g_ws_diag_in_count = 0;
 static nvmtl_ws_diag_slot g_ws_diag_slots[NVMTL_WS_DIAG_SLOTS];
+static nvmtl_ws_surfin_slot g_ws_diag_in_slots[NVMTL_WS_DIAG_SLOTS];
 
 static int nvmtl_ws_diag_active(void) {
     static int isWS = -1;
@@ -75,9 +83,12 @@ static int nvmtl_ws_diag_active(void) {
             os_unfair_lock_lock(&g_ws_diag_lock);
             g_ws_diag_scanout_ok = 0;
             g_ws_diag_vram_skip = 0;
+            g_ws_diag_surfin_skip = 0;
             g_ws_diag_count = 0;
+            g_ws_diag_in_count = 0;
             g_ws_diag_last_flush = now;
             memset(g_ws_diag_slots, 0, sizeof g_ws_diag_slots);
+            memset(g_ws_diag_in_slots, 0, sizeof g_ws_diag_in_slots);
             os_unfair_lock_unlock(&g_ws_diag_lock);
         }
         return on;
@@ -101,6 +112,16 @@ static void nvmtl_ws_diag_flush_locked(uint64_t now) {
                 (unsigned long long)s->hits, (double)s->total_bytes / (1024.0 * 1024.0),
                 (double)s->total_copy_us / 1000.0,
                 s->hits ? ((double)s->total_copy_us / 1000.0 / (double)s->hits) : 0.0);
+    }
+    fprintf(fp, "# WindowServer SurfaceIn Diagnostic (vram_skip=%llu, buckets=%u)\n",
+            (unsigned long long)g_ws_diag_surfin_skip, g_ws_diag_in_count);
+    for (uint32_t i = 0; i < g_ws_diag_in_count; i++) {
+        const nvmtl_ws_surfin_slot *s = &g_ws_diag_in_slots[i];
+        fprintf(fp, "  [in %2u] %ux%u bpp=%u pl=%u vramOn=%u row=%zu tight=%zu(eq=%u) sid=%u hits=%llu bytes=%.1fMB lock=%.1fms(avg=%.2fms) upload=%.1fms(avg=%.2fms)\n",
+                i, s->w, s->h, s->bpp, s->plane, s->vram_on, s->row, s->tight, s->row_eq_tight,
+                s->sample_sid, (unsigned long long)s->hits, (double)s->total_bytes / (1024.0 * 1024.0),
+                (double)s->total_lock_us / 1000.0, s->hits ? ((double)s->total_lock_us / 1000.0 / (double)s->hits) : 0.0,
+                (double)s->total_upload_us / 1000.0, s->hits ? ((double)s->total_upload_us / 1000.0 / (double)s->hits) : 0.0);
     }
     fclose(fp);
     chmod("/tmp/nvmtl_ws_fused_report.txt.tmp", 0644);
@@ -144,6 +165,49 @@ static void nvmtl_ws_diag_note_readback(NVMTLTexture *r, int scanout_rc, size_t 
         slot->total_bytes += bytes;
         slot->total_copy_us += copy_us;
         slot->in_use_hits += in_use;
+    }
+    nvmtl_ws_diag_flush_locked(now);
+    os_unfair_lock_unlock(&g_ws_diag_lock);
+}
+static void nvmtl_ws_diag_note_surfin_skip(void) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_ws_diag_lock);
+    g_ws_diag_surfin_skip++;
+    nvmtl_ws_diag_flush_locked(now);
+    os_unfair_lock_unlock(&g_ws_diag_lock);
+}
+static void nvmtl_ws_diag_note_surfin(NVMTLTexture *r, size_t row, uint64_t lock_us, uint64_t upload_us) {
+    if (!r || !r->_surf) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint32_t bpp = r->_i.bpp ? r->_i.bpp : 4u;
+    const size_t tight = (size_t)r->_i.w * (size_t)bpp;
+    const uint32_t row_eq = (row == tight) ? 1u : 0u;
+    const uint32_t vram_on = r->_vramOn ? 1u : 0u;
+    const uint32_t sid = (uint32_t)IOSurfaceGetID(r->_surf);
+    const uint64_t bytes = (uint64_t)tight * (uint64_t)r->_i.h;
+    os_unfair_lock_lock(&g_ws_diag_lock);
+    nvmtl_ws_surfin_slot *slot = NULL;
+    for (uint32_t i = 0; i < g_ws_diag_in_count; i++) {
+        nvmtl_ws_surfin_slot *s = &g_ws_diag_in_slots[i];
+        if (s->w == r->_i.w && s->h == r->_i.h && s->bpp == bpp &&
+            s->plane == (uint32_t)r->_plane && s->vram_on == vram_on && s->row_eq_tight == row_eq) {
+            slot = s;
+            break;
+        }
+    }
+    if (!slot && g_ws_diag_in_count < NVMTL_WS_DIAG_SLOTS) {
+        slot = &g_ws_diag_in_slots[g_ws_diag_in_count++];
+        memset(slot, 0, sizeof *slot);
+        slot->w = r->_i.w; slot->h = r->_i.h; slot->bpp = bpp;
+        slot->plane = (uint32_t)r->_plane; slot->vram_on = vram_on;
+        slot->row = row; slot->tight = tight; slot->row_eq_tight = row_eq;
+    }
+    if (slot) {
+        slot->sample_sid = sid;
+        slot->hits++;
+        slot->total_bytes += bytes;
+        slot->total_lock_us += lock_us;
+        slot->total_upload_us += upload_us;
     }
     nvmtl_ws_diag_flush_locked(now);
     os_unfair_lock_unlock(&g_ws_diag_lock);

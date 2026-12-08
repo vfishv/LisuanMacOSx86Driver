@@ -1673,6 +1673,9 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         if (base && row >= span && rows >= _i.h) { [self nvmtlY422Upload:0 rows:_i.h]; _y422Synced = YES; }
     }
 }
+static int nvmtl_ws_diag_active(void);
+static void nvmtl_ws_diag_note_surfin_skip(void);
+static void nvmtl_ws_diag_note_surfin(NVMTLTexture *r, size_t row, uint64_t lock_us, uint64_t upload_us);
 - (void)nvmtlSurfaceIn {
     if (_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
     NVMTLTexture *r = _parent ? _parent : self;
@@ -1703,10 +1706,12 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         }
     }
     if (![r nvmtlSurfaceCopyable]) return;
+    const int ws_diag = nvmtl_ws_diag_active();
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
       if (r->_vramOn && nvmtl_vram_tag_current(r->_surf, r->_plane, now)) {
           r->_surfSeed = now; r->_surfSynced = YES; g_surfin_skip++;
           if (r->_i.layout == 0u) r->_i.layout = 1u; /* VK_IMAGE_LAYOUT_UNDEFINED -> VK_IMAGE_LAYOUT_GENERAL */
+          if (ws_diag) nvmtl_ws_diag_note_surfin_skip();
           static unsigned ns; if (ns++ < 6 || ns % 2000 == 0) nvlog("item 7: surface-in SKIPPED (shared VRAM current at seed %u): %llu skipped, %llu copied", now, g_surfin_skip, g_surfin_copy);
           return; }
       /* Stage 5B Zero-Copy Scanout restore: when a new/recreated/aliased NVMTLTexture wraps a
@@ -1718,11 +1723,14 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
           if (zrow && nvmtl_ls_scanout_try_restore(r->_q, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
                                                    now, zrow, &restoredGen) == 0) {
               r->_surfSeed = now; r->_surfSynced = YES; r->_surfGen = vgen; r->_zcGen = restoredGen;
+              if (ws_diag) nvmtl_ws_diag_note_surfin_skip();
               return;
           }
       } }
+    const uint64_t t_lock0 = ws_diag ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     uint32_t seed = 0;
     if (IOSurfaceLock(r->_surf, kIOSurfaceLockReadOnly, &seed) != kIOReturnSuccess) { nvlog("G13 surface-in: IOSurfaceLock FAILED"); return; }
+    const uint64_t t_up0 = ws_diag ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     void *base = IOSurfaceGetBaseAddressOfPlane(r->_surf, (uint32_t)r->_plane);
     size_t row = IOSurfaceGetBytesPerRowOfPlane(r->_surf, (uint32_t)r->_plane);
     int rc = -1;
@@ -1733,8 +1741,10 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
         nvmtl_vk_host_pages_key(0, 0);
     }
     if (rc) rc = (base && row) ? nvmtl_vk_image_write(r->_q, &r->_i, base, row) : -1;
+    const uint64_t t_up1 = ws_diag ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (!rc && r->_i.bpp == 4) { char tag[24]; snprintf(tag, sizeof tag, "in%u-", (unsigned)IOSurfaceGetID(r->_surf)); nvmtl_frame_dump(tag, base, row, r->_i.w, r->_i.h); }
     IOSurfaceUnlock(r->_surf, kIOSurfaceLockReadOnly, NULL);
+    if (ws_diag && !rc) nvmtl_ws_diag_note_surfin(r, row, (t_up0 - t_lock0) / 1000ull, (t_up1 - t_up0) / 1000ull);
     if (rc) { nvlog("G13 surface-in: upload FAILED (%ux%u) — retried at the next use", r->_i.w, r->_i.h); return; }
     r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = vgen; r->_zcGen = 0;
     g_surfin_copy++; if (r->_vramOn) nvmtl_vram_tag_set(r->_surf, r->_plane, seed);
