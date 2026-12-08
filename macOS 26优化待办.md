@@ -1,37 +1,38 @@
 # Lisuan LX 7G100 — macOS 26 (Tahoe) 优化与待办清单
 
-> **创建日期**：2026-12-08  
-> **实机验证环境**：**macOS 26.5.2 Tahoe**（Build `25F84`，Darwin `25.5.0`，`xnu-12377.121.10~1/RELEASE_X86_64`）· **Xcode 26.3 (`17C529`)** · **`MacOSX26.2.sdk`** · **`KDK_26.5.2_25F84.kdk`**  
-> **基准提交**：`c1306a1`（`main`）  
+> **创建日期**：2026-12-08（最近更新：2026-12-09）  
+> **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.3 (`17C529`)** · **`MacOSX26.2.sdk`** · **`KDK_26.7.3_25G342.kdk`**  
+> **基准提交**：`02638aa`（`main`）  
 > **关联文档**：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
 
-## 1. 当前 macOS 26.5.2（`25F84`）已验通基线快照
+## 1. 当前 macOS 26.5.2（`25F84`）→ 26.7.3（`25G342`）已验通基线快照
 
 ### 1.1 内核 ABI 与 AuxKC 兼容核查（已通过 ✅）
-- **`KDK_26.5.2_25F84.kdk` 离线反汇编核对**：
-  - `ls-accel/lsaccel.cpp:265-273` 引用的 6 个 `IOAcceleratorFamily2`（`487.4.3`）/ `IOSurface`（`393.5.7`）私有 C++ 符号 **6/6 全部存在且签名一致**；
-  - `lsFamLock` / `lsFamUnlock`（`ls-accel/lsaccel.cpp:1716-1736`）硬编码的 `IOGraphicsAccelerator2` 锁偏移 **`+0x88`（`IOLock *`）** 与 **`+0x90`（waiter count）** 逐指令吻合；
-  - 全部 15 个 `IOAcceleratorFamily2` 父类 `OSMetaClass` 实例大小与 `LsAccel.kext` 100% 兼容，4 个 kext 经 `kmutil libraries` 校验 **0 缺失符号**。
+- **`KDK_26.5.2_25F84.kdk` & `KDK_26.7.3_25G342.kdk` 双版本离线反汇编核对**：
+  - `ls-accel/lsaccel.cpp:265-273` 引用的 6 个 `IOAcceleratorFamily2`（`25F84: 487.4.3` → `25G342: 487.4.4`）/ `IOSurface`（`25F84: 393.5.7` → `25G342: 393.5.11`）私有 C++ 符号 **6/6 全部存在且签名一致**；
+  - `lsFamLock` / `lsFamUnlock`（`ls-accel/lsaccel.cpp:1716-1736`）硬编码的 `IOGraphicsAccelerator2` 锁偏移 **`+0x88`（`IOLock *`）** 与 **`+0x90`（waiter count）**、`lock_busy`/`unlock_busy`（`+0x158`）及解锁 vtable 槽（`+0x858`）均逐指令吻合；
+  - 全部 15 个 `IOAcceleratorFamily2` 父类 + 第 16 个父类 `AppleGraphicsDeviceControl`（`0x110`）的 `OSMetaClass` 实例大小与 `LsAccel.kext` 逐字节兼容（8 个零新增成员子类 `delta=+0x0`）；4 个 kext 针对 `25G342` KDK 经 `kmutil libraries` 校验 **4/4 零缺失符号**。
 - **macOS 26 `kmutil` 重建 AuxKC 专属适配（已合入 `64a4e12` / `c1306a1`）**：
-  - `ls-drm/install-kexts.sh` 与 `tools/release-install.sh` 对 `Darwin >= 25` 自动追加 `--elide-identifier com.apple.driver.AppleCentauriManager --elide-identifier com.apple.driver.AppleSunrise`，避免被 KDK/系统中 Apple Silicon 遗留 kext 阻断 AuxKC 联编；
-  - `.github/workflows/release.yml` 与 `tools/ci-build-release.sh` 已升级为 `macos-15` + `macos-26` 双 Runner 矩阵分别构建并合并发布。
+  - `ls-drm/install-kexts.sh` 与 `tools/release-install.sh` 对 `Darwin >= 25`（覆盖 `26.5.2` Darwin `25.5.0` 与 `26.7.3` Darwin `25.6.0`）自动追加 `--elide-identifier com.apple.driver.AppleCentauriManager --elide-identifier com.apple.driver.AppleSunrise`，避免被 KDK/系统中 Apple Silicon 遗留 kext 阻断 AuxKC 联编；
+  - `.github/workflows/release.yml` 与 `tools/ci-build-release.sh` 已升级为 `macos-15` + `macos-26` 双 Runner 矩阵分别构建并合并发布（且自动应用全部 `patches/*.patch`）。
 
-### 1.2 实机冷启动与回归验收结果（一次点亮，零故障 ✅）
+### 1.2 实机验收结果（`26.5.2` 首次点亮 + `26.7.3` OTA 在线升级无缝直通，零故障 ✅）
 
 | 组件 / 验收项 | 版本 / UUID / 实测数据 | 状态 |
 |---|---|---|
+| 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
 | `LsDRM.kext` | `1.3.51` (`C9813140-269C-301D-933D-8476B97E4E69`) | ✅ 加载正常 |
 | `LsAccel.kext` | `1.1.14` (`99E871A6-0065-31F2-8447-797DF343E1C9`) | ✅ 加载正常 |
 | `LsGopFB.kext` | `1.2.21` (`F2DB2657-62F7-3DA9-9840-6BF3E009BC7A`) | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.4` (`C3F83F72-BA84-392C-B2FB-3774478536C4`) | ✅ 加载正常 |
-| 显卡与双屏显示 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`DELL U2725QE`（4K 30-Bit `ARGB2101010` 主屏）+ `HD270 DP`（2K 副屏）一次点亮 | ✅ 通过 |
-| DP 原生硬件音频 | `DELL U2725QE` + `HD270 DP`（`Lisuan Tech` · 48 kHz · DisplayPort）双路自动上线 | ✅ 通过 |
-| Metal / WS 预检 | `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`failures=0`)**，`[WS-5]` **`1957.9 FPS`** | ✅ 通过 |
-| VPU 硬件解码（VC9000D） | H.264 720p (`285.3 FPS`) · HEVC Main10 720p (`203.9 FPS`) · AV1 8-bit (`685.4 FPS`)，vs FFmpeg 软解 **Y/UV `max_diff=0`** | ✅ 通过 |
-| VPU 硬件编解码闭环（VC9000E+D） | `test_vt_enc` **10/10 ALL PASS**（H.264 / HEVC Main / HEVC Main10 720p/1080p/4K / `l10r` / BGRA，Y-PSNR `58.27–60.74 dB`） | ✅ 通过 |
-| 内核健康计数器 | `vpu_dec_jobs=270` · `vpu_enc_jobs=225` · **`vpu_err_resets=0`** · **`mhb_pf=0`** · **`mhb_cl_ill=0`** · **`reset_count=0`** · `msi_vecs=2` · `pub_cache_hits=6129/6143 (99.77%)` | ✅ 零错误 |
+| 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
+| DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
+| Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`failures=0`)**，`[WS-5]` **`2063.3 FPS`**（此前 `26.5.2` `3240.4 FPS`） | ✅ 通过 |
+| VPU 硬件解码（VC9000D） | `26.5.2` 实测 H.264 720p (`285.3 FPS`) · HEVC Main10 720p (`203.9 FPS`) · AV1 8-bit (`685.4 FPS`)，vs FFmpeg 软解 **Y/UV `max_diff=0`** | ✅ 通过 |
+| VPU 硬件编解码闭环（VC9000E+D） | `26.5.2` 实测 `test_vt_enc` **10/10 ALL PASS**（H.264 / HEVC Main / HEVC Main10 720p/1080p/4K / `l10r` / BGRA，Y-PSNR `58.27–60.74 dB`） | ✅ 通过 |
+| 内核健康计数器 | `26.7.3` 实测 `frames_ok=3737` · `zc_blits=3691` · `msi_vecs=2` · **`mhb_pf=0`** · **`mhb_cl_ill=0`** · **`reset_count=0`**（`LisuanMonitor` `41 °C` / `43 W` / `1435 RPM`） | ✅ 零错误 |
 
 ---
 
@@ -42,10 +43,10 @@
   - **实现（Sequoia 15.x 零影响）**：统一改为 `#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000` 保护并补齐安全方法体：`NVMTLDevice.supportsPlacementSparse -> NO`、`NVMTLBuffer.sparseBufferTier -> MTLBufferSparseTierNone`、`NVMTLDepthStencilState.gpuResourceID -> {0}`、`NVMTLRenderPipelineState` / `NVMTLComputePipelineState` 的 `reflection -> nil` 与 `allocatedSize -> 0`（`MTLAllocation` 为 macOS 15.0 协议，15/26 通用）。
   - **验收**：`MacOSX15.4.sdk`、`MacOSX26.2.sdk`、`MacOSX26.5.sdk` **三 SDK 均 0 告警 0 错误**；热装 `NVMTLDriver`（UUID `3C9D90D6-5F15-302F-8105-EB5A0165DE72`）后 7 项协议属性实机 **`ALL 7 PASS (failures=0)`**，`stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 3205.5 FPS`)**。
 
-- [ ] **完成 macOS 26.5.2 剩余 3 项真机全场景验收（高优先级）**
-  1. **4K@120Hz + DP VRR（48–120Hz）+ HDR10**：当前 `DELL U2725QE` 刚开机为 `60.00Hz`，在系统设置切换 120Hz / 可变刷新率与 HDR，确认 Tahoe 下 `LsGopFB 1.2.21` 零黑屏、零闪烁且 `debug.lsgopfb_hdr_active` / VRR 正常。
-  2. **macOS 26.5.2 真实 S3 睡眠 / 唤醒**：验证 `LsDRM 1.3.51`（默认 `debug.lsdrm_s3_pageable=1`）+ `LsGopFB 1.2.21` + `LsAudio 1.0.4` 在 26.5.2 下 ReBAR 恢复、VRAM 写回、双屏亮屏与 DP 音频恢复同样零花屏、`mhb_pf=0`、`reset_count=0`。
-  3. **纯单卡 7G100（拔掉备用 AMD RX 6600）冷启动验收**：确认 macOS 26.5.2 单卡开机进桌面、`WindowServer` 硬件合成、重启/注销全程无黑屏卡死。
+- [ ] **完成 macOS 26.7.3 剩余 3 项真机全场景验收（高优先级）**
+  1. **DP VRR（48–120Hz）+ HDR10**：`DELL U2725QE` **`4K @ 120.00Hz`** 已在 7G100 上稳定点亮；待在系统设置切换可变刷新率（VRR）与 HDR，确认 Tahoe 下 `LsGopFB 1.2.21` 零黑屏、零闪烁且 `debug.lsgopfb_hdr_active` / VRR 正常。
+  2. **macOS 26.7.3 真实 S3 睡眠 / 唤醒**：验证 `LsDRM 1.3.51`（默认 `debug.lsdrm_s3_pageable=1`）+ `LsGopFB 1.2.21` + `LsAudio 1.0.4` 在 26.7.3 下 ReBAR 恢复、VRAM 写回、双屏亮屏与 DP 音频恢复同样零花屏、`mhb_pf=0`、`reset_count=0`。
+  3. **纯单卡 7G100（拔掉备用 AMD RX 6600）冷启动验收**：确认 macOS 26.7.3 单卡开机进桌面、`WindowServer` 硬件合成、重启/注销全程无黑屏卡死。
 
 - [ ] **排查并静默 CLI / 进程 stderr 中的 `fopen: No such file or directory` 杂音**
   - **现象**：在 macOS 26.5.2 上运行 `LisuanMonitor --once`、`stage2_metal_test`、`test_vt_enc`、`test_vt_h264` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
@@ -84,10 +85,10 @@
   - **依据**：7G100 官方 `libvulkan_gf.so` 实机已完整暴露 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + `VK_KHR_ray_tracing_pipeline` + `VK_KHR_deferred_host_operations`，`NVMTLDriver` Metal 3 侧也已接线 `g_rt`；但 Metal 4 统一编码器的 `buildAccelerationStructure:descriptor:scratchBuffer:` 目前为空日志（`NVMTLMetal4.m:392`）。
   - **方案**：① 先在 macOS 26.5.2 上做一次 Metal 3 硬件光追（BLAS/TLAS 构建 + Ray Query）端到端功能与稳定性回归；② 将 `NVMTL4ComputeEncoder` 的光追加速结构构建/拷贝/压缩方法转发至已验通的 Metal 3 加速结构编码器。
 
-- [ ] **Metal 4 特性补全 D：`Suspending / Resuming` Render Encoder、`MTL4Archive` 与原生 MetalFX 验证**
-  - **多线程渲染 Pass**：评估并修补 `NVMTL4CommandBuffer` 对 `MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming` 的处理（`NVMTLMetal4.m:528-531`），防止多线程并行录制同一 RenderPass 时误触发多次 `loadAction=Clear`。
+- [ ] **Metal 4 特性补全 D：`MTL4Archive`、回归测试集与原生 MetalFX 验证（`Suspending / Resuming` 与提交回调 SIGBUS 已在 `0a552c7` 完成 ✅）**
+  - **多线程渲染 Pass（✅ 已完成于 `0a552c7`）**：已修复 `MTL4CommitOptions` 回调 SIGBUS 并补齐 `MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming`（`NVMTLMetal4.m`，3 段拆分渲染通道实机验通）。
   - **Metal 4 实机自研测试集**：新增 `ls-metal-plugin/test_metal4.m`（覆盖 `MTL4CommandQueue`、`MTL4CommandAllocator`、`MTL4CommandBuffer`、`MTL4ArgumentTable`、`MTL4Compiler`、`MTL4CounterHeap`、Render + Compute + Blit 混合编码及多线程录制），作为 macOS 26 专用回归门禁。
-  - **Apple 原生 MetalFX（纯 Metal Compute 路径）实机验证**：测试 macOS 26.5.2 下 `MTLFXSpatialScaler` 与 `MTLFXTemporalScaler`（非 NVIDIA NGX DLSS 路径）在 7G100 上能否直接零错跑通并测出性能。
+  - **Apple 原生 MetalFX（纯 Metal Compute 路径）实机验证**：测试 macOS 26.7.3 下 `MTLFXSpatialScaler` 与 `MTLFXTemporalScaler`（非 NVIDIA NGX DLSS 路径）在 7G100 上能否直接零错跑通并测出性能。
 
 ---
 
