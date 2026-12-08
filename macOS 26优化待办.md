@@ -93,27 +93,48 @@
 
 ## 4. P1 — macOS 26 Tahoe「Liquid Glass」桌面合成专项优化
 
-- [x] **Tahoe 液态玻璃（Liquid Glass）`WindowServer` 实机零拷贝审计与热点定位（2026-12-08 实测完成！）**
+- [x] **Tahoe 液态玻璃（Liquid Glass）`WindowServer` 实机全链路画像（2026-12-08 `sysctl` + `nvmtl_ws_diag` + 5 秒 `sample WindowServer` 全部完成！）**
   - **好消息（大表面零拷贝 100% 命中，无 CPU 回读退化）**：
     - 12 秒哨兵报告（`/tmp/nvmtl_ws_diag` → `/tmp/nvmtl_ws_fused_report.txt`）：`vramOn_skip = 1,226`、`scanout_ok = 99`，仅有 3 次 `< 256 KiB` 小表面（`38×30`、`320×60`，合计 `0.1 MB` / `0.4 ms`）走 CPU 回读；
     - 5.02 秒实机差分：`zc_blits = +164/164 (100%)`（`zc_blits_tiled = +161` = `98.2%`），`pageoffs = +0`，`pub_cache_misses = 0`、`pub_cache_invs = 0`。Tahoe 的 4K/2K 液态玻璃中间 `DisplaySurface` 全部命中 `NVMTL_WS_RT_SHARE` 2D Tiled 共享显存。
-  - **揪出的 Tahoe 头号真瓶颈（`WindowServer` CPU `54–65%` / RSS `1.56–2.38 GB` 的根因）**：
-    - 在仅 `32.6 FPS`、整卡 GPU 利用率仅 `20%`（`WindowServer` GPU `65.7 ms/s`、`Android Studio` `101.0 ms/s`）的常规桌面下：
-      - `debug.lsdrm_cf_allocs` / `cf_clears` 飙升 **`+186.1 ~ 192 次/秒`**（开机 ~30 分钟累计 **`394,778` 次**，活跃仅 `2,190` 个，净变化几乎为 0）；
-      - `debug.lsdrm_gce_blits` = **`+218.8/s`**（其中 **85%** 耗在 CF `auto_clear`，扫描输出本身仅占 `32.6/s`）；
-      - `debug.lsdrm_irq_phb` = **`+4,328.2/s`**，`debug.lsdrm_syncobj_waits` = **`+1,369.8/s`**，`debug.lsdrm_sched_throttles` = **`+40.4/s`**；
-    - `debug.lsdrm_cf_probe` 实时 `CF_TRACE` **8/8 全部来自 `pid=223 (WindowServer)`**：`64 KiB`（×4）、`1.375–1.625 MiB`（×3）、`15.75 MiB`（×1）——正是 Tahoe Liquid Glass 每帧新建并立刻销毁约 **5.7 个**毛玻璃/高斯模糊/Backdrop 私有瞬态 `MTLTexture`。
-    - **源码定位**：`NVMTLDevice.m:1530-1577`（`newTextureWithDescriptor:`）无任何纹理回收池，导致每个 1 帧即毁的瞬态纹理都要穿透走完整条 `vkCreateImage` + `vkAllocateMemory` + `LS_GF_GEM_CREATE`（`ls_render_core.c:2506-2524` 分配 VRAM/64K PTE/CF 槽 + Ring1 `auto_clear`）+ **`lsdrm.cpp:2245-2255` ioctl 返回前同步等死 `cfFence`**，帧末再整套销毁重来。
-  - **附带发现**：`/Library/GPUBundles/nvmtl/{aircache,spvcache}` 当前为 `0 B`（未跑 `prewarm_vt_cache` 预热），`WindowServer` / `HydraRenderingService` 各自落盘到 `/private/var/folders/.../nvmtl/spvcache`，但严格只读沙箱进程（`VTDecoderXPCService` / `WallpaperVideoExtension`）共享回退为空。
+  - **5 秒 `sudo sample WindowServer 5`（`/tmp/ws-tahoe-sample.txt`，开机 43 分钟，Physical footprint `1.5G` / peak `1.7G`）完整热点排序**：
+    - `ws_main_thread` 共 `3,945` samples（其中 `745` 为空闲 `mach_msg`，**活跃/阻塞 `3,200` samples = `81.1%` 忙碌**），实测暴露出 **5 个独立真瓶颈**（优先级远不同于仅看内核计数器时的直觉）：
+    1. **#1（`1,402` samples / 占 `ws_main_thread` 活跃时间 `43.8%`）：`nvmtl_surface_in_for_cb` → `-[NVMTLTexture nvmtlSurfaceIn]`**（由 `CA::OGL::render_contents_background -> setFragmentTexture:atIndex:` 触发）
+       - **`751` samples** 卡在 `IOSurfaceClientLock -> iokit_user_client_trap`（锁客户端 `IOSurface` 触发跨卡/客户端 pageoff 同步 —— 首要嫌疑是当前**双卡 AMD RX 6600 + 7G100 共存**或某非共享客户端如 `Android Studio`（`101.0 ms/s` GPU）迫使 7G100 走 CPU 上传路径）；
+       - **`604` samples 纯 CPU 叶子**直接烧在 `nvmtl_vk_image_write`（`+848,+854`，内联 `nvmtl_copy_surface_stream`，`ls-metal-plugin/src/nvmtl_vk.c:9731-9754, 9939-9941`）：一方面 `WindowServer` 强制禁用了 `nvmtl_async_surface_upload()`（`nvmtl_vk.c:9918`），另一方面 `row_bytes != tight` 时每行调用一次 `nvmtl_copy_surface_stream`，**每行执行 2 条 `_mm_mfence()`**，且仅用 128-bit SSE4.1 `_mm_stream_load_si128` 而非 AVX2 256-bit。
+    2. **#2（`450` samples / `14.1%` 活跃）：`-[NVMTLCommandBuffer commitAndWaitUntilSubmitted]` → `waitUntilCompleted`（`443` samples，`__psynch_cvwait`）**
+       - 源码定位：`ls-metal-plugin/src/NVMTLObjects.m:7916-7923` —— `if (ws && !nvmtl_ws_kernel_waits()) [self waitUntilCompleted]; else [self waitUntilScheduled];`。7G100 尚未接入 `nvmtl_ws_kernel_waits`，导致每次 `MetalContext::Flush` 都把 `ws_main_thread` 死等至 GPU 完成。
+    3. **#3（`409` samples / `12.8%` 活跃 + 内核 Ring1 85% 负载）：`libvulkan_gf.so` 内部 + 瞬态纹理高频创建/销毁**
+       - ELF 无 unwind 信息的 `409` samples 包含 `b_drmSyncobjWait`（`117`）、`b_drmCommandWriteRead`（`124`）及内部 CPU（`~168`）；
+       - 与 5.02 秒内核差分直接印证：`cf_allocs` / `cf_clears` 飙升 **`+186.1/s`**（累计 `394,778` 次，活跃仅 `2,190` 个，`CF_TRACE` **8/8 来自 `pid=223 WindowServer`**，尺寸 `64 KiB` ×4、`1.375–1.625 MiB` ×3、`15.75 MiB` ×1），导致 `gce_blits = +218.8/s`（**85%** 耗在 CF `auto_clear`）、`irq_phb = +4,328/s`、`syncobj_waits = +1,370/s`、`sched_throttles = +40.4/s`。
+    4. **#4（重大隐性 O(N²) CPU + 无限内存泄漏 Bug！开机仅 43 分钟已占 `80` samples 纯 CPU 叶子，且随运行时间持续恶化）：`nvmtl_commit_image + 367, +370`**
+       - 反汇编 `NVMTLDriver` 精确命中 `_nvmtl_commit_image` `0xd794f` (`+367`) / `0xd7952` (`+370`) —— 即 **`nvmtl_mm_by_mem(&g_mm, bmem)`（`ls-metal-plugin/src/nvmtl_mem.h:32-37`）**！
+       - 原有代码仅给 `g_im`（`nvmtl_slots.h:27-30`）和 `g_vw` 加了哈希索引，**遗漏了 `g_mm`**；且 `nvmtl_vk_image_create_tiled_share` 绕过 `nvmtl_mm_add` 直接分配内存，导致每次 `nvmtl_commit_image` 在同时持有 `g_sl_lock` + `g_mm_lock` 下**从头到尾线性扫描整个永不裁剪的 `g_mm` 数组**；
+       - 更严重的是 `g_mm`、`g_im`、`g_vw` 均为**永不释放的 append-only 故障诊断表**：按 Tahoe `WindowServer` `+186` 纹理/秒（~67 万/小时）推算，三张表持续泄漏内存（直接推高 `WindowServer` RSS 至 `1.5–1.7 GB`），且 `g_mm` 扫描耗时会随开机时长线性膨胀至拖垮桌面！
+    5. **#5（后台编译线程 `Thread_82691` `701` samples + `nvmtl-translate` `667` samples）：Tahoe Liquid Glass 冷着色器翻译**
+       - 由 `CA::OGL::MetalContext::dispatch_async_pipeline -> load_shader_function -> nvmtl_translate_with_fc_cached` 异步触发（不阻塞 `ws_main_thread`，但吃掉约 13% 单核 CPU，Top-of-stack 前 35 项中有 **15 项**在 `libnvmtl_translate.dylib` 的 `inline_pointer_select_consumers` / `try_inline` / `memchr_aligned`）；
+       - 同时 `/Library/GPUBundles/nvmtl/{aircache,spvcache}` 当前为 `0 B`（未运行 `prewarm_vt_cache` 预热），只读沙箱进程共享缓存为空。
 
-- [ ] **Tahoe 头号落地优化：`NVMTLDriver` 私有瞬态 `MTLTexture` 回收池（纯用户态，免重启！）**
-  - **目标**：消除 Tahoe Liquid Glass 每秒 `+186` 次的瞬态私有纹理创建/销毁风暴与内核 `LS_GF_GEM_CREATE` 同步 `cfFence` 等待。
-  - **方案**：参照 `NVMTLHeap` 已验通的 `nvmtl_heap_unpark` 与 `g_up_pool`，在 `NVMTLDevice.m` 的 `newTextureWithDescriptor:` + `NVMTLTexture dealloc` 路径中为私有非-IOSurface 2D 普通纹理（无外部内存别名、单层/常见尺寸、可先门控或全进程开启，提供 `NVMTL_NO_TEX_POOL=1` 一键回退）增加按 `(w, h, vkf, bpp, a8, mips, wantStex, type, layers)` 精确匹配的 LRU 回收池（如 64 槽 / 128 MiB 上限，仅在 GPU 围栏退休后复用并重置 `layout = UNDEFINED`）。
-  - **预期判据**：实机 A/B 对比 5 秒差分，`cf_allocs/s`（`+186/s`）与 `gce_blits/s`（`+218/s`）大幅回落，`WindowServer` CPU 显著下降，`--ws-preflight` 9/9 PASS，无残影/花屏。
+- [ ] **P1-1（立竿见影的 Bug 修复，纯用户态免重启）：根治 `g_mm` O(N²) 线性扫描与 `g_mm`/`g_im`/`g_vw` 长生命周期内存泄漏**
+  - **依据**：`_nvmtl_commit_image` 反汇编 `0xd794f`/`0xd7952` + `ls-metal-plugin/src/nvmtl_mem.h:22-42` + `ls-metal-plugin/src/nvmtl_slots.h:25-125`。
+  - **方案**：① 给 `nvmtl_mm_state`（`g_mm`）补齐哈希索引（参照 `nvmtl_im_state`），彻底消除 `nvmtl_mm_by_mem` 的 O(N) 扫描（`nvmtl_commit_image` 80 ms → <1 ms）；② 对 `WindowServer` 等常驻进程（或全局按上限环回/淘汰已 `died` 历史记录）限制 `g_mm`/`g_im`/`g_vw` 历史表体积（例如保留最近 16K–32K 条或仅保留 live + 最近已死窗口），彻底止住每小时百 MB 级的诊断表泄漏。
 
-- [ ] **补跑 `prewarm_vt_cache` 预热 `/Library/GPUBundles/nvmtl/{aircache,spvcache}`**
-  - 编译并运行 `ls-metal-plugin/prewarm_vt_cache.m`，填充系统共享只读着色器缓存，消除严格只读沙箱进程冷启重复翻译。
-  - （可选）执行一次 `sudo sample WindowServer 5 -file /tmp/ws-tahoe-sample.txt`，量化 `WindowServer` 54–65% CPU 中 `LS_GF_GEM_CREATE` / `vkCreateImage` 与其他热点的精确占比。
+- [ ] **P1-2（最大单点 CPU 热点：`1,402` samples / `43.8%` `ws_main_thread`）：定位 `nvmtlSurfaceIn` 触发源并优化 `nvmtl_copy_surface_stream`**
+  - **依据**：`sample WindowServer` `IOSurfaceClientLock`（`751`）+ `nvmtl_vk_image_write`（`604`），`ls-metal-plugin/src/nvmtl_vk.c:9731-9754, 9918-9941`。
+  - **方案**：
+    1. **先查源头（零盲猜）**：验证单卡 7G100（拔除 RX 6600）或加一行只读诊断统计哪个客户端/哪种 `IOSurface`（跨卡 RX 6600 渲染、非 `surfshare` 客户端、还是 `Android Studio` / 某系统 UI）触发了 `nvmtlSurfaceIn` 的 `IOSurfaceClientLock`（751 ms）+ CPU 上传（604 ms）；若属跨卡页面搬运，单卡下即自然归零，若属 7G100 本地客户端则针对性打通 `surfshare` 零拷贝；
+    2. **同步优化 `nvmtl_copy_surface_stream`（`nvmtl_vk.c:9731-9754, 9939-9941`）**：把 `_mm_mfence()` 从每行循环移到整张纹理拷贝首尾（每帧由数千次降至 2 次），并在 x86_64 AVX2 机器上使用 256-bit `_mm256_stream_load_si256`，直接将不可避免的 CPU 纹理上传带宽翻倍。
+
+- [ ] **P1-3（`450` samples / `14.1%` `ws_main_thread`）：评估并接入 7G100 `nvmtl_ws_kernel_waits`**
+  - **依据**：`ls-metal-plugin/src/NVMTLObjects.m:7916-7923`（`commitAndWaitUntilSubmitted` 当前因 `!nvmtl_ws_kernel_waits()` 退化为 `waitUntilCompleted`，阻塞 `443` samples）。
+  - **方案**：核对内核 `LsAccel` / `LsDRM` 翻转路径是否已具备按提交序列号等待 GPU 完成后再扫出的围栏保障；确认安全后为 7G100 开启 `nvmtl_ws_kernel_waits`，让 `WindowServer` 仅等 `waitUntilScheduled` 即可立即准备下一帧，实现 CPU 录制与 GPU 合成流水线重叠。
+
+- [ ] **P1-4（内核 Ring1 85% 负载与 `409` samples ELF/ioctl 抖动）：`NVMTLDriver` 瞬态纹理回收池（纯用户态，免重启）**
+  - **依据**：`CF_TRACE` 8/8 来自 `pid=223`，`cf_allocs +186.1/s`，`gce_blits +218.8/s`，`NVMTLDevice.m:1530-1577` 与 `nvmtl_vk_image_create_tiled_share`。
+  - **方案**：先通过短时计数确认 `+186/s` 瞬态纹理中私有 `newTextureWithDescriptor:` 与 `IOSurface` 纹理各自占比，再参照 `NVMTLHeap` 的 `nvmtl_heap_unpark` 为高频瞬态纹理增加按格式/尺寸精确匹配的 LRU 回收池（带 `NVMTL_NO_TEX_POOL=1` 开关），将 `cf_allocs/s` 与 Ring1 `gce_blits/s` 压回低位。
+
+- [ ] **P1-5（消除后台着色器冷译与只读沙箱重复翻译）：补跑 `prewarm_vt_cache`**
+  - 编译并运行 `ls-metal-plugin/prewarm_vt_cache.m`，填充 `/Library/GPUBundles/nvmtl/{aircache,spvcache}`（当前 `0 B`），并验证 Tahoe 液态玻璃反复拖动后 `spvcache` 命中率是否接近 100%。
 
 ---
 
