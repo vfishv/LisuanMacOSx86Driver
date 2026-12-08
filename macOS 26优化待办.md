@@ -93,12 +93,27 @@
 
 ## 4. P1 — macOS 26 Tahoe「Liquid Glass」桌面合成专项优化
 
-- [ ] **Tahoe 液态玻璃（Liquid Glass）`WindowServer` 真实采样与零拷贝审计**
-  - **背景**：macOS 26 Tahoe 桌面全面采用实时多层毛玻璃/折射/高斯模糊（`CABackdropLayer` + Compute Blur + 多级中间 `DisplaySurface`），相比 macOS 15 明显加重 `WindowServer` 的 GPU 合成与显存带宽压力。
-  - **排查与优化步骤**（零风险只读采集优先）：
-    1. 在 4K@120Hz + 2K@60Hz 双屏拖动多枚液态玻璃透明窗口/打开控制中心与通知中心时，采集 5 秒 `sample WindowServer` 并通过哨兵开关 `/tmp/nvmtl_ws_diag` 检查中间表面尺寸与像素格式；
-    2. 核查 Tahoe 是否引入了新的中间合成格式（如 `RGBA16F`、`BGR10A2` 或小尺寸毛玻璃金字塔层级）漏过 `NVMTL_WS_RT_SHARE` 条件，导致退回 `nvmtlSurfaceOutFusedReadback` + CPU `_platform_memmove`；
-    3. 检查 `NVMTLDriver` 的 Compute Blur / `MTLLibrary` 着色器缓存（`/Library/GPUBundles/nvmtl/{aircache,spvcache}`）在 Tahoe 新内置着色器上的首次启动编译耗时与热命中率，必要时更新 `prewarm_vt_cache` / 预热脚本。
+- [x] **Tahoe 液态玻璃（Liquid Glass）`WindowServer` 实机零拷贝审计与热点定位（2026-12-08 实测完成！）**
+  - **好消息（大表面零拷贝 100% 命中，无 CPU 回读退化）**：
+    - 12 秒哨兵报告（`/tmp/nvmtl_ws_diag` → `/tmp/nvmtl_ws_fused_report.txt`）：`vramOn_skip = 1,226`、`scanout_ok = 99`，仅有 3 次 `< 256 KiB` 小表面（`38×30`、`320×60`，合计 `0.1 MB` / `0.4 ms`）走 CPU 回读；
+    - 5.02 秒实机差分：`zc_blits = +164/164 (100%)`（`zc_blits_tiled = +161` = `98.2%`），`pageoffs = +0`，`pub_cache_misses = 0`、`pub_cache_invs = 0`。Tahoe 的 4K/2K 液态玻璃中间 `DisplaySurface` 全部命中 `NVMTL_WS_RT_SHARE` 2D Tiled 共享显存。
+  - **揪出的 Tahoe 头号真瓶颈（`WindowServer` CPU `54–65%` / RSS `1.56–2.38 GB` 的根因）**：
+    - 在仅 `32.6 FPS`、整卡 GPU 利用率仅 `20%`（`WindowServer` GPU `65.7 ms/s`、`Android Studio` `101.0 ms/s`）的常规桌面下：
+      - `debug.lsdrm_cf_allocs` / `cf_clears` 飙升 **`+186.1 ~ 192 次/秒`**（开机 ~30 分钟累计 **`394,778` 次**，活跃仅 `2,190` 个，净变化几乎为 0）；
+      - `debug.lsdrm_gce_blits` = **`+218.8/s`**（其中 **85%** 耗在 CF `auto_clear`，扫描输出本身仅占 `32.6/s`）；
+      - `debug.lsdrm_irq_phb` = **`+4,328.2/s`**，`debug.lsdrm_syncobj_waits` = **`+1,369.8/s`**，`debug.lsdrm_sched_throttles` = **`+40.4/s`**；
+    - `debug.lsdrm_cf_probe` 实时 `CF_TRACE` **8/8 全部来自 `pid=223 (WindowServer)`**：`64 KiB`（×4）、`1.375–1.625 MiB`（×3）、`15.75 MiB`（×1）——正是 Tahoe Liquid Glass 每帧新建并立刻销毁约 **5.7 个**毛玻璃/高斯模糊/Backdrop 私有瞬态 `MTLTexture`。
+    - **源码定位**：`NVMTLDevice.m:1530-1577`（`newTextureWithDescriptor:`）无任何纹理回收池，导致每个 1 帧即毁的瞬态纹理都要穿透走完整条 `vkCreateImage` + `vkAllocateMemory` + `LS_GF_GEM_CREATE`（`ls_render_core.c:2506-2524` 分配 VRAM/64K PTE/CF 槽 + Ring1 `auto_clear`）+ **`lsdrm.cpp:2245-2255` ioctl 返回前同步等死 `cfFence`**，帧末再整套销毁重来。
+  - **附带发现**：`/Library/GPUBundles/nvmtl/{aircache,spvcache}` 当前为 `0 B`（未跑 `prewarm_vt_cache` 预热），`WindowServer` / `HydraRenderingService` 各自落盘到 `/private/var/folders/.../nvmtl/spvcache`，但严格只读沙箱进程（`VTDecoderXPCService` / `WallpaperVideoExtension`）共享回退为空。
+
+- [ ] **Tahoe 头号落地优化：`NVMTLDriver` 私有瞬态 `MTLTexture` 回收池（纯用户态，免重启！）**
+  - **目标**：消除 Tahoe Liquid Glass 每秒 `+186` 次的瞬态私有纹理创建/销毁风暴与内核 `LS_GF_GEM_CREATE` 同步 `cfFence` 等待。
+  - **方案**：参照 `NVMTLHeap` 已验通的 `nvmtl_heap_unpark` 与 `g_up_pool`，在 `NVMTLDevice.m` 的 `newTextureWithDescriptor:` + `NVMTLTexture dealloc` 路径中为私有非-IOSurface 2D 普通纹理（无外部内存别名、单层/常见尺寸、可先门控或全进程开启，提供 `NVMTL_NO_TEX_POOL=1` 一键回退）增加按 `(w, h, vkf, bpp, a8, mips, wantStex, type, layers)` 精确匹配的 LRU 回收池（如 64 槽 / 128 MiB 上限，仅在 GPU 围栏退休后复用并重置 `layout = UNDEFINED`）。
+  - **预期判据**：实机 A/B 对比 5 秒差分，`cf_allocs/s`（`+186/s`）与 `gce_blits/s`（`+218/s`）大幅回落，`WindowServer` CPU 显著下降，`--ws-preflight` 9/9 PASS，无残影/花屏。
+
+- [ ] **补跑 `prewarm_vt_cache` 预热 `/Library/GPUBundles/nvmtl/{aircache,spvcache}`**
+  - 编译并运行 `ls-metal-plugin/prewarm_vt_cache.m`，填充系统共享只读着色器缓存，消除严格只读沙箱进程冷启重复翻译。
+  - （可选）执行一次 `sudo sample WindowServer 5 -file /tmp/ws-tahoe-sample.txt`，量化 `WindowServer` 54–65% CPU 中 `LS_GF_GEM_CREATE` / `vkCreateImage` 与其他热点的精确占比。
 
 ---
 
