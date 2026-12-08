@@ -28,7 +28,7 @@ typedef struct { const void *img, *mem, *view; uint64_t off, size, seq, died, pa
    entry's chain is 1 + the next older one. Without it every image death, park and reuse scanned the WHOLE history under
    g_sl_lock: Cyberpunk creates and frees textures every frame, the history only grows, and on 11-07 ~28% of the game's
    main-thread samples sat in that scan inside -[NVMTLTexture dealloc] (the 100-135 ms hitches). */
-enum { NVMTL_IM_BUCKETS = 16384 };
+enum { NVMTL_IM_BUCKETS = 16384, NVMTL_IM_DEAD_KEEP = 8192, NVMTL_IM_DEAD_TRIGGER = 16384, NVMTL_IM_RECENT_SEQ = 64 };
 typedef struct { nvmtl_im_entry *e; uint32_t n, cap; uint64_t live; uint32_t heads[NVMTL_IM_BUCKETS]; } nvmtl_im_state;
 static inline uint32_t nvmtl_im_bucket(const void *img)
 {
@@ -36,13 +36,45 @@ static inline uint32_t nvmtl_im_bucket(const void *img)
     key ^= key >> 33; key *= UINT64_C(0xff51afd7ed558ccd); key ^= key >> 33;
     return (uint32_t)key & (NVMTL_IM_BUCKETS - 1);
 }
+static inline void nvmtl_im_compact(nvmtl_im_state *s, uint32_t dead_keep)
+{
+    uint64_t max_died = 0; uint32_t dead_total = 0;
+    for (uint32_t i = 0; i < s->n; i++) {
+        if (s->e[i].died) { dead_total++; if (s->e[i].died > max_died) max_died = s->e[i].died; }
+    }
+    if (dead_total <= dead_keep) return;
+    const uint64_t recent_min = max_died > NVMTL_IM_RECENT_SEQ ? max_died - NVMTL_IM_RECENT_SEQ : 0;
+    uint32_t recent_dead = 0;
+    for (uint32_t i = 0; i < s->n; i++) if (s->e[i].died && s->e[i].died >= recent_min) recent_dead++;
+    uint32_t skip_recent = recent_dead > dead_keep ? recent_dead - dead_keep : 0;
+    uint32_t keep_older  = recent_dead < dead_keep ? dead_keep - recent_dead : 0;
+    uint32_t older_total = dead_total - recent_dead;
+    uint32_t skip_older  = older_total > keep_older ? older_total - keep_older : 0;
+    uint32_t w = 0; uint64_t live = 0;
+    memset(s->heads, 0, sizeof s->heads);
+    for (uint32_t i = 0; i < s->n; i++) {
+        nvmtl_im_entry *src = &s->e[i]; int keep = 1;
+        if (src->died) {
+            if (src->died >= recent_min) { if (skip_recent) { skip_recent--; keep = 0; } }
+            else { if (skip_older) { skip_older--; keep = 0; } }
+        }
+        if (!keep) continue;
+        if (w != i) s->e[w] = *src;
+        const uint32_t b = nvmtl_im_bucket(s->e[w].img);
+        s->e[w].chain = s->heads[b]; s->heads[b] = w + 1;
+        if (!s->e[w].died) live++;
+        w++;
+    }
+    s->n = w; s->live = live;
+}
 typedef struct { const void *view, *img; uint32_t type, base_layer, layers, base_mip, mips; uint32_t s_idx, t_idx; uint64_t s_addr, t_addr, seq, died; uint32_t live_next; } nvmtl_vw_entry;
 /* type: VkImageViewType + 1 (0 = not recorded); s_/t_: the sampled and storage descriptor indices and the header addresses the view carried (0 = not read); seq/died: created / destroyed */
-enum { NVMTL_VW_LIVE_BUCKETS = 4096 };
-/* The history remains append-only. Only live records participate in the hot-path index.
-   Indices, rather than pointers, survive growth of the history allocation. Callers retain
+enum { NVMTL_VW_LIVE_BUCKETS = 4096, NVMTL_VW_DEAD_KEEP = 8192, NVMTL_VW_DEAD_TRIGGER = 16384, NVMTL_VW_RECENT_SEQ = 64 };
+/* Live records participate in the hot-path index; dead records are bounded via in-place compaction when
+   the history fills so long-lived processes like WindowServer do not grow without bound.
+   Indices, rather than pointers, survive growth/compaction of the history allocation. Callers retain
    the existing state lock for both the records and the index. */
-typedef struct { nvmtl_vw_entry *e; uint32_t n, cap, indexed_n, live_heads[NVMTL_VW_LIVE_BUCKETS]; } nvmtl_vw_state;
+typedef struct { nvmtl_vw_entry *e; uint32_t n, cap, indexed_n; uint64_t live; uint32_t live_heads[NVMTL_VW_LIVE_BUCKETS]; } nvmtl_vw_state;
 static inline uint32_t nvmtl_vw_live_bucket(const void *view)
 {
     uint64_t key = (uint64_t)(uintptr_t)view;
@@ -54,15 +86,52 @@ static inline uint32_t nvmtl_vw_live_bucket(const void *view)
 static inline void nvmtl_vw_live_sync(nvmtl_vw_state *s)
 {
     if (s->indexed_n == s->n) return;
+    uint64_t live = 0;
     memset(s->live_heads, 0, sizeof s->live_heads);
     for (uint32_t i = 0; i < s->n; i++) {
         nvmtl_vw_entry *e = &s->e[i]; e->live_next = 0;
         if (!e->died && e->view) {
             uint32_t b = nvmtl_vw_live_bucket(e->view);
             e->live_next = s->live_heads[b]; s->live_heads[b] = i + 1;
+            live++;
         }
     }
+    s->live = live;
     s->indexed_n = s->n;
+}
+static inline void nvmtl_vw_compact(nvmtl_vw_state *s, uint32_t dead_keep)
+{
+    uint64_t max_died = 0; uint32_t dead_total = 0;
+    for (uint32_t i = 0; i < s->n; i++) {
+        if (s->e[i].died) { dead_total++; if (s->e[i].died > max_died) max_died = s->e[i].died; }
+    }
+    if (dead_total <= dead_keep) return;
+    const uint64_t recent_min = max_died > NVMTL_VW_RECENT_SEQ ? max_died - NVMTL_VW_RECENT_SEQ : 0;
+    uint32_t recent_dead = 0;
+    for (uint32_t i = 0; i < s->n; i++) if (s->e[i].died && s->e[i].died >= recent_min) recent_dead++;
+    uint32_t skip_recent = recent_dead > dead_keep ? recent_dead - dead_keep : 0;
+    uint32_t keep_older  = recent_dead < dead_keep ? dead_keep - recent_dead : 0;
+    uint32_t older_total = dead_total - recent_dead;
+    uint32_t skip_older  = older_total > keep_older ? older_total - keep_older : 0;
+    uint32_t w = 0; uint64_t live = 0;
+    memset(s->live_heads, 0, sizeof s->live_heads);
+    for (uint32_t i = 0; i < s->n; i++) {
+        nvmtl_vw_entry *src = &s->e[i]; int keep = 1;
+        if (src->died) {
+            if (src->died >= recent_min) { if (skip_recent) { skip_recent--; keep = 0; } }
+            else { if (skip_older) { skip_older--; keep = 0; } }
+        }
+        if (!keep) continue;
+        if (w != i) s->e[w] = *src;
+        s->e[w].live_next = 0;
+        if (!s->e[w].died && s->e[w].view) {
+            const uint32_t b = nvmtl_vw_live_bucket(s->e[w].view);
+            s->e[w].live_next = s->live_heads[b]; s->live_heads[b] = w + 1;
+            live++;
+        }
+        w++;
+    }
+    s->n = w; s->live = live; s->indexed_n = w;
 }
 
 static inline int nvmtl_sl_init(nvmtl_sl_state *s, uint32_t n)
@@ -91,9 +160,18 @@ static inline uint32_t nvmtl_im_add(nvmtl_im_state *s, const void *img, const vo
                                     uint32_t w, uint32_t h, uint32_t fmt, uint32_t storage, uint32_t placed, uint32_t pooled, uint64_t seq)
 {
     if (!img) return 0;
-    if (s->n == s->cap) { const uint32_t cap = s->cap ? s->cap * 2 : 4096; nvmtl_im_entry *e = (nvmtl_im_entry *)realloc(s->e, (size_t)cap * sizeof *e); if (!e) return 0; s->e = e; s->cap = cap; }
+    if (s->n == s->cap) {
+        if (s->live < s->n && (uint64_t)s->n - s->live >= NVMTL_IM_DEAD_TRIGGER) nvmtl_im_compact(s, NVMTL_IM_DEAD_KEEP);
+        if (s->n == s->cap) {
+            const uint32_t cap = s->cap ? s->cap * 2 : 4096;
+            nvmtl_im_entry *e = (nvmtl_im_entry *)realloc(s->e, (size_t)cap * sizeof *e);
+            if (!e) return 0;
+            s->e = e; s->cap = cap;
+        }
+    }
     nvmtl_im_entry *e = &s->e[s->n++];
-    e->img = img; e->mem = mem; e->off = off; e->size = size; e->view = view; e->w = w; e->h = h; e->fmt = fmt; e->storage = storage; e->placed = placed; e->pooled = pooled; e->seq = seq; e->died = 0; e->parked = 0;
+    memset(e, 0, sizeof *e);
+    e->img = img; e->mem = mem; e->off = off; e->size = size; e->view = view; e->w = w; e->h = h; e->fmt = fmt; e->storage = storage; e->placed = placed; e->pooled = pooled; e->seq = seq;
     { const uint32_t b = nvmtl_im_bucket(img); e->chain = s->heads[b]; s->heads[b] = s->n; }   /* s->n is already 1 + this entry */
     s->live++;
     return s->n;
@@ -108,7 +186,7 @@ static inline nvmtl_im_entry *nvmtl_im_by_img(const nvmtl_im_state *s, const voi
 static inline void nvmtl_im_died(nvmtl_im_state *s, const void *img, uint64_t seq)
 {
     nvmtl_im_entry *e = nvmtl_im_by_img(s, img);
-    if (e && !e->died) { e->died = seq ? seq : 1; s->live--; }
+    if (e && !e->died) { e->died = seq ? seq : 1; if (s->live) s->live--; }
 }
 /* a texture object died but its image went to a park for reuse (alive, mapped, recyclable); and the reuse */
 static inline void nvmtl_im_parked(nvmtl_im_state *s, const void *img, uint64_t seq) { nvmtl_im_entry *e = nvmtl_im_by_img(s, img); if (e && !e->died) e->parked = seq ? seq : 1; }
@@ -116,12 +194,20 @@ static inline void nvmtl_im_recycled(nvmtl_im_state *s, const void *img) { nvmtl
 static inline void nvmtl_vw_add_ex(nvmtl_vw_state *s, const void *view, const void *img, uint32_t type1, uint32_t base_layer, uint32_t layers, uint32_t base_mip, uint32_t mips)
 {
     if (!view || !img) return;
-    if (s->n == s->cap) { const uint32_t cap = s->cap ? s->cap * 2 : 4096; nvmtl_vw_entry *e = (nvmtl_vw_entry *)realloc(s->e, (size_t)cap * sizeof *e); if (!e) return; s->e = e; s->cap = cap; }
     nvmtl_vw_live_sync(s);
+    if (s->n == s->cap) {
+        if (s->live < s->n && (uint64_t)s->n - s->live >= NVMTL_VW_DEAD_TRIGGER) nvmtl_vw_compact(s, NVMTL_VW_DEAD_KEEP);
+        if (s->n == s->cap) {
+            const uint32_t cap = s->cap ? s->cap * 2 : 4096;
+            nvmtl_vw_entry *e = (nvmtl_vw_entry *)realloc(s->e, (size_t)cap * sizeof *e);
+            if (!e) return;
+            s->e = e; s->cap = cap;
+        }
+    }
     nvmtl_vw_entry *e = &s->e[s->n++]; e->view = view; e->img = img; e->type = type1; e->base_layer = base_layer; e->layers = layers; e->base_mip = base_mip; e->mips = mips;
     e->s_idx = e->t_idx = 0; e->s_addr = e->t_addr = 0; e->seq = 0; e->died = 0;
     uint32_t b = nvmtl_vw_live_bucket(view);
-    e->live_next = s->live_heads[b]; s->live_heads[b] = s->n; s->indexed_n = s->n;
+    e->live_next = s->live_heads[b]; s->live_heads[b] = s->n; s->indexed_n = s->n; s->live++;
 }
 /* the newest live record of a view handle, for the recorder to fill */
 static inline nvmtl_vw_entry *nvmtl_vw_find_live(nvmtl_vw_state *s, const void *view)
@@ -143,7 +229,7 @@ static inline void nvmtl_vw_died(nvmtl_vw_state *s, const void *view, uint64_t s
     while (*next) {
         nvmtl_vw_entry *e = &s->e[*next - 1];
         if (e->view == view) {
-            if (!e->died) e->died = seq ? seq : 1;
+            if (!e->died) { e->died = seq ? seq : 1; if (s->live) s->live--; }
             *next = e->live_next; e->live_next = 0;
         } else next = &e->live_next;
     }

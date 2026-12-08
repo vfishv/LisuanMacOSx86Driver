@@ -115,9 +115,13 @@
        - 由 `CA::OGL::MetalContext::dispatch_async_pipeline -> load_shader_function -> nvmtl_translate_with_fc_cached` 异步触发（不阻塞 `ws_main_thread`，但吃掉约 13% 单核 CPU，Top-of-stack 前 35 项中有 **15 项**在 `libnvmtl_translate.dylib` 的 `inline_pointer_select_consumers` / `try_inline` / `memchr_aligned`）；
        - 同时 `/Library/GPUBundles/nvmtl/{aircache,spvcache}` 当前为 `0 B`（未运行 `prewarm_vt_cache` 预热），只读沙箱进程共享缓存为空。
 
-- [ ] **P1-1（立竿见影的 Bug 修复，纯用户态免重启）：根治 `g_mm` O(N²) 线性扫描与 `g_mm`/`g_im`/`g_vw` 长生命周期内存泄漏**
-  - **依据**：`_nvmtl_commit_image` 反汇编 `0xd794f`/`0xd7952` + `ls-metal-plugin/src/nvmtl_mem.h:22-42` + `ls-metal-plugin/src/nvmtl_slots.h:25-125`。
-  - **方案**：① 给 `nvmtl_mm_state`（`g_mm`）补齐哈希索引（参照 `nvmtl_im_state`），彻底消除 `nvmtl_mm_by_mem` 的 O(N) 扫描（`nvmtl_commit_image` 80 ms → <1 ms）；② 对 `WindowServer` 等常驻进程（或全局按上限环回/淘汰已 `died` 历史记录）限制 `g_mm`/`g_im`/`g_vw` 历史表体积（例如保留最近 16K–32K 条或仅保留 live + 最近已死窗口），彻底止住每小时百 MB 级的诊断表泄漏。
+- [x] **P1-1（2026-12-08 已修复并实机验收，`NVMTLDriver A0AD44D1`！）：根治 `g_mm` O(N²) 线性扫描与 `g_mm`/`g_im`/`g_vw`/`g_lv` 长生命周期内存泄漏**
+  - **依据**：`_nvmtl_commit_image` 反汇编 `0xd794f`/`0xd7952` + `ls-metal-plugin/src/nvmtl_mem.h:22-42` + `ls-metal-plugin/src/nvmtl_slots.h:25-125` + `ls-metal-plugin/src/nvmtl_live.h:23-66`。
+  - **实现**：
+    1. [nvmtl_mem.h](ls-metal-plugin/src/nvmtl_mem.h)：给 `nvmtl_mm_state`（`g_mm`）补齐 `16384` 桶 SplitMix64 哈希索引（`heads[]` + `chain`，不增加结构体体积），`nvmtl_mm_by_mem()` 由 O(N) 降为 O(1)；增加原地保序压缩 `nvmtl_mm_compact()`（已死达 `16384` 时保留 100% 存活 + 最近 64 submit 内死亡及最新 `8192` 条历史并重建哈希链）；
+    2. [nvmtl_slots.h](ls-metal-plugin/src/nvmtl_slots.h)：给 `g_im` / `g_vw` 增加同类有界保序压缩，并补齐 `nvmtl_im_add()` 槽位零初始化；
+    3. [nvmtl_live.h](ls-metal-plugin/src/nvmtl_live.h)：对超过 `16384` 条已死记录做保句柄 FIFO 复用，修正 `nvmtl_lv_find_ever()` 按存活/最新 `seq` 选取。
+  - **验收**：20 万次压力单测全过（`cap` 均封顶 `32768`，50 万次 `g_mm` 未命中查找仅 `5.30 ms`）；`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；`_nvmtl_commit_image` 反汇编确认已变为 O(1) 哈希查表；热装 `NVMTLDriver`（UUID `A0AD44D1-3B17-399F-AC9A-1297BDAA56D3`）后 `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 3240.4 FPS`)**，`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`。
 
 - [ ] **P1-2（最大单点 CPU 热点：`1,402` samples / `43.8%` `ws_main_thread`）：定位 `nvmtlSurfaceIn` 触发源并优化 `nvmtl_copy_surface_stream`**
   - **依据**：`sample WindowServer` `IOSurfaceClientLock`（`751`）+ `nvmtl_vk_image_write`（`604`），`ls-metal-plugin/src/nvmtl_vk.c:9731-9754, 9918-9941`。
