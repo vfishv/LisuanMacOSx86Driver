@@ -8398,6 +8398,7 @@ int nvmtl_vk_cmd_begin_pass(nvk_cmdbuf *c, const nvk_pass *ps, nvk_pipeline *p)
     if (hzs && hz_nodep && nvmtl_hz_mode() == 1) nvmtl_hz_begin_rendering(c, ps, p, ncol, cf);
     else pvkCmdBeginRenderPass(c->cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
     c->in_rp = 1;
+    c->gf_cull_valid = 0;
     for (uint32_t i = 0; i < NVMTL_NCOL; i++) c->fetchview[i] = (i < ncol && cf[i]) ? ps->colview[i] : NULL;
     if (p->pipe) nvmtl_vk_cmd_bind_pipeline(c, p);
     VkViewport vp = { 0, (float)ps->h, (float)ps->w, -(float)ps->h, 0, 1 }; VkRect2D sc = { { 0, 0 }, { ps->w, ps->h } };
@@ -8880,10 +8881,38 @@ void nvmtl_vk_cmd_bind_pipeline(nvk_cmdbuf *c, nvk_pipeline *p) {
     pvkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, (VkPipeline)p->pipe);
     c->graphics_pipeline = p->pipe;
     c->graphics_topo_class = p->topo_class;
+    c->gf_cull_valid = 0;
     if (p->db_dyn) {
         pvkCmdSetDepthBoundsTestEnable(c->cb, c->db_on ? VK_TRUE : VK_FALSE);
         pvkCmdSetDepthBounds(c->cb, c->db_on ? c->db_lo : 0.0f, c->db_on ? c->db_hi : 1.0f);
     }
+}
+/* Lisuan 7G100 libvulkan_gf.so (SHA256 58ef9b54...) dynamic-state pipeinit clobber workaround:
+ * In gf_populate_cmd_state (0x9f052), any dirty bit in 0x1801400 (vkCmdSetCullMode 0x400,
+ * vkCmdSetPrimitiveTopology 0x1000 when changed, vkCmdSetPatchControlPoints 0x800000,
+ * vkCmdSetRasterizerDiscardEnable 0x1000000) sets pipeline-dirty bit 0x2 (0x9f31a) and re-emits
+ * the pipeline's static command blob starting with gf_initialize_pipeinit_command (0x174680)
+ * WITHOUT re-dirtying the pipeline's other dynamic-state bits in cmd->0x19e8.
+ * pipeinit_command zeroes hardware blend enables (0x1401a482 mask 0x00ffffff, 0x1480f482 mask
+ * 0x1fe00000, 0x1401a882 mask 0x200, 0x14800401) AND depth/stencil control (0x1401b001, 0x1401ac82):
+ *  - Blend emission (0x9faf5, mask 0x24000010) omits BOTH 0x400 and 0x1000 -> blend is killed by
+ *    mid-pass cull-mode or topology changes (e.g. Godot 4 OpenGL-on-Metal scissor state flushes).
+ *  - Depth/stencil emission (0x9fba7, mask 0x13f05e0) includes 0x400 but omits 0x1000 -> depth/stencil
+ *    is killed by mid-pass topology changes.
+ * Fix: on 0x4c54, deduplicate redundant vkCmdSetCullMode calls (avoiding needless 0x9f052 EU drains)
+ * and re-arm blend (0x10 via vkCmdSetBlendConstants) after vkCmdSetCullMode, plus both blend (0x10)
+ * and depth/stencil (0x100 via vkCmdSetStencilReference) when vkCmdSetPrimitiveTopology changes.
+ * Set NVMTL_NO_7G100_PIPEINIT_REARM=1 to disable for A/B diagnostics. */
+static int nvmtl_7g100_pipeinit_rearm_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_NO_7G100_PIPEINIT_REARM");
+        on = (nvmtl_vk_vendor() == 0x4c54) && !(e && e[0] == '1');
+        if (!on && nvmtl_vk_vendor() == 0x4c54)
+            nvlog("7g100: pipeinit blend/ds re-arm DISABLED (NVMTL_NO_7G100_PIPEINIT_REARM=1)");
+    }
+    return on;
 }
 int nvmtl_vk_topo_any(void) { return nvmtl_vk_init() ? 0 : g_topo_any; }
 int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
@@ -8894,9 +8923,16 @@ int nvmtl_vk_cmd_set_topology(nvk_cmdbuf *c, unsigned mtlType) {
     const uint8_t want_class = mtlType == 0 ? 1u : (mtlType <= 2 ? 2u : 3u);
     if (!g_topo_any && c->graphics_topo_class != want_class) { static int said2; if (said2++ < 4) nvlog("G14 draw: MTLPrimitiveType %u (class %u) on class %u pipeline needs "
         "dynamicPrimitiveTopologyUnrestricted — draw skipped", mtlType, want_class, c->graphics_topo_class); return -1; }
+    const VkPrimitiveTopology vk_topo = map[mtlType];
+    const int topo_changed = (uint32_t)vk_topo != c->gf_vk_topo;
     c->topo = mtlType;
-    pvkCmdSetPrimitiveTopology(c->cb, map[mtlType]);
+    c->gf_vk_topo = (uint32_t)vk_topo;
+    pvkCmdSetPrimitiveTopology(c->cb, vk_topo);
     pvkCmdSetPrimitiveRestartEnable(c->cb, (mtlType == 2 || mtlType == 4) && !c->restart_off ? VK_TRUE : VK_FALSE);
+    if (topo_changed && nvmtl_7g100_pipeinit_rearm_on()) {
+        pvkCmdSetBlendConstants(c->cb, c->blend_color);
+        pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, c->st_ref[0]);
+    }
     if (mtlType != 3) { static int told[5]; if (!told[mtlType]++) nvlog("G14 first draw of MTLPrimitiveType %u in this process", mtlType); }
     return 0;
 }
@@ -8956,8 +8992,14 @@ int nvmtl_vk_cmd_vertex_inputs(nvk_cmdbuf *c, const nvk_pipeline *p, const uint3
 }
 void nvmtl_vk_cmd_set_cull(nvk_cmdbuf *c, int mode)
 {
-    int m = mode & 3;
-    pvkCmdSetCullMode(c->cb, m == 1 ? VK_CULL_MODE_FRONT_BIT : m == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+    const int m = mode & 3;
+    const int rearm = nvmtl_7g100_pipeinit_rearm_on();
+    if (!rearm || !c->gf_cull_valid || c->gf_cull_mode != (uint8_t)m) {
+        pvkCmdSetCullMode(c->cb, m == 1 ? VK_CULL_MODE_FRONT_BIT : m == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE);
+        c->gf_cull_valid = 1;
+        c->gf_cull_mode = (uint8_t)m;
+        if (rearm) pvkCmdSetBlendConstants(c->cb, c->blend_color);
+    }
     pvkCmdSetFrontFace(c->cb, (mode & 4) ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE);
 }
 // An index offset at or past the end of the index buffer: Vulkan's whole-size bind then underflows to a range over
@@ -8992,7 +9034,11 @@ void nvmtl_vk_cmd_draw_indexed(nvk_cmdbuf *c, nvk_buffer *idx, size_t offset, ui
     NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexed(c->cb, count, n, 0, baseVertex, baseInstance));
 }
 
-void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4]) { pvkCmdSetBlendConstants(c->cb, rgba); }
+void nvmtl_vk_cmd_set_blend_color(nvk_cmdbuf *c, const float rgba[4])
+{
+    memcpy(c->blend_color, rgba, sizeof c->blend_color);
+    pvkCmdSetBlendConstants(c->cb, rgba);
+}
 void nvmtl_vk_cmd_set_stencil_ref(nvk_cmdbuf *c, uint32_t front, uint32_t back)
 {
     c->st_ref[0] = front; c->st_ref[1] = back;
@@ -11665,8 +11711,14 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
             "4-byte aligned — NOT drawn (the TESC loads whole words)", i); return -1; }
     }
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof pc, &pc);
+    const int topo_changed = (uint32_t)VK_PRIMITIVE_TOPOLOGY_PATCH_LIST != c->gf_vk_topo;
+    c->gf_vk_topo = (uint32_t)VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     pvkCmdSetPrimitiveTopology(c->cb, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     pvkCmdSetPrimitiveRestartEnable(c->cb, VK_FALSE);
+    if (topo_changed && nvmtl_7g100_pipeinit_rearm_on()) {
+        pvkCmdSetBlendConstants(c->cb, c->blend_color);
+        pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, c->st_ref[0]);
+    }
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
     else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }

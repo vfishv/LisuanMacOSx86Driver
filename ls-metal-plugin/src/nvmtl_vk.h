@@ -155,6 +155,10 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  uint8_t db_on; float db_lo, db_hi;
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
                  uint8_t life_open; /* 1 while counted in g_cmd_begun and not yet accounted in g_cmd_submitted/g_cmd_abandoned */
+                 /* Lisuan 7G100 libvulkan_gf.so pipeinit re-arm shadow state (nvmtl_vk.c) */
+                 float blend_color[4];
+                 uint32_t gf_vk_topo;
+                 uint8_t gf_cull_valid, gf_cull_mode;
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);
