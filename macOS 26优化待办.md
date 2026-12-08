@@ -131,13 +131,20 @@
     2. [NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m#L55-L215) & [NVMTLObjects.m](ls-metal-plugin/src/NVMTLObjects.m#L1676-L1755)：扩展 `/tmp/nvmtl_ws_diag`（未开启零开销），同步统计 `SurfaceIn` 各分辨率/格式桶的 `lock_ms` 与 `upload_ms`。
   - **验收**：2,930 组对齐/奇偶行宽/strided/多线程逐字节单测全过；本机 i9-12900K 33 MB 4K 拷贝吞吐由 `10.0–13.0 GB/s` 升至 **`33.7 GB/s`（`0.99 ms/f`，提速 2.6–3.4×）**；`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；热装 `NVMTLDriver`（UUID `8ED20F35-759D-3E78-89B2-A73B8A60D6C2`）后 `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 2255.8 FPS`)**，真实 **4K strided (`row=15424`) `IOSurface`→7G100 全链路端到端上传**实测 **`3.35 ms/f`（`298.4 FPS`、`9.90 GB/s`，vs 1T-AVX2 `4.37 ms/f` +30%，像素逐字节精确）**，`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`。
 
-- [ ] **P1-3（`450` samples / `14.1%` `ws_main_thread`）：评估并接入 7G100 `nvmtl_ws_kernel_waits`**
-  - **依据**：`ls-metal-plugin/src/NVMTLObjects.m:7916-7923`（`commitAndWaitUntilSubmitted` 当前因 `!nvmtl_ws_kernel_waits()` 退化为 `waitUntilCompleted`，阻塞 `443` samples）。
-  - **方案**：核对内核 `LsAccel` / `LsDRM` 翻转路径是否已具备按提交序列号等待 GPU 完成后再扫出的围栏保障；确认安全后为 7G100 开启 `nvmtl_ws_kernel_waits`，让 `WindowServer` 仅等 `waitUntilScheduled` 即可立即准备下一帧，实现 CPU 录制与 GPU 合成流水线重叠。
+- [ ] **P1-3（`450` samples / `14.1%` `ws_main_thread`）：评估并接入 7G100 `nvmtl_ws_kernel_waits`（2026-12-09 已完成源码评估：暂不可纯用户态开启，归入后续 `LsAccel 1.1.15` 内核版）**
+  - **依据**：`ls-metal-plugin/src/NVMTLObjects.m:7916-7923`（`commitAndWaitUntilSubmitted` 当前因 `!nvmtl_ws_kernel_waits()` 退化为 `waitUntilCompleted`，阻塞 `443` samples）与 `ls-accel/lsaccel.cpp:1765-1769`。
+  - **评估结论**：`LsVkAccel::callPlatformFunction()` 明确拦截 `GPU_MARK` bit31（`req->plane & 0x80000000u`）并返回 `LS_SS_STATUS_OFF`——因 `LsAccel.kext` / `LsGopFB.kext` 的 `swap_surface` 与 `pageoff` 尚未按 `IOSurfaceID` 跟踪并等待异步 GPU 写入完成围栏。**不可仅在用户态强开**（会导致扫出撕裂/黑帧）；后续需另立 `LsAccel 1.1.15` 内核版（补齐每 `IOSurfaceID` 在途写入 fence 跟踪与翻页前等待，经变更清单审批并冷启动验证）后再开启。
 
-- [ ] **P1-4（内核 Ring1 85% 负载与 `409` samples ELF/ioctl 抖动）：`NVMTLDriver` 瞬态纹理回收池（纯用户态，免重启）**
-  - **依据**：`CF_TRACE` 8/8 来自 `pid=223`，`cf_allocs +186.1/s`，`gce_blits +218.8/s`，`NVMTLDevice.m:1530-1577` 与 `nvmtl_vk_image_create_tiled_share`。
-  - **方案**：先通过短时计数确认 `+186/s` 瞬态纹理中私有 `newTextureWithDescriptor:` 与 `IOSurface` 纹理各自占比，再参照 `NVMTLHeap` 的 `nvmtl_heap_unpark` 为高频瞬态纹理增加按格式/尺寸精确匹配的 LRU 回收池（带 `NVMTL_NO_TEX_POOL=1` 开关），将 `cf_allocs/s` 与 Ring1 `gce_blits/s` 压回低位。
+- [x] **P1-4（2026-12-09 已实现并实机 A/B 验收，`NVMTLDriver D877FE79`！）：`NVMTLDriver` 整图 LRU 瞬态纹理回收池 `g_ipark`（纯用户态，免重启）**
+  - **依据**：`CF_TRACE` 8/8 来自 `pid=223 WindowServer`，`cf_allocs +186.1/s`、`gce_blits +218.8/s`（85% 耗在 CF `auto_clear`）；现有 `NVMTL_IMAGE_POOL` 为显存子分配不适配 7G100 每 BO 独立 CF/DCC 单元；[nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L1892-L2066) / [NVMTLDevice.m](ls-metal-plugin/src/NVMTLDevice.m#L1567,L1927)。
+  - **实现**：
+    1. [nvmtl_vk.h](ls-metal-plugin/src/nvmtl_vk.h#L38-L40) & [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L1892-L2066,L3032-L3105,L9605-L9611)：新增整图 LRU 回收池 `g_ipark`（上限 `64` 张 / `128 MiB`，单张 `<= 32 MiB`，闲置 `5 s` 自动超时释放，VRAM 触墙时 `ipark_drain()` 立即整池归还，`NVMTL_NO_IMGPARK=1` 急停开关）；整套保留 `(VkImage, VkDeviceMemory, VkImageView)` 与 7G100 CF/DCC 单元，同时覆盖私有 `newTextureWithDescriptor:` 与非 surfshare `IOSurface` 2D 纹理（自动排除 `placed`/`tiled_share`/depth/MSAA/sparse/`viewStorage`/sysmem），按 `(w, h, vkfmt, bpp, a8, storage)` 精确匹配复用，并严格以 `parked_seq <= g_cmd_finished_seq` 作为 GPU 退休门禁（复用前必等所有在途/已开启 CB 退休，优先淘汰已退休老项）；
+    2. [NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m#L126-L132)：`/tmp/nvmtl_ws_fused_report.txt` 追加 `# ImagePark (parked/reused/evicted/drained/held/MB)` 诊断行。
+  - **验收**：`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；热装 `NVMTLDriver`（UUID `D877FE79-BA5D-3DFA-9652-4BA441BE8116`）后实机 7G100 验证：
+    - `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 2823.4 FPS`)**；
+    - 瞬态纹理 A/B 压测（Phase 1：100 帧 × 3 张 `128×128` + `768×512` + `2560×1600` = 300 次创建/销毁）：`NVMTL_NO_IMGPARK=1` 为 `1.546 ms/f (647.0 FPS)`、`cf_allocs=313`、`gce_blits=329` → **`g_ipark` 默认开启降至 `0.682 ms/f (1465.5 FPS，提速 2.27×)`、`cf_allocs=6 (-98.1%)`、`gce_blits=11 (-96.7%)`**，像素逐帧 `PASS (0 mismatches)`；
+    - 3-CB 异步在途压测（Phase 2：90 帧 `1024×1024`，深度 3）：`0.301 ms/f` / `cf_allocs=93` → **`0.137–0.194 ms/f (提速 1.55–2.19×)` / `cf_allocs=6 (-93.5%)`**，总复用命中 **`385/393 (98.0%)`**，像素 `PASS (0 mismatches)`；
+    - 预算与 TTL 实测：推入 `160 MB` 异尺寸纹理触发 LRU 淘汰并严守 `119.0 MB <= 128 MB`，闲置 `5.2 s` 后全部超时归还至 `0.02 MB`；P1-2 4K strided `IOSurface` 回归 **`3.25 ms/f (307.9 FPS, 10.21 GB/s)` PASS**；内核全程 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`**。
 
 - [ ] **P1-5（消除后台着色器冷译与只读沙箱重复翻译）：补跑 `prewarm_vt_cache`**
   - 编译并运行 `ls-metal-plugin/prewarm_vt_cache.m`，填充 `/Library/GPUBundles/nvmtl/{aircache,spvcache}`（当前 `0 B`），并验证 Tahoe 液态玻璃反复拖动后 `spvcache` 命中率是否接近 100%。
