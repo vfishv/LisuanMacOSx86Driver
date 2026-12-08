@@ -512,11 +512,33 @@ API_AVAILABLE(macos(26.0))
     [self nvmtlUnderlying]; _openEnc = e; return e;
 }
 - (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d {
+    return [self renderCommandEncoderWithDescriptor:d options:MTL4RenderEncoderOptionNone];
+}
+- (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d options:(MTL4RenderEncoderOptions)o {
     if (!_begun) { nvlog("Metal 4: renderCommandEncoderWithDescriptor: before beginCommandBufferWithAllocator:"); return nil; }
+    const BOOL resuming = (o & MTL4RenderEncoderOptionResuming) != 0;
+    const BOOL suspending = (o & MTL4RenderEncoderOptionSuspending) != 0;
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
-    for (NSUInteger i = 0; i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i]; if (c.texture) p.colorAttachments[i] = c; }
-    if (d.depthAttachment.texture) p.depthAttachment = d.depthAttachment;
-    if (d.stencilAttachment.texture) p.stencilAttachment = d.stencilAttachment;
+    for (NSUInteger i = 0; i < 8; i++) {
+        MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
+        if (!c.texture) continue;
+        MTLRenderPassColorAttachmentDescriptor *cp = [c copy];
+        if (resuming) cp.loadAction = MTLLoadActionLoad;
+        if (suspending && cp.storeAction != MTLStoreActionStore) cp.storeAction = MTLStoreActionStore;
+        p.colorAttachments[i] = cp;
+    }
+    if (d.depthAttachment.texture) {
+        MTLRenderPassDepthAttachmentDescriptor *dp = [d.depthAttachment copy];
+        if (resuming) dp.loadAction = MTLLoadActionLoad;
+        if (suspending && dp.storeAction != MTLStoreActionStore) dp.storeAction = MTLStoreActionStore;
+        p.depthAttachment = dp;
+    }
+    if (d.stencilAttachment.texture) {
+        MTLRenderPassStencilAttachmentDescriptor *sp = [d.stencilAttachment copy];
+        if (resuming) sp.loadAction = MTLLoadActionLoad;
+        if (suspending && sp.storeAction != MTLStoreActionStore) sp.storeAction = MTLStoreActionStore;
+        p.stencilAttachment = sp;
+    }
     p.renderTargetArrayLength = d.renderTargetArrayLength; p.imageblockSampleLength = d.imageblockSampleLength;
     p.threadgroupMemoryLength = d.threadgroupMemoryLength; p.tileWidth = d.tileWidth; p.tileHeight = d.tileHeight;
     p.defaultRasterSampleCount = d.defaultRasterSampleCount; p.renderTargetWidth = d.renderTargetWidth; p.renderTargetHeight = d.renderTargetHeight;
@@ -524,10 +546,6 @@ API_AVAILABLE(macos(26.0))
     id<MTLRenderCommandEncoder> r = [[self nvmtlUnderlying] renderCommandEncoderWithDescriptor:p];
     if (!r) return nil;
     NVMTL4RenderEncoder *e = [NVMTL4RenderEncoder new]; e->_cb = self; e->_enc = r; _openEnc = e; return e;
-}
-- (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d options:(MTL4RenderEncoderOptions)o {
-    if (o & (MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming)) nvlog("Metal 4: suspending/resuming render encoders are not implemented - the pass is encoded as a complete one");
-    return [self renderCommandEncoderWithDescriptor:d];
 }
 - (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { nvlog("Metal 4: machine learning encoders are not implemented"); return nil; }
 - (void)useResidencySet:(id<MTLResidencySet>)s { if (!_sets) _sets = [NSMutableArray new]; if (s) [_sets addObject:s]; }   // held until commit; residency is implicit here
@@ -562,23 +580,67 @@ API_AVAILABLE(macos(26.0))
 - (CFTimeInterval)GPUEndTime { return _t1; }
 @end
 
-// MTL4CommitOptions keeps its handlers in a private ivar; read them through the public selector we also wrap.
+// On macOS 26.x, MTL4CommitOptions stores handlers in an internal _MTL4CommitFeedbackDispatch object
+// exposed via -commitFeedbackDispatch, which dispatches them with -executeBlocksWithCommitFeedback:.
+// Never cast an arbitrary ivar object to a block pointer (on 26.5.2 _commitFeedbackDispatch holds a
+// C++ std::vector of blocks, so invoking it as a block jumps into a heap pointer and triggers SIGBUS).
 API_AVAILABLE(macos(26.0))
-static NSArray *nvmtl_m4_feedback_handlers(MTL4CommitOptions *o)
+static id nvmtl_m4_feedback_target(MTL4CommitOptions *o)
 {
     if (!o) return nil;
-    static Ivar iv; static dispatch_once_t once;
+    static SEL selDisp, selExec;
+    static Class blockCls;
+    static dispatch_once_t once;
     dispatch_once(&once, ^{
+        selDisp = sel_registerName("commitFeedbackDispatch");
+        selExec = sel_registerName("executeBlocksWithCommitFeedback:");
+        blockCls = NSClassFromString(@"NSBlock");
+    });
+    if ([o respondsToSelector:selDisp]) {
+        id d = ((id (*)(id, SEL))objc_msgSend)(o, selDisp);
+        if (d && [d respondsToSelector:selExec]) return d;
+        return nil;
+    }
+    // Defensive fallback if another macOS release stores an NSArray of blocks directly.
+    static Ivar iv; static dispatch_once_t ivOnce;
+    dispatch_once(&ivOnce, ^{
         unsigned n = 0; Ivar *l = class_copyIvarList([MTL4CommitOptions class], &n);
-        for (unsigned i = 0; i < n; i++) { const char *nm = ivar_getName(l[i]); if (nm && (strstr(nm, "andler") || strstr(nm, "eedback"))) { iv = l[i]; break; } }
+        for (unsigned i = 0; i < n; i++) {
+            const char *nm = ivar_getName(l[i]);
+            const char *ty = ivar_getTypeEncoding(l[i]);
+            if (nm && ty && ty[0] == '@' && (strstr(nm, "andler") || strstr(nm, "eedback"))) { iv = l[i]; break; }
+        }
         free(l);
-        if (!iv) nvlog("Metal 4: MTL4CommitOptions has no handler ivar this driver recognises - commit feedback handlers will not run");
+        if (!iv) nvlog("Metal 4: MTL4CommitOptions has no recognised feedback dispatch or handler ivar - commit feedback handlers will not run");
     });
     if (!iv) return nil;
     id v = object_getIvar(o, iv);
-    if ([v isKindOfClass:[NSArray class]]) return v;
-    if (v) return @[v];
+    if (!v) return nil;
+    if ([v respondsToSelector:selExec]) return v;
+    if ([v isKindOfClass:[NSArray class]]) return [(NSArray *)v copy];
+    if (blockCls && [v isKindOfClass:blockCls]) return @[v];
+    nvlog("Metal 4: MTL4CommitOptions feedback ivar holds unexpected class %s - skipped safely", class_getName([v class]));
     return nil;
+}
+
+API_AVAILABLE(macos(26.0))
+static void nvmtl_m4_fire_feedback(id target, id<MTL4CommitFeedback> fb)
+{
+    if (!target) return;
+    static SEL selExec;
+    static Class blockCls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        selExec = sel_registerName("executeBlocksWithCommitFeedback:");
+        blockCls = NSClassFromString(@"NSBlock");
+    });
+    if ([target respondsToSelector:selExec]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, selExec, fb);
+    } else if ([target isKindOfClass:[NSArray class]]) {
+        for (id h in (NSArray *)target) {
+            if (!blockCls || [h isKindOfClass:blockCls]) ((MTL4CommitFeedbackHandler)h)(fb);
+        }
+    }
 }
 
 // ---- queue --------------------------------------------------------------------------------------------------------------
@@ -587,9 +649,19 @@ API_AVAILABLE(macos(26.0))
 @implementation NVMTL4Queue
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
-- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n { [self commit:cbs count:n options:[MTL4CommitOptions new]]; }
-- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n options:(MTL4CommitOptions *)options {
-    NSArray *handlers = nvmtl_m4_feedback_handlers(options);
+- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n { [self nvmtlCommit:cbs count:n options:nil]; }
+- (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n options:(MTL4CommitOptions *)options { [self nvmtlCommit:cbs count:n options:options]; }
+- (void)nvmtlCommit:(const id<MTL4CommandBuffer> __unsafe_unretained [])cbs count:(NSUInteger)n options:(MTL4CommitOptions *)options {
+    id fbTarget = nvmtl_m4_feedback_target(options);
+    NSUInteger lastValid = NSNotFound;
+    for (NSUInteger i = 0; i < n; i++) {
+        NVMTL4CommandBuffer *c = (NVMTL4CommandBuffer *)cbs[i];
+        if ([c isKindOfClass:[NVMTL4CommandBuffer class]] && c->_u) lastValid = i;
+    }
+    if (lastValid == NSNotFound && fbTarget) {
+        dispatch_queue_t fq = _fb ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_async(fq, ^{ nvmtl_m4_fire_feedback(fbTarget, [NVMTL4Feedback new]); });
+    }
     for (NSUInteger i = 0; i < n; i++) {
         NVMTL4CommandBuffer *c = (NVMTL4CommandBuffer *)cbs[i];
         if (![c isKindOfClass:[NVMTL4CommandBuffer class]]) { nvlog("Metal 4: commit: a command buffer that is not this driver's - skipped"); continue; }
@@ -597,14 +669,16 @@ API_AVAILABLE(macos(26.0))
         id<MTLCommandBuffer> u = c->_u;
         if (!u) { nvlog("Metal 4: commit: an empty command buffer"); continue; }
         NSArray *sets = [c->_sets copy];                                    // keep the sets alive until the GPU is done
-        BOOL last = (i == n - 1);
-        dispatch_queue_t fq = _fb ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
-        [u addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            (void)sets;
-            if (!(last && handlers.count)) return;
-            NVMTL4Feedback *fb = [NVMTL4Feedback new]; fb->_err = done.error; fb->_t0 = done.GPUStartTime; fb->_t1 = done.GPUEndTime;
-            dispatch_async(fq, ^{ for (id h in handlers) ((MTL4CommitFeedbackHandler)h)(fb); });
-        }];
+        BOOL wantFb = (i == lastValid && fbTarget != nil);
+        if (sets.count || wantFb) {
+            dispatch_queue_t fq = _fb ?: dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+            [u addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                (void)sets;
+                if (!wantFb) return;
+                NVMTL4Feedback *fb = [NVMTL4Feedback new]; fb->_err = done.error; fb->_t0 = done.GPUStartTime; fb->_t1 = done.GPUEndTime;
+                dispatch_async(fq, ^{ nvmtl_m4_fire_feedback(fbTarget, fb); });
+            }];
+        }
         c->_committed = YES; c->_u = nil; c->_begun = NO;                   // a later begin starts a fresh recording
         [u commit];
     }
