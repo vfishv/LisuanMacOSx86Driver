@@ -1,0 +1,220 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f0b5442..47a38ea 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2246,13 +2246,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         const uint32_t itn = device->coopmat_int_n;
+         const uint32_t itk = device->coopmat_int_k;
+ 
+-        l_warptile = { 128,             128, 128, 16, mm_warp_8 * 2, 64, 2, tm_l, tn_l, tk_l, mm_warp_8 };
+-        m_warptile = { 128,              64,  64, 16, mm_warp_8,     32, 2, tm_m, tn_m, tk_m, mm_warp_8 };
+-        s_warptile = { subgroup_size_32, 32,  32, 16, s_warptile_wm_8, 32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
++        l_warptile = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        m_warptile = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        s_warptile = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
+ 
+-        l_warptile_mmq = { 128,             128, 128, 32, mm_warp_8 * 2, 64, 2, tm_l, tn_l, tk_l, mm_warp_8 };
+-        m_warptile_mmq = { 128,              64,  64, 32, mm_warp_8,     32, 2, tm_m, tn_m, tk_m, mm_warp_8 };
+-        s_warptile_mmq = { subgroup_size_32, 32,  32, 32, s_warptile_wm_8, 32, 2, tm_s, tn_s, tk_s, subgroup_size_8 };
++        l_warptile_mmq = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        m_warptile_mmq = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        s_warptile_mmq = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
+ 
+         // Integer MMQ has a smaller shared memory profile, but heavier register use
+         l_warptile_mmq_int = { 128,             128, 128, 32, mm_warp_8 * 2, 64, 2, 4, 4, 1, mm_warp_8 };
+@@ -2280,13 +2280,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+         m_warptile_mmq_int_k = { 128,                64,  64, 32, mm_warp_8,     32, 1, 2, 2, 1, mm_warp_8 };
+         s_warptile_mmq_int_k = { subgroup_size_32,   32,  32, 32, s_warptile_wm_8, 32, 1, 2, 1, 1, subgroup_size_8 };
+ 
+-        l_warptile_id = { 128,                      128, 128, 16, mul_mat_mm_warp_16 * 2, 64, 2, tm_l, tn_l, tk_l, mul_mat_mm_warp_16 };
+-        m_warptile_id = { 128,                       64,  64, 16, mul_mat_mm_warp_16,     32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_16 };
+-        s_warptile_id = { mul_mat_subgroup_size_16,  32,  32, 16, 32,                     32, 2, tm_s, tn_s, tk_s, mul_mat_subgroup_size_16 };
++        l_warptile_id = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        m_warptile_id = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        s_warptile_id = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
+ 
+-        l_warptile_mmqid = { 128,                       128, 128, 32, mul_mat_mm_warp_8 * 2, 64, 2, tm_l, tn_l, tk_l, mul_mat_mm_warp_8 };
+-        m_warptile_mmqid = { 128,                        64,  64, 32, mul_mat_mm_warp_8,     32, 2, tm_m, tn_m, tk_m, mul_mat_mm_warp_8 };
+-        s_warptile_mmqid = { mul_mat_subgroup_size_32,   32,  32, 32, mul_mat_s_warptile_wm_8, 32, 2, tm_s, tn_s, tk_s, mul_mat_subgroup_size_8 };
++        l_warptile_mmqid = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        m_warptile_mmqid = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
++        s_warptile_mmqid = { 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 };
+ 
+         l_warptile_mmqid_int = { 128,                       128, 128, 32, mul_mat_mm_warp_8 * 2, 64, 2, 4, 4, 1, mul_mat_mm_warp_8 };
+         m_warptile_mmqid_int = { 128,                        64,  64, 32, mul_mat_mm_warp_8,     32, 2, 2, 2, 1, mul_mat_mm_warp_8 };
+@@ -2310,12 +2310,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+         }
+ 
+-        l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
+-        m_mmq_wg_denoms = m_wg_denoms = { 64,  64, 1 };
+-        s_mmq_wg_denoms = s_wg_denoms = { 32,  32, 1 };
+-        l_align = 128;
+-        m_align =  64;
+-        s_align =  32;
++        l_mmq_wg_denoms = l_wg_denoms = { 64,  32, 1 };
++        m_mmq_wg_denoms = m_wg_denoms = { 64,  32, 1 };
++        s_mmq_wg_denoms = s_wg_denoms = { 64,  32, 1 };
++        l_align = 32;
++        m_align = 32;
++        s_align = 32;
+ 
+         if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support) {
+             // Xe1/Xe2/Xe3 with coopmat enabled - warptile performance tuning
+@@ -3398,9 +3398,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+ #endif
+         ) {
+         std::vector<vk_tile_config> tc_bf16_fb = {
+-            {{ subgroup_size_32, 32, 32, 16, s_warptile_wm_8, 32, 2, 2, 2, 1, subgroup_size_8 }, {32, 32, 1}, s_align},
+-            {{ 128, 64, 64, 16, mm_warp_8, 32, 2, 4, 2, 1, mm_warp_8 }, {64, 64, 1}, m_align},
+-            {{ 128, 128, 128, 16, mm_warp_8 * 2, 64, 2, 4, 4, 1, mm_warp_8 }, {128, 128, 1}, l_align},
++            {{ 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 }, {64, 32, 1}, s_align},
++            {{ 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 }, {64, 32, 1}, m_align},
++            {{ 128, 64, 32, 32, 32, 16, 1, 2, 2, 1, 32 }, {64, 32, 1}, l_align},
+         };
+         auto tc_bf16_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, false);
+         auto tc_bf16_id_filtered = filter_tc(tc_bf16_fb, GGML_TYPE_BF16, true);
+@@ -6317,8 +6317,14 @@ void ggml_vk_instance_init() {
+         size_t tmp;
+         while (ss >> tmp) {
+             if(tmp >= num_available_devices) {
+-                std::cerr << "ggml_vulkan: Invalid device index " << tmp << " in GGML_VK_VISIBLE_DEVICES." << std::endl;
+-                throw std::runtime_error("Invalid Vulkan device index");
++                if (num_available_devices == 1 && tmp == 1) {
++                    // Ollama 0.40.x counts zero-memory BLAS:Accelerate as index 0 and passes
++                    // GGML_VK_VISIBLE_DEVICES=1 for the sole Vulkan0 device on macOS.
++                    tmp = 0;
++                } else {
++                    std::cerr << "ggml_vulkan: Invalid device index " << tmp << " in GGML_VK_VISIBLE_DEVICES." << std::endl;
++                    throw std::runtime_error("Invalid Vulkan device index");
++                }
+             }
+             vk_instance.device_indices.push_back(tmp);
+         }
+@@ -17466,10 +17472,16 @@ void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total
+             *total += heap.size;
+ 
+             if (membudget_supported && i < budgetprops.heapUsage.size()) {
+-                // Driver may report heapBudget > heap.size so we add a safeguard here
+-                // See https://github.com/ggml-org/llama.cpp/issues/29277
+-                const vk::DeviceSize budget = std::min(budgetprops.heapBudget[i], heap.size);
+-                *free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
++                if (budgetprops.heapBudget[i] > heap.size) {
++                    // Lisuan 7G100 reports host+VRAM combined heapBudget (> heap.size) and usage.
++                    // Fall back to 85% of device-local heap size to reserve headroom for WindowServer.
++                    *free += (heap.size * 85) / 100;
++                } else {
++                    // Driver may report heapBudget > heap.size so we add a safeguard here
++                    // See https://github.com/ggml-org/llama.cpp/issues/29277
++                    const vk::DeviceSize budget = std::min(budgetprops.heapBudget[i], heap.size);
++                    *free += budget > budgetprops.heapUsage[i] ? budget - budgetprops.heapUsage[i] : 0;
++                }
+             } else {
+                 *free += heap.size;
+             }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+index 172e976..3fe7de9 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/dequant_funcs.glsl
+@@ -121,9 +121,10 @@ vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+     return vec2(int(data_a[a_offset + ib].qs[iqs]), int(data_a[a_offset + ib].qs[iqs + 1]));
+ }
+ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+-    const i8vec2 v0 = unpack8(int32_t(data_a_packed16[a_offset + ib].qs[iqs/2])).xy; // vec4 used due to #12147
+-    const i8vec2 v1 = unpack8(int32_t(data_a_packed16[a_offset + ib].qs[iqs/2 + 1])).xy;
+-    return vec4(v0.x, v0.y, v1.x, v1.y);
++    const int32_t q0 = int32_t(data_a_packed16[a_offset + ib].qs[iqs/2]);
++    const int32_t q1 = int32_t(data_a_packed16[a_offset + ib].qs[iqs/2 + 1]);
++    return vec4(float((q0 << 24) >> 24), float((q0 << 16) >> 24),
++                float((q1 << 24) >> 24), float((q1 << 16) >> 24));
+ }
+ #endif
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
+index 4fcf7c1..2c898c6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/flash_attn_dequant.glsl
+@@ -99,9 +99,11 @@ layout (binding = 1) readonly buffer K_PACKED_Q5_1_P32 { block_q5_1_packed32 dat
+ }
+ 
+ #define FA_DEQUANT4_Q8_0(BUF) {                                                                   \
+-    const i8vec2 v0 = unpack8(int32_t(BUF.data[a_offset + ib].qs[iqs / 2    ])).xy;               \
+-    const i8vec2 v1 = unpack8(int32_t(BUF.data[a_offset + ib].qs[iqs / 2 + 1])).xy;               \
+-    return FLOAT_TYPE(BUF.data[a_offset + ib].d) * FLOAT_TYPEV4(v0.x, v0.y, v1.x, v1.y);          \
++    const int32_t q0 = int32_t(BUF.data[a_offset + ib].qs[iqs / 2    ]);                          \
++    const int32_t q1 = int32_t(BUF.data[a_offset + ib].qs[iqs / 2 + 1]);                          \
++    return FLOAT_TYPE(BUF.data[a_offset + ib].d) * FLOAT_TYPEV4(                                  \
++        float((q0 << 24) >> 24), float((q0 << 16) >> 24),                                         \
++        float((q1 << 24) >> 24), float((q1 << 16) >> 24));                                        \
+ }
+ 
+ #define FA_DEQUANT4_IQ4_NL(BUF) {                                                                 \
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index c9a2819..df03e06 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -77,7 +77,11 @@ uint mm_load_vec_a() {
+ #define TO_FLOAT_TYPE FLOAT_TYPE
+ #endif
+ 
++#ifdef COOPMAT
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
++#else
++layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
++#endif
+ 
+ #ifndef MULMAT_QUANT
+ layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+@@ -176,6 +180,7 @@ layout (push_constant) uniform parameter
+ #endif
+ } p;
+ 
++#ifdef COOPMAT
+ layout (constant_id = 0) const uint BLOCK_SIZE = 64;
+ layout (constant_id = 1) const uint BM = 64;
+ layout (constant_id = 2) const uint BN = 64;
+@@ -194,6 +199,26 @@ layout (constant_id = 10) const uint WARP = 32;
+ layout (constant_id = 3) const uint BK = 16;  // Assumed to be 32 if working with a quant
+ #define BK_STEP 2
+ #endif
++#else
++const uint BLOCK_SIZE = 128;
++const uint BM = 64;
++const uint BN = 32;
++const uint WM = 32;
++const uint WN = 16;
++const uint WMITER = 1;
++const uint TM = 2;
++const uint TN = 2;
++const uint TK = 1;
++const uint WARP = 32;
++
++#if defined(DATA_A_F32) || defined(DATA_A_F16)
++#define BK 32
++#define BK_STEP 4
++#else
++const uint BK = 32;
++#define BK_STEP 2
++#endif
++#endif
+ 
+ #ifdef COOPMAT
+ #ifdef MULMAT_QUANT
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+index 81e7201..e2bfe71 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm_funcs.glsl
+@@ -445,9 +445,10 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
+         const uint iqs = idx & 0x07;
+ 
+         const float d = float(a_q8_0_p16.data[ib].d);
+-        const i8vec2 v0 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs])).xy; // vec4 used due to #12147
+-        const i8vec2 v1 = unpack8(int32_t(a_q8_0_p16.data[ib].qs[2*iqs + 1])).xy;
+-        const vec4 v = vec4(v0.x, v0.y, v1.x, v1.y) * d;
++        const int32_t q0 = int32_t(a_q8_0_p16.data[ib].qs[2*iqs]);
++        const int32_t q1 = int32_t(a_q8_0_p16.data[ib].qs[2*iqs + 1]);
++        const vec4 v = vec4(float((q0 << 24) >> 24), float((q0 << 16) >> 24),
++                            float((q1 << 24) >> 24), float((q1 << 16) >> 24)) * d;
+ 
+         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
+         store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
