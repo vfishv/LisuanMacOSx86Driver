@@ -27,6 +27,7 @@
 #include "nvmtl_dlss.h"
 #include "nvmtl_tex_upload.h"
 #include "nvmtl_fetch_copy.h"
+#include "nvmtl_7g100_uv_bias.h"
 #include "nvmtl_cmd_refusal.h"
 #include "nvmtl_loss.h"
 #include "nvmtl_multiview.h"
@@ -5382,6 +5383,39 @@ static VkDescriptorSet nvmtl_fetch_set_make(nvk_cmdbuf *c, uint32_t mask)
 }
 
 
+/* Lisuan 7G100 TU normalizes UV coordinates into 0.23 unsigned fixed-point before NEAREST texel
+   flooring, causing exact non-POT texel boundaries (e.g. JBR Metal 256x160 A8 mask cache at
+   v = 128/160 = 0.8f) to truncate to row k - 1. Adding +2^-23 inside (0, 0.999999) fixes 100% of
+   non-POT boundaries while preserving 0, negatives, >= 1, border modes, and array layer indices.
+   Set NVMTL_NO_7G100_UV_BIAS=1 to disable. */
+static int nvmtl_7g100_uv_bias_on(void)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("NVMTL_NO_7G100_UV_BIAS");
+        on = (nvmtl_vk_vendor() == 0x4c54) && !(e && e[0] == '1');
+    }
+    return on;
+}
+static VkResult nvmtl_create_shader_module(const VkShaderModuleCreateInfo *info, VkShaderModule *out)
+{
+    if (info && info->pCode && info->codeSize >= 20 && !(info->codeSize & 3u) && nvmtl_7g100_uv_bias_on()) {
+        size_t nw2 = 0;
+        uint32_t *rw = nvmtl_spirv_7g100_uv_bias(info->pCode, info->codeSize / 4, &nw2);
+        if (rw) {
+            VkShaderModuleCreateInfo patched = *info;
+            patched.codeSize = nw2 * 4;
+            patched.pCode = rw;
+            VkResult r = pvkCreateShaderModule(g_dev, &patched, NULL, out);
+            free(rw);
+            if (r == VK_SUCCESS) return VK_SUCCESS;
+            static int said;
+            if (said++ < 4) nvlog("vk: 7G100 UV-bias SPIR-V rewrite rejected (%d), falling back to original module", r);
+        }
+    }
+    return pvkCreateShaderModule(g_dev, info, NULL, out);
+}
+
 /* Framebuffer fetch emulated by copies (nvmtl_fetch_copy.h). On with fetch off and either NVMTL_FETCH_COPY=1 in the
    environment or boot-arg nvfetchcopy=1 in WindowServer (a boot-arg, so booting without it is the rollback). Only a
    pipeline whose fragment shader reads [[color(n)]] is changed; every other pipeline and pass stays as it was. */
@@ -6623,11 +6657,11 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     VkShaderModuleCreateInfo fsm = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, fbytes, fcopy };
     VkShaderModule vmod = VK_NULL_HANDLE, fmod = VK_NULL_HANDLE, tvm = VK_NULL_HANDLE, tcm = VK_NULL_HANDLE;
     {
-        VkResult vr = pvkCreateShaderModule(g_dev, &vsm, NULL, &vmod);
+        VkResult vr = nvmtl_create_shader_module(&vsm, &vmod);
         free(vcopy); vcopy = NULL;
         NVMTL_PIPELINE_STAGE(vr, "vkCreateShaderModule(vertex)");
     }
-    NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &fsm, NULL, &fmod), "vkCreateShaderModule(fragment)");
+    NVMTL_PIPELINE_STAGE(nvmtl_create_shader_module(&fsm, &fmod), "vkCreateShaderModule(fragment)");
     VkPipelineShaderStageCreateInfo stages[4] = {
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, td ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT, vmod, "main", NULL },
         { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fmod, "main", NULL } };
@@ -6635,8 +6669,8 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     if (td) {
         VkShaderModuleCreateInfo tvi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, tvsd.length, (const uint32_t *)tvsd.bytes };
         VkShaderModuleCreateInfo tci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, ttcd.length, (const uint32_t *)ttcd.bytes };
-        NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &tvi, NULL, &tvm), "vkCreateShaderModule(tessellation vertex)");
-        NVMTL_PIPELINE_STAGE(pvkCreateShaderModule(g_dev, &tci, NULL, &tcm), "vkCreateShaderModule(tessellation control)");
+        NVMTL_PIPELINE_STAGE(nvmtl_create_shader_module(&tvi, &tvm), "vkCreateShaderModule(tessellation vertex)");
+        NVMTL_PIPELINE_STAGE(nvmtl_create_shader_module(&tci, &tcm), "vkCreateShaderModule(tessellation control)");
         stages[nstages++] = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, tvm, "main", NULL };
         stages[nstages++] = (VkPipelineShaderStageCreateInfo){ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcm, "main", NULL };
     }
@@ -6876,7 +6910,7 @@ static int nvmtl_vk_compute_pipeline_create_g_lifetime_body(const void *cs, size
     out->bmask2_ok = (uint32_t)nvmtl_spirv_bmask_x(cs, n, out->bmask2, 1);
     VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, n, (const uint32_t *)cs };
     VkShaderModule mod = VK_NULL_HANDLE;
-    VKCK(pvkCreateShaderModule(g_dev, &smi, NULL, &mod), "vkCreateShaderModule(compute)");
+    VKCK(nvmtl_create_shader_module(&smi, &mod), "vkCreateShaderModule(compute)");
     out->mod = mod;
     VkDescriptorSetLayout sl2c[3] = { g_setLayout, g_setLayout, g_heapLayout };
     VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, NVMTL_DISPATCH_PC_BYTES };
