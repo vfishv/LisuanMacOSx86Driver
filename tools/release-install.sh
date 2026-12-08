@@ -295,7 +295,12 @@ if [ "$USERSPACE_ONLY" = 0 ]; then
     TMPKC="/tmp/AuxKC-Lisuan-${EXP_DRM}-${STAMP}.kc"
 
     rm -f "$TMPKC"
+    ELIDE_ARGS=()
+    if [ "$(/usr/bin/uname -r | /usr/bin/awk -F. '{print $1}')" -ge 25 ]; then
+        ELIDE_ARGS+=(--elide-identifier com.apple.driver.AppleCentauriManager --elide-identifier com.apple.driver.AppleSunrise)
+    fi
     kmutil create -n aux --no-variant-extension -z --force \
+        "${ELIDE_ARGS[@]}" \
         -k "$KERNEL" -B "$BOOTKC" -S "$SYSKC" \
         -r /Library/Extensions -A "$TMPKC"
 
