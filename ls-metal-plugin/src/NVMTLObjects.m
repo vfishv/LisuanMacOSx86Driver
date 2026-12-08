@@ -1039,8 +1039,11 @@ static NVMTLTexture *nvmtl_texbuf_make(NVMTLBuffer *b, MTLTextureDescriptor *d, 
     return t;
 }
 @implementation NVMTLBuffer
-#if defined(MAC_OS_VERSION_26_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
-@dynamic sparseBufferTier;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+- (MTLBufferSparseTier)sparseBufferTier { return MTLBufferSparseTierNone; }   // macOS 26+ MTLBuffer property; non-sparse buffers
+#pragma clang diagnostic pop
 #endif
 - (IOSurfaceRef)iosurface { return NULL; }
 - (id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr {
@@ -3314,8 +3317,9 @@ static uint64_t nvmtl_resid_pipe(id o, uint64_t *slot) {
 #pragma mark - pipeline state
 @implementation NVMTLRenderPipelineState
 @dynamic maxTotalThreadgroupsPerMeshGrid, maxTotalThreadsPerMeshThreadgroup, maxTotalThreadsPerObjectThreadgroup, meshThreadExecutionWidth, objectThreadExecutionWidth;
-#if defined(MAC_OS_VERSION_26_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
-@dynamic allocatedSize, reflection;
+- (NSUInteger)allocatedSize { return 0; }
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+- (MTLRenderPipelineReflection *)reflection { return nil; }   // macOS 26+ MTLRenderPipelineState property (nil for MTLDevice-created pipelines)
 #endif
 - (void)dealloc { nvmtl_vk_pipeline_destroy(&_p); }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
@@ -6051,8 +6055,8 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 @end
 
 @implementation NVMTLDepthStencilState
-#if defined(MAC_OS_VERSION_26_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
-@dynamic gpuResourceID;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+- (MTLResourceID)gpuResourceID { MTLResourceID r; r._impl = 0; return r; }   // macOS 26+ MTLDepthStencilState property
 #endif
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
@@ -6075,8 +6079,9 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
 
 #pragma mark - compute / blit
 @implementation NVMTLComputePipelineState
-#if defined(MAC_OS_VERSION_26_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
-@dynamic allocatedSize, reflection;
+- (NSUInteger)allocatedSize { return 0; }
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+- (MTLComputePipelineReflection *)reflection { return nil; }   // macOS 26+ MTLComputePipelineState property (nil for MTLDevice-created pipelines)
 #endif
 - (void)dealloc { if (!_noop) nvmtl_vk_pipeline_destroy(&_p); }
 - (BOOL)supportIndirectCommandBuffers { return _icb; }

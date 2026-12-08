@@ -925,8 +925,8 @@ static uint64_t nvmtl_pcie_max_transfer_rate(io_service_t port)
 }
 @implementation NVMTLDevice
 @dynamic depth24Stencil8PixelFormatSupported, headless, location, locationNumber, lowPower, maxArgumentBufferSamplerCount, peerCount, peerGroupID, peerIndex, registryID, removable, sparseTileSizeInBytes;
-#if defined(MAC_OS_VERSION_26_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_26_0
-@dynamic supportsPlacementSparse;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+- (BOOL)supportsPlacementSparse { return NO; }   // macOS 26.4+ MTLDevice property; kernel LS_GF_UPDATE_GPUVA not yet implemented
 #endif
 + (void)load {
     char me[1200], ts[40] = "?"; time_t now = time(NULL); struct tm tm;
