@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# Lisuan LX 7G100 macOS 15 (x86_64) Release Installer
+# Lisuan LX 7G100 macOS 15 / 26 (x86_64) Release Installer
 #
 # Usage:
 #   sudo bash ./install.sh [--lisuan-tar /path/to/LisuanTechDriver-*.tar.gz] [--userspace-only] [--no-app]
@@ -21,7 +21,7 @@ if [ "$(/usr/bin/id -u)" != "0" ]; then
 fi
 
 if [ "$(uname -m)" != "x86_64" ]; then
-    echo "ERROR: This driver package targets x86_64 macOS 15 only (detected $(uname -m))." >&2
+    echo "ERROR: This driver package targets x86_64 macOS 15 / 26 only (detected $(uname -m))." >&2
     exit 1
 fi
 
@@ -61,7 +61,7 @@ DST_GPU="/Library/GPUBundles"
 DST_NV="$DST_GPU/nvmtl"
 DST_LINUX="$DST_NV/linux"
 
-echo "=== Lisuan LX 7G100 macOS 15 Driver Installer ==="
+echo "=== Lisuan LX 7G100 macOS 15 / 26 Driver Installer ==="
 echo "  Package : $PKG_DIR"
 echo "  Mode    : $([ "$USERSPACE_ONLY" = 1 ] && echo "userspace-only" || echo "full (kexts + AuxKC + userspace)")"
 echo ""

@@ -1,7 +1,7 @@
 #!/bin/bash
 #
-# Reproducible macOS 15 x86_64 CI & Release Build Script for Lisuan LX 7G100 Driver Stack.
-# Works on both Apple Silicon (macos-15 cross-compiling to x86_64) and Intel macOS runners.
+# Reproducible macOS 15 / 26 x86_64 CI & Release Build Script for Lisuan LX 7G100 Driver Stack.
+# Works on both Apple Silicon (macos-15 / macos-26 cross-compiling to x86_64) and Intel macOS runners.
 #
 # Builds & packages (strictly x86_64, excluding official closed-source .so per LICENSE):
 #   - kexts/LsDRM.kext
@@ -19,6 +19,7 @@
 #
 # Optional environment overrides:
 #   RELEASE_VERSION       Release tag/version string (default: v<LsDRM_ver>-<short_sha>)
+#   TARGET_OS_LABEL       Target OS label for archive naming (e.g. macOS15 or macOS26; default: auto from host)
 #   DIST_DIR              Output directory for archive & manifest (default: <repo>/dist)
 #   NV_MACOS_DIR          Pre-existing checkout of nullmoth/nvidia-macos-driver (default: clones v3.2)
 #   NV_MACOS_TAG          Tag/ref to clone from nullmoth/nvidia-macos-driver (default: v3.2)
@@ -43,15 +44,29 @@ AUD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-audio/In
 ACC_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-accel/Info.plist")
 MON_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/ls-gpu-monitor/Info.plist")
 
+HOST_MAJOR=$(sw_vers -productVersion | awk -F. '{print $1}')
+if [ -z "${TARGET_OS_LABEL:-}" ]; then
+    if [ "${HOST_MAJOR:-15}" -ge 26 ] 2>/dev/null; then
+        TARGET_OS_LABEL="macOS26"
+    else
+        TARGET_OS_LABEL="macOS15"
+    fi
+fi
+case "$TARGET_OS_LABEL" in
+    macOS26) TARGET_OS_NAME="macOS 26 Tahoe" ;;
+    macOS15) TARGET_OS_NAME="macOS 15 Sequoia" ;;
+    *)       TARGET_OS_NAME="$TARGET_OS_LABEL" ;;
+esac
+
 RELEASE_VERSION="${RELEASE_VERSION:-v${DRM_VER}-${SHORT_SHA}}"
-ARCHIVE_BASE="Lisuan7G100-macOS15-x86_64-${RELEASE_VERSION}"
+ARCHIVE_BASE="Lisuan7G100-${TARGET_OS_LABEL}-x86_64-${RELEASE_VERSION}"
 
 WORK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ls-ci-build.XXXXXX")
 trap 'rm -rf "$WORK_TMP"' EXIT
 
 echo "======================================================================"
-echo "  Lisuan LX 7G100 macOS 15 x86_64 Release Build"
-echo "  Release   : $RELEASE_VERSION"
+echo "  Lisuan LX 7G100 ${TARGET_OS_NAME} x86_64 Release Build"
+echo "  Release   : $RELEASE_VERSION (${TARGET_OS_LABEL})"
 echo "  Commit    : $FULL_SHA"
 echo "  Host      : $(uname -s) $(uname -m) / $(sw_vers -productVersion)"
 echo "  SDK       : $(xcrun --sdk macosx --show-sdk-path)"
@@ -419,8 +434,9 @@ echo "  ALL CHECKS PASSED (10 Mach-O x86_64 binaries, symbols OK, 0 Homebrew lin
 # ------------------------------------------------------------------------------
 MANIFEST="$STAGE/BUILD_MANIFEST.txt"
 {
-    echo "Lisuan LX 7G100 macOS 15 (x86_64) Driver Stack — Build Manifest"
+    echo "Lisuan LX 7G100 ${TARGET_OS_NAME} (x86_64) Driver Stack — Build Manifest"
     echo "================================================================"
+    echo "Target OS       : ${TARGET_OS_NAME} (${TARGET_OS_LABEL})"
     echo "Release Version : ${RELEASE_VERSION}"
     echo "Git Commit      : ${FULL_SHA}"
     echo "Build Date (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -451,14 +467,18 @@ MANIFEST="$STAGE/BUILD_MANIFEST.txt"
 
 mkdir -p "$DIST_DIR"
 TARBALL="$DIST_DIR/${ARCHIVE_BASE}.tar.gz"
-rm -f "$TARBALL" "$DIST_DIR/SHA256SUMS.txt" "$DIST_DIR/BUILD_MANIFEST.txt" "$DIST_DIR/RELEASE_NOTES.md"
+MANIFEST_OUT="$DIST_DIR/BUILD_MANIFEST-${TARGET_OS_LABEL}.txt"
+SUMS_OUT="$DIST_DIR/SHA256SUMS-${TARGET_OS_LABEL}.txt"
+rm -f "$TARBALL" "$MANIFEST_OUT" "$SUMS_OUT" "$DIST_DIR/SHA256SUMS.txt" "$DIST_DIR/BUILD_MANIFEST.txt" "$DIST_DIR/RELEASE_NOTES.md"
 
 COPYFILE_DISABLE=1 tar -C "$WORK_TMP" -czf "$TARBALL" "$ARCHIVE_BASE"
+cp "$MANIFEST" "$MANIFEST_OUT"
 cp "$MANIFEST" "$DIST_DIR/BUILD_MANIFEST.txt"
-(cd "$DIST_DIR" && shasum -a 256 "${ARCHIVE_BASE}.tar.gz" > SHA256SUMS.txt)
+(cd "$DIST_DIR" && shasum -a 256 "${ARCHIVE_BASE}.tar.gz" > "$SUMS_OUT")
+cp "$SUMS_OUT" "$DIST_DIR/SHA256SUMS.txt"
 
 cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
-## Lisuan LX 7G100 macOS 15 (x86_64) Driver — \`${RELEASE_VERSION}\`
+## Lisuan LX 7G100 ${TARGET_OS_NAME} (x86_64) Driver — \`${RELEASE_VERSION}\`
 
 > **基于稳定基线提交** \`${SHORT_SHA}\`（2026-12-07 稳定代码，全组件经真机冷启动验证）自动交叉编译打包。
 
@@ -483,7 +503,7 @@ cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 ### 安装方法
 
 1. **前置要求**：
-   - macOS 15 Sequoia (\`x86_64\`)，已关闭 SIP；
+   - ${TARGET_OS_NAME}（\`x86_64\`），已关闭 SIP 并安装匹配当前系统 Build 的 KDK（\`/Library/Developer/KDKs/\`）；
    - OpenCore \`boot-args\` 必须包含：\`amfi=0x80 amfi_get_out_of_my_way=0x1\`；
    - 安装 Homebrew 运行时依赖：\`brew install llvm z3 zstd gcc expat\`。
 2. **解压并运行安装脚本**（传入从官网下载的 Ubuntu 驱动压缩包以自动提取 3 个 \`.so\`）：
