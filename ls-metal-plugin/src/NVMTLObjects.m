@@ -3229,7 +3229,7 @@ static size_t nvmtl_fc_width(NSUInteger dataType)
         f->_air = _airs[name]; f->_lib = self; f->_fcv = cv; f->_needsLink = YES; return f;
     }
     if (!spec) {
-        nvlog("newFunctionWithName:constantValues: \"%s\" — %s", name.UTF8String, e.UTF8String ?: "specialization failed");
+        nvlog("newFunctionWithName:constantValues: \"%s\" FAILED — %s", name.UTF8String, e.UTF8String ?: "specialization failed");
         if (error) *error = [NSError errorWithDomain:@"NVMTL" code:3 userInfo:@{NSLocalizedDescriptionKey: e ?: @"specialization failed"}];
         return nil;
     }
@@ -4201,8 +4201,8 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
                 NSData *v=selected?nil:nvmtl_translate_samplers_amp(vf,vS,0,amp,&why),*f=(selected||!v)?nil:(ff?nvmtl_translate_samplers_amp(ff,fS,_ps->_a8mask,amp,&why):[NSData data]);
                 if(v && f) {
                     NVMTLFunction *vs=[NVMTLFunction new],*fs=ff?[NVMTLFunction new]:nil;
-                    vs->_spirv=v;vs->_fname=vf->_fname;vs->_stage=vf->_stage;
-                    if(fs){fs->_spirv=f;fs->_fname=ff->_fname;fs->_stage=ff->_stage;}
+                    vs->_spirv=v;vs->_fname=vf->_fname;vs->_stage=vf->_stage;vs->_refl=vf->_refl;
+                    if(fs){fs->_spirv=f;fs->_fname=ff->_fname;fs->_stage=ff->_stage;fs->_refl=ff->_refl;}
                     nvmtl_gl_uniform_inherit(vs, vf);
                     nvmtl_gl_uniform_inherit(fs, ff);
                     MTLRenderPipelineDescriptor *desc=[_ps->_descriptor copy];desc.vertexFunction=vs;desc.fragmentFunction=fs;

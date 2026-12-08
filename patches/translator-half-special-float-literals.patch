@@ -1,0 +1,89 @@
+diff --git a/translator/translator/src/float16.rs b/translator/translator/src/float16.rs
+index ae37641..a0e7816 100644
+--- a/translator/translator/src/float16.rs
++++ b/translator/translator/src/float16.rs
+@@ -1,5 +1,8 @@
+ pub(crate) fn f32_to_f16_bits(value: f32) -> u16 {
+-    let bits = value.to_bits();
++    f32_bits_to_f16_bits(value.to_bits())
++}
++
++pub(crate) fn f32_bits_to_f16_bits(bits: u32) -> u16 {
+     let sign = ((bits >> 16) & 0x8000) as u16;
+     let exponent = ((bits >> 23) & 0xff) as i32;
+     let significand = bits & 0x007f_ffff;
+diff --git a/translator/translator/src/native/emitter/types.rs b/translator/translator/src/native/emitter/types.rs
+index a0ac00b..62af8e7 100644
+--- a/translator/translator/src/native/emitter/types.rs
++++ b/translator/translator/src/native/emitter/types.rs
+@@ -1,5 +1,5 @@
+ use super::*;
+-use crate::float16::f32_to_f16_bits;
++use crate::float16::{f32_bits_to_f16_bits, f32_to_f16_bits};
+ 
+ impl Emitter {
+     fn storage_type(ty: &LlType) -> LlType {
+@@ -541,6 +541,18 @@ impl Emitter {
+             },
+             LlValue::Float32Bits(bits) => match self.resolve_type(ty)? {
+                 LlType::Float => self.const_float32_bits(*bits),
++                LlType::Half => self.const_float16_bits(f32_bits_to_f16_bits(*bits)),
++                LlType::BFloat => {
++                    let hi = (*bits >> 16) as u16;
++                    let is_nan =
++                        (*bits & 0x7f80_0000) == 0x7f80_0000 && (*bits & 0x007f_ffff) != 0;
++                    let bf = if is_nan && (hi & 0x007f) == 0 {
++                        hi | 1
++                    } else {
++                        hi
++                    };
++                    self.const_int(16, bf as u64)
++                }
+                 other => Err(format!(
+                     "native emitter: float32 bit literal f0x{bits:08x} used as non-float type {other:?}"
+                 )),
+diff --git a/translator/translator/src/native/tests/types.rs b/translator/translator/src/native/tests/types.rs
+index 13e42fe..cb63a51 100644
+--- a/translator/translator/src/native/tests/types.rs
++++ b/translator/translator/src/native/tests/types.rs
+@@ -3280,6 +3280,40 @@ merge:
+     }
+ }
+ 
++#[test]
++fn native_phi_incoming_half_qnan_and_inf_constants() {
++    // macOS 26 Tahoe QuartzCore (air64_v28) emits `splat (half +qnan)` in
++    // `fixed_vert_lph_gen` / `fixed_frag_lph_cph` / `fixed_frag_lph_cpf` and
++    // `phi half [ +inf, ... ]` in `brim_jump_lph`.
++    let ll = r#"
++target triple = "spirv-unknown-vulkan1.3"
++define <4 x half> @merge_half_vec(i1 %choose, <4 x half> %a) {
++entry:
++  br i1 %choose, label %left, label %right
++left:
++  br label %merge
++right:
++  br label %merge
++merge:
++  %v = phi <4 x half> [ %a, %left ], [ splat (half +qnan), %right ]
++  %s = phi half [ +inf, %left ], [ -inf, %right ]
++  %r = insertelement <4 x half> %v, half %s, i32 0
++  ret <4 x half> %r
++}
++"#;
++    let spv = emit_vulkan_spirv(ll).expect("half +qnan/+inf/-inf must emit cleanly");
++    let module = load_bytes(&spv).expect("load native spv");
++    let has_half_bits = |want: u32| {
++        module.types_global_values.iter().any(|inst| {
++            inst.class.opcode == Op::Constant
++                && matches!(inst.operands.as_slice(), [Operand::LiteralBit32(v)] if *v == want)
++        })
++    };
++    assert!(has_half_bits(0x7e00), "expected f16 +qnan (0x7e00)");
++    assert!(has_half_bits(0x7c00), "expected f16 +inf (0x7c00)");
++    assert!(has_half_bits(0xfc00), "expected f16 -inf (0xfc00)");
++}
++
+ #[test]
+ fn native_typed_and_opaque_pointer_spellings_translate_identically() {
+     const METADATA: &str = r#"
