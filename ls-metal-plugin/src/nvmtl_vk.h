@@ -154,6 +154,7 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                     dynamic state is bound, since binding a pipeline without them leaves that state undefined */
                  uint8_t db_on; float db_lo, db_hi;
                  int dead; /* made after the device was lost: records nothing, submits as "device removed" (nvmtl_vk_cmd_begin) */
+                 uint8_t life_open; /* 1 while counted in g_cmd_begun and not yet accounted in g_cmd_submitted/g_cmd_abandoned */
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);

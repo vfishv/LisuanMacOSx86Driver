@@ -43,10 +43,11 @@
   - **实现（Sequoia 15.x 零影响）**：统一改为 `#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000` 保护并补齐安全方法体：`NVMTLDevice.supportsPlacementSparse -> NO`、`NVMTLBuffer.sparseBufferTier -> MTLBufferSparseTierNone`、`NVMTLDepthStencilState.gpuResourceID -> {0}`、`NVMTLRenderPipelineState` / `NVMTLComputePipelineState` 的 `reflection -> nil` 与 `allocatedSize -> 0`（`MTLAllocation` 为 macOS 15.0 协议，15/26 通用）。
   - **验收**：`MacOSX15.4.sdk`、`MacOSX26.2.sdk`、`MacOSX26.5.sdk` **三 SDK 均 0 告警 0 错误**；热装 `NVMTLDriver`（UUID `3C9D90D6-5F15-302F-8105-EB5A0165DE72`）后 7 项协议属性实机 **`ALL 7 PASS (failures=0)`**，`stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 3205.5 FPS`)**。
 
-- [ ] **完成 macOS 26.7.3 剩余 3 项真机全场景验收（高优先级）**
+- [ ] **完成 macOS 26.7.3 剩余 2 项真机全场景验收（纯单卡 7G100 已验通 ✅）**
   1. **DP VRR（48–120Hz）+ HDR10**：`DELL U2725QE` **`4K @ 120.00Hz`** 已在 7G100 上稳定点亮；待在系统设置切换可变刷新率（VRR）与 HDR，确认 Tahoe 下 `LsGopFB 1.2.21` 零黑屏、零闪烁且 `debug.lsgopfb_hdr_active` / VRR 正常。
   2. **macOS 26.7.3 真实 S3 睡眠 / 唤醒**：验证 `LsDRM 1.3.51`（默认 `debug.lsdrm_s3_pageable=1`）+ `LsGopFB 1.2.21` + `LsAudio 1.0.4` 在 26.7.3 下 ReBAR 恢复、VRAM 写回、双屏亮屏与 DP 音频恢复同样零花屏、`mhb_pf=0`、`reset_count=0`。
-  3. **纯单卡 7G100（拔掉备用 AMD RX 6600）冷启动验收**：确认 macOS 26.7.3 单卡开机进桌面、`WindowServer` 硬件合成、重启/注销全程无黑屏卡死。
+  3. **✅ 纯单卡 7G100（拔掉备用 AMD RX 6600）冷启动验收（2026-12-09 已实机验通！）**：
+     - **踩坑归因**：OpenCore EFI 若保留 `NootRX.kext` 启用，反汇编实锤其 `0x185d → 0x1ca0` 在扫不到 AMD `0x1002:0x73xx` 显卡时会于内核启动 ~1 秒（进度条 ≈ 0）直接调用 `_panic("NootRX: @ Failed to find a compatible GPU")`；在 `config.plist` 中禁用 `NootRX.kext` 后，**纯单卡 7G100（Metal 4，零 AMD kext）一次冷启动直通 macOS 26.7.3 登录页与双屏扩展桌面**（`DELL U2725QE` 4K 30-bit + `HD270 DP` 2K 24-bit），全系统 100% 进程挂在 `LsVkAccel`，5 秒桌面 `frames_ok=494 (98.8 FPS)`、`hwblits=494/494`、`zc_blits=493/494`、`pageoffs=0`、`hw_vbl_cnt=120.0 Hz`，`--ws-preflight` **9/9 ALL PASS (`[WS-5] 1812.1 FPS`)**，`40 °C / 54 W`，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0`。
 
 - [ ] **排查并静默 CLI / 进程 stderr 中的 `fopen: No such file or directory` 杂音**
   - **现象**：在 macOS 26.5.2 上运行 `LisuanMonitor --once`、`stage2_metal_test`、`test_vt_enc`、`test_vt_h264` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
@@ -135,16 +136,18 @@
   - **依据**：`ls-metal-plugin/src/NVMTLObjects.m:7916-7923`（`commitAndWaitUntilSubmitted` 当前因 `!nvmtl_ws_kernel_waits()` 退化为 `waitUntilCompleted`，阻塞 `443` samples）与 `ls-accel/lsaccel.cpp:1765-1769`。
   - **评估结论**：`LsVkAccel::callPlatformFunction()` 明确拦截 `GPU_MARK` bit31（`req->plane & 0x80000000u`）并返回 `LS_SS_STATUS_OFF`——因 `LsAccel.kext` / `LsGopFB.kext` 的 `swap_surface` 与 `pageoff` 尚未按 `IOSurfaceID` 跟踪并等待异步 GPU 写入完成围栏。**不可仅在用户态强开**（会导致扫出撕裂/黑帧）；后续需另立 `LsAccel 1.1.15` 内核版（补齐每 `IOSurfaceID` 在途写入 fence 跟踪与翻页前等待，经变更清单审批并冷启动验证）后再开启。
 
-- [x] **P1-4（2026-12-09 已实现并实机 A/B 验收，`NVMTLDriver D877FE79`！）：`NVMTLDriver` 整图 LRU 瞬态纹理回收池 `g_ipark`（纯用户态，免重启）**
+- [x] **P1-4（2026-12-09 已实现、修复实盘 `g_cmd_begun` 泄漏并全项验收，`NVMTLDriver DA408247`！）：`NVMTLDriver` 整图 LRU 瞬态纹理回收池 `g_ipark`（纯用户态，免重启）**
   - **依据**：`CF_TRACE` 8/8 来自 `pid=223 WindowServer`，`cf_allocs +186.1/s`、`gce_blits +218.8/s`（85% 耗在 CF `auto_clear`）；现有 `NVMTL_IMAGE_POOL` 为显存子分配不适配 7G100 每 BO 独立 CF/DCC 单元；[nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L1892-L2066) / [NVMTLDevice.m](ls-metal-plugin/src/NVMTLDevice.m#L1567,L1927)。
   - **实现**：
-    1. [nvmtl_vk.h](ls-metal-plugin/src/nvmtl_vk.h#L38-L40) & [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L1892-L2066,L3032-L3105,L9605-L9611)：新增整图 LRU 回收池 `g_ipark`（上限 `64` 张 / `128 MiB`，单张 `<= 32 MiB`，闲置 `5 s` 自动超时释放，VRAM 触墙时 `ipark_drain()` 立即整池归还，`NVMTL_NO_IMGPARK=1` 急停开关）；整套保留 `(VkImage, VkDeviceMemory, VkImageView)` 与 7G100 CF/DCC 单元，同时覆盖私有 `newTextureWithDescriptor:` 与非 surfshare `IOSurface` 2D 纹理（自动排除 `placed`/`tiled_share`/depth/MSAA/sparse/`viewStorage`/sysmem），按 `(w, h, vkfmt, bpp, a8, storage)` 精确匹配复用，并严格以 `parked_seq <= g_cmd_finished_seq` 作为 GPU 退休门禁（复用前必等所有在途/已开启 CB 退休，优先淘汰已退休老项）；
-    2. [NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m#L126-L132)：`/tmp/nvmtl_ws_fused_report.txt` 追加 `# ImagePark (parked/reused/evicted/drained/held/MB)` 诊断行。
-  - **验收**：`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；热装 `NVMTLDriver`（UUID `D877FE79-BA5D-3DFA-9652-4BA441BE8116`）后实机 7G100 验证：
-    - `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 2823.4 FPS`)**；
-    - 瞬态纹理 A/B 压测（Phase 1：100 帧 × 3 张 `128×128` + `768×512` + `2560×1600` = 300 次创建/销毁）：`NVMTL_NO_IMGPARK=1` 为 `1.546 ms/f (647.0 FPS)`、`cf_allocs=313`、`gce_blits=329` → **`g_ipark` 默认开启降至 `0.682 ms/f (1465.5 FPS，提速 2.27×)`、`cf_allocs=6 (-98.1%)`、`gce_blits=11 (-96.7%)`**，像素逐帧 `PASS (0 mismatches)`；
-    - 3-CB 异步在途压测（Phase 2：90 帧 `1024×1024`，深度 3）：`0.301 ms/f` / `cf_allocs=93` → **`0.137–0.194 ms/f (提速 1.55–2.19×)` / `cf_allocs=6 (-93.5%)`**，总复用命中 **`385/393 (98.0%)`**，像素 `PASS (0 mismatches)`；
-    - 预算与 TTL 实测：推入 `160 MB` 异尺寸纹理触发 LRU 淘汰并严守 `119.0 MB <= 128 MB`，闲置 `5.2 s` 后全部超时归还至 `0.02 MB`；P1-2 4K strided `IOSurface` 回归 **`3.25 ms/f (307.9 FPS, 10.21 GB/s)` PASS**；内核全程 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`**。
+    1. [nvmtl_vk.h](ls-metal-plugin/src/nvmtl_vk.h#L38-L40) & [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L1892-L2066,L3032-L3105,L9605-L9611)：新增整图 LRU 回收池 `g_ipark`（上限 `128` 张 / `128 MiB`，单张 `<= 32 MiB`，闲置 `5 s` 自动超时释放，VRAM 触墙时 `ipark_drain()` 立即整池归还，`NVMTL_NO_IMGPARK=1` 急停开关）；整套保留 `(VkImage, VkDeviceMemory, VkImageView)` 与 7G100 CF/DCC 单元，同时覆盖私有 `newTextureWithDescriptor:` 与非 surfshare `IOSurface` 2D 纹理（自动排除 `placed`/`tiled_share`/depth/MSAA/sparse/`viewStorage`/sysmem），按 `(w, h, vkfmt, bpp, a8, storage)` 精确匹配复用，并严格以 `parked_seq <= g_cmd_finished_seq` 作为 GPU 退休门禁（复用前必等所有在途/已开启 CB 退休，优先淘汰已退休老项）；
+    2. **同步根治实盘上游 `g_cmd_begun` 计数泄漏**（[nvmtl_vk.h](ls-metal-plugin/src/nvmtl_vk.h#L157)、[nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c#L8099-L8101,L9104,L9351-L9353)）：单卡 `WindowServer` 实时 `/tmp/nvmtl_ws_diag` 暴露 `# ImagePark` 命中率仅 `0.1%`（`parked=30566 reused=37 evicted=30465`），根因为 `nvmtl_vk_pre_open()` 为 Managed buffer prologue CB（`pre->cb`）执行 `nvmtl_vk_cmd_begin()`（`g_cmd_begun++`），但 `nvmtl_vk_submit_begin_at()` 合并提交 `pre->cb + c->cb` 时仅调用一次 `nvmtl_life_submit()`，导致每帧永久泄漏 `pending += 1`、将 `parked_seq` 推到比 `g_cmd_finished_seq` 超前数千而锁死复用；引入 `nvk_cmdbuf.life_open` 标志统一配平所有 CB（主 CB / `pre->cb` / `r->reset` / 异常 retire）；
+    3. [NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m#L126-L135)：`/tmp/nvmtl_ws_fused_report.txt` 追加 `# ImagePark (parked/reused/evicted/drained/held/MB pending=)` 诊断行。
+  - **验收**：`MacOSX15.4.sdk` / `MacOSX26.2.sdk` / `MacOSX26.5.sdk` 三 SDK 均 **0 告警 0 错误**；热装 `NVMTLDriver`（初版 `D877FE79` → 修复泄漏版 **`DA408247-AF5D-3A76-830D-BEB9DD123D4B`**）后纯单卡 7G100 验证：
+    - **Prologue 泄漏复现与回归验证**（100 帧 Managed buffer `didModifyRange:` + 瞬态 `512×512` RT）：修复前 `D877FE79` 为 `begun=200 submitted=100 abandoned=0 -> leaked pending=100`、`reused=49/100`、`held=51 (51.0 MB)`；修复后 `DA408247` 变为 **`begun=200 submitted=100 abandoned=100 -> leaked pending=0`、`reused=99/100 (99.0%)`、`held=1 (1.0 MB)`**；
+    - `stage2_metal_test --ws-preflight` **9/9 ALL PASS**（单卡 7G100 `[WS-5] 1798.1 FPS`，`failures=0`）；
+    - 瞬态纹理 A/B 压测（Phase 1：100 帧 × 3 张 `128×128` + `768×512` + `2560×1600` = 300 次创建/销毁）：`NVMTL_NO_IMGPARK=1` 为 `1.663 ms/f (601.2 FPS)`、`cf_allocs=379`、`gce_blits=388` → **`g_ipark` 默认开启降至 `0.757 ms/f (1321.0 FPS，提速 2.20×)`、`cf_allocs=13 (-96.6%)`、`gce_blits=17 (-95.6%)`**，像素逐帧 `PASS (0 mismatches)`；
+    - 3-CB 异步在途压测（Phase 2：90 帧 `1024×1024`，深度 3）：`0.336 ms/f (2972.1 FPS)` / `cf_allocs=97` → **`0.203 ms/f (4914.8 FPS，提速 1.66×)` / `cf_allocs=24 (-75.3%)`**，总复用命中 **`385/393 (98.0%)`**，像素 `PASS (0 mismatches)`；
+    - 预算与 TTL 实测：推入 `160 MB` 异尺寸纹理触发 LRU 淘汰并严守 `119.0 MB <= 128 MB`，闲置 `5.2 s` 后全部超时归还至 `0.02 MB`；内核全程 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`**。
 
 - [ ] **P1-5（消除后台着色器冷译与只读沙箱重复翻译）：补跑 `prewarm_vt_cache`**
   - 编译并运行 `ls-metal-plugin/prewarm_vt_cache.m`，填充 `/Library/GPUBundles/nvmtl/{aircache,spvcache}`（当前 `0 B`），并验证 Tahoe 液态玻璃反复拖动后 `spvcache` 命中率是否接近 100%。

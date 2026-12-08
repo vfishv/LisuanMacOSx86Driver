@@ -1895,7 +1895,7 @@ static void bpark_drain_private(void)
  * auto_clear + synchronous cfFence wait hundreds of times per second.
  * Only retired images (parked_seq <= g_cmd_finished_seq) are reused; idle entries expire
  * after 5 s; VRAM wall drains the park; NVMTL_NO_IMGPARK=1 disables it completely. */
-#define NVMTL_IMGPARK_N      64
+#define NVMTL_IMGPARK_N      128
 #define NVMTL_IMGPARK_BYTES  (128ull << 20)
 #define NVMTL_IMGPARK_MAX1   (32ull << 20)
 #define NVMTL_IMGPARK_AGE_NS (5000000000ull)
@@ -8097,6 +8097,7 @@ int nvmtl_vk_cmd_begin(nvk_queue *q, nvk_cmdbuf *out)
         }
     }
     out->begin_id = (uint32_t)nvmtl_life_begin();
+    out->life_open = 1;
     t_fx_cb = out->cb; t_fx_ord = 0;
     nvmtl_perf_note(NVP_BEGIN, b0, 0);
     return 0;
@@ -9100,12 +9101,12 @@ static void nvmtl_cmd_retire(nvk_cmdbuf *c)
         if (keep >= 0 && !(keep > 0 && nvmtl_keep_pool_push((VkCommandPool)c->pool))) pvkDestroyCommandPool(g_dev, (VkCommandPool)c->pool, NULL);
         c->cb = NULL; c->pool = NULL;
     }
+    if (c->life_open) { c->life_open = 0; nvmtl_life_abandon(); }
 }
 
 int nvmtl_vk_cmd_abandon(nvk_cmdbuf *c)
 {
     if (g_state != 1 || !c || !c->cb) return 0;
-    nvmtl_life_abandon();
     nvmtl_hz_forget((VkCommandBuffer)c->cb);
     nvmtl_cmd_retire(c);
     return 0;
@@ -9343,7 +9344,12 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
     /* Keep the software sequence in the same order as actual queue submissions.
-       A later submit must never acquire an earlier lifetime sequence. */
+       A later submit must never acquire an earlier lifetime sequence.
+       A bundled prologue CB (pre->cb) executes in the same vkQueueSubmit as c->cb,
+       so close its life_open right here to prevent g_cmd_begun from drifting forever
+       ahead of g_cmd_submitted + g_cmd_abandoned. */
+    if (pre->begun && pre->cb.life_open) { pre->cb.life_open = 0; nvmtl_life_abandon(); }
+    c->life_open = 0;
     c->fx_seq = nvmtl_life_submit();
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     pt[4] = nvmtl_perf_now();

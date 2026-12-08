@@ -124,11 +124,14 @@ static void nvmtl_ws_diag_flush_locked(uint64_t now) {
                 (double)s->total_upload_us / 1000.0, s->hits ? ((double)s->total_upload_us / 1000.0 / (double)s->hits) : 0.0);
     }
     {
-        uint64_t ip[6] = {0};
+        uint64_t ip[6] = {0}, cb = 0, cs = 0, ca = 0;
         nvmtl_vk_ipark_stats(ip);
-        fprintf(fp, "# ImagePark (parked=%llu reused=%llu evicted=%llu drained=%llu held=%llu %.1fMB)\n",
+        nvmtl_vk_cmd_counts(&cb, &cs, &ca);
+        const uint64_t pend = cb > cs + ca ? cb - cs - ca : 0;
+        fprintf(fp, "# ImagePark (parked=%llu reused=%llu evicted=%llu drained=%llu held=%llu %.1fMB pending=%llu)\n",
                 (unsigned long long)ip[0], (unsigned long long)ip[1], (unsigned long long)ip[2],
-                (unsigned long long)ip[3], (unsigned long long)ip[4], (double)ip[5] / (1024.0 * 1024.0));
+                (unsigned long long)ip[3], (unsigned long long)ip[4], (double)ip[5] / (1024.0 * 1024.0),
+                (unsigned long long)pend);
     }
     fclose(fp);
     chmod("/tmp/nvmtl_ws_fused_report.txt.tmp", 0644);
