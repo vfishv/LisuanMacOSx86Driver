@@ -2565,6 +2565,7 @@ static void nvmtl_pipeline_key_log(id f, const char *stage, const void *pipe)
     if (dpf != MTLPixelFormatInvalid && nvmtl_depthfmt(dpf, &dvk, &dasp)) return nvmtl_fail(err, @"pipeline: depth/stencil attachment pixel format not carried by this driver");
     rt.dfmt = dvk; rt.discard = d.rasterizationEnabled ? 0u : 1u;
     rt.a2c = d.alphaToCoverageEnabled ? 1u : 0u; rt.a2one = d.alphaToOneEnabled ? 1u : 0u;
+    rt.topo_class = (uint32_t)NVMTL_SINCE(10.12, NSUInteger, d.inputPrimitiveTopology, 0);
     nvk_blend_state blend = rt.blend[0]; uint32_t cvk = rt.cfmt[0];
     ps->_vname = vf->_fname; ps->_fname = ff->_fname;
     ps->_blend = [NSString stringWithFormat:@"%u rgb(%u,%u,op %u) a(%u,%u,op %u) mask %x fmt %u", blend.enabled, blend.src_rgb, blend.dst_rgb,

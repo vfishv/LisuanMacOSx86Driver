@@ -4232,7 +4232,58 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     _ampWhy = nvmtl_mv_mappings_refusal((uint32_t)count, m ? map : NULL);
     if (_ampWhy) { static int said; if (said++ < 8) nvlog("encoder: vertex amplification view mappings not carried: %s - amplified draws are refused", _ampWhy); }
 }
-- (BOOL)nvmtlBindSamplerPipeline {
+static inline uint8_t nvmtl_topo_class_for_type(MTLPrimitiveType type) {
+    return type == MTLPrimitiveTypePoint ? 1u
+         : (type == MTLPrimitiveTypeLine || type == MTLPrimitiveTypeLineStrip) ? 2u : 3u;
+}
+// Without VK_EXT_extended_dynamic_state3's dynamicPrimitiveTopologyUnrestricted, Vulkan only allows
+// vkCmdSetPrimitiveTopology within the pipeline's compiled topology class (point, line, or triangle).
+// Metal pipelines default to MTLPrimitiveTopologyClassUnspecified and can draw lines/points (e.g.,
+// QuartzCore CAShapeLayer SF Symbols via VfxLln/TcmaLlnXc) on the same pipeline state, so lazily
+// compile and cache a per-class VkPipeline variant on first point/line/mismatched draw.
+- (NVMTLRenderPipelineState *)nvmtlTopologyVariant:(NVMTLRenderPipelineState *)p forClass:(uint8_t)wantClass {
+    static int off = -1;
+    if (off < 0) {
+        const char *e = getenv("NVMTL_NO_TOPO_VARIANTS");
+        off = (e && e[0] == '1') ? 1 : 0;
+        if (off) nvlog("G14 topology-class pipeline variants OFF (NVMTL_NO_TOPO_VARIANTS=1)");
+    }
+    if (off || !p || !p->_descriptor) return nil;
+    if (_topoFor == p && _topoCls == wantClass && _topoSel != nil)
+        return _topoSel == (id)[NSNull null] ? nil : _topoSel;
+    _topoFor = nil; _topoCls = 0; _topoSel = nil;
+    NSString *key = wantClass == 1u ? @"topo:1" : wantClass == 2u ? @"topo:2" : @"topo:3";
+    NVMTLRenderPipelineState *v = nil;
+    @synchronized (p) {
+        if (!p->_samplerVariants) p->_samplerVariants = [NSMutableDictionary new];
+        id got = p->_samplerVariants[key];
+        if (got == [NSNull null]) { _topoFor = p; _topoCls = wantClass; _topoSel = got; return nil; }
+        if (got) { v = got; }
+        else {
+            MTLRenderPipelineDescriptor *desc = [p->_descriptor copy];
+            NVMTLFunction *vf = p->_linkedVert ?: (id)p->_descriptor.vertexFunction;
+            NVMTLFunction *ff = p->_linkedFrag ?: (id)p->_descriptor.fragmentFunction;
+            desc.vertexFunction = vf; desc.fragmentFunction = ff;
+            if (@available(macOS 10.12, *)) desc.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)wantClass;
+            NSError *error = nil;
+            v = (NVMTLRenderPipelineState *)[(id<MTLDevice>)gNVMTLMainDevice newRenderPipelineStateWithDescriptor:desc error:&error];
+            if (!v) {
+                nvlog("G14 topology variant FAILED for %s / %s (class %u): %s",
+                      p->_vname.UTF8String ?: "?", p->_fname.UTF8String ?: "?", wantClass, error.description.UTF8String ?: "?");
+                p->_samplerVariants[key] = [NSNull null];
+                _topoFor = p; _topoCls = wantClass; _topoSel = [NSNull null];
+                return nil;
+            }
+            p->_samplerVariants[key] = v;
+            static _Atomic unsigned long made; const unsigned long k = atomic_fetch_add(&made, 1) + 1;
+            if (!(k & (k - 1))) nvlog("G14 topology variant built for %s / %s (class %u) [%lu made]",
+                                      p->_vname.UTF8String ?: "?", p->_fname.UTF8String ?: "?", wantClass, k);
+        }
+    }
+    _topoFor = p; _topoCls = wantClass; _topoSel = v;
+    return v;
+}
+- (BOOL)nvmtlBindSamplerPipelineWithTopoClass:(uint8_t)wantClass {
     if (!_ps) return NO;
     if (_ps->_p.view_mask) {   // an amplified pipeline: the encoder must have asked for the views it renders
         const char *why = _ampWhy ?: nvmtl_mv_draw_refusal(_ps->_p.view_mask, _ampCount ? _ampCount : 1u);
@@ -4248,6 +4299,10 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
         selectedKeep = [self nvmtlSamplerPipeline];
         if (!selectedKeep) return NO;
         selected = selectedKeep;
+    }
+    if (wantClass && __builtin_expect(!nvmtl_vk_topo_any() && selected->_p.topo_class != wantClass, 0)) {
+        NVMTLRenderPipelineState *tv = [self nvmtlTopologyVariant:selected forClass:wantClass];
+        if (tv) { selectedKeep = tv; selected = tv; }
     }
     if (selected != _lastRetainedPs) {
         if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
@@ -4274,6 +4329,12 @@ static BOOL nvmtl_pixel_sampler_update(NSMutableDictionary *states, NSString *in
     }
     nvmtl_vk_cmd_bind_set(&_cb->_c, &selected->_p);
     return YES;
+}
+- (BOOL)nvmtlBindSamplerPipeline {
+    return [self nvmtlBindSamplerPipelineWithTopoClass:0];
+}
+- (BOOL)nvmtlBindSamplerPipelineForType:(MTLPrimitiveType)type {
+    return [self nvmtlBindSamplerPipelineWithTopoClass:nvmtl_topo_class_for_type(type)];
 }
 - (BOOL)nvmtlSamplePositionError:(NSString *)message {
     _refused = YES;
@@ -4733,7 +4794,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
     if (__builtin_expect(!_begun, 0)) { nvlog("encoder: draw with no pipeline set"); return; }
-    if (__builtin_expect(![self nvmtlBindSamplerPipeline], 0)) return;
+    if (__builtin_expect(![self nvmtlBindSamplerPipelineForType:type], 0)) return;
     if (__builtin_expect(nvmtl_trace_on(), 0)) {
         nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
         char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
@@ -4867,6 +4928,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
 - (void)endEncoding {
     _cb->_nEnd++;
     _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
+    _topoFor=nil; _topoCls=0; _topoSel=nil;
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
     [self nvmtlCloseVisibility];
     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
@@ -5153,7 +5215,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
         _lastRetainedIb = b;
     }
     if (__builtin_expect(nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b), 0)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
-    if (__builtin_expect(![self nvmtlBindSamplerPipeline], 0)) return;
+    if (__builtin_expect(![self nvmtlBindSamplerPipelineForType:type], 0)) return;
     if (__builtin_expect(nvmtl_trace_on(), 0)) {
         nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
         char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
@@ -5281,7 +5343,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     [self nvmtlHzForceFull];
     nvmtl_retain_resource(_cb, nb);
     if (!_begun) { nvlog("drawPrimitives:indirectBuffer: no render pass"); return; }
-    if (![self nvmtlBindSamplerPipeline]) return;
+    if (![self nvmtlBindSamplerPipelineForType:type]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
@@ -5296,7 +5358,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     nvmtl_retain_resource(_cb, ni);
     nvmtl_retain_resource(_cb, nb);
     if (!_begun) { nvlog("drawIndexedPrimitives:indirectBuffer: no render pass"); return; }
-    if (![self nvmtlBindSamplerPipeline]) return;
+    if (![self nvmtlBindSamplerPipelineForType:type]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
     if (nvmtl_trace_on()) { char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_); }
     if (nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type)) return;
