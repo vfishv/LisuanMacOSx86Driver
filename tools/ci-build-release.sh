@@ -19,7 +19,7 @@
 #
 # Optional environment overrides:
 #   RELEASE_VERSION       Release tag/version string (default: v<LsDRM_ver>-<short_sha>)
-#   TARGET_OS_LABEL       Target OS label for archive naming (e.g. macOS15 or macOS26; default: auto from host)
+#   TARGET_OS_LABEL       Target OS label for archive naming (default: macOS15-26 universal)
 #   DIST_DIR              Output directory for archive & manifest (default: <repo>/dist)
 #   NV_MACOS_DIR          Pre-existing checkout of nullmoth/nvidia-macos-driver (default: clones v3.2)
 #   NV_MACOS_TAG          Tag/ref to clone from nullmoth/nvidia-macos-driver (default: v3.2)
@@ -44,18 +44,12 @@ AUD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-audio/In
 ACC_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$ROOT/ls-accel/Info.plist")
 MON_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/ls-gpu-monitor/Info.plist")
 
-HOST_MAJOR=$(sw_vers -productVersion | awk -F. '{print $1}')
-if [ -z "${TARGET_OS_LABEL:-}" ]; then
-    if [ "${HOST_MAJOR:-15}" -ge 26 ] 2>/dev/null; then
-        TARGET_OS_LABEL="macOS26"
-    else
-        TARGET_OS_LABEL="macOS15"
-    fi
-fi
+TARGET_OS_LABEL="${TARGET_OS_LABEL:-macOS15-26}"
 case "$TARGET_OS_LABEL" in
-    macOS26) TARGET_OS_NAME="macOS 26 Tahoe" ;;
-    macOS15) TARGET_OS_NAME="macOS 15 Sequoia" ;;
-    *)       TARGET_OS_NAME="$TARGET_OS_LABEL" ;;
+    macOS15-26) TARGET_OS_NAME="macOS 15 / 26 (Sequoia & Tahoe)" ;;
+    macOS26)    TARGET_OS_NAME="macOS 26 Tahoe" ;;
+    macOS15)    TARGET_OS_NAME="macOS 15 Sequoia" ;;
+    *)          TARGET_OS_NAME="$TARGET_OS_LABEL" ;;
 esac
 
 RELEASE_VERSION="${RELEASE_VERSION:-v${DRM_VER}-${SHORT_SHA}}"
@@ -417,6 +411,13 @@ if [ "$(xcrun nm -gU "$STAGE/gpubundles/nvmtl/libnvmtl_translate.dylib" | wc -l 
     FAIL=1
 fi
 
+STRONG_MTL4=$(xcrun nm -um "$STAGE/gpubundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" | grep 'MTL4' | grep -v 'weak external' || true)
+if [ -n "$STRONG_MTL4" ]; then
+    echo "  FAIL [compat]: NVMTLDriver has strong (non-weak) MTL4 symbols that would break macOS 15:" >&2
+    echo "$STRONG_MTL4" >&2
+    FAIL=1
+fi
+
 SO_LEAKS=$(find "$STAGE" -name "*.so" || true)
 if [ -n "$SO_LEAKS" ]; then
     echo "  FAIL [license]: Proprietary .so found in staging dir: $SO_LEAKS" >&2
@@ -467,34 +468,30 @@ MANIFEST="$STAGE/BUILD_MANIFEST.txt"
 
 mkdir -p "$DIST_DIR"
 TARBALL="$DIST_DIR/${ARCHIVE_BASE}.tar.gz"
-MANIFEST_OUT="$DIST_DIR/BUILD_MANIFEST-${TARGET_OS_LABEL}.txt"
-SUMS_OUT="$DIST_DIR/SHA256SUMS-${TARGET_OS_LABEL}.txt"
-rm -f "$TARBALL" "$MANIFEST_OUT" "$SUMS_OUT" "$DIST_DIR/SHA256SUMS.txt" "$DIST_DIR/BUILD_MANIFEST.txt" "$DIST_DIR/RELEASE_NOTES.md"
+rm -f "$TARBALL" "$DIST_DIR/SHA256SUMS.txt" "$DIST_DIR/BUILD_MANIFEST.txt" "$DIST_DIR/RELEASE_NOTES.md"
 
 COPYFILE_DISABLE=1 tar -C "$WORK_TMP" -czf "$TARBALL" "$ARCHIVE_BASE"
-cp "$MANIFEST" "$MANIFEST_OUT"
 cp "$MANIFEST" "$DIST_DIR/BUILD_MANIFEST.txt"
-(cd "$DIST_DIR" && shasum -a 256 "${ARCHIVE_BASE}.tar.gz" > "$SUMS_OUT")
-cp "$SUMS_OUT" "$DIST_DIR/SHA256SUMS.txt"
+(cd "$DIST_DIR" && shasum -a 256 "${ARCHIVE_BASE}.tar.gz" > "$DIST_DIR/SHA256SUMS.txt")
 
 cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 ## Lisuan LX 7G100 ${TARGET_OS_NAME} (x86_64) Driver — \`${RELEASE_VERSION}\`
 
-> **基于稳定基线提交** \`${SHORT_SHA}\`（2026-12-07 稳定代码，全组件经真机冷启动验证）自动交叉编译打包。
+> **通用单包（同时支持 macOS 15 Sequoia 与 macOS 26 Tahoe）**：基于提交 \`${SHORT_SHA}\` 使用 Xcode 26 SDK（\`minos 15.0\`）统一交叉编译打包。macOS 15 自动运行 Metal 3（\`MTL4*\` 全弱链接），macOS 26 自动启用 Metal 4 与 \`kmutil\` 适配。
 
 ### 包含组件（全部为 \`x86_64\`）
 
 | 组件 | 版本 | 说明 |
 |---|---|---|
-| \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、**64 KiB GPU 显存大页（默认开启）**、**硬件 DCC/CF 80 MiB 压缩池（默认开启）**、独立硬件拷贝环 **Ring1（\`RB_INDEX_GCE\`）**、**2D Tiled 跨进程 \`IOSurface\` 共享显存默认开启（\`SURF_OPEN_V2\`，\`debug.lsdrm_surfshare=1\`，\`row % 32\` 全 7 组 \`dst_sub256\` 硅片验通，\`-lssurfshareoff\` 急停）+ Ring1 GCE 硬件 2D 宏块/子块解块 \`pageoff\`**、**\`SURF_PUBLISH\` VA 区间精准失效 PT 缓存（实机命中率 \`99.88%\`）**、**双向量 PCIe MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断，\`-lsnomiscirq\` 急停）**、**A1 硬件时钟门控（默认开启）**、**MCU Boost Lock（1836 → 1998 MHz）**、**Guilty VM 故障隔离**、Ring0 \`mmio_head\` 防套圈 + 64 KiB \`kcmd\` + 非强抢 LRU \`procid\` + \`hw_limit=4\`、真实 DRM \`syncobj\`、开机默认 \`zerocopy=1\`、逐进程 GPU 时间统计、GPU 软复位、MCU 传感器、VC9000D/E VPU VCMD |
-| \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、4K@120Hz + 2K@60Hz 混刷双屏、DP VRR（48–120Hz 孪生模式）、DP HDR10 静态元数据（BT.2020/BT.2100 10-bpc VSC+DRM SDP）、**DP VESA Full Range（0–255 / 0–1023 根治发白，\`debug.lsgopfb_dp_range\` 零灭屏热切）+ 恒等 Gamma 10-bit 旁路**、原生硬件光标、GPU 侧 HAU/ELD DP 音频桥接、单屏热插副屏、DPMS、硬件 VSync Flip 与 Gamma LUT |
-| \`LsAudio.kext\` | **\`${AUD_VER}\`** | 独立原生 \`IOAudioFamily\` DP / HDMI 硬件音频驱动（PCI \`4c54:5010\`、Codec \`0x4c545020\`、零 Lilu / 零 \`AppleALC\`、**按需热插拔动态发布仅显示已接显示器 + 稳定端口 UID**、44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、纯整数无 SSE 裁剪器 + 原生音量/静音滑块、MSI 硬件中断、\`-lsaudiooff\` / \`-lsaudioallpins\` 参数） |
-| \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、200/s 内核日志限速、活动监视器整卡遥测 + **逐进程 \`IOAccelSubmitter2\`（\`% GPU\` / \`GPU 时间\`，支持 \`-lsprocstatsoff\`）**、\`IOSurface::getLockSeed()\` ABI v2 零拷贝一致性传递、10-bit \`l10r\` 零拷贝 DMA Blit / \`BGRA\`/\`RGhA\` 转换、跨进程共享显存钉住与硬件 DMA Blit 呈现管线 |
-| \`NVMTLDriver.bundle\` | \`-O2\` | Metal 3 / OpenCL 驱动插件（**四波高 Draw-Call 优化：分级精简 \`VkDescriptorSetLayout\` + SPIR-V 紧凑 Binding \`0..33\` + 分 Set 增量绑定 + 零时钟 trace + 零 ARC / \`last_p == p\` / \`UBO_ONLY\` 尾区跳过 + Wave 4 \`buf_addr\` 影子 / \`TEX16\` 16 槽裁剪 / 1024 槽页 / 连续顶点批绑 / O(1) \`supportsFamily:\`（WebGL Aquarium 10,000 条鱼 \`10 → 40 FPS\`，30,000 条鱼 \`25–26 FPS\`，10k-draw 编码 \`19.4×\` / \`132.2 FPS\`）** + 解锁 \`ahead\` 异步提交 + 7G100 默认 BAR0 GDDR6 + 16 槽双缓冲乒乓零拷贝 + Compute PSO SHA-256 缓存 + 16 槽异步上传池 + 融合 \`SurfaceOut\` + 跨进程单平面 \`IOSurface\` 同步顺序加固 + **阶段 1+2A 2D Tiled 跨进程共享显存门控（\`row % 32\` 32B 步长放宽 + 沙箱 \`ls_nvk_surfshare_caps\`/\`pipe()\` 回退令 Chrome/Electron/Safari 全通 + Linear 严保 256B）与弱缓存** + PCIe \`maxTransferRate\` 带宽回退 + **只读共享着色器缓存回退与白名单零排除 \`*\`**，含 \`nvmtl-air-dis\`） |
-| \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器（含单元素 \`array<sampler, 1>\` 兼容补丁、\`MTLAttributeFormatHalf3\` 计算 \`[[stage_in]]\` 补丁（登录页 3D Memoji 表情动画）与 v3.2 稳定性改进） |
-| \`libvulkan_lisuan.dylib\` | IOKit-first | Vulkan 1.3 桥接与 ELF 宿主加载器（真实 \`drmSyncobjWait\` / 时间线同步、\`libSC.so\` \`MVT::i8\` 移位 DAGCombiner 死循环修复、**\`libvulkan_gf.so\` \`os_wait_from_cpu\` 挂死盲区单调墙钟 + \`LS_GF_SYNC_WAIT\` 升级修补**、**v4 布局导入、\`SURF_OPEN_V2\` 适配与沙箱安全 \`ls_nvk_surfshare_caps\` 探针**，退出 0 泄漏） |
+| \`LsDRM.kext\` | **\`${DRM_VER}\`** | 12 GiB VRAM MMU/PT、**64 KiB GPU 显存大页（默认开启）**、**硬件 DCC/CF 80 MiB 压缩池（默认开启）**、独立硬件拷贝环 **Ring1（\`RB_INDEX_GCE\`）**、**Ring1 GCE 跨进程冷显存自动换出与按需透明换入（支持 CF/压缩纹理，WindowServer 256 MiB 保护，\`-lsevictoff\` 急停）**、**2D Tiled 跨进程 \`IOSurface\` 共享显存默认开启（\`SURF_OPEN_V2\`，\`debug.lsdrm_surfshare=1\`，\`row % 32\` 全 7 组 \`dst_sub256\` 硅片验通）+ Ring1 GCE 硬件 2D 解块 \`pageoff\`**、**\`SURF_PUBLISH\` VA 区间精准失效 PT 缓存**、**双向量 PCIe MSI**、**A1 硬件时钟门控**、**自动动态 / 手动 MCU Boost（1836 ↔ 1998 MHz）**、**Guilty VM 故障隔离**、**整机 S3 可换页休眠/唤醒**、VPU 独立双锁（VC9000D/E）+ 64 KiB SysMem 对齐 + 12-bank MHB flush |
+| \`LsGopFB.kext\` | **\`${GOP_VER}\`** | 纯单卡双屏原生显示（含 \`LsAmdGopFB\` WSAA 子类）、4K@120Hz + 2K@60Hz 混刷双屏、DP VRR（48–120Hz 孪生模式）、DP HDR10 静态元数据（BT.2020/BT.2100 10-bpc VSC+DRM SDP）、DP VESA Full Range（0–255 / 0–1023）、原生硬件光标、GPU 侧 HAU/ELD DP 音频桥接、单屏热插副屏、DPMS、整机 S3 唤醒与硬件 VSync Flip |
+| \`LsAudio.kext\` | **\`${AUD_VER}\`** | 独立原生 \`IOAudioFamily\` DP / HDMI 硬件音频驱动（PCI \`4c54:5010\`、零 Lilu / 零 \`AppleALC\`、按需热插拔动态发布、44.1/48/96/192 kHz × 16/24-bit 立体声 LPCM、原生音量/静音滑块、纯 MSI 中断与 S3 异步恢复） |
+| \`LsAccel.kext\` | **\`${ACC_VER}\`** | 全应用沙箱直连 \`IOAccelerator\` 代理、\`NVAccelSurfaceWait\` 核态表面同步、**三阶段无锁 DMA CPU 回退 copy-pageoff（\`seed\`/\`fDirtySeq\` 竞态保护）**、200/s 内核日志限速、活动监视器整卡 + 逐进程 GPU 遥测、10-bit \`l10r\` 零拷贝 DMA Blit 与硬件呈递管线 |
+| \`NVMTLDriver.bundle\` | \`-O2\` | **Metal 3（macOS 15）/ Metal 4（macOS 26，含热路径优化与原生 MetalFX）** / OpenCL 驱动插件（四波高 Draw-Call 优化：Chrome WebGL Aquarium 10,000 条鱼 \`10 → 60 FPS\`，30,000 条鱼 \`25–26 FPS\`；256 槽多 mip \`g_ipark\` 瞬态纹理回收池、7G100 异步 Surface 上传与 \`nvmtl.upreap\`、AVX2 4 路多线程上传、7G100 \`NEAREST\` UV 偏置与动态光栅 \`pipeinit\` 状态重装修复、白名单零排除 \`*\`，含 \`nvmtl-air-dis\`） |
+| \`libnvmtl_translate.dylib\` | NullMoth \`${NV_MACOS_TAG}\` | Apple Metal AIR → Vulkan 1.3 SPIR-V 翻译器（合入全部 5 份上游补丁：单元素采样器数组、\`Half3\` \`[[stage_in]]\`、Argument Buffer BDA 保留、克隆 CFG 块不透明纹理/采样器句柄修复等） |
+| \`libvulkan_lisuan.dylib\` | IOKit-first | Vulkan 1.3 桥接与 ELF 宿主加载器（真实 \`drmSyncobjWait\` / 时间线同步、\`libSC.so\` 死循环修复、\`libvulkan_gf.so\` \`os_wait_from_cpu\` 挂死盲区修补、\`SURF_OPEN_V2\` 与沙箱安全 \`ls_nvk_surfshare_caps\` 探针） |
 | \`liblsvt_h264.dylib\` | VC9000D + VC9000E | VideoToolbox 硬件解码（H.264 / HEVC / AV1 8/10-bit）+ 硬件编码（H.264 / HEVC） |
-| \`LisuanMonitor.app\` | **\`${MON_VER}\`** | 原生菜单栏 + 仪表盘 + \`--once\` CLI 硬件监控应用（金色 7G 图标 + MCU Boost 开关） |
+| \`LisuanMonitor.app\` | **\`${MON_VER}\`** | 原生菜单栏 + 仪表盘 + \`--once\` CLI 硬件监控应用（金色 7G 图标 + 手动/自动动态 MCU Boost 开关） |
 
 > ⚠️ **合规说明**：依据 [LICENSE](https://github.com/vfishv/LisuanMacOSx86Driver/blob/main/LICENSE)，本 Release **不包含** 砺算官方闭源 Linux 用户态库（\`libvulkan_gf.so\`、\`libSC.so\`、\`gf_drv_video.so\`）。请从 [砺算科技驱动下载中心（Linux / Ubuntu）](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) 自行下载官方 Ubuntu 驱动压缩包。
 
@@ -503,10 +500,10 @@ cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
 ### 安装方法
 
 1. **前置要求**：
-   - ${TARGET_OS_NAME}（\`x86_64\`），已关闭 SIP 并安装匹配当前系统 Build 的 KDK（\`/Library/Developer/KDKs/\`）；
+   - macOS 15 Sequoia 或 macOS 26 Tahoe（\`x86_64\`），已关闭 SIP 并安装匹配当前系统 Build 的 KDK（\`/Library/Developer/KDKs/\`）；
    - OpenCore \`boot-args\` 必须包含：\`amfi=0x80 amfi_get_out_of_my_way=0x1\`；
    - 安装 Homebrew 运行时依赖：\`brew install llvm z3 zstd gcc expat\`。
-2. **解压并运行安装脚本**（传入从官网下载的 Ubuntu 驱动压缩包以自动提取 3 个 \`.so\`）：
+2. **解压并运行安装脚本**（传入从官网下载的 Ubuntu 驱动压缩包以自动提取 3 个 \`.so\`；脚本自动识别 macOS 15 / 26）：
    \`\`\`bash
    tar -xzf ${ARCHIVE_BASE}.tar.gz
    cd ${ARCHIVE_BASE}
@@ -519,6 +516,12 @@ cat > "$DIST_DIR/RELEASE_NOTES.md" <<EOF
    \`\`\`
 
 ---
+
+### 校验和（\`SHA256SUMS.txt\`）
+
+\`\`\`text
+$(cat "$DIST_DIR/SHA256SUMS.txt")
+\`\`\`
 
 ### 构建清单（\`BUILD_MANIFEST.txt\`）
 

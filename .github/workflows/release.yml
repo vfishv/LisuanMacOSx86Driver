@@ -11,7 +11,7 @@ on:
         required: false
         default: ''
       release_tag:
-        description: 'Release version / tag name (e.g. v1.3.51; default: auto from LsDRM version + SHA)'
+        description: 'Release version / tag name (e.g. v1.3.54; default: auto from LsDRM version + SHA)'
         required: false
         default: ''
       publish_release:
@@ -29,14 +29,10 @@ permissions:
   contents: write
 
 jobs:
-  prepare:
-    name: Resolve Release Metadata
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.meta.outputs.version }}
-      publish: ${{ steps.meta.outputs.publish }}
-      commit_sha: ${{ steps.meta.outputs.commit_sha }}
-      short_sha: ${{ steps.meta.outputs.short_sha }}
+  build-and-release:
+    name: Build & Release Universal macOS 15 / 26 x86_64 Driver Stack
+    runs-on: macos-26
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -69,44 +65,17 @@ jobs:
           INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
           INPUT_PUBLISH_RELEASE: ${{ github.event.inputs.publish_release }}
 
-  build:
-    name: Build ${{ matrix.os_name }} x86_64 Driver Stack
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            os_label: macOS15
-            os_name: macOS 15 Sequoia
-          - runner: macos-26
-            os_label: macOS26
-            os_name: macOS 26 Tahoe
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.commit_sha }}
-          fetch-depth: 0
-
-      - name: Select matching Xcode toolchain
+      - name: Select Xcode 26 toolchain (minos 15.0 universal build)
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${TARGET_OS_LABEL}" == "macOS26" ]]; then
-            XCODE26=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode26*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [[ -n "${XCODE26}" ]]; then
-              sudo xcode-select -s "${XCODE26}/Contents/Developer"
-            fi
+          XCODE26=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [[ -n "${XCODE26}" ]]; then
+            sudo xcode-select -s "${XCODE26}/Contents/Developer"
           fi
           xcode-select -p
           xcodebuild -version
           xcrun --sdk macosx --show-sdk-path
-        env:
-          TARGET_OS_LABEL: ${{ matrix.os_label }}
 
       - name: Install Homebrew build dependencies
         shell: bash
@@ -133,137 +102,46 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: ${{ runner.os }}-${{ matrix.os_label }}-cargo-xlate-v3.2
+          key: ${{ runner.os }}-macOS15-26-cargo-xlate-v3.2
 
-      - name: Build, verify, and package x86_64 release artifacts
+      - name: Build, verify, and package universal macOS 15 / 26 x86_64 release
         shell: bash
         env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          TARGET_OS_LABEL: ${{ matrix.os_label }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TARGET_OS_LABEL: macOS15-26
           DIST_DIR: ${{ github.workspace }}/dist
         run: |
           set -euo pipefail
           chmod +x tools/ci-build-release.sh tools/release-install.sh tools/release-uninstall.sh
           bash tools/ci-build-release.sh
 
-      - name: Upload workflow artifact (${{ matrix.os_label }})
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Lisuan7G100-${{ matrix.os_label }}-x86_64-${{ needs.prepare.outputs.version }}
+          name: Lisuan7G100-macOS15-26-x86_64-${{ steps.meta.outputs.version }}
           path: |
-            dist/Lisuan7G100-${{ matrix.os_label }}-x86_64-*.tar.gz
-            dist/SHA256SUMS-${{ matrix.os_label }}.txt
-            dist/BUILD_MANIFEST-${{ matrix.os_label }}.txt
+            dist/Lisuan7G100-macOS15-26-x86_64-*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/BUILD_MANIFEST.txt
             dist/RELEASE_NOTES.md
           retention-days: 30
 
-  publish-release:
-    name: Publish Combined GitHub Release (macOS 15 & 26)
-    needs: [prepare, build]
-    if: needs.prepare.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download built artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-artifacts
-
-      - name: Assemble release assets and combined release notes
-        shell: bash
-        env:
-          REL_TAG: ${{ needs.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist-publish
-
-          ART15="release-artifacts/Lisuan7G100-macOS15-x86_64-${REL_TAG}"
-          ART26="release-artifacts/Lisuan7G100-macOS26-x86_64-${REL_TAG}"
-
-          cp "${ART15}/Lisuan7G100-macOS15-x86_64-${REL_TAG}.tar.gz" dist-publish/
-          cp "${ART26}/Lisuan7G100-macOS26-x86_64-${REL_TAG}.tar.gz" dist-publish/
-          cp "${ART15}/BUILD_MANIFEST-macOS15.txt" dist-publish/
-          cp "${ART26}/BUILD_MANIFEST-macOS26.txt" dist-publish/
-
-          cat "${ART15}/SHA256SUMS-macOS15.txt" "${ART26}/SHA256SUMS-macOS26.txt" > dist-publish/SHA256SUMS.txt
-
-          python3 - "${ART15}/RELEASE_NOTES.md" "${ART15}/BUILD_MANIFEST-macOS15.txt" "${ART26}/BUILD_MANIFEST-macOS26.txt" "dist-publish/SHA256SUMS.txt" "dist-publish/RELEASE_NOTES.md" "${REL_TAG}" <<'PY'
-          import sys, textwrap
-          base_notes, m15_path, m26_path, sums_path, out_path, rel_tag = sys.argv[1:]
-          text = open(base_notes, encoding="utf-8").read()
-          m15 = open(m15_path, encoding="utf-8").read().strip()
-          m26 = open(m26_path, encoding="utf-8").read().strip()
-          sums = open(sums_path, encoding="utf-8").read().strip()
-
-          marker = "### 安装方法"
-          idx = text.find(marker)
-          body = text[:idx] if idx != -1 else text
-          body = body.replace(
-              f"## Lisuan LX 7G100 macOS 15 Sequoia (x86_64) Driver — `{rel_tag}`",
-              f"## Lisuan LX 7G100 macOS 15 / 26 (x86_64) Driver — `{rel_tag}`",
-          )
-
-          tail = textwrap.dedent(f"""\
-          ### 系统版本与下载选择
-
-          | 目标系统 | 压缩包 | 说明 |
-          |---|---|---|
-          | **macOS 15 Sequoia (`x86_64`)** | `Lisuan7G100-macOS15-x86_64-{rel_tag}.tar.gz` | 由 `macos-15` Runner 构建（Metal 3 / Vulkan 1.3 / VideoToolbox） |
-          | **macOS 26 Tahoe (`x86_64`)** | `Lisuan7G100-macOS26-x86_64-{rel_tag}.tar.gz` | 由 `macos-26` Runner / Xcode 26 SDK 构建（含 Metal 4 支持与 macOS 26 `kmutil` 自动适配） |
-
-          ### 安装方法
-
-          1. **前置要求**：
-             - macOS 15 Sequoia 或 macOS 26 Tahoe（`x86_64`），已关闭 SIP，并安装匹配当前系统 Build 的 KDK（`/Library/Developer/KDKs/`）；
-             - OpenCore `boot-args` 必须包含：`amfi=0x80 amfi_get_out_of_my_way=0x1`；
-             - 安装 Homebrew 运行时依赖：`brew install llvm z3 zstd gcc expat`。
-          2. **按系统版本解压对应压缩包并运行安装脚本**（传入从官网下载的 Ubuntu 驱动压缩包以自动提取 3 个 `.so`）：
-             ```bash
-             # macOS 15 选择 macOS15，macOS 26 选择 macOS26
-             tar -xzf Lisuan7G100-macOS26-x86_64-{rel_tag}.tar.gz
-             cd Lisuan7G100-macOS26-x86_64-{rel_tag}
-             sudo bash ./install.sh --lisuan-tar ~/Downloads/LisuanTechDriver-*.tar.gz
-             ```
-          3. **冷启动（必做）**：关机 → **拔掉主机 AC 电源 30 秒** → 重新开机。
-          4. **开机核对**：
-             ```bash
-             kmutil showloaded --list-only | grep -E 'LsDRM|LsAccel|LsGopFB|LsAudio'
-             ```
-
-          ---
-
-          ### 校验和（`SHA256SUMS.txt`）
-          """)
-
-          combined = (
-              body
-              + tail
-              + "\n```text\n" + sums + "\n```\n\n"
-              + "### 构建清单 — macOS 15（`BUILD_MANIFEST-macOS15.txt`）\n\n"
-              + "```text\n" + m15 + "\n```\n\n"
-              + "### 构建清单 — macOS 26（`BUILD_MANIFEST-macOS26.txt`）\n\n"
-              + "```text\n" + m26 + "\n```\n"
-          )
-          open(out_path, "w", encoding="utf-8").write(combined)
-          PY
-
       - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REL_TAG: ${{ needs.prepare.outputs.version }}
-          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          REL_TAG: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ steps.meta.outputs.commit_sha }}
           PRERELEASE: ${{ github.event.inputs.prerelease }}
         run: |
           set -euo pipefail
           ASSETS=(
-            "dist-publish/Lisuan7G100-macOS15-x86_64-${REL_TAG}.tar.gz"
-            "dist-publish/Lisuan7G100-macOS26-x86_64-${REL_TAG}.tar.gz"
-            "dist-publish/SHA256SUMS.txt"
-            "dist-publish/BUILD_MANIFEST-macOS15.txt"
-            "dist-publish/BUILD_MANIFEST-macOS26.txt"
+            "dist/Lisuan7G100-macOS15-26-x86_64-${REL_TAG}.tar.gz"
+            "dist/SHA256SUMS.txt"
+            "dist/BUILD_MANIFEST.txt"
           )
-          NOTES="dist-publish/RELEASE_NOTES.md"
+          NOTES="dist/RELEASE_NOTES.md"
 
           if gh release view "$REL_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Updating existing GitHub Release ${REL_TAG} ..."
