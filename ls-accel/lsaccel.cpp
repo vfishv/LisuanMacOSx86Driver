@@ -21,6 +21,7 @@
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -302,6 +303,68 @@ static IOLock *lsSurfLock() {
     return gSurfPendLock;
 }
 
+/*
+ * 1.1.18 Zero-lsFamLock dirty-surface tracker for CPU-fallback display pageoff.
+ * Protected by dedicated leaf IOSimpleLock gCopyDirtyLock (<20 ns hold, never sleeps,
+ * never nests any other lock). Eliminates the AB-BA lock inversion between
+ * IOAccelDisplayPipeUserClient2::transactionEnd (lsFamLock -> fWorkLoop) and
+ * LsVkDisplayPipe::performTransaction (fWorkLoop -> lsFamLock).
+ */
+static LsCopyDirtyTable    gCopyDirty       = {};
+static IOSimpleLock       *gCopyDirtyLock   = nullptr;
+
+static IOSimpleLock *lsCopyDirtyLock() {
+    if (!gCopyDirtyLock) {
+        IOSimpleLock *l = IOSimpleLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gCopyDirtyLock)) {
+            IOSimpleLockFree(l);
+        }
+    }
+    return gCopyDirtyLock;
+}
+
+static void lsCopyDirtyMarkLocked(uint32_t sid, uint32_t seed) {
+    IOSimpleLock *l = lsCopyDirtyLock();
+    if (!l || !sid) return;
+    IOSimpleLockLock(l);
+    (void)lsCopyDirtyMark(&gCopyDirty, sid, seed);
+    IOSimpleLockUnlock(l);
+}
+
+static enum LsCopyPageoffAction lsCopyDirtyCheckLocked(uint32_t sid, uint32_t curSeed, uint32_t *outGen) {
+    if (outGen) *outGen = 0u;
+    IOSimpleLock *l = gCopyDirtyLock;
+    if (!l || !sid) return LS_CP_ALREADY_READY;
+    IOSimpleLockLock(l);
+    const enum LsCopyPageoffAction act = lsCopyDirtyCheck(&gCopyDirty, sid, curSeed, outGen);
+    IOSimpleLockUnlock(l);
+    return act;
+}
+
+static void lsCopyDirtyClearIfGenLocked(uint32_t sid, uint32_t genBefore) {
+    IOSimpleLock *l = gCopyDirtyLock;
+    if (!l || !sid || !genBefore) return;
+    IOSimpleLockLock(l);
+    (void)lsCopyDirtyClearIfGen(&gCopyDirty, sid, genBefore);
+    IOSimpleLockUnlock(l);
+}
+
+static void lsCopyDirtyClearLocked(uint32_t sid) {
+    IOSimpleLock *l = gCopyDirtyLock;
+    if (!l || !sid) return;
+    IOSimpleLockLock(l);
+    (void)lsCopyDirtyClear(&gCopyDirty, sid);
+    IOSimpleLockUnlock(l);
+}
+
+static void lsCopyDirtyClearAllLocked() {
+    IOSimpleLock *l = gCopyDirtyLock;
+    if (!l) return;
+    IOSimpleLockLock(l);
+    lsCopyDirtyClearAll(&gCopyDirty);
+    IOSimpleLockUnlock(l);
+}
+
 static void lsSurfMark(uint32_t id, bool pending) {
     IOLock *l = lsSurfLock();
     if (!l || !id) return;
@@ -429,7 +492,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.17", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.18", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -512,7 +575,6 @@ public:
     }
     IODeviceMemory *fApDesc = nullptr;
     uint32_t        fSharedSurfId = 0;
-    uint32_t        fDirtySeq = 0;
     bool addToAperture() APPLE_KEXT_OVERRIDE;
     void removeFromAperture() APPLE_KEXT_OVERRIDE {}
     void *getApertureMemoryDescriptor(unsigned long long *a0) APPLE_KEXT_OVERRIDE;
@@ -1668,6 +1730,7 @@ public:
             dm->release();
         }
 
+        (void)lsCopyDirtyLock();
         enableAccelerator();
         if (fFBs[0] && !PE_parse_boot_argn("-lsaccelfboff", nullptr, 0)) {
             gLsAccelFb = 1;
@@ -1677,7 +1740,7 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.17 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+        LSACCEL_LOG("started v1.1.18 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
         return true;
     }
@@ -1722,6 +1785,7 @@ public:
             fSysctlInstalled = false;
         }
         gSurfGpuOn = 0;
+        lsCopyDirtyClearAllLocked();
         if (gSurfPendLock) {
             IOLockLock(gSurfPendLock);
             lsSurfPendClearAll(&gSurfPend);
@@ -1938,6 +2002,11 @@ IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool wait
             return kIOReturnSuccess;
         }
         if (!lsFamLock(this, tryOnly)) {
+            if (tryOnly) {
+                /* 1.1.18: GPU already wrote shared VRAM (nvmtlSurfaceOutDirtied:YES);
+                 * record dirty in gCopyDirty even when lsFamLock trylock is momentarily busy. */
+                lsCopyDirtyMarkLocked(req->surface_id, ((const IOSurface *)surf)->getLockSeed());
+            }
             ((OSObject *)surf)->release();
             req->status = tryOnly ? LS_SS_STATUS_BUSY : LS_SS_STATUS_OFF;
             OSAddAtomic64(1, &gCntSurfDirtyRef);
@@ -1960,7 +2029,7 @@ IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool wait
                 _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);
                 valid[6] |= (unsigned short)(1u << plane);
                 valid[0] &= (unsigned short)~(1u << plane);
-                res->fDirtySeq++;
+                lsCopyDirtyMarkLocked(req->surface_id, ((const IOSurface *)surf)->getLockSeed());
                 st = LS_SS_STATUS_OK;
             }
         }
@@ -2054,6 +2123,7 @@ void LsVkResource::free() {
     if (fSharedSurfId) {
         uint32_t sid = fSharedSurfId;
         fSharedSurfId = 0;
+        lsCopyDirtyClearLocked(sid);
         if (gLsAccel) gLsAccel->unpinSharedSurf(sid, 0u);
     }
     if (fApDesc) { fApDesc->release(); fApDesc = nullptr; }
@@ -2087,12 +2157,14 @@ void LsVkResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long l
     IOReturn ret = gLsAccel->pageoffSurface(sid, 0u, md, (uint32_t)md->getLength(), &timedOut);
     if (ret == kIOReturnNotFound) {
         /* Not a shared-VRAM surface: standard family pageoff fallback */
+        lsCopyDirtyClearLocked(sid);
         IOAccelResource2::pageoff(ev, a1, out, a3);
         return;
     }
     if (ret == kIOReturnSuccess) {
         valid = *(unsigned short *volatile *)(r + kNvResValid);
         if (valid) valid[0] |= 1u;
+        lsCopyDirtyClearLocked(sid);
         SInt64 n = OSAddAtomic64(1, &gCntPageoffOk);
         if (n < 8 || (n & 1023) == 0) {
             LSACCEL_LOG("surfshare pageoff: surf=0x%x %llu B -> OK (ok=%lld fail=%lld)",
@@ -2154,19 +2226,20 @@ IOAccelMemory *LsVkDisplayPipe::initFramebufferResource(unsigned int index, IOAc
 
 /* Ensure IOSurface SysMem holds the newest pixels before CPU-fallback presentation
  * (e.g., 10-bit l10r login/lock screen on 8-bit scanout, BGRA on 10-bit scanout, RGhA HDR,
- * or pitch mismatch). Grounded in NullMoth nvrm-accel.cpp:1545-1546, 1737-1740, 2683-2710.
+ * or pitch mismatch).
  *
- * 1.1.17 Unlocked-DMA protocol:
- *   - Phase 1 (<1 us under lsFamLock): read valid[0]/valid[6] + seedBefore + fDirtySeq,
- *     then UNLOCK lsFamLock immediately so dual-head display pipes and WindowServer SURF_DIRTY
- *     never contend on lsFamLock across a 33 MB 4K GPU DMA pageoff.
- *   - Phase 2 (no lsFamLock held): call a->pageoffSurface() directly (lsSurfWaitReady()
- *     already completed in performTransaction). Treat kIOReturnNotFound as ready (surface
- *     not in LsDRM shared_surfs -> SysMem is already canonical; avoids 4-frame skip loops).
- *   - Phase 3 (best-effort <1 us trylock): stamp valid[0] |= 1 only if neither IOSurface seed
- *     nor res->fDirtySeq advanced concurrently during DMA, so static frames skip redundant DMA. */
+ * 1.1.18 Zero-lsFamLock protocol (eliminates AB-BA lock inversion proven in KDK 26.7.3_25G342):
+ *   - IOAccelDisplayPipeUserClient2::transactionEnd holds lsFamLock (accel+0x88) while blocking
+ *     on pipe->fWorkLoop, whereas performTransaction() runs INSIDE pipe->fWorkLoop.
+ *   - Therefore performTransaction() MUST NEVER touch lsFamLock.
+ *   - Phase 1 (<20 ns under leaf gCopyDirtyLock): check gCopyDirty for (sid, curSeed) -> genBefore.
+ *     Not dirty or CPU seed advanced -> return true immediately (0 locks, 0 DMA).
+ *   - Phase 2 (unlocked): call a->pageoffSurface(sid, 0, md, len) directly (lsSurfWaitReady()
+ *     already completed in performTransaction).
+ *   - Phase 3 (<20 ns under leaf gCopyDirtyLock): clear sid ONLY if gen == genBefore (if a
+ *     concurrent newer SURF_DIRTY arrived during DMA, sid stays dirty for the next frame). */
 static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, IOMemoryDescriptor *md, uint32_t *heldCount) {
-    if (!gLsAccelCopyPageoff || !a || !s || !md || !a->hasDRMBlit() || gCntSurfDirty == 0) {
+    if (!gLsAccelCopyPageoff || !a || !s || !md || !a->hasDRMBlit()) {
         if (heldCount) *heldCount = 0u;
         return true;
     }
@@ -2176,37 +2249,8 @@ static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, IOMemoryDescriptor 
         return true;
     }
 
-    bool locked = false;
-    for (unsigned i = 0; i < 8u && !(locked = lsFamLock(a, true)); i++) {
-        IOSleep(1);
-    }
-    if (!locked) {
-        OSAddAtomic64(1, &gCntCopyPageoffLockMiss);
-        if (lsCopyPageoffStep(0, heldCount, LS_COPY_PAGEOFF_MAX_HELD)) {
-            return true;
-        }
-        OSAddAtomic64(1, &gCntCopyPageoffSkip);
-        return false;
-    }
-
-    void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, (void *)s, 0);
-    OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
-    LsVkResource *res = OSDynamicCast(LsVkResource, ctx);
-    LsVkVidMemory *vm = res ? lsvk_res_vidmem(res) : nullptr;
-    volatile unsigned char *r = (volatile unsigned char *)res;
-    volatile unsigned short *valid = res ? *(unsigned short *volatile *)(r + kNvResValid) : nullptr;
-    const enum LsCopyPageoffAction act = lsCopyPageoffDecide(
-        (res && valid) ? 1 : 0,
-        res ? r[kNvResType] : 0u,
-        res ? *(volatile unsigned int *)(r + kNvResFlags) : 0u,
-        (vm && vm->fScanout) ? 1 : 0,
-        valid ? valid[0] : 0u,
-        valid ? valid[6] : 0u);
-    const uint32_t seedBefore = s->getLockSeed();
-    const uint32_t dirtySeqBefore = res ? res->fDirtySeq : 0u;
-    if (cache) ((OSObject *)cache)->release();
-    lsFamUnlock(a);
-
+    uint32_t genBefore = 0u;
+    const enum LsCopyPageoffAction act = lsCopyDirtyCheckLocked(sid, s->getLockSeed(), &genBefore);
     if (act == LS_CP_ALREADY_READY) {
         if (heldCount) *heldCount = 0u;
         return true;
@@ -2217,17 +2261,7 @@ static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, IOMemoryDescriptor 
     enum LsCopyPageoffOutcome outcome = LS_CPO_ERROR;
     if (ret == kIOReturnSuccess) {
         __sync_synchronize();
-        if (lsFamLock(a, true)) {
-            void *c2 = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, (void *)s, 0);
-            OSObject *ctx2 = c2 ? *(OSObject *volatile *)((unsigned char *)c2 + 0x20) : nullptr;
-            LsVkResource *res2 = OSDynamicCast(LsVkResource, ctx2);
-            if (res2 && lsCopyPageoffShouldMarkValid(seedBefore, s->getLockSeed(), dirtySeqBefore, res2->fDirtySeq)) {
-                volatile unsigned short *v2 = *(unsigned short *volatile *)((volatile unsigned char *)res2 + kNvResValid);
-                if (v2) v2[0] |= 1u;
-            }
-            if (c2) ((OSObject *)c2)->release();
-            lsFamUnlock(a);
-        }
+        lsCopyDirtyClearIfGenLocked(sid, genBefore);
         OSAddAtomic64(1, &gCntPageoffOk);
         SInt64 n = OSAddAtomic64(1, &gCntCopyPageoffOk);
         if (n < 8 || (n & 1023) == 0) {
@@ -2238,6 +2272,7 @@ static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, IOMemoryDescriptor 
         }
         outcome = LS_CPO_OK;
     } else if (ret == kIOReturnNotFound) {
+        lsCopyDirtyClearIfGenLocked(sid, genBefore);
         OSAddAtomic64(1, &gCntCopyPageoffNotFound);
         outcome = LS_CPO_NOT_FOUND;
     } else {

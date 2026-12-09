@@ -1,27 +1,40 @@
 /*
- * ls_copypageoff.h - Pure-C decision & holdback state machine for LsVkDisplayPipe
- *                    CPU-fallback shared-VRAM pageoff (LsAccel 1.1.16 / 1.1.17).
+ * ls_copypageoff.h - Pure-C dirty-surface table, decision & holdback state machine for
+ *                    LsVkDisplayPipe CPU-fallback shared-VRAM pageoff (LsAccel 1.1.16–1.1.18).
  *
- * Grounded in NullMoth nvidia-macos-driver/kexts/NVRM/accel/nvrm-accel.cpp:1545-1546,
- * 1737-1740, 2683-2710 (nvAccelSurfCopyReady) and LsVkResource::pageoff() (lsaccel.cpp:2033-2081).
+ * Grounded in:
+ *   - IOAcceleratorFamily2 (KDK 26.7.3_25G342) disassembly:
+ *       IOAccelDisplayPipeUserClient2::transactionEnd (0x51258 -> 0x51456 -> 0x4b1d5)
+ *       holds lsFamLock (accel+0x88) while blocking on pipe->fWorkLoop, while
+ *       IOAccelDisplayPipe::event_interrupt_gated (0x4c896 -> 0x4ca2a) runs INSIDE
+ *       pipe->fWorkLoop and calls performTransaction(). Therefore performTransaction()
+ *       MUST NEVER acquire lsFamLock (AB-BA lock inversion!).
+ *   - LsDRMPageoffSurface (ls-drm/lsdrm.cpp:3430-3533): needs only (surface_id, md),
+ *     completely independent of lsFamLock.
+ *   - NullMoth nvidia-macos-driver/kexts/NVRM/accel/nvrm-accel.cpp:1545-1546, 1737-1740,
+ *     2040-2066 (nvSVPend IOSimpleLock dirty table), 2683-2710.
  *
  * Kept header-only with zero kernel dependencies so test_copypageoff_offline.c
- * compiles and tests the exact production decision logic on the host.
+ * compiles and tests the exact production logic on the host.
  */
 #ifndef LS_COPYPAGEOFF_H
 #define LS_COPYPAGEOFF_H
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define LS_COPY_PAGEOFF_MAX_HELD 4u
+#define LS_COPY_DIRTY_CAP        2048u /* power of 2; ~24 KB static footprint */
+#define LS_COPY_DIRTY_MASK       (LS_COPY_DIRTY_CAP - 1u)
+#define LS_COPY_DIRTY_MAX_LIVE   1536u /* <=75% load factor -> guaranteed >=512 empty slots */
 
 enum LsCopyPageoffAction {
-    LS_CP_ALREADY_READY = 0, /* SysMem already valid or resource not backed by dirty shared VRAM */
-    LS_CP_NEED_PAGEOFF  = 1  /* Non-scanout 0xc0 IOSurface with !(valid0 & 1) && (valid6 & 1) */
+    LS_CP_ALREADY_READY = 0, /* SysMem already valid or surface not dirty in shared VRAM */
+    LS_CP_NEED_PAGEOFF  = 1  /* Surface was dirtied in shared VRAM and seed unchanged */
 };
 
 enum LsCopyPageoffOutcome {
@@ -30,28 +43,177 @@ enum LsCopyPageoffOutcome {
     LS_CPO_ERROR     = 2  /* Transient busy/timeout/DMA error -> hold back up to MAX_HELD */
 };
 
-/* Decide whether a CPU-fallback display frame needs a shared-VRAM -> SysMem pageoff.
- * Returns LS_CP_NEED_PAGEOFF only when the resource is a non-scanout IOSurface (type 0xc0,
- * flags bit15 clear) whose shared VRAM was marked newest (valid[6] & 1) while SysMem is
- * stale/empty (!(valid[0] & 1)). */
-static inline enum LsCopyPageoffAction lsCopyPageoffDecide(
-    int hasRes,
-    uint8_t resType,
-    uint32_t resFlags,
-    int isScanout,
-    uint16_t valid0,
-    uint16_t valid6)
+typedef struct LsCopyDirtySlot {
+    uint32_t sid;   /* 0 = empty */
+    uint32_t gen;   /* monotonic sequence from LsCopyDirtyTable::seq (always >= 1) */
+    uint32_t seed;  /* IOSurface::getLockSeed() observed at SURF_DIRTY */
+} LsCopyDirtySlot;
+
+typedef struct LsCopyDirtyTable {
+    LsCopyDirtySlot slots[LS_COPY_DIRTY_CAP];
+    uint32_t        count;
+    uint32_t        seq;
+    uint32_t        evictions;
+} LsCopyDirtyTable;
+
+static inline uint32_t lsCopyDirtyHash(uint32_t sid)
 {
-    if (!hasRes || isScanout || resType != 0xc0u || (resFlags & 0x8000u) != 0u) {
-        return LS_CP_ALREADY_READY;
+    return ((sid * 2654435761u) >> 21) & LS_COPY_DIRTY_MASK;
+}
+
+/* Knuth Algorithm R backward-shift deletion (zero tombstones, preserves probe chains). */
+static inline void lsCopyDirtyRemoveAt(LsCopyDirtyTable *t, uint32_t hole)
+{
+    uint32_t cur = hole;
+    for (;;) {
+        cur = (cur + 1u) & LS_COPY_DIRTY_MASK;
+        if (t->slots[cur].sid == 0u) {
+            break;
+        }
+        uint32_t home = lsCopyDirtyHash(t->slots[cur].sid);
+        if (((hole - home) & LS_COPY_DIRTY_MASK) < ((cur - home) & LS_COPY_DIRTY_MASK)) {
+            t->slots[hole] = t->slots[cur];
+            hole = cur;
+        }
     }
-    if ((valid0 & 1u) != 0u) {
-        return LS_CP_ALREADY_READY;
+    t->slots[hole].sid  = 0u;
+    t->slots[hole].gen  = 0u;
+    t->slots[hole].seed = 0u;
+    if (t->count > 0u) t->count--;
+}
+
+/* Evict the single oldest-generation entry when table reaches LS_COPY_DIRTY_MAX_LIVE. */
+static inline void lsCopyDirtyEvictOldest(LsCopyDirtyTable *t)
+{
+    uint32_t bestIdx = LS_COPY_DIRTY_CAP;
+    uint32_t bestAge = 0u;
+    for (uint32_t i = 0u; i < LS_COPY_DIRTY_CAP; i++) {
+        if (t->slots[i].sid == 0u) continue;
+        uint32_t age = (uint32_t)(t->seq - t->slots[i].gen);
+        if (bestIdx == LS_COPY_DIRTY_CAP || age > bestAge) {
+            bestIdx = i;
+            bestAge = age;
+        }
     }
-    if ((valid6 & 1u) == 0u) {
-        return LS_CP_ALREADY_READY;
+    if (bestIdx < LS_COPY_DIRTY_CAP) {
+        lsCopyDirtyRemoveAt(t, bestIdx);
+        t->evictions++;
     }
-    return LS_CP_NEED_PAGEOFF;
+}
+
+/* Record that surface_id has newer GPU-written pixels in shared VRAM at lock seed `seed`.
+ * Returns the assigned generation (>= 1), or 0 if sid == 0. */
+static inline uint32_t lsCopyDirtyMark(LsCopyDirtyTable *t, uint32_t sid, uint32_t seed)
+{
+    if (!t || !sid) return 0u;
+    if (++t->seq == 0u) t->seq = 1u;
+    const uint32_t gen = t->seq;
+
+    uint32_t idx = lsCopyDirtyHash(sid);
+    for (uint32_t probe = 0u; probe < LS_COPY_DIRTY_CAP; probe++) {
+        uint32_t curSid = t->slots[idx].sid;
+        if (curSid == sid) {
+            t->slots[idx].gen  = gen;
+            t->slots[idx].seed = seed;
+            return gen;
+        }
+        if (curSid == 0u) {
+            if (t->count >= LS_COPY_DIRTY_MAX_LIVE) {
+                lsCopyDirtyEvictOldest(t);
+                /* Re-probe from home after backward-shift eviction */
+                idx = lsCopyDirtyHash(sid);
+                while (t->slots[idx].sid != 0u) {
+                    idx = (idx + 1u) & LS_COPY_DIRTY_MASK;
+                }
+            }
+            t->slots[idx].sid  = sid;
+            t->slots[idx].gen  = gen;
+            t->slots[idx].seed = seed;
+            t->count++;
+            return gen;
+        }
+        idx = (idx + 1u) & LS_COPY_DIRTY_MASK;
+    }
+    return gen;
+}
+
+/* Check whether `sid` needs a shared-VRAM -> SysMem pageoff before CPU-fallback presentation.
+ * - Not in table -> LS_CP_ALREADY_READY.
+ * - In table, but curSeed != recorded seed -> CPU IOSurfaceUnlock overwrote SysMem after
+ *   SURF_DIRTY, so SysMem is already newer -> remove stale entry and return LS_CP_ALREADY_READY.
+ * - In table and curSeed == recorded seed -> store *outGen and return LS_CP_NEED_PAGEOFF. */
+static inline enum LsCopyPageoffAction lsCopyDirtyCheck(
+    LsCopyDirtyTable *t,
+    uint32_t sid,
+    uint32_t curSeed,
+    uint32_t *outGen)
+{
+    if (outGen) *outGen = 0u;
+    if (!t || !sid || t->count == 0u) return LS_CP_ALREADY_READY;
+
+    uint32_t idx = lsCopyDirtyHash(sid);
+    for (uint32_t probe = 0u; probe < LS_COPY_DIRTY_CAP; probe++) {
+        uint32_t curSid = t->slots[idx].sid;
+        if (curSid == 0u) return LS_CP_ALREADY_READY;
+        if (curSid == sid) {
+            if (t->slots[idx].seed != curSeed) {
+                lsCopyDirtyRemoveAt(t, idx);
+                return LS_CP_ALREADY_READY;
+            }
+            if (outGen) *outGen = t->slots[idx].gen;
+            return LS_CP_NEED_PAGEOFF;
+        }
+        idx = (idx + 1u) & LS_COPY_DIRTY_MASK;
+    }
+    return LS_CP_ALREADY_READY;
+}
+
+/* After unlocked DMA completes, remove `sid` ONLY if its generation still matches `genBefore`.
+ * If a concurrent newer SURF_DIRTY arrived during DMA, `gen` advanced -> keep dirty so the
+ * next frame pulls the newer GPU pixels. Returns 1 if cleared, 0 otherwise. */
+static inline int lsCopyDirtyClearIfGen(LsCopyDirtyTable *t, uint32_t sid, uint32_t genBefore)
+{
+    if (!t || !sid || !genBefore || t->count == 0u) return 0;
+
+    uint32_t idx = lsCopyDirtyHash(sid);
+    for (uint32_t probe = 0u; probe < LS_COPY_DIRTY_CAP; probe++) {
+        uint32_t curSid = t->slots[idx].sid;
+        if (curSid == 0u) return 0;
+        if (curSid == sid) {
+            if (t->slots[idx].gen == genBefore) {
+                lsCopyDirtyRemoveAt(t, idx);
+                return 1;
+            }
+            return 0;
+        }
+        idx = (idx + 1u) & LS_COPY_DIRTY_MASK;
+    }
+    return 0;
+}
+
+/* Unconditionally clear `sid` (e.g. LsVkResource::pageoff() succeeded or resource freed). */
+static inline int lsCopyDirtyClear(LsCopyDirtyTable *t, uint32_t sid)
+{
+    if (!t || !sid || t->count == 0u) return 0;
+
+    uint32_t idx = lsCopyDirtyHash(sid);
+    for (uint32_t probe = 0u; probe < LS_COPY_DIRTY_CAP; probe++) {
+        uint32_t curSid = t->slots[idx].sid;
+        if (curSid == 0u) return 0;
+        if (curSid == sid) {
+            lsCopyDirtyRemoveAt(t, idx);
+            return 1;
+        }
+        idx = (idx + 1u) & LS_COPY_DIRTY_MASK;
+    }
+    return 0;
+}
+
+static inline void lsCopyDirtyClearAll(LsCopyDirtyTable *t)
+{
+    if (!t) return;
+    memset(t->slots, 0, sizeof(t->slots));
+    t->count = 0u;
 }
 
 /* Map LsDRMPageoffSurface outcome to ready flag:
@@ -60,18 +222,6 @@ static inline enum LsCopyPageoffAction lsCopyPageoffDecide(
 static inline int lsCopyPageoffReadyFromOutcome(enum LsCopyPageoffOutcome outcome)
 {
     return (outcome == LS_CPO_OK || outcome == LS_CPO_NOT_FOUND) ? 1 : 0;
-}
-
-/* After unlocked DMA completes, only stamp valid[0] |= 1 when neither IOSurface lock seed
- * (CPU IOSurfaceUnlock) nor the per-resource LS_ACCEL_SURF_DIRTY sequence counter advanced
- * during DMA. */
-static inline int lsCopyPageoffShouldMarkValid(
-    uint32_t seedBefore,
-    uint32_t seedAfter,
-    uint32_t dirtySeqBefore,
-    uint32_t dirtySeqAfter)
-{
-    return (seedBefore == seedAfter && dirtySeqBefore == dirtySeqAfter) ? 1 : 0;
 }
 
 /* Per-pipe holdback step (matches nvrm-accel.cpp:2706-2709):
