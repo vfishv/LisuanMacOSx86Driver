@@ -758,17 +758,20 @@ static int nvmtl_skip_empty_on(void) {
     static int after = -1;
     if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
     const BOOL isLisuan = (nvmtl_vk_vendor() == 0x4c54);
+    const BOOL wsKernelWaits = nvmtl_ws_kernel_waits();
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) {
         if (!after) break;
         NVMTLTexture *r = s->_parent ? s->_parent : s;
         if (!isLisuan && r == drawable) continue;
-        // On Lisuan 7G100 (0x4c54), there is no kernel IOSurface GPU-fence sync between processes or
-        // display-pipe transactions. Under surfshare=0 (r->_vramOn == NO), single-plane IOSurfaces
-        // (BGRA8/L10R/RGBA16F) must also defer "scheduled" until nvmtlSurfaceOut / SURF_PUBLISH lands,
-        // otherwise consumers read the previous frame sitting in that swapchain slot (A -> C -> B).
+        // On Lisuan 7G100 (0x4c54) without kernel GPU_MARK waits (non-WindowServer apps, or
+        // debug.lsaccel_surface_gpu_on=0), single-plane IOSurfaces must defer "scheduled" until
+        // nvmtlSurfaceOut / SURF_PUBLISH lands so consumers never read a stale swapchain slot.
+        // When WindowServer has LsAccel 1.1.15 GPU_MARK active (wsKernelWaits == YES), LsAccel
+        // orders both performTransaction and shared-VRAM pageoff against the GPU mark, so only
+        // two-plane private capture surfaces (NV12, planeCount > 1) keep deferred scheduling.
         if (after == 1 ||
-            (isLisuan && r->_surf) ||
+            (isLisuan && !wsKernelWaits && r->_surf) ||
             (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1)))
             _scheduleAfterPublish = YES;
     }
