@@ -67,11 +67,11 @@
      - **踩坑归因**：OpenCore EFI 若保留 `NootRX.kext` 启用，反汇编实锤其 `0x185d → 0x1ca0` 在扫不到 AMD `0x1002:0x73xx` 显卡时会于内核启动 ~1 秒（进度条 ≈ 0）直接调用 `_panic("NootRX: @ Failed to find a compatible GPU")`；在 `config.plist` 中禁用 `NootRX.kext` 后，**纯单卡 7G100（Metal 4，零 AMD kext）一次冷启动直通 macOS 26.7.3 登录页与双屏扩展桌面**（`DELL U2725QE` 4K 30-bit + `HD270 DP` 2K 24-bit），全系统 100% 进程挂在 `LsVkAccel`，5 秒桌面 `frames_ok=494 (98.8 FPS)`、`hwblits=494/494`、`zc_blits=493/494`、`pageoffs=0`、`hw_vbl_cnt=120.0 Hz`，`--ws-preflight` **9/9 ALL PASS (`[WS-5] 1812.1 FPS`)**，`40 °C / 54 W`，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0`。
 
 - [ ] **排查并静默 CLI / 进程 stderr 中的 `fopen: No such file or directory` 杂音**
-  - **现象**：在 macOS 26.5.2 上运行 `LisuanMonitor --once`、`stage2_metal_test`、`test_vt_enc`、`test_vt_h264` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
-  - **排查方向**：定位触发 `perror("fopen")` 的调用栈（大概率来自 `libvulkan_gf.so` / `gf_drv_video.so` 启动读取 Linux `/etc/...` 或配置文件经 `ls-vk-bridge/lnxlibc.c` 透传），确认无功能影响后做定向静默或路径映射。
+  - **现象**：运行 `LisuanMonitor --once`、`stage2_metal_test`、`system_profiler` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
+  - **已定位根因（2026-12-09）**：`libvulkan_gf.so` 在偏移 `0x3aaeef` 处 `fopen("/etc/os-release", "r")` 读取 `NAME="..."`（用于 Linux 发行版/游戏 Profile 匹配表），macOS 无该文件后在 `0x3aaeff` 调 `perror("fopen")` 输出无害杂音；后续按需在 `ls-vk-bridge/lnxlibc.c` `s_fopen()` 对 `"/etc/os-release"` 返回 `fmemopen("NAME=\"macOS\"\n", ...)` 即可静默。
 
-- [ ] **首跑 GitHub Actions 双系统矩阵构建验收**
-  - 在推送 `c1306a1` 后，手动触发 `.github/workflows/release.yml`（先不勾 `publish_release`），确认 `macos-15` 与 `macos-26` 两个 Runner 均能绿灯产出独立压缩包及 `BUILD_MANIFEST`。
+- [x] **首跑 GitHub Actions 双系统矩阵构建验收（已完成 ✅）**
+  - `.github/workflows/release.yml` 已在 `macos-15` 与 `macos-26` 双 Runner 矩阵跑通，双系统独立构建与打包验通。
 
 ---
 
@@ -177,8 +177,8 @@
     - 3-CB 异步在途压测（Phase 2：90 帧 `1024×1024`，深度 3）：`0.336 ms/f (2972.1 FPS)` / `cf_allocs=97` → **`0.203 ms/f (4914.8 FPS，提速 1.66×)` / `cf_allocs=24 (-75.3%)`**，总复用命中 **`385/393 (98.0%)`**，像素 `PASS (0 mismatches)`；
     - 预算与 TTL 实测：推入 `160 MB` 异尺寸纹理触发 LRU 淘汰并严守 `119.0 MB <= 128 MB`，闲置 `5.2 s` 后全部超时归还至 `0.02 MB`；内核全程 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`**。
 
-- [ ] **P1-5（消除后台着色器冷译与只读沙箱重复翻译）：补跑 `prewarm_vt_cache`**
-  - 编译并运行 `ls-metal-plugin/prewarm_vt_cache.m`，填充 `/Library/GPUBundles/nvmtl/{aircache,spvcache}`（当前 `0 B`），并验证 Tahoe 液态玻璃反复拖动后 `spvcache` 命中率是否接近 100%。
+- [x] **P1-5（2026-12-09 已完成预热验收 ✅）：消除后台着色器冷译与只读沙箱重复翻译（`prewarm_vt_cache`）**
+  - 已编译并运行 `ls-metal-plugin/build/prewarm_vt_cache`，`/Library/GPUBundles/nvmtl/{aircache,spvcache}` 已填充至 **`16 MiB`（13 个文件）+ `2.7 MiB`（36 个文件）**；`/tmp/ws-p1-3.txt` 5 秒 `WindowServer` 采样中全进程 `nvmtl_translate` 已由基线的 `667` samples 降至几乎归零。
 
 ---
 
