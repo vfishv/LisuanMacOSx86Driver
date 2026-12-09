@@ -104,7 +104,8 @@ else
     echo "[Deps 1/2] Using existing NV_MACOS_DIR=$NV_MACOS_DIR"
 fi
 if [ -d "$ROOT/patches" ]; then
-    for p in "$ROOT/patches"/*.patch; do
+    # Only apply NullMoth translator patches; patches/ also holds unrelated upstream patches (e.g. llama-cpp-*.patch).
+    for p in "$ROOT/patches"/translator-*.patch; do
         [ -f "$p" ] || continue
         if git -C "$NV_MACOS_DIR" apply --check "$p" 2>/dev/null; then
             git -C "$NV_MACOS_DIR" apply "$p"
