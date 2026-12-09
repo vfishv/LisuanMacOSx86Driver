@@ -831,9 +831,36 @@ static void nvmtl_llvm_diagnostic(void *diagnostic, void *context) {
     char *message = nvLLVMGetDiagInfoDescription(diagnostic);
     if (message) { nvlog("library: bitcode reader: %s", message); nvLLVMDisposeMessage(message); }
 }
+// If the host process already exports non-system LLVM symbols in the global namespace (e.g.
+// Blender's liboslcomp.dylib / liboslexec.dylib bundling an older LLVM), dlopen() of our
+// air-runtime/libLLVM.dylib—even with RTLD_LOCAL—causes macOS dyld to coalesce MH_WEAK_DEFINES /
+// MH_BINDS_TO_WEAK C++ symbols across incompatible LLVM ABIs (hanging inside
+// llvm::StringMapImpl::LookupBucketFor). Skip the in-process reader so nvmtl_air_to_text falls
+// through to the out-of-process nvmtl-air-dis helper. Apple's /System/Library/ GPUCompiler
+// libLLVM (loaded by NVMTLGL.m) is excluded so OpenGL processes keep the in-process reader.
+static BOOL nvmtl_host_exports_llvm(void) {
+    if (getenv("NVMTL_FORCE_INPROC_LLVM")) return NO;
+    static const char *const kProbes[] = {
+        "_ZN4llvm13StringMapImpl15LookupBucketForENS_9StringRefEj",
+        "_ZN4llvm13StringMapImpl11RehashTableEj",
+        "LLVMContextCreate",
+    };
+    for (unsigned i = 0; i < sizeof kProbes / sizeof *kProbes; i++) {
+        void *sym = dlsym(RTLD_DEFAULT, kProbes[i]);
+        if (!sym) continue;
+        Dl_info di = {0};
+        const char *img = (dladdr(sym, &di) && di.dli_fname) ? di.dli_fname : NULL;
+        if (img && (!strncmp(img, "/System/Library/", 16) || !strncmp(img, "/usr/lib/", 9))) continue;
+        nvlog("library: host exports LLVM symbol %s (%s) - skipping in-process libLLVM, using nvmtl-air-dis",
+              kProbes[i], img ? img : "?");
+        return YES;
+    }
+    return NO;
+}
 static BOOL nvmtl_bitcode_reader_ready(void) {
     static dispatch_once_t once; static BOOL ready;
     dispatch_once(&once, ^{
+        if (nvmtl_host_exports_llvm()) return;
         Dl_info info;
         if (!dladdr((const void *)&nvmtl_bitcode_reader_ready, &info) || !info.dli_fname) return;
         NSString *path = [[@(info.dli_fname) stringByDeletingLastPathComponent]
