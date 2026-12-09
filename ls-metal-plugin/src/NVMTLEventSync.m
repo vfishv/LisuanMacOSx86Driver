@@ -12,6 +12,7 @@
 @public
     nvk_cmdbuf commands;
     NSSet *resources, *surfaces;
+    NSSet<NVMTLBuffer *> *roHostBuffers;
     NSArray *scratch;
     id waitEvent, signalEvent;
     uint64_t value;
@@ -791,6 +792,8 @@ static int nvmtl_skip_empty_on(void) {
     return on;
 }
 
+static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part);
+
 @implementation NVMTLCommandBuffer (EventSubmission)
 - (void)nvmtlReserveQueue {
     if (_reservation) return;
@@ -810,6 +813,8 @@ static int nvmtl_skip_empty_on(void) {
     part->commands = _c;
     memset(&_c, 0, sizeof(_c));
     part->resources = [(NVMTLResSet *)_resources nvmtlTakeAll]; part->surfaces = [_surfDirty copy];
+    part->roHostBuffers = _roHostBuffers.count ? [_roHostBuffers copy] : nil;
+    [_roHostBuffers removeAllObjects];
     // Another process may read an IOSurface once its writer is scheduled, and nothing orders its queue after ours.
     // A surface whose VRAM is shared is covered by the kernel (a CPU lock's page-off waits for the pending write); one we
     // write through a private image is copied out only after the GPU has finished, and a CPU lock does not wait for that.
@@ -852,6 +857,15 @@ static int nvmtl_skip_empty_on(void) {
             (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1)))
             _scheduleAfterPublish = YES;
     }
+    // On Lisuan 7G100 (0x4c54), newBufferWithBytesNoCopy: falls back to a copy-backed buffer
+    // (b->_hostPtr != NULL) because VK_EXT_external_memory_host is absent. Under P1-3
+    // (wsKernelWaits), WindowServer's commitAndWaitUntilSubmitted returns at waitUntilScheduled;
+    // keep deferred scheduling whenever a part carries host-copy buffers so ws_main_thread cannot
+    // unmap caller-owned pages before nvmtl_buffer_sync_in / nvmtl_buffer_sync_out finish.
+    if (isLisuan && wsKernelWaits) {
+        nvmtl_prepare_submission_copies(part);
+        if (part->hasHostCopies) _scheduleAfterPublish = YES;
+    }
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
@@ -868,6 +882,10 @@ static int nvmtl_skip_empty_on(void) {
     // completed and the next dispatch wrote its destroyed image view (NVK abort in get_sampled_image_view_desc under
     // nvk_UpdateDescriptorSets: mediaanalysisd, Safari, wallpapers).
     if (restart) for (id o in (NVMTLResSet *)part->resources) [(NVMTLResSet *)_resources addObject:o];
+    if (restart && part->roHostBuffers.count) {
+        if (!_roHostBuffers) _roHostBuffers = [NSMutableSet new];
+        [_roHostBuffers unionSet:part->roHostBuffers];
+    }
     if (restart && nvmtl_vk_cmd_begin(&_queue->_q, &_c)) {
         _cbError = [NSError errorWithDomain:MTLCommandBufferErrorDomain code:MTLCommandBufferErrorOutOfMemory
             userInfo:@{NSLocalizedDescriptionKey:@"Could not allocate recording after event boundary"}];
@@ -1034,7 +1052,7 @@ static int nvmtl_skip_empty_on(void) {
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
     // and holding these until the command buffer itself died filled VRAM until allocations were refused.
     [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; memset(_g79BRing, 0, sizeof _g79BRing);
-    [(NVMTLResSet *)_resources removeAllObjects]; [_stTwins removeAllObjects];
+    [(NVMTLResSet *)_resources removeAllObjects]; [_roHostBuffers removeAllObjects]; [_stTwins removeAllObjects];
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
@@ -1128,7 +1146,14 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     // A sealed part's membership and its buffers' backing modes do not change.
     // The ahead pass can retry a held part many times: discover its upload
     // backings once, but refresh their bytes only when it actually submits.
-    part->copyInputs = nvmtl_submission_copies(part->resources, NO);
+    NSArray<NVMTLBuffer *> *rw = nvmtl_submission_copies(part->resources, NO);
+    if (part->roHostBuffers.count) {
+        NSMutableSet<NVMTLBuffer *> *all = [NSMutableSet setWithSet:part->roHostBuffers];
+        if (rw.count) [all addObjectsFromArray:rw];
+        part->copyInputs = all.allObjects;
+    } else {
+        part->copyInputs = rw;
+    }
     for (NVMTLBuffer *buffer in part->copyInputs) {
         if (buffer->_hostPtr) { part->hasHostCopies = YES; break; }
     }
@@ -1149,7 +1174,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
             continue;
         }
         if (!part->commands.cb) return NO;
-        if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
+        if (!part->encoders && !part->resources.count && !part->roHostBuffers.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
             if (!nvmtl_evfold_on() || (_nextSubmit + 1 >= _parts.count && (part->signalEvent || part->signals.count))) return NO;
             if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
             nvmtl_vk_cmd_abandon(&part->commands);
@@ -1220,7 +1245,7 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
                         continue;
                     }
                     if (!p->commands.cb) { stopHere = YES; break; }
-                    if (!p->encoders && !p->resources.count && !p->surfaces.count && !p->scratch.count && nvmtl_skip_empty_on()) {
+                    if (!p->encoders && !p->resources.count && !p->roHostBuffers.count && !p->surfaces.count && !p->scratch.count && nvmtl_skip_empty_on()) {
                         if (!nvmtl_evfold_on() || (_nextSubmit + 1 >= _parts.count && (p->signalEvent || p->signals.count))) { stopHere = YES; break; }
                         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
                         nvmtl_vk_cmd_abandon(&p->commands);
@@ -1417,7 +1442,7 @@ static MTLSharedEventListener *nvmtl_shared_event_listener(void) {
             return NO;
         }
     }
-    if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
+    if (!ahead && part->commands.cb && !part->encoders && !part->resources.count && !part->roHostBuffers.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
         nvmtl_vk_cmd_abandon(&part->commands);
         @synchronized ([NVMTLCommandBuffer class]) {

@@ -3412,6 +3412,20 @@ static void nvmtl_retain_resource(NVMTLCommandBuffer *cb, id resource) {
     if (!cb->_resources) cb->_resources = [NVMTLResSet new];
     [cb->_resources addObject:resource];
 }
+/* Retain a buffer used strictly as a read-only GPU input (blit source, index, or indirect).
+ * Copy-backed newBufferWithBytesNoCopy: buffers (_hostPtr != NULL) go into _roHostBuffers so
+ * nvmtl_buffer_sync_in still uploads them before submit, while nvmtl_buffer_sync_out skips
+ * writing back to caller-owned host pages unless a writable binding also adds them to _resources. */
+static inline void nvmtl_retain_buffer_ro(NVMTLCommandBuffer *cb, NVMTLBuffer *b) {
+    if (!cb || !b) return;
+    if (b->_hostPtr) {
+        if (!cb->_roHostBuffers) cb->_roHostBuffers = [NSMutableSet new];
+        [cb->_roHostBuffers addObject:b];
+        return;
+    }
+    if (!cb->_resources) cb->_resources = [NVMTLResSet new];
+    [cb->_resources addObject:b];
+}
 // An app that declares a HEAP is not required to declare the resources inside it: useHeap: says the
 // encoder may reach any of them indirectly, through an argument buffer or a bindless slot, and Metal
 // keeps the heap alive and resident for the command buffer's lifetime. Every useHeap:/useHeaps:
@@ -5257,7 +5271,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     __unsafe_unretained NVMTLBuffer *b = (__bridge NVMTLBuffer *)(__bridge void *)ib;
     if (__builtin_expect(!b, 0)) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
     if (__builtin_expect(b != _lastRetainedIb, 0)) {
-        nvmtl_retain_resource(_cb, b);
+        nvmtl_retain_buffer_ro(_cb, b);
         _lastRetainedIb = b;
     }
     if (__builtin_expect(nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b), 0)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
@@ -5387,7 +5401,7 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
     [self nvmtlHzForceFull];
-    nvmtl_retain_resource(_cb, nb);
+    nvmtl_retain_buffer_ro(_cb, nb);
     if (!_begun) { nvlog("drawPrimitives:indirectBuffer: no render pass"); return; }
     if (![self nvmtlBindSamplerPipelineForType:type]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
@@ -5401,8 +5415,8 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     NVMTLBuffer *ni = (NVMTLBuffer *)idx, *nb = (NVMTLBuffer *)buf;
     if (!ni || !nb) { nvlog("drawIndexedPrimitives:indirectBuffer: nil"); return; }
     [self nvmtlHzForceFull];
-    nvmtl_retain_resource(_cb, ni);
-    nvmtl_retain_resource(_cb, nb);
+    nvmtl_retain_buffer_ro(_cb, ni);
+    nvmtl_retain_buffer_ro(_cb, nb);
     if (!_begun) { nvlog("drawIndexedPrimitives:indirectBuffer: no render pass"); return; }
     if (![self nvmtlBindSamplerPipelineForType:type]) return;
     nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
@@ -7353,7 +7367,7 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
                          threadsPerThreadgroup:(MTLSize)tg {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("dispatchThreadgroupsWithIndirectBuffer: nil"); return; }
-    nvmtl_retain_resource(_cb, nb);
+    nvmtl_retain_buffer_ro(_cb, nb);
     if (_ps && _ps->_noop) return;
     // a pipeline with only compiled machine code has no Vulkan pipeline to run an indirect dispatch on
     if (_ps && _ps->_sassOnly) {
@@ -7479,7 +7493,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     NVMTLBuffer *s = (NVMTLBuffer *)src, *d = (NVMTLBuffer *)dst;
     if (!s || !d) { nvlog("blit copyFromBuffer: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:s];
+    nvmtl_retain_buffer_ro(_cb, s);
     [_cb->_resources addObject:d];
     if (d->_swc) d->_swcGpuWritten = 1;
     if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &s->_b, so, &d->_b, dof, size)) nvlog("blit copyFromBuffer: FAILED");
@@ -7623,7 +7637,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
         nvlog("blit copyFromBuffer:toTexture: a 4:2:2 copy must be whole-width rows of level 0 - REFUSED"); return; }
     NVMTLBuffer *sc = nvmtl_icb_scratch_bytes((NSUInteger)w * size.height * 4u);
     if (!sc) { nvlog("blit copyFromBuffer:toTexture: 4:2:2 scratch FAILED"); return; }
-    nvmtl_retain_resource(_cb, sc); nvmtl_retain_resource(_cb, b);
+    nvmtl_retain_resource(_cb, sc); nvmtl_retain_buffer_ro(_cb, b);
     if (nvmtl_vk_cmd_y422_convert(&_cb->_c, &b->_b, so, row, &sc->_b, w, (uint32_t)size.height, (uint32_t)t->_fmt)) {
         nvlog("blit copyFromBuffer:toTexture: the 4:2:2 conversion pass was refused (offset/pitch must be multiples of 4, pitch >= 2*width) - nothing copied"); return; }
     t->_y422GpuWritten = YES;
@@ -7640,7 +7654,7 @@ static BOOL nvmtl_rb_root(NVMTLTexture *t) { return t && (t->_parent ?: t)->_rbS
     NVMTLBuffer *b = (NVMTLBuffer *)src; NVMTLTexture *t = (NVMTLTexture *)dst;
     if (!b || !t) { nvlog("blit copyFromBuffer:toTexture: nil"); return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-    [_cb->_resources addObject:b];
+    nvmtl_retain_buffer_ro(_cb, b);
     [_cb->_resources addObject:t];
     if (nvmtl_rb_root(t) && [t nvi]->mtl_type != 7 && size.depth == 1) {   // buffer bytes are Metal's BGR10A2 layout
         NVMTLTexture *tmp = nvmtl_rb_temp(_cb, t.device, size.width, size.height);
@@ -9208,6 +9222,9 @@ static void nvmtl_buffer_sync_out(NVMTLBuffer *b)
     }
     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
     const uint64_t t0 = nvmtl_perf_now();
-    memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
+    /* Skip writeback when GPU left the buffer unmodified (protects read-only PROT_READ
+     * host pages bound to shaders and avoids unnecessary dirty cache-line writes). */
+    if (memcmp(b->_hostPtr, b->_b.map, b->_hostLen) != 0)
+        memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
 }
