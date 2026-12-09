@@ -106,7 +106,7 @@ if [ "$(/usr/bin/uname -r | /usr/bin/awk -F. '{print $1}')" -ge 25 ]; then
     ELIDE_ARGS+=(--elide-identifier com.apple.driver.AppleCentauriManager --elide-identifier com.apple.driver.AppleSunrise)
 fi
 /usr/bin/kmutil create -n aux --no-variant-extension -z --force \
-    "${ELIDE_ARGS[@]}" \
+    ${ELIDE_ARGS[@]+"${ELIDE_ARGS[@]}"} \
     -k "$KERNEL" -B "$BOOTKC" -S "$SYSKC" \
     -r /Library/Extensions -A "$TMPKC"
 
