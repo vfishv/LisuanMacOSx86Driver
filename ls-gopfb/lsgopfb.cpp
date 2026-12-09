@@ -225,7 +225,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.21", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.22", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -755,12 +755,23 @@ public:
 
 private:
 
-    void applyVsyncOnFlip(bool enable) const {
+    void applyVsyncOnFlipLocked(bool enable) const {
         if (!fMmio || fPortIdx >= 4u) return;
         const uint32_t off = kSrOffTable[fPortIdx] + kRegSr2fOff;
         uint8_t cur  = mmioR8(off);
         uint8_t want = enable ? (uint8_t)(cur | 0x01u) : (uint8_t)(cur & ~0x01u);
         if (want != cur) mmioW8(off, want);
+    }
+
+    void applyVsyncOnFlip(bool enable) const {
+        if (!fMmio || fPortIdx >= 4u) return;
+        if (fCursorLock) {
+            IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
+            applyVsyncOnFlipLocked(enable);
+            IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        } else {
+            applyVsyncOnFlipLocked(enable);
+        }
     }
 
     static uint32_t alignPitch(uint32_t w) {
@@ -814,8 +825,10 @@ private:
         uint32_t r0 = mmioR32(fPlnsOff + kRegPlnsMmio0);
         mmioW32(fPlnsOff + kRegPlnsMmio0, r0 | (1u << 2)); /* Cs_Stop_Req = 1 */
         mmioW32(fPlnsOff + kRegPlnsMmio9, 0u);             /* Cs_En = 0 */
+        /* Preserve pending low-16 trigger bits (e.g. bit 0 Epl0_Sw_Flip_Trig, bit 7 Gam_Sw_Flip_Trig)
+         * matching Linux disp_pipe.c:383-384 crtc_write_field / disp_reg.h:47-53. */
         uint32_t r1 = mmioR32(fPlnsOff + kRegPlnsMmio1);
-        mmioW32(fPlnsOff + kRegPlnsMmio1, (r1 & 0xFFFF0000u) | (1u << 18) | (1u << 2));
+        mmioW32(fPlnsOff + kRegPlnsMmio1, r1 | (1u << 18) | (1u << 2));
         fCurHwEnabled = false;
     }
 
@@ -873,8 +886,12 @@ private:
         mmioW32(fPlnsOff + kRegPlnsMmioC, rC);
         mmioW32(fPlnsOff + kRegPlnsMmioF, rF);
 
+        /* Preserve pending low-16 trigger bits (especially bit 0 Epl0_Sw_Flip_Trig):
+         * Linux disp_crtc.c:566 proves writing 0 clears bit 0 and disp_pipe.c:383-384 uses
+         * crtc_write_field RMW. Masking with 0xFFFF0000u wiped Epl0_Sw_Flip_Trig on every cursor
+         * move, causing waitFlipReady() to return early and overwrite the active frontbuffer. */
         uint32_t r1 = mmioR32(fPlnsOff + kRegPlnsMmio1);
-        mmioW32(fPlnsOff + kRegPlnsMmio1, (r1 & 0xFFFF0000u) | (1u << 18) | (1u << 2));
+        mmioW32(fPlnsOff + kRegPlnsMmio1, r1 | (1u << 18) | (1u << 2));
         fCurHwEnabled = true;
     }
 
@@ -1012,10 +1029,20 @@ private:
     IOReturn flipToOffset(uint64_t vramOff) {
         if (!fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
         if (vramOff != fBar0Off && vramOff != fBackOff) return kIOReturnBadArgument;
-        applyVsyncOnFlip(gLsGopVsyncFlip != 0);
-        mmioW32(fPlnsOff + 0x44u, (uint32_t)((vramOff >> 5) & 0x7fffffffu));
-        uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
-        mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
+        /* Serialize shared SR_2F + Reg_Plns_Mmio_1 RMW with interrupt-context hardware cursor updates. */
+        if (fCursorLock) {
+            IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
+            applyVsyncOnFlipLocked(gLsGopVsyncFlip != 0);
+            mmioW32(fPlnsOff + 0x44u, (uint32_t)((vramOff >> 5) & 0x7fffffffu));
+            uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
+            mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
+            IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        } else {
+            applyVsyncOnFlipLocked(gLsGopVsyncFlip != 0);
+            mmioW32(fPlnsOff + 0x44u, (uint32_t)((vramOff >> 5) & 0x7fffffffu));
+            uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
+            mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
+        }
         return kIOReturnSuccess;
     }
 
@@ -1907,7 +1934,7 @@ public:
             fSleepTap = addFramebufferNotification(&LsGopFB::sleepTap, this, nullptr);
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.21 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.22 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -2007,7 +2034,7 @@ public:
         if (fMmio && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            LSFB_LOG("v1.2.21 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
+            LSFB_LOG("v1.2.22 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
                   'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
@@ -2080,7 +2107,7 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.21 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.22 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                  gLsGopHwVsync, gLsGopHwHpd,
