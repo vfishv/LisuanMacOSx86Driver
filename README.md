@@ -1,8 +1,8 @@
-# Lisuan LX 7G100 创始版 — macOS 15 (x86_64) GPU Driver Stack
+# Lisuan LX 7G100 创始版 — macOS 15 / 26 (x86_64) GPU Driver Stack
 
 **中文** | [English](README_EN.md)
 
-> 面向 **砺算科技（Lisuan Tech）LX 7G100 创始版（Founders Edition）**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，固件 `v2.7.2_80a8b7`）的 macOS 15 Sequoia x86_64 全栈开源显卡驱动、Metal 3 / Vulkan 1.3 渲染管线、VideoToolbox 硬件视频解码与原生硬件监控应用。
+> 面向 **砺算科技（Lisuan Tech）LX 7G100 创始版（Founders Edition）**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，固件 `v2.7.2_80a8b7`）的 macOS 15 Sequoia / macOS 26 Tahoe x86_64 全栈开源显卡驱动、Metal 3 / Metal 4 / Vulkan 1.3 渲染管线、VideoToolbox 硬件视频编解码与原生硬件监控应用。
 >
 > **交流群（QQ）**：`1125744009`
 
@@ -13,9 +13,9 @@
 | 项目 | 已验证版本 |
 |---|---|
 | **显卡型号** | **砺算科技 LX 7G100 创始版**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，FW `v2.7.2_80a8b7`） |
-| **操作系统** | **macOS 15.7.9 Sequoia**（Build `24G830`，x86_64） |
+| **操作系统** | **macOS 15.7.9 Sequoia**（Build `24G830`，x86_64）· **macOS 26.7.3 Tahoe**（Build `25G342`，x86_64） |
 | **黑苹果引导** | **OpenCore `1.0.8`**（`REL-108-2026-09-27`） |
-| **Xcode / SDK / KDK** | **Xcode `26.3`**（`17C529`）· **macOS SDK `26.2`**（`25C58`）· **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** |
+| **Xcode / SDK / KDK** | **Xcode `26.3`**（`17C529`）· **macOS SDK `26.2`**（`25C58`）· **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** |
 | **必需 `boot-args`** | `amfi=0x80 amfi_get_out_of_my_way=0x1`（见下方说明与 [how2Build.md](how2Build.md)） |
 | **官方 Ubuntu 驱动** | [砺算科技驱动下载中心（Linux / Ubuntu）](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) |
 

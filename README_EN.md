@@ -1,8 +1,8 @@
-# Lisuan LX 7G100 Founders Edition — macOS 15 (x86_64) GPU Driver Stack
+# Lisuan LX 7G100 Founders Edition — macOS 15 / 26 (x86_64) GPU Driver Stack
 
 **English** | [中文](README.md)
 
-> Full-stack open-source macOS 15 Sequoia (`x86_64`) GPU driver, Metal 3 / Vulkan 1.3 rendering pipeline, VideoToolbox hardware video decode/encode engine, and native hardware monitor app for the **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`).
+> Full-stack open-source macOS 15 Sequoia / macOS 26 Tahoe (`x86_64`) GPU driver, Metal 3 / Metal 4 / Vulkan 1.3 rendering pipeline, VideoToolbox hardware video decode/encode engine, and native hardware monitor app for the **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`).
 >
 > **Community Group (QQ)**: `1125744009`
 
@@ -13,9 +13,9 @@
 | Item | Verified Version |
 |---|---|
 | **GPU Model** | **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`) |
-| **Operating System** | **macOS 15.7.9 Sequoia** (Build `24G830`, `x86_64`) |
+| **Operating System** | **macOS 15.7.9 Sequoia** (Build `24G830`, `x86_64`) · **macOS 26.7.3 Tahoe** (Build `25G342`, `x86_64`) |
 | **Bootloader** | **OpenCore `1.0.8`** (`REL-108-2026-09-27`) |
-| **Xcode / SDK / KDK** | **Xcode `26.3`** (`17C529`) · **macOS SDK `26.2`** (`25C58`) · **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** (also builds on Xcode 16.4 / macOS 15.5 SDK in CI) |
+| **Xcode / SDK / KDK** | **Xcode `26.3`** (`17C529`) · **macOS SDK `26.2`** (`25C58`) · **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** (also builds on Xcode 16.4 / macOS 15.5 SDK in CI) |
 | **Required `boot-args`** | `amfi=0x80 amfi_get_out_of_my_way=0x1` (see notes below and [how2Build.md](how2Build.md)) |
 | **Official Ubuntu Driver** | [Lisuan Tech Driver Download Center (Linux / Ubuntu)](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) |
 
