@@ -15,7 +15,7 @@
 | **GPU Model** | **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`) |
 | **Operating System** | **macOS 15.7.9 Sequoia** (Build `24G830`, `x86_64`) · **macOS 26.7.3 Tahoe** (Build `25G342`, `x86_64`) |
 | **Bootloader** | **OpenCore `1.0.8`** (`REL-108-2026-09-27`) |
-| **Xcode / SDK / KDK** | **Xcode `26.3`** (`17C529`) · **macOS SDK `26.2`** (`25C58`) · **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** (also builds on Xcode 16.4 / macOS 15.5 SDK in CI) |
+| **Xcode / SDK / KDK** | **Xcode `26.6`** (`17F113`) · **macOS SDK `26.5`** (`25F70`) · **Apple Clang `21.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** (also builds on Xcode 16.4 / macOS 15.5 SDK in CI) |
 | **Required `boot-args`** | `amfi=0x80 amfi_get_out_of_my_way=0x1` (see notes below and [how2Build.md](how2Build.md)) |
 | **Official Ubuntu Driver** | [Lisuan Tech Driver Download Center (Linux / Ubuntu)](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) |
 

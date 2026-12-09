@@ -1,7 +1,7 @@
 # Lisuan LX 7G100 — macOS 26 (Tahoe) 优化与待办清单
 
 > **创建日期**：2026-12-08（最近更新：2026-12-09）  
-> **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.3 (`17C529`)** · **`MacOSX26.2.sdk`** · **`KDK_26.7.3_25G342.kdk`**  
+> **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
 > **基准提交**：`02638aa`（`main`）  
 > **关联文档**：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 

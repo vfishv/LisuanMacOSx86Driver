@@ -15,7 +15,7 @@
 | **显卡型号** | **砺算科技 LX 7G100 创始版**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，FW `v2.7.2_80a8b7`） |
 | **操作系统** | **macOS 15.7.9 Sequoia**（Build `24G830`，x86_64）· **macOS 26.7.3 Tahoe**（Build `25G342`，x86_64） |
 | **黑苹果引导** | **OpenCore `1.0.8`**（`REL-108-2026-09-27`） |
-| **Xcode / SDK / KDK** | **Xcode `26.3`**（`17C529`）· **macOS SDK `26.2`**（`25C58`）· **Apple Clang `17.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** |
+| **Xcode / SDK / KDK** | **Xcode `26.6`**（`17F113`）· **macOS SDK `26.5`**（`25F70`）· **Apple Clang `21.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** |
 | **必需 `boot-args`** | `amfi=0x80 amfi_get_out_of_my_way=0x1`（见下方说明与 [how2Build.md](how2Build.md)） |
 | **官方 Ubuntu 驱动** | [砺算科技驱动下载中心（Linux / Ubuntu）](https://www.lisuantech.com/driving-center/download?type1=4&type2=7&type3=2) |
 
