@@ -166,6 +166,7 @@ extern id gNVMTLMainDevice;
 - (void)nvmtlReserveQueue;
 - (void)nvmtlReleaseReservation;
 - (void)nvmtlRecordWait:(id)event value:(uint64_t)value;
+- (void)nvmtlPrependWait:(id)event value:(uint64_t)value;
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value;
 - (void)nvmtlSubmitWithEvents;
 - (BOOL)nvmtlAdvancePart;

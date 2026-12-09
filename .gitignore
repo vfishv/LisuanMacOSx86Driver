@@ -43,6 +43,7 @@ ls-audio/test_lsaudio_offline
 ls-metal-plugin/build/
 ls-metal-plugin/test_nvmtl_live
 ls-metal-plugin/stage2_metal_test
+ls-metal-plugin/test_metal4
 ls-vk-bridge/xlate-target/
 ls-vk-bridge/stage0_test
 ls-vk-bridge/stage1b_triangle

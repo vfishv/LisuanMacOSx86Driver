@@ -817,6 +817,20 @@ static int nvmtl_skip_empty_on(void) {
     NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
     part->waitEvent = event; part->value = value; [_parts addObject:part];
 }
+// Insert a queue-level wait before any already-recorded parts or open command stream of an uncommitted
+// command buffer (used by Metal 4's MTL4CommandQueue waitForEvent: coalescing).
+- (void)nvmtlPrependWait:(id)event value:(uint64_t)value {
+    if (!event || _committed) return;
+    if (nvmtl_g79_on(NVMTL_G79_EV) && [event respondsToSelector:@selector(signaledValue)]
+        && ((uint64_t(*)(id,SEL))objc_msgSend)(event, @selector(signaledValue)) >= value) {
+        nvmtl_g79_count(G79C_WAITHELD);
+        return;
+    }
+    NVMTLSubmissionPart *part = [NVMTLSubmissionPart new];
+    part->waitEvent = event; part->value = value;
+    if (!_parts) _parts = [NSMutableArray new];
+    [_parts insertObject:part atIndex:0];
+}
 - (void)nvmtlRecordSignal:(id)event value:(uint64_t)value {
     if (!event || _committed) return;
     if (nvmtl_g79_on(NVMTL_G79_EV)) {

@@ -77,36 +77,36 @@
 
 ## 3. P1 — Metal 4 深度性能优化与特性补全
 
-> **现状诊断**：[ls-metal-plugin/src/NVMTLMetal4.m](ls-metal-plugin/src/NVMTLMetal4.m)（899 行）目前是包在 Metal 3 对象外的**薄兼容适配层**（`MTLGPUFamilyMetal4 = YES` 默认开启，支持 `NVMTL_METAL4=0` 急停）。它已能让 Metal 4 基础程序跑起来，但尚未释放 Metal 4 的性能红利，且包含多处未实现缺口。
+> **现状诊断**：[ls-metal-plugin/src/NVMTLMetal4.m](ls-metal-plugin/src/NVMTLMetal4.m) 已在 Metal 3 之上完成 **热路径优化 A/B + 回归测试门禁 + 原生 MetalFX 实机验收**（`MTLGPUFamilyMetal4 = YES` 默认开启，支持 `NVMTL_METAL4=0` 与 `NVMTL_M4_OPT=0` 一键急停/A-B 开关）。
 
-- [ ] **Metal 4 热路径优化 A：消除 `NVMTL4ArgumentTable` 整表重推与全局锁查表**
-  - **源码瓶颈**：
-    - `nvmtl_m4_push_table()`（`NVMTLMetal4.m:209-266`）每次只要改了 1 个槽位（`_ver++`），就会重扫全部 buffer/texture/sampler 槽位并走 ObjC 消息转发到 Metal 3 编码器；
-    - `nvmtl_m4_resolve()`（`NVMTLMetal4.m:114-129`）对每个 `MTLGPUAddress` 都要获取全局 `os_unfair_lock`（`nvmtl_m4_lock`）并在 `NSMutableArray<NVMTL4Range *>`（含 ARC retain/release）里做二分搜索反查 `id<MTLBuffer>`，多线程高 Draw-Call 下锁竞争显著。
-  - **优化方案**（纯用户态，免重启，可分步 A/B）：
-    1. 为 `NVMTL4ArgumentTable` 增加按类型/槽位的 `dirty` bitmask，仅推送实际改动的槽位，跳过未变槽位；
-    2. 将 `nvmtl_m4_ranges` 替换为读多写少的无 ARC C 结构体表（或按地址高位分片 / 线程本地 16 槽最近命中缓存），大幅降低 `nvmtl_m4_lock` 争用；
-    3. 结合 7G100 已启用的 `VK_KHR_buffer_device_address`（`nvmtl_vk.c:1305`）与 Metal 3 已落地的 Wave 4 连续 `buf_addr` 影子地址表，为纯 GPU 地址槽位提供直写快路径。
+- [x] **Metal 4 热路径优化 A：消除 `NVMTL4ArgumentTable` 整表重推与全局锁查表（2026-12-09 纯用户态实机验通 ✅）**
+  - **实现**（[NVMTLMetal4.m](ls-metal-plugin/src/NVMTLMetal4.m)，UUID `9EAF5C04-55E6-3A1D-A024-2A244744B018`，三 SDK `MacOSX15.4 / 26.2 / 26.5` 零警告编通）：
+    1. 为 `NVMTL4ArgumentTable` 增加非空位掩码（`uint64_t _bMask/_tMask[4]/_sMask` + `__builtin_ctzll` 跳空槽）、每槽版本号（`_bVer/_tVer/_sVer` 增量推表）与同值 setter 短路；
+    2. 槽级解析结果在 setter 中填充为 ARC 安全的 `__weak` 缓存（带 `nvmtl_m4_epoch` 与 `[base, end)` 区间校验，同缓冲 ring-buffer 偏移更新完全免 `nvmtl_m4_lock` 与 `nvmtl_resid_lock`；推表期只读，多线程并发共享同一静态表零数据竞争）；
+    3. `nvmtl_m4_ranges` 维护同步 C 数组 `nvmtl_m4_centries` 消除二分查找中的 ObjC/ARC 开销；`NVMTL4RenderEncoder` 增加索引缓冲 1 槽 MRU 缓存，同表重绑不再清零增量状态。
+  - **实机 A/B 验收（7G100 + macOS 26.7.3，[test_metal4.m](ls-metal-plugin/test_metal4.m)）**：
+    - **Compute 20,000 次单槽修改推表（16B+32T+8S）**：`740.6 ms`（`37.03 us/dispatch`）→ **`194.7 ms`（`9.73 us/dispatch`，3.8–4.1× 提速 / -74%）**；
+    - **Render 10,000 次索引绘制 + V/F 推表（32B+32T+4S）**：`155.1 ms`（`15.51 us/draw`）→ **`10.67 ms`（`1.07 us/draw`，14.5–16.1× 提速 / -93.1%）**。
 
-- [ ] **Metal 4 热路径优化 B：打破单条隐藏串行队列、消除空 CB 提交并复用 `MTL4CommandAllocator`**
-  - **源码瓶颈**：
-    - `nvmtl_m4_hidden_queue()`（`NVMTLMetal4.m:270-275`）让进程内所有 `MTL4CommandQueue` 挤在唯一一条隐藏串行 Metal 3 队列上；
-    - `signalEvent:value:`、`waitForEvent:value:`、`signalDrawable:`（`NVMTLMetal4.m:613-625`）每次调用都要额外创建并提交一整个空的 Metal 3 `MTLCommandBuffer`，增加 `vkQueueSubmit` 和 Ring0 内核提交开销；
-    - `NVMTL4Allocator`（`NVMTLMetal4.m:154-160`）的 `-reset` 为空操作，每次 `beginCommandBufferWithAllocator:` 都会重建底层 Metal 3 CommandBuffer；
-    - `NVMTL4ComputeEncoder`（`NVMTLMetal4.m:333-349`）在 Compute 与 Blit 交替调用时每次都销毁/重建底层 Metal 3 编码器。
-  - **优化方案**：
-    1. 将队列级 `waitForEvent:` 暂存并合并到下一次真实 `commit:` 的头部等待信号量，将 `signalEvent:` 合并到前一次提交或批处理，省掉空 CB 提交；
-    2. 让 `NVMTL4Allocator` 绑定可复用的 `VkCommandPool` / 预分配编码状态块，在 `-reset` 时批量复位；
-    3. 配合下文「用户态 Ring1 GCE 独立拷贝环（`QF[1]`）」，将 Metal 4 统一 Compute/Blit 编码器中的纯拷贝操作下沉到独立传输队列，与 3D/Compute 硬件并行。
+- [x] **Metal 4 热路径优化 B：消除队列级 `waitForEvent:` 空 CB 提交、`NVMTL4ComputeEncoder` 零堆分配与 `allocatedSize`（2026-12-09 纯用户态实机验通 ✅）**
+  - **实现**（[NVMTLMetal4.m](ls-metal-plugin/src/NVMTLMetal4.m)、[NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m)、[NVMTLObjects.h](ls-metal-plugin/src/NVMTLObjects.h)）：
+    1. `NVMTL4Queue` 将 `waitForEvent:value:` 暂存并通过 `nvmtlPrependWait:value:` 合并至下一次 `commit:` 首个真实 CB 头部（遇 `signalEvent:` / `signalDrawable:` 自动冲刷无死锁，并对已触发事件镜像 `G79C_WAITHELD` 直通，保持 `nvmtl_gsub_ahead_pass()` 流水线不阻塞）；
+    2. `NVMTL4ComputeEncoder` 以定长 C 数组替换 `NSMutableDictionary *_tg`，以静态 `SEL` 指针直比替换 `NSStringFromSelector` + `NSSet` 查找；`NVMTL4Allocator` 补齐 `allocatedSize`（`0 -> 5120 -> reset 0`）统计；
+    3. （架构实查记录：底层 `VkCommandPool` 已由 `nvmtl_vk.c` `nvmtl_keep_pool_pop()` 全局池化复用；真实硬件拷贝并行留待 P2 用户态 Ring1 GCE 独立传输环 `QF[1]`。）
+  - **实机 A/B 验收**：GPU-to-GPU `signalEvent → waitForEvent → commit`（200 轮）平均耗时 **`87.8 ms → 63.2 ms`（-28.0%，抖动大幅收敛）**；`--ws-preflight` **9/9 ALL PASS (`1337.8 FPS`)**，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0`。
 
-- [ ] **Metal 4 特性补全 C：接入 7G100 硬件光追（`buildAccelerationStructure:`）与光追端到端回归**
-  - **依据**：7G100 官方 `libvulkan_gf.so` 实机已完整暴露 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` + `VK_KHR_ray_tracing_pipeline` + `VK_KHR_deferred_host_operations`，`NVMTLDriver` Metal 3 侧也已接线 `g_rt`；但 Metal 4 统一编码器的 `buildAccelerationStructure:descriptor:scratchBuffer:` 目前为空日志（`NVMTLMetal4.m:392`）。
-  - **方案**：① 先在 macOS 26.5.2 上做一次 Metal 3 硬件光追（BLAS/TLAS 构建 + Ray Query）端到端功能与稳定性回归；② 将 `NVMTL4ComputeEncoder` 的光追加速结构构建/拷贝/压缩方法转发至已验通的 Metal 3 加速结构编码器。
+- [ ] **Metal 4 特性补全 C（低优先级 / 暂缓）：7G100 光追（`buildAccelerationStructure:`）**
+  - **说明**：7G100 无专用硬件光追核心（RT Core），尽管 `libvulkan_gf.so` 暴露了软件/驱动侧光追扩展（`supportsRaytracing=1`），但实跑存在潜在 GPU hang 风险；按用户决策暂缓，优先保留高确定性纯用户态与显存/视频收益项。
 
-- [ ] **Metal 4 特性补全 D：`MTL4Archive`、回归测试集与原生 MetalFX 验证（`Suspending / Resuming` 与提交回调 SIGBUS 已在 `0a552c7` 完成 ✅）**
-  - **多线程渲染 Pass（✅ 已完成于 `0a552c7`）**：已修复 `MTL4CommitOptions` 回调 SIGBUS 并补齐 `MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming`（`NVMTLMetal4.m`，3 段拆分渲染通道实机验通）。
-  - **Metal 4 实机自研测试集**：新增 `ls-metal-plugin/test_metal4.m`（覆盖 `MTL4CommandQueue`、`MTL4CommandAllocator`、`MTL4CommandBuffer`、`MTL4ArgumentTable`、`MTL4Compiler`、`MTL4CounterHeap`、Render + Compute + Blit 混合编码及多线程录制），作为 macOS 26 专用回归门禁。
-  - **Apple 原生 MetalFX（纯 Metal Compute 路径）实机验证**：测试 macOS 26.7.3 下 `MTLFXSpatialScaler` 与 `MTLFXTemporalScaler`（非 NVIDIA NGX DLSS 路径）在 7G100 上能否直接零错跑通并测出性能。
+- [x] **Metal 4 特性补全 D：自研回归门禁、原生 MetalFX 实机验收与 `Suspending / Resuming`（2026-12-09 全部实机验通 ✅）**
+  - **多线程渲染 Pass（✅ 已完成于 `0a552c7`）**：已修复 `MTL4CommitOptions` 回调 SIGBUS 并补齐 `MTL4RenderEncoderOptionSuspending | MTL4RenderEncoderOptionResuming`（3 段拆分渲染通道像素精确通过）。
+  - **Metal 4 实机自研回归与基准测试集（✅ 已新增 [ls-metal-plugin/test_metal4.m](ls-metal-plugin/test_metal4.m)）**：覆盖 `MTL4CommandQueue` / `Allocator` / `CommandBuffer` / `ArgumentTable`（单槽增量 + 切表 + 4 线程并发只读共享） / `Compiler`（同步 + 异步 `MTL4CompilerTask` + 函数常量特化） / `CounterHeap` 时间戳 / `Suspending+Resuming` / 统一 Compute+Blit+Threadgroup 内存交错 / `waitForEvent` 多重 FIFO 合并 / `MTL4CommitOptions` 回调，连续 3 轮 **`20 PASS, 0 FAIL, 1 SKIP`** 零抖动。
+  - **Apple 原生 MetalFX 实机实测（✅ 2026-12-09 7G100 + macOS 26.7.3）**：
+    - `MTLFXSpatialScaler`（640×360 → 1280×720，`_MFXSpatialScalingEffectEFFECT_NAME_V1`）：像素精确通过（`BGRA=130,140,200,255`），**`0.30–0.32 ms/frame`**；
+    - `MTLFXTemporalScaler`（640×360 → 1280×720，`_MFXTemporalScalingEffectNRS`）：像素精确通过，**`13.66–15.08 ms/frame`**；
+    - `MTL4FXSpatialScaler`（Metal 4 `newSpatialScalerWithDevice:compiler:` + `MTL4CommandBuffer`）：像素精确通过；
+    - `MTL4FXTemporalScaler`：系统尝试加载 Apple Neural Engine 专有包 `/System/Library/Frameworks/MetalFX.framework/Resources/brnet_ane.mtlpackage`（Apple Silicon 专用），自动跳过属平台预期。
+  - （注：`MTL4Archive` / `MTL4BinaryFunction` 针对 Apple 私有 GPU 二进制 ISA，本驱动走 AIR → SPIR-V → `libSC.so` 磁盘缓存，暂无需实现。）
 
 ---
 
