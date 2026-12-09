@@ -1358,6 +1358,7 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
     [cb->_surfOverwrites addObject:r];
 }
 static BOOL nvmtl_surface_check_writers(NVMTLCommandBuffer *cb, NVMTLTexture *t, NVMTLCommandBuffer *__autoreleasing *foreignOut);
+static void nvmtl_wait_unsubmitted_texture(NVMTLTexture *t);
 static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
@@ -1367,8 +1368,15 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     NVMTLCommandBuffer *other = nil;
-    if (nvmtl_surface_check_writers(cb, r, &other)) return;
+    if (nvmtl_surface_check_writers(cb, r, &other)) {
+        if (r->_vramOn && r->_i.layout == 0u) r->_i.layout = 1u; /* VK_IMAGE_LAYOUT_UNDEFINED -> GENERAL */
+        return;
+    }
     if (other) [other waitUntilCompleted];
+    // If this surface's CPU seed moved (meaning nvmtlSurfaceIn is about to submit an upload onto
+    // g_queue), ensure any committed-but-unsubmitted command buffer sampling it submits first.
+    if (r->_surf && (!r->_surfSynced || IOSurfaceGetSeed(r->_surf) != r->_surfSeed))
+        nvmtl_wait_unsubmitted_texture(r);
     [t nvmtlSurfaceIn];
 }
 static unsigned nvmtl_surf_id(NVMTLTexture *t) { NVMTLTexture *r = (t && t->_parent) ? t->_parent : t; return (r && r->_surf) ? (unsigned)IOSurfaceGetID(r->_surf) : 0u; }
@@ -1762,19 +1770,43 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
     static dispatch_queue_t queue; static dispatch_once_t once;
     dispatch_once(&once, ^{ queue = dispatch_queue_create("nvmtl.surface-remark", DISPATCH_QUEUE_SERIAL); });
     dispatch_async(queue, ^{
-        int marked = 1;
-        for (int i = 0; i < 50 && marked > 0; i++) {
+        for (int i = 0; i < 50; i++) {
             if (i) usleep(2000);
-            if (IOSurfaceGetSeed(r->_surf) != seed) return;
-            marked = nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
-        }
-        if (marked) return;
-        @synchronized (nvmtl_surface_sync(r)) {
-            if (r->_surfSeed != seed) return;
-            const uint32_t now = IOSurfaceGetSeed(r->_surf);
-            r->_surfSeed = now; r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, now);
+            int marked = -1;
+            @synchronized (nvmtl_surface_sync(r)) {
+                if (!r->_surf || r->_surfSeed != seed || IOSurfaceGetSeed(r->_surf) != seed) return;
+                // Non-blocking tryOnly mark: safe under nvmtl_surface_sync(r) and keeps kernel seed bump
+                // atomic with r->_surfSeed / nvmtl_vram_tag updates so nvmtlSurfaceIn never observes drift.
+                marked = nvmtl_vk_surface_dirty_try((uint32_t)IOSurfaceGetID(r->_surf), (uint32_t)r->_plane);
+                if (!marked) {
+                    const uint32_t now = IOSurfaceGetSeed(r->_surf);
+                    r->_surfSeed = now; r->_surfGen = nvmtl_vram_tag_bump(r->_surf, r->_plane, now);
+                    return;
+                }
+            }
+            if (marked < 0) return;
         }
     });
+}
+// Stage 5B scanout-only publish (never calls IOSurfaceLock or takes IOAccel family lock).
+// Used in nvmtl_ws_part_landed when a known scanout surface could not be fused (fo.kind != 2)
+// so LsDRM receives the new VRAM offset BEFORE nvmtl_ws_release clears the kernel GPU_MARK.
+- (BOOL)nvmtlSurfaceOutScanoutOnly {
+    NVMTLTexture *r = _parent ? _parent : self;
+    if (!r->_surf || r->_vramOn || r->_plane != 0) return NO;
+    @synchronized (nvmtl_surface_sync(r)) {
+        if (![r nvmtlSurfaceCopyable]) return NO;
+        uint32_t pubSeed = IOSurfaceGetSeed(r->_surf);
+        uint64_t pubGen = 0;
+        if (nvmtl_ls_scanout_try_publish(r->_q, &r->_i, (uint32_t)IOSurfaceGetID(r->_surf),
+                                         pubSeed, IOSurfaceGetBytesPerRowOfPlane(r->_surf, 0), &pubGen) == 0) {
+            r->_surfSeed = pubSeed;
+            r->_surfSynced = YES;
+            r->_zcGen = pubGen;
+            return YES;
+        }
+        return NO;
+    }
 }
 // dirtied: the commit already marked this surface's shared VRAM newest in the kernel (WindowServer, with an accelerator
 // whose page-off waits for the GPU). It is marked again in case a CPU lock paged it off since, but only if the accelerator
@@ -2104,6 +2136,9 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
             (unsigned long)region.size.height, (unsigned long)region.origin.x, (unsigned long)region.origin.y, (unsigned long)level, (unsigned long)row,
             [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
       g_trace_mute = was; }
+    // Drain any committed-but-unsubmitted command buffer referencing this texture so this direct
+    // upload never jumps ahead of an earlier frame's pvkQueueSubmit in g_queue.
+    nvmtl_wait_unsubmitted_texture(self);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
     if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
@@ -2121,6 +2156,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         if (bb.storageMode == MTLStorageModeManaged) [bb didModifyRange:NSMakeRange(at, len)];
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
+    nvmtl_wait_unsubmitted_texture(self);
     if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
     nvk_image *im = [self nvi]; BOOL vol = im->mtl_type == 7; NSUInteger nz = vol ? (region.size.depth ? region.size.depth : 1) : 1;
     if (!vol && (region.size.depth > 1 || region.origin.z)) { nvlog("replaceRegion:slice: depth %lu@z%lu on a non-3D texture — REFUSED", (unsigned long)region.size.depth, (unsigned long)region.origin.z); return; }
