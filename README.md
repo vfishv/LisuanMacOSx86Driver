@@ -8,13 +8,6 @@
 
 ---
 
-# 目前的问题
-
-- 调整显示器分辨率可能导致黑屏或闪烁（如切换 Dell 显示器分辨率时出现闪烁）
-- 高负载 3D / WebGL 游戏（如 Saltline / Aquarium）与双屏 4K@120Hz 桌面在 `LsDRM 1.3.50` + `LsGopFB 1.2.21` + `LsAccel 1.1.14` + `LsAudio 1.0.4` + `NVMTLDriver DF7753D7` + `libvulkan_lisuan C41CDE64` + `liblsvt_h264 4805B8D2` 下已实现零死机/零 watchdog、**`LsDRM 1.3.50` + `liblsvt_h264 4805B8D2` VPU 硬件稳定性根治（64 KiB SysMem BO 对齐消除 720p 等参考帧 MHB L2 Page Fault 风暴 + VC9000D/E 12-bank MHB flush `get_addr_2k` 与操作码级精确修补消除 `BAR0[0x0]` 越界写 + VCMD 异常自动复位 `debug.lsdrm_vpu_err_resets=0`）**、**`LsDRM 1.3.49` 无锁 tiled 扫描输出与 WindowServer 活跃期 Ring0 限流（`debug.lsdrm_ws_app_cap=1`）**、**`WindowServer` 中间合成表面零拷贝（消除 4K/2K `5.2 GB` 无用 CPU 回读 `memcpy -99.3%` + Ring1 GCE 2D Tiled 直扫 BAR0 兜底 + `debug.lsdrm_irq_spin_us=20` 缩短 MSI 忙等，桌面输出 `62.4 → 146.4 fps (2.35×)`、单帧 CPU `-64%`、单帧 GPU `-85%`、主线程空闲余量 `4% → 53.3%`）**、**VPU 拆锁脱离全局 `gLock`（VC9000D + VC9000E + Ring0 3D + Ring1 GCE 四路真正硬件并行）+ 200 µs 亚毫秒 VCMD 等待**、硬件 DCC/CF 压缩池 + 64 KiB 大页 + 双向量 MSI（Vector 0 围栏快路径 + Vector 1 MHB 故障/热告警/可选显示中断）+ A1 硬件时钟门控 + MCU Boost（`1836 → 1998 MHz`）+ Guilty VM 隔离 + `os_wait_from_cpu` 挂死盲区修补、**2D Tiled 跨进程 `IOSurface` 共享显存开机默认启用（`debug.lsdrm_surfshare=1`，`row % 32` 全 7 组 `dst_sub256` 32B 步长硅片验通，含沙箱 `ls_nvk_surfshare_caps` 探测与 `pipe()` 占位 fd 回退让 Chrome/Electron/Safari 全命中）+ Ring1 GCE 硬件 2D 宏块/子块解块 `pageoff` + `SURF_PUBLISH` VA 区间精准失效（`pub_cache_hits` 命中率 `1.81% → 99.95%`）**、**四波高 Draw-Call 优化 + `IOSurfaceCopyValue`/`CFSTR`/无锁 `_surfMonitor` 热路径瘦身（Chrome WebGL Aquarium 10,000 条鱼 `10 → 60 FPS` / `6.0×`、30,000 条鱼实机达 `25–26 FPS`，10k-draw 编码 `19.4×` / `132.2 FPS`，IOSurface 绑定 `2.70×`）**、DP VESA Full Range 全范围显色、按需热插拔 DP/HDMI 硬件音频与白名单零排除（`*`）；`NVMTLDriver` 已合入跨进程单平面 `IOSurface` 同步发布顺序加固与 PCIe `maxTransferRate` 带宽回退，剩余待办详见下方功能列表与 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
-
----
-
 ## 实测软硬件环境
 
 | 项目 | 已验证版本 |
