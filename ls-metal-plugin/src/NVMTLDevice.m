@@ -3125,6 +3125,27 @@ static NSUInteger nvmtl_pso_cache_cap(void) {
 - (BOOL)supportsRenderDynamicLibraries { return YES; }
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)lib error:(NSError **)err { return nvmtl_new_dylib(lib, err); }
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)err { return nvmtl_new_dylib_url(url, err); }
+// Override _MTLDevice's MTLLoader-backed dynamic-library loaders: GPUToolsCapture calls
+// loadDynamicLibrariesForFunction:insertLibraries:error: during pipeline creation, and
+// Apple's MTLLoader dereferences [NVMTLFunction libraryData] (NULL on non-Apple functions -> SIGSEGV).
+- (NSArray *)loadDynamicLibrariesForComputeDescriptor:(MTLComputePipelineDescriptor *)desc error:(NSError **)err {
+    (void)desc; (void)err; return @[];
+}
+- (NSArray *)loadDynamicLibrariesForComputeDescriptor:(MTLComputePipelineDescriptor *)desc options:(MTLPipelineOption)opts error:(NSError **)err {
+    (void)desc; (void)opts; (void)err; return @[];
+}
+- (NSArray *)loadDynamicLibrariesForFunction:(id<MTLFunction>)fn insertLibraries:(NSArray *)ins error:(NSError **)err {
+    (void)fn; (void)err; return ins.count ? [ins copy] : @[];
+}
+- (NSArray *)loadDynamicLibrariesForFunction:(id<MTLFunction>)fn insertLibraries:(NSArray *)ins options:(MTLPipelineOption)opts error:(NSError **)err {
+    (void)fn; (void)opts; (void)err; return ins.count ? [ins copy] : @[];
+}
+- (NSArray *)loadDynamicLibrariesForFunctionDescriptor:(MTLFunctionDescriptor *)desc insertLibraries:(NSArray *)ins error:(NSError **)err {
+    (void)desc; (void)err; return ins.count ? [ins copy] : @[];
+}
+- (NSArray *)loadDynamicLibrariesForFunctionDescriptor:(MTLFunctionDescriptor *)desc insertLibraries:(NSArray *)ins options:(MTLPipelineOption)opts error:(NSError **)err {
+    (void)desc; (void)opts; (void)err; return ins.count ? [ins copy] : @[];
+}
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)err { return nvmtl_new_binary_archive(d, err); }
 - (BOOL)supportsShaderBarycentricCoordinates {
     struct nvmtl_caps c = { nvmtl_vk_barycentrics_available(), nvmtl_vk_rt_available() };

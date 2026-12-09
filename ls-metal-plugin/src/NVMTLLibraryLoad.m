@@ -2313,7 +2313,9 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
         if (fn->_airNames) return fn->_airNames;
         NSMutableDictionary *args = [NSMutableDictionary new], *members = [NSMutableDictionary new], *types = [NSMutableDictionary new];
         NSMutableDictionary *plain = [NSMutableDictionary new];
-        fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain };
+        NSMutableDictionary *paramArgs = [NSMutableDictionary new], *paramTypes = [NSMutableDictionary new];
+        fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain,
+                           @"param_args": paramArgs, @"param_types": paramTypes };
         NSString *ll = fn->_air, *fname = fn->_fname;
         if (!ll.length || !fname.length) return fn->_airNames;
         NSMutableDictionary *nodes = [NSMutableDictionary new];
@@ -2342,12 +2344,20 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
             else if ([line rangeOfString:@"!\"air.texture\""].location != NSNotFound) kind = @"texture";
             else if ([line rangeOfString:@"!\"air.sampler\""].location != NSNotFound) kind = @"sampler";
             else continue;
+            NSInteger paramIdx = -1;
+            NSRange pr = [line rangeOfString:@"!{i32 "];
+            if (pr.location != NSNotFound) paramIdx = [[line substringFromIndex:pr.location + pr.length] integerValue];
             NSInteger loc = nvmtl_air_i32_after(line, @"air.location_index");
             NSString *name = nvmtl_air_quoted_after(line, @"air.arg_name", 0);
-            if (loc < 0 || !name) continue;
+            NSString *tn = nvmtl_air_quoted_after(line, @"air.arg_type_name", 0);
+            if (paramIdx >= 0) {
+                if (name) paramArgs[@(paramIdx)] = name;
+                if (tn) paramTypes[@(paramIdx)] = tn;
+            }
+            if (loc < 0) continue;
             NSString *k = [NSString stringWithFormat:@"%@:%ld", kind, (long)loc];
-            args[k] = name;
-            NSString *tn = nvmtl_air_quoted_after(line, @"air.arg_type_name", 0); if (tn) types[k] = tn;
+            if (name) args[k] = name;
+            if (tn) types[k] = tn;
             if ([kind isEqualToString:@"buffer"]) {
                 NSString *st = nvmtl_air_node_after(line, @"air.struct_type_info", 0, NULL);
                 if (st) nvmtl_air_walk_struct(nodes, st, [NSString stringWithFormat:@"%ld", (long)loc], members, types, [NSMutableSet new]);

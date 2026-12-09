@@ -1177,8 +1177,20 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b);
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+static NVMTLTexture *nvmtl_unwrap_texture(id t) {
+    if (!t) return nil;
+    if ([t isKindOfClass:[NVMTLTexture class]]) return (NVMTLTexture *)t;
+    SEL baseSel = sel_registerName("baseObject");
+    for (int depth = 0; t && ![t isKindOfClass:[NVMTLTexture class]] && depth < 8; depth++) {
+        if (![t respondsToSelector:baseSel]) return nil;
+        t = ((id (*)(id, SEL))objc_msgSend)(t, baseSel);
+    }
+    return [t isKindOfClass:[NVMTLTexture class]] ? (NVMTLTexture *)t : nil;
+}
 static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     if (!cb || !t) return;
+    t = nvmtl_unwrap_texture(t);
+    if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf) return;
     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
@@ -1491,6 +1503,15 @@ unsigned long long nvmtl_tex_objs_live(void) {
 }
 unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
 @implementation NVMTLTexture
++ (void)load {
+    // Declare Apple private Metal protocols dynamically so MetalTools (MTL_DEBUG_LAYER=1)
+    // and MTLRenderPass*AttachmentDescriptorInternal accept unwrapped NVMTLTexture instances.
+    static const char *const kProtos[] = { "MTLTextureImplementation", "MTLTextureSPI", "MTLResourceSPI", NULL };
+    for (int i = 0; kProtos[i]; i++) {
+        Protocol *p = objc_getProtocol(kProtos[i]);
+        if (p) class_addProtocol(self, p);
+    }
+}
 // sparse textures (NVMTL_SPARSE_TEXTURES=1): where the mip tail starts, how big it is, and whether unmapped tiles read as zero
 - (NSUInteger)firstMipmapInTail { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? si->first_tail : 0; }
 - (NSUInteger)tailSizeInBytes { const nvmtl_vk_sparse_info *si = _i.sparse; return si ? (NSUInteger)si->tail_size : 0; }
@@ -1936,6 +1957,13 @@ static void nvmtl_surface_remark_later(NVMTLTexture *r, uint32_t seed) {
 - (NSUInteger)parentRelativeLevel { return _relativeLevel; }
 - (NSUInteger)parentRelativeSlice { return _relativeSlice; }
 - (NSUInteger)arrayLength { uint32_t l = _parent ? _viewSlices : ([self nvi]->layers ?: 1), t = (uint32_t)[self textureType]; return t == 6 ? l / 6 : (t == 1 || t == 3 || t == 8) ? l : 1; }
+- (NSUInteger)numFaces { MTLTextureType t = [self textureType]; return (t == MTLTextureTypeCube || t == MTLTextureTypeCubeArray) ? 6 : 1; }
+- (NSString *)formattedDescription:(NSUInteger)indent {
+    (void)indent;
+    return [NSString stringWithFormat:@"<NVMTLTexture: %p %lux%lu fmt=%lu type=%lu>",
+            (__bridge void *)self, (unsigned long)[self width], (unsigned long)[self height],
+            (unsigned long)[self pixelFormat], (unsigned long)[self textureType]];
+}
 - (NSUInteger)sampleCount { return [self nvi]->samples > 1 ? [self nvi]->samples : 1; }
 - (MTLTextureType)textureType { return (MTLTextureType)(_parent ? _viewType : [self nvi]->mtl_type); }
 - (MTLPixelFormat)pixelFormat { return _fmt ? _fmt : MTLPixelFormatRGBA8Unorm; }
@@ -2736,6 +2764,20 @@ static MTLBindingAccess nvmtl_access_for(id a) {
     return MTLBindingAccessReadOnly;
 }
 static MTLTextureType nvmtl_textype_for_shape(id shape) {
+    if ([shape isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = (NSDictionary *)shape;
+        NSString *dim = [d[@"dimension"] isKindOfClass:[NSString class]] ? d[@"dimension"] : nil;
+        BOOL arr = [d[@"arrayed"] boolValue];
+        BOOL ms = [d[@"multisampled"] boolValue];
+        if ([dim isEqualToString:@"D1"]) return arr ? MTLTextureType1DArray : MTLTextureType1D;
+        if ([dim isEqualToString:@"D3"]) return MTLTextureType3D;
+        if ([dim isEqualToString:@"Cube"]) return arr ? MTLTextureTypeCubeArray : MTLTextureTypeCube;
+        if ([dim isEqualToString:@"Buffer"]) return MTLTextureTypeTextureBuffer;
+        if ([dim isEqualToString:@"D2"]) {
+            if (ms) return arr ? MTLTextureType2DMultisampleArray : MTLTextureType2DMultisample;
+            return arr ? MTLTextureType2DArray : MTLTextureType2D;
+        }
+    }
     NSString *s = [shape isKindOfClass:[NSString class]] ? shape : [shape description];
     if (!s.length) return MTLTextureType2D;
     if ([s rangeOfString:@"CubeArray"].location != NSNotFound) return MTLTextureTypeCubeArray;
@@ -2746,20 +2788,40 @@ static MTLTextureType nvmtl_textype_for_shape(id shape) {
     if ([s rangeOfString:@"Multisample"].location != NSNotFound || [s rangeOfString:@"MS"].location != NSNotFound) return MTLTextureType2DMultisample;
     return [s rangeOfString:@"Array"].location != NSNotFound ? MTLTextureType2DArray : MTLTextureType2D;
 }
-// texture2d<uint, sample> -> UInt, <int ...> -> Int, <half ...> -> Half, anything else (float, depth, unknown) -> Float
-static MTLDataType nvmtl_texdatatype_for_air_name(NSString *tn) {
-    if (![tn isKindOfClass:[NSString class]]) return MTLDataTypeFloat;
-    if ([tn rangeOfString:@"<uint"].location != NSNotFound || [tn rangeOfString:@"<ushort"].location != NSNotFound) return MTLDataTypeUInt;
-    if ([tn rangeOfString:@"<int"].location != NSNotFound || [tn rangeOfString:@"<short"].location != NSNotFound) return MTLDataTypeInt;
-    if ([tn rangeOfString:@"<half"].location != NSNotFound) return MTLDataTypeHalf;
+// texture2d<uint, sample> -> UInt, <int ...> -> Int, <half ...> -> Half, <float ...> -> Float;
+// falls back to reflection texture_shape.component when type_name is absent (e.g. function-constant-indexed bindings).
+static MTLDataType nvmtl_texdatatype_for_shape_or_name(id shape, NSString *tn) {
+    if ([tn isKindOfClass:[NSString class]]) {
+        if ([tn rangeOfString:@"<uint"].location != NSNotFound || [tn rangeOfString:@"<ushort"].location != NSNotFound || [tn rangeOfString:@"<uchar"].location != NSNotFound) return MTLDataTypeUInt;
+        if ([tn rangeOfString:@"<int"].location != NSNotFound || [tn rangeOfString:@"<short"].location != NSNotFound || [tn rangeOfString:@"<char"].location != NSNotFound) return MTLDataTypeInt;
+        if ([tn rangeOfString:@"<half"].location != NSNotFound) return MTLDataTypeHalf;
+        if ([tn rangeOfString:@"<float"].location != NSNotFound) return MTLDataTypeFloat;
+    }
+    if ([shape isKindOfClass:[NSDictionary class]]) {
+        id comp = ((NSDictionary *)shape)[@"component"];
+        if ([comp isKindOfClass:[NSString class]]) {
+            if ([comp isEqualToString:@"Uint"] || [comp isEqualToString:@"UInt"]) return MTLDataTypeUInt;
+            if ([comp isEqualToString:@"Int"] || [comp isEqualToString:@"Sint"]) return MTLDataTypeInt;
+            if ([comp isEqualToString:@"Half"]) return MTLDataTypeHalf;
+            if ([comp isEqualToString:@"Float"]) return MTLDataTypeFloat;
+        }
+    }
     return MTLDataTypeFloat;
+}
+static MTLBindingAccess nvmtl_texaccess_for(NSString *kind, id access, NSString *tn) {
+    if ([tn isKindOfClass:[NSString class]]) {
+        if ([tn rangeOfString:@"read_write"].location != NSNotFound) return MTLBindingAccessReadWrite;
+        if ([tn rangeOfString:@"write"].location != NSNotFound) return MTLBindingAccessWriteOnly;
+        if ([tn rangeOfString:@"read"].location != NSNotFound || [tn rangeOfString:@"sample"].location != NSNotFound) return MTLBindingAccessReadOnly;
+    }
+    return [kind isEqualToString:@"StorageImage"] ? MTLBindingAccessReadWrite : nvmtl_access_for(access);
 }
 static BOOL nvmtl_binding_active(NSDictionary *b) { id acc = b[@"access"]; return !([acc isKindOfClass:[NSString class]] && [acc isEqualToString:@"Unused"]); }
 static NVMTLArgument *nvmtl_build_buffer_argument(NVMTLFunction *fn, NSUInteger index, NSDictionary *binding, NSDictionary *refl, NSDictionary *names) {
     NVMTLArgument *a = [NVMTLBufferArgument new];
     a->_type = MTLBindingTypeBuffer; a->_index = index; a->_active = nvmtl_binding_active(binding); a->_arrayLength = 1; a->_bufAlign = 16;
     NSString *key = [NSString stringWithFormat:@"buffer:%lu", (unsigned long)index];
-    a->_name = names[@"args"][key] ?: [NSString stringWithFormat:@"buffer%lu", (unsigned long)index];
+    a->_name = names[@"args"][key] ?: names[@"param_args"][binding[@"param_index"]] ?: [NSString stringWithFormat:@"buffer%lu", (unsigned long)index];
     a->_access = nvmtl_access_for(binding[@"access"]);
     id ds = binding[@"declared_size"]; a->_bufSize = [ds isKindOfClass:[NSNumber class]] ? [ds unsignedLongValue] : 0;
     NSMutableArray *members = [NSMutableArray new];
@@ -2856,21 +2918,22 @@ NSArray<NVMTLArgument *> *nvmtl_arguments_for_function(NVMTLFunction *fn)
                 [out addObject:nvmtl_build_buffer_argument(fn, idx, b, refl, names)];
             } else if ([kind isEqualToString:@"Texture"] || [kind isEqualToString:@"TextureArray"] || [kind isEqualToString:@"StorageImage"]) {
                 NVMTLArgument *a = [NVMTLTextureArgument new]; a->_type = MTLBindingTypeTexture; a->_index = idx; a->_active = nvmtl_binding_active(b);
-                a->_name = names[@"args"][[NSString stringWithFormat:@"texture:%lu", (unsigned long)idx]] ?: [NSString stringWithFormat:@"texture%lu", (unsigned long)idx];
-                a->_access = [kind isEqualToString:@"StorageImage"] ? MTLBindingAccessReadWrite : nvmtl_access_for(b[@"access"]);
+                NSNumber *pidx = b[@"param_index"];
+                NSString *tkey = [NSString stringWithFormat:@"texture:%lu", (unsigned long)idx];
+                a->_name = names[@"args"][tkey] ?: names[@"param_args"][pidx] ?: [NSString stringWithFormat:@"texture%lu", (unsigned long)idx];
                 a->_texType = nvmtl_textype_for_shape(b[@"texture_shape"]);
-                // The AIR type name says what MTLArgument does: depth2d/depthcube/... is a depth texture, <uint>/<int>/<half>
-                // the component type. Apple's GL picks a texture unit's sampler type from these two: with isDepthTexture NO
-                // a sampler2DShadow unit counts as Float and its shader-side compare swizzle (texInfo) stays all Zero, so
-                // every shadow lookup returned 0 (Unity's screen-space shadows, Northgard's lit ground: black).
-                NSString *ttn = names[@"types"][[NSString stringWithFormat:@"texture:%lu", (unsigned long)idx]];
+                // Prefer reflection's own type_name (which remains accurate even when air.location_index is a function-constant
+                // expression, e.g. VideoToolbox's VTMTSComputeFunction), then AIR param_types / location types.
+                NSString *ttn = [b[@"type_name"] isKindOfClass:[NSString class]] ? b[@"type_name"]
+                              : (names[@"param_types"][pidx] ?: names[@"types"][tkey]);
+                a->_access = nvmtl_texaccess_for(kind, b[@"access"], ttn);
                 a->_depth = [ttn isKindOfClass:[NSString class]] && [ttn rangeOfString:@"depth"].location != NSNotFound;
-                a->_texDataType = nvmtl_texdatatype_for_air_name(ttn);
+                a->_texDataType = nvmtl_texdatatype_for_shape_or_name(b[@"texture_shape"], ttn);
                 id loc = b[@"descriptor"]; a->_arrayLength = [loc isKindOfClass:[NSDictionary class]] && [loc[@"count"] unsignedLongValue] > 1 ? [loc[@"count"] unsignedLongValue] : 1;
                 [out addObject:a];
             } else if ([kind isEqualToString:@"Sampler"]) {
                 NVMTLArgument *a = [NVMTLArgument new]; a->_type = MTLBindingTypeSampler; a->_index = idx; a->_active = nvmtl_binding_active(b); a->_arrayLength = 1;
-                a->_name = names[@"args"][[NSString stringWithFormat:@"sampler:%lu", (unsigned long)idx]] ?: [NSString stringWithFormat:@"sampler%lu", (unsigned long)idx];
+                a->_name = names[@"args"][[NSString stringWithFormat:@"sampler:%lu", (unsigned long)idx]] ?: names[@"param_args"][b[@"param_index"]] ?: [NSString stringWithFormat:@"sampler%lu", (unsigned long)idx];
                 [out addObject:a];
             }
         }
@@ -4987,6 +5050,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
 }
 - (void)endEncoding {
     _cb->_nEnd++;
+    _ended = YES;
     _svFor=nil; _svKey=nil; _svSel=nil;   // nothing of this encoder's sampler choice outlives it
     _topoFor=nil; _topoCls=0; _topoSel=nil;
     if (_dumpPso) { _dumpPso = NO; [self nvmtlDumpBoundFragmentBuffers]; }
@@ -5466,8 +5530,9 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
 // -commandBuffer is SPI on Apple's encoders (_MTLCommandEncoder), not in the MTLCommandEncoder protocol, but apps call it:
 // Hades asks every render encoder for its command buffer each frame; the forwarding stub answered nil and messages to the
-// nil command buffer did nothing. The encoder keeps _cb after endEncoding, so it answers then too, as Apple's does.
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }
+// nil command buffer did nothing. Apple's _MTLCommandEncoder clears _commandBuffer to nil on -endEncoding, and
+// -[MTLDebugCommandBuffer preCommit] checks [_currentEncoder commandBuffer] != nil to assert `encoding in progress'.
+- (id<MTLCommandBuffer>)commandBuffer { return _ended ? nil : (id<MTLCommandBuffer>)_cb; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
     BOOL resolve = a == MTLStoreActionMultisampleResolve || a == MTLStoreActionStoreAndMultisampleResolve;
     BOOL planned = i < NVMTL_NCOL && _pass.res[i] != NULL;
@@ -7444,11 +7509,12 @@ static void nvmtl_tg_reshape(NVMTLComputePipelineState *ps, const uint32_t l[3],
     // Espresso had recycled the objects they named and .cxx_destruct released freed memory (mediaanalysisd, issue #107).
     for (unsigned k = 0; k < NVMTL_NBUFAT; k++) { _baObj[k] = nil; _baN[k] = 0; }
     _samplers = nil; _tgLen = nil; _e78Key = nil;
+    _ended = YES;
 }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder
+- (id<MTLCommandBuffer>)commandBuffer { return _ended ? nil : (id<MTLCommandBuffer>)_cb; }   // SPI, nil after endEncoding (MTLDebugCommandBuffer preCommit)
 // intersection function tables (formerly the RT3IntersectionTables category in NVMTLLibraryLoad.m)
 - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)t atBufferIndex:(NSUInteger)i {
     if (t && ![(id)t isKindOfClass:[NVMTLIntersectionFunctionTable class]]) { nvlog("setIntersectionFunctionTable: foreign %s - REFUSED", NSStringFromClass([(id)t class]).UTF8String); return; }
@@ -7794,7 +7860,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (NSString *)label { return _label; }
 - (id<MTLDevice>)device { id<MTLDevice> d = _cb ? [_cb device] : nil; return d ? d : (id<MTLDevice>)gNVMTLMainDevice; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)(_cb ? _cb : _owner); }   // SPI, see the render encoder; _cb is gone after endEncoding
+- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, nil after endEncoding (MTLDebugCommandBuffer preCommit)
 @end
 
 #pragma mark - command buffer / queue
@@ -7809,6 +7875,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (void)nvmtlRecordEncodingError:(NSError *)error { if (!_cbError) _cbError = error; }
 - (void)setProtectionOptions:(unsigned long long)o { if (o) { static int said; if (!said++) nvlog("setProtectionOptions: 0x%llx asked - no protected-content path; protectionOptions stays 0 (said once)", o); } }
 - (unsigned long long)globalTraceObjectID { return nvmtl_global_trace_id(self); }
+- (BOOL)isCommitted { return _committed; }
 - (BOOL)retainedReferences { return YES; }
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
 - (id<MTLLogContainer>)logs { return nil; }
@@ -8009,8 +8076,8 @@ static void nvmtl_late_present(void) {
         }
     }
     if ([drawable respondsToSelector:@selector(texture)]) {
-        _present = (NVMTLTexture *)[(id<CAMetalDrawable>)drawable texture];
-        nvmtl_surf_dirty(self, _present);
+        _present = nvmtl_unwrap_texture([(id<CAMetalDrawable>)drawable texture]);
+        if (_present) nvmtl_surf_dirty(self, _present);
     }
     if (!_presentations) _presentations = [NSMutableArray new];
     [_presentations addObject:[action copy]];
@@ -8233,6 +8300,7 @@ static void nvmtl_late_present(void) {
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }
+- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }
 - (void)insertDebugSignpost:(NSString *)s {}
 - (void)pushDebugGroup:(NSString *)s {}
 - (void)popDebugGroup {}
@@ -8505,7 +8573,7 @@ static int nvp_fast_off(void) {
 - (BOOL)conformsToProtocol:(Protocol *)p { return [NVMTLRenderCommandEncoder conformsToProtocol:p]; }
 - (id<MTLDevice>)device { return gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
-- (id<MTLCommandBuffer>)commandBuffer { NVMTLParallelRenderCommandEncoder *p = _owner; return p ? (id<MTLCommandBuffer>)p->_cb : nil; }   // SPI; answered here, not recorded for replay
+- (id<MTLCommandBuffer>)commandBuffer { if (_ended) return nil; NVMTLParallelRenderCommandEncoder *p = _owner; return p ? (id<MTLCommandBuffer>)p->_cb : nil; }   // SPI; answered here, not recorded for replay
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 atIndex:r.location + k]; }
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])b offsets:(const NSUInteger *)o attributeStrides:(const NSUInteger *)s withRange:(NSRange)r { for (NSUInteger k = 0; k < r.length; k++) if (b[k]) [(id)self setVertexBuffer:b[k] offset:o ? o[k] : 0 attributeStride:s ? s[k] : MTLAttributeStrideStatic atIndex:r.location + k]; }
@@ -8627,7 +8695,7 @@ static int nvp_fast_off(void) {
 }
 - (id<MTLDevice>)device { return gNVMTLMainDevice; }
 - (NSString *)label { return _label; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, see the render encoder
+- (id<MTLCommandBuffer>)commandBuffer { return _ended ? nil : (id<MTLCommandBuffer>)_cb; }   // SPI, nil after endEncoding (MTLDebugCommandBuffer preCommit)
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { _desc.colorAttachments[i].storeAction = a; }
 - (void)setDepthStoreAction:(MTLStoreAction)a { _desc.depthAttachment.storeAction = a; }
@@ -8804,8 +8872,8 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
 @end
 
 @implementation NVMTLAccelerationStructureCommandEncoder
-- (id<MTLDevice>)device { return _cb->_queue->_dev; }
-- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)(_cb ? _cb : _owner); }   // SPI, see the render encoder
+- (id<MTLDevice>)device { return _cb ? _cb->_queue->_dev : (id<MTLDevice>)gNVMTLMainDevice; }
+- (id<MTLCommandBuffer>)commandBuffer { return (id<MTLCommandBuffer>)_cb; }   // SPI, nil after endEncoding (MTLDebugCommandBuffer preCommit)
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)l { _label = [l copy]; }
 - (void)endEncoding { if (_cb) { _cb->_nEnd++; _cb = nil; } }   // lets go of the command buffer, as the blit encoder does
