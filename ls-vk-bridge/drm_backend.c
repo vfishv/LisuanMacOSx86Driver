@@ -1044,7 +1044,9 @@ void ls_nvk_stage_import(const void *rec_ptr) {
 __attribute__((visibility("default")))
 uint32_t ls_nvk_surface_dirty(void *dev, uint32_t surfaceID, uint32_t plane_and_flags) {
     (void)dev;
-    if (!surfaceID || drm_backend_is_mock()) return 0x80000002u;
+    /* P1-3: allow surfaceID == 0 probe when bit31 (GPU_MARK) is set so nvmtl_ws_kernel_waits() can probe LsAccel. */
+    const int is_gpu_mark = (plane_and_flags & 0x80000000u) != 0u;
+    if ((!surfaceID && !is_gpu_mark) || drm_backend_is_mock()) return 0x80000002u;
     int fd = find_active_drm_fd();
     if (fd < 0) return 0x80000002u;
     struct ls_drm_surf_dirty req;

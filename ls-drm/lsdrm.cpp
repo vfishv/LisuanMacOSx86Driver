@@ -74,8 +74,8 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261208";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.51)";
+static const char kDriverDate[] = "20261209";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.52)";
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -1148,7 +1148,11 @@ static IOService *lsdrm_copy_accel_svc(int s) {
 
 static int lsdrm_handle_surf_dirty(int s, IOService *directAccel, task_t task, ls_drm_surf_dirty *req) {
     req->status = LS_SS_STATUS_OFF;
-    if (!gSurfShareEnabled || gSurfShareBootOff) return 0;
+    /* P1-3 (1.3.52): bit31 = GPU_MARK (WindowServer pending/ready surface tracking in LsAccel).
+     * Always forward GPU_MARK to LsVkAccel even if surfshare is disabled, and return immediately
+     * afterward without acquiring gLock or passing bit0 (pending flag) as a plane index to note_dirty. */
+    const bool isGpuMark = (req->plane & 0x80000000u) != 0u;
+    if (!isGpuMark && (!gSurfShareEnabled || gSurfShareBootOff)) return 0;
     IOService *accel = directAccel;
     bool needRelease = false;
     if (!accel) {
@@ -1167,6 +1171,7 @@ static int lsdrm_handle_surf_dirty(int s, IOService *directAccel, task_t task, l
                                 &dreq, (void *)task, nullptr, nullptr);
     req->status = dreq.status;
     if (needRelease) accel->release();
+    if (isGpuMark) return 0;
     /* 1.3.49 Record producer VM's latest Ring0 fence on this shared surface (gLock is safe here because
      * LsVkAccel's family lock has already been released above). */
     if (req->surface_id != 0u && gLock && s >= 0 && s < kMaxDevices) {
@@ -6605,7 +6610,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.51 Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.52 GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -6742,4 +6747,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.51", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.52", lsdrm_kmod_start, lsdrm_kmod_stop) }

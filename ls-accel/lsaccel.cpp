@@ -59,6 +59,13 @@
 #include "nvrm-agdc-k5.h"
 #include "../ls-drm/ls_drm_blit_abi.h"
 #include "ls_lograte.h"
+#include "ls_surfgpu.h"
+
+extern "C" {   /* kern/clock.h clashes with iofam/ headers; declare required KPIs directly */
+void     clock_interval_to_deadline(uint32_t interval, uint32_t scale_factor, uint64_t *result);
+uint64_t mach_absolute_time(void);
+void     proc_selfname(char *buf, int size);
+}
 
 static SInt64 gCntLogDropped = 0;
 static int    gLsAccelVerbose = 0;
@@ -262,6 +269,75 @@ static int      gLsAccelGpuUtil  = 0;
 static int      gLsAccelProcSubmitters = 0;
 static IOService *volatile gLsSurfRoot = nullptr;
 
+/*
+ * P1-3 (1.1.15): WindowServer frame-completion tracking off ws_main_thread.
+ * Matches NullMoth nvrm-accel.cpp:1757-1843 (nvSurfMark / nvSurfWaitReady / nvSurfGpuEscape).
+ * WindowServer marks each IOSurface it renders as pending at commit (GPU_MARK | 1) and ready
+ * when the GPU finishes (GPU_MARK | 0). commitAndWaitUntilSubmitted returns via waitUntilScheduled,
+ * while LsVkDisplayPipe::performTransaction and LsVkResource::pageoff wait here under dedicated
+ * gSurfPendLock (never acquiring IOAccel family lock or LsDRM gLock) with a 100 ms safety bound.
+ */
+static int                 gSurfGpuOn       = 1;
+static SInt64              gCntSurfMarks    = 0;
+static SInt64              gCntSurfWaits    = 0;
+static SInt64              gCntSurfTimeouts = 0;
+static int                 gSurfWaitMaxUs   = 0;
+static constexpr uint32_t  kSurfGpuWaitMs   = 100u;
+static LsSurfPendingTable  gSurfPend        = {};
+static IOLock             *gSurfPendLock    = nullptr;
+
+static IOLock *lsSurfLock() {
+    if (!gSurfPendLock) {
+        IOLock *l = IOLockAlloc();
+        if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gSurfPendLock)) {
+            IOLockFree(l);
+        }
+    }
+    return gSurfPendLock;
+}
+
+static void lsSurfMark(uint32_t id, bool pending) {
+    IOLock *l = lsSurfLock();
+    if (!l || !id) return;
+    IOLockLock(l);
+    int wake = lsSurfPendMark(&gSurfPend, id, pending ? 1 : 0);
+    if (wake) {
+        IOLockWakeup(l, &gSurfPend, false);
+    }
+    IOLockUnlock(l);
+    OSAddAtomic64(1, &gCntSurfMarks);
+}
+
+static bool lsSurfWaitReady(uint32_t id) {
+    IOLock *l = gSurfPendLock;
+    if (!l || !id || !gSurfGpuOn) return true;
+    uint64_t start = mach_absolute_time(), deadline = 0;
+    clock_interval_to_deadline(kSurfGpuWaitMs, kMillisecondScale, &deadline);
+    bool waited = false, ready = true;
+    IOLockLock(l);
+    for (;;) {
+        if (!gSurfGpuOn) break;
+        uint32_t i = lsSurfPendFind(&gSurfPend, id);
+        if (i >= LS_SURF_PEND_CAP) break;
+        if (mach_absolute_time() >= deadline) {
+            gSurfPend.slots[i].id = 0u;
+            ready = false;
+            break;
+        }
+        waited = true;
+        IOLockSleepDeadline(l, &gSurfPend, deadline, THREAD_UNINT);
+    }
+    IOLockUnlock(l);
+    if (waited) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+        int us = (int)(ns / 1000ULL);
+        if (us > gSurfWaitMaxUs) gSurfWaitMaxUs = us;
+        OSAddAtomic64(1, ready ? &gCntSurfWaits : &gCntSurfTimeouts);
+    }
+    return ready;
+}
+
 /* macOS 15.7.9 KDK verified IOSurface / IOAcceleratorFamily2 symbols (matches nvrm-accel.cpp:1991-2033) */
 extern "C" {
 void *_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(void *root, unsigned int id, task_t task);
@@ -286,6 +362,7 @@ static inline void lsSetDictU64(OSDictionary *d, const char *key, uint64_t val) 
 }
 
 static int lsaccelfb_sysctl SYSCTL_HANDLER_ARGS;
+static int lssurfgpu_sysctl SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelHeadless, 0, "1 = Headless Metal 3 for apps only (Stage 2)");
@@ -323,10 +400,20 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_log_dropped, CTLFLAG_RD | CTLFLAG_LOCKED |
             &gCntLogDropped, "Kernel error log lines dropped by LsAccel 200/s rate cap (-lsverbose/-lsaccelverbose lifts it)");
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_verbose, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelVerbose, 0, "LsAccel verbose kernel logging (0=errors only default, 1=full; -lsverbose/-lsaccelverbose sets 1 at boot)");
+SYSCTL_PROC(_debug, OID_AUTO, lsaccel_surface_gpu_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gSurfGpuOn, 0, lssurfgpu_sysctl, "I", "1 = WindowServer swaps/pageoffs wait for GPU completion here (0 = WS waits in plugin; -lssurfgpuoff)");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surface_gpu_marks, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntSurfMarks, "WindowServer GPU pending/ready surface marks accepted");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surface_gpu_waits, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntSurfWaits, "Swaps/pageoffs that waited in LsAccel for GPU composite completion");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surface_gpu_timeouts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntSurfTimeouts, "Swaps/pageoffs whose GPU composite did not complete within 100 ms");
+SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gSurfWaitMaxUs, 0, "Longest LsAccel surface GPU completion wait (us)");
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.14", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.15", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -1517,6 +1604,8 @@ public:
         setProperty("LsAccelHeadless", kOSBooleanTrue);
 
         if (PE_parse_boot_argn("-lshwblitoff", nullptr, 0)) gLsAccelHwBlit = 0;
+        if (PE_parse_boot_argn("-lssurfgpuoff", nullptr, 0)) gSurfGpuOn = 0;
+        if (gSurfGpuOn) setProperty("NVAccelSurfaceWait", 1ULL, 32);
 
         gLsAccel = this;
         if (!fSysctlInstalled) {
@@ -1538,6 +1627,11 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_proc_submitters);
             sysctl_register_oid(&sysctl__debug_lsaccel_log_dropped);
             sysctl_register_oid(&sysctl__debug_lsaccel_verbose);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surface_gpu_on);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surface_gpu_marks);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surface_gpu_waits);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surface_gpu_timeouts);
+            sysctl_register_oid(&sysctl__debug_lsaccel_surface_gpu_wait_max_us);
             fSysctlInstalled = true;
         }
 
@@ -1559,8 +1653,8 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.14 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
-                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, lsAccelVerbose() ? 1 : 0);
+        LSACCEL_LOG("started v1.1.15 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
         return true;
     }
 
@@ -1591,7 +1685,19 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_proc_submitters);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_log_dropped);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_verbose);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surface_gpu_on);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surface_gpu_marks);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surface_gpu_waits);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surface_gpu_timeouts);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_surface_gpu_wait_max_us);
             fSysctlInstalled = false;
+        }
+        gSurfGpuOn = 0;
+        if (gSurfPendLock) {
+            IOLockLock(gSurfPendLock);
+            lsSurfPendClearAll(&gSurfPend);
+            IOLockWakeup(gSurfPendLock, &gSurfPend, false);
+            IOLockUnlock(gSurfPendLock);
         }
         if (gLsAccel == this) gLsAccel = nullptr;
         for (unsigned i = 0; i < kLsMaxFB; i++) OSSafeReleaseNULL(fFBs[i]);
@@ -1762,9 +1868,24 @@ IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool wait
             req->status = LS_SS_STATUS_OFF;
             return kIOReturnBadArgument;
         }
-        /* WindowServer GPU_MARK bit31: keep nvmtl_ws_kernel_waits() OFF (LsGopFB swap does not use async pending wait) */
+        /* P1-3 (1.1.15): WindowServer GPU_MARK bit31 (matches nvrm-accel.cpp:2133-2148).
+         * Only WindowServer's marks are accepted so no other process can hold display swaps.
+         * surface_id == 0 is a probe answered with LS_SS_STATUS_OK when enabled, LS_SS_STATUS_OFF when disabled. */
         if (req->plane & 0x80000000u) {
-            req->status = LS_SS_STATUS_OFF;
+            if (!gSurfGpuOn) {
+                req->status = LS_SS_STATUS_OFF;
+                return kIOReturnSuccess;
+            }
+            char nm[32] = { 0 };
+            proc_selfname(nm, sizeof nm);
+            if (strcmp(nm, "WindowServer") != 0) {
+                req->status = LS_SS_STATUS_OFF;
+                return kIOReturnSuccess;
+            }
+            if (req->surface_id != 0u) {
+                lsSurfMark(req->surface_id, (req->plane & 1u) != 0u);
+            }
+            req->status = LS_SS_STATUS_OK;
             return kIOReturnSuccess;
         }
         const bool tryOnly = (req->plane & 0x40000000u) != 0u;
@@ -1926,6 +2047,12 @@ void LsVkResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long l
         IOAccelResource2::pageoff(ev, a1, out, a3);
         return;
     }
+    /* P1-3 (1.1.15): Wait for WindowServer's in-flight GPU write when shared VRAM was
+     * marked newest at commit (valid[6] & 1), before DMA pageoff copies VRAM -> SysMem. */
+    volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
+    if (valid && (valid[6] & 1u)) {
+        lsSurfWaitReady(sid);
+    }
     uint32_t timedOut = 0;
     IOReturn ret = gLsAccel->pageoffSurface(sid, 0u, md, (uint32_t)md->getLength(), &timedOut);
     if (ret == kIOReturnNotFound) {
@@ -1934,7 +2061,7 @@ void LsVkResource::pageoff(IOAccelEvent *ev, bool a1, bool *out, unsigned long l
         return;
     }
     if (ret == kIOReturnSuccess) {
-        volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
+        valid = *(unsigned short *volatile *)(r + kNvResValid);
         if (valid) valid[0] |= 1u;
         SInt64 n = OSAddAtomic64(1, &gCntPageoffOk);
         if (n < 8 || (n & 1023) == 0) {
@@ -2046,6 +2173,10 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
      * so we never overwrite a buffer that is still being scanned out (prevents horizontal tearing). */
     if (useFlip) a->waitFlipReady(fb);
 
+    /* P1-3 (1.1.15): Wait for WindowServer's GPU composite on this IOSurface before HW-BLIT or
+     * CPU copy reads it (commitAndWaitUntilSubmitted returned via waitUntilScheduled). */
+    lsSurfWaitReady(s->getSurfaceID());
+
     /* Stage 5 fast path: 7G100 hardware DMA raw_blit (IOSurface sysmem -> BAR0 scanout)
      * Zero CPU surface map, zero CPU shadow diff, zero CPU WC pixel copy!
      * Exact pixel-layout match:
@@ -2150,6 +2281,21 @@ static int lsaccelfb_sysctl SYSCTL_HANDLER_ARGS {
         } else {
             gLsAccel->setDisplayPipeCapabilities(false);
         }
+    }
+    return 0;
+}
+
+static int lssurfgpu_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gSurfGpuOn;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    const int next = v ? 1 : 0;
+    gSurfGpuOn = next;
+    if (!next && gSurfPendLock) {
+        IOLockLock(gSurfPendLock);
+        lsSurfPendClearAll(&gSurfPend);
+        IOLockWakeup(gSurfPendLock, &gSurfPend, false);
+        IOLockUnlock(gSurfPendLock);
     }
     return 0;
 }

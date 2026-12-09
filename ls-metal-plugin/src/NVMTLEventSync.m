@@ -267,29 +267,41 @@ static void nvmtl_part_fuse_surface_outs(NVMTLSubmissionPart *part) {
         free(arr);
     }
 }
-static int nvmtl_part_consume_fused(NVMTLSubmissionPart *part, NVMTLTexture *t, BOOL *outOk) {
+/* Consume ONLY Stage 5B Fused Zero-Copy Scanout (fo.kind == 2).
+ * Never calls IOSurfaceLock or takes IOAccel family lock (only LS_DRM_IOCTL_SURF_PUBLISH under LsDRM gLock),
+ * so it is safe—and required—to run BEFORE releasing the kernel GPU_MARK in nvmtl_ws_part_landed. */
+static int nvmtl_part_consume_fused_scanout(NVMTLSubmissionPart *part, NVMTLTexture *t, BOOL *outOk) {
     if (!part || !part->fusedOuts || !part->fusedOutCount) return 0;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
     for (uint32_t i = 0; i < part->fusedOutCount; i++) {
         if (part->fusedTextures[i] != r) continue;
         nvmtl_fused_out *fo = &part->fusedOuts[i];
-        if (fo->kind == 2) {
-            uint64_t zgen = 0;
-            uint32_t curSeed = r->_surf ? IOSurfaceGetSeed(r->_surf) : 0;
-            int rc = nvmtl_ls_scanout_fuse_end(fo, 1, 0, curSeed, &zgen);
-            if (rc == 0) {
-                if (nvmtl_ws_diag_active()) {
-                    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                    os_unfair_lock_lock(&g_ws_diag_lock);
-                    g_ws_diag_scanout_ok++;
-                    nvmtl_ws_diag_flush_locked(now);
-                    os_unfair_lock_unlock(&g_ws_diag_lock);
-                }
-                *outOk = [r nvmtlSurfaceOutFusedScanout:zgen];
-                return 1;
+        if (fo->kind != 2) return 0;
+        uint64_t zgen = 0;
+        uint32_t curSeed = r->_surf ? IOSurfaceGetSeed(r->_surf) : 0;
+        int rc = nvmtl_ls_scanout_fuse_end(fo, 1, 0, curSeed, &zgen);
+        if (rc == 0) {
+            if (nvmtl_ws_diag_active()) {
+                const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                os_unfair_lock_lock(&g_ws_diag_lock);
+                g_ws_diag_scanout_ok++;
+                nvmtl_ws_diag_flush_locked(now);
+                os_unfair_lock_unlock(&g_ws_diag_lock);
             }
-            return 0; /* publish failed: let fallback handle it */
+            *outOk = [r nvmtlSurfaceOutFusedScanout:zgen];
+            return 1;
         }
+        return 0; /* publish failed: let fallback handle it */
+    }
+    return 0;
+}
+static int nvmtl_part_consume_fused(NVMTLSubmissionPart *part, NVMTLTexture *t, BOOL *outOk) {
+    if (!part || !part->fusedOuts || !part->fusedOutCount) return 0;
+    if (nvmtl_part_consume_fused_scanout(part, t, outOk)) return 1;
+    NVMTLTexture *r = t->_parent ? t->_parent : t;
+    for (uint32_t i = 0; i < part->fusedOutCount; i++) {
+        if (part->fusedTextures[i] != r) continue;
+        nvmtl_fused_out *fo = &part->fusedOuts[i];
         if (fo->kind == 1) {
             const void *src = fo->map;
             const size_t tight = fo->tight;
@@ -465,6 +477,19 @@ static void nvmtl_ws_defer(NVMTLCommandBuffer *owner, NVMTLTexture *t, BOOL dirt
         [waiting addObject:d];
     }
 }
+static void nvmtl_ws_drop_deferred(NVMTLTexture *t, uint32_t sid) {
+    @synchronized (nvmtl_ws_lock()) {
+        NSMutableArray *waiting = nvmtl_ws_deferred[@(sid)];
+        if (!waiting) return;
+        for (NSUInteger i = 0; i < waiting.count; i++) {
+            if (((NVMTLDeferredPublication *)waiting[i])->texture == t) {
+                [waiting removeObjectAtIndex:i];
+                break;
+            }
+        }
+        if (!waiting.count) [nvmtl_ws_deferred removeObjectForKey:@(sid)];
+    }
+}
 // One holder lets go of a surface. The last one releases the kernel mark and moves the textures waiting for it to settled.
 static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableArray *settled) {
     NSNumber *n = @(sid);
@@ -480,10 +505,21 @@ static void nvmtl_ws_release(NVMTLSurfaceHolds *holds, uint32_t sid, NSMutableAr
 }
 // Publishes what was waiting, after the marks are released. Returns NO when one of cb's own textures could not be
 // published (its command buffer fails, as before); another command buffer's has already completed, so that is logged.
-static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
+static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb, NVMTLSubmissionPart *part) {
     BOOL ok = YES;
     for (NVMTLDeferredPublication *d in settled) {
-        if (d->dirtied ? [d->texture nvmtlSurfaceOutDirtied:YES] : [d->texture nvmtlSurfaceOut]) continue;
+        BOOL pub = NO;
+        if (d->dirtied) {
+            pub = [d->texture nvmtlSurfaceOutDirtied:YES];
+        } else {
+            BOOL fusedOk = YES;
+            if (part && cb && d->owner == cb && nvmtl_part_consume_fused(part, d->texture, &fusedOk)) {
+                pub = fusedOk;
+            } else {
+                pub = [d->texture nvmtlSurfaceOut];
+            }
+        }
+        if (pub) continue;
         if (cb && d->owner == cb) ok = NO;
         else nvlog("WindowServer surface %u: publication after its last write refused", (unsigned)IOSurfaceGetID(d->texture->_surf));
     }
@@ -550,7 +586,7 @@ static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
 // receives what the releases freed, to be published after them (a CPU lock waiting in the page-off for a mark holds the
 // surface's lock, which publication takes). Released earlier, the swap or a capture would read the surface with a later
 // part's write still in flight.
-static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled) {
+static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, NSMutableArray *settled, BOOL *prePublishedOk) {
     NVMTLSubmissionPart *part = cb->_parts[index];
     NVMTLSurfaceHolds *holds = objc_getAssociatedObject(cb, nvmtl_ws_marks_key);
     NSMutableArray *publish = [NSMutableArray new];
@@ -559,8 +595,23 @@ static NSArray *nvmtl_ws_part_landed(NVMTLCommandBuffer *cb, NSUInteger index, N
     for (NVMTLTexture *t in part->surfaces) {
         if (!t->_surf) { [publish addObject:t]; continue; }
         const uint32_t sid = (uint32_t)IOSurfaceGetID(t->_surf);
-        // deferred before the release below, so the release that turns out to be the last one publishes it
-        nvmtl_ws_defer(cb, t, [holds->dirtied containsObject:t], sid);
+        const BOOL isDirtied = [holds->dirtied containsObject:t];
+        BOOL fusedScanoutDone = NO;
+        if (!isDirtied) {
+            // Stage 5B Fused Zero-Copy Scanout (fo.kind == 2) only publishes VRAM offset to LsDRM
+            // (never calls IOSurfaceLock or takes IOAccel family lock) and MUST complete BEFORE
+            // nvmtl_ws_release clears the kernel GPU_MARK so performTransaction reads the new scanout.
+            BOOL fusedOk = YES;
+            if (nvmtl_part_consume_fused_scanout(part, t, &fusedOk)) {
+                fusedScanoutDone = YES;
+                if (!fusedOk && prePublishedOk) *prePublishedOk = NO;
+                nvmtl_ws_drop_deferred(t, sid);
+            }
+        }
+        if (!fusedScanoutDone) {
+            // deferred before the release below, so the release that turns out to be the last one publishes it
+            nvmtl_ws_defer(cb, t, isDirtied, sid);
+        }
         BOOL later = NO;
         for (NSUInteger i = index + 1; i < cb->_parts.count && !later; i++) {
             NVMTLSubmissionPart *next = cb->_parts[i];
@@ -580,7 +631,7 @@ static void nvmtl_ws_mark_ready(NVMTLCommandBuffer *cb) {
     NSMutableArray *settled = [NSMutableArray new];
     for (NSNumber *n in ids) nvmtl_ws_release(holds, n.unsignedIntValue, settled);
     objc_setAssociatedObject(cb, nvmtl_ws_marks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    (void)nvmtl_ws_publish_settled(settled, nil);
+    (void)nvmtl_ws_publish_settled(settled, nil, nil);
 }
 static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
     nvmtl_ws_mark_ready(cb);
@@ -1309,7 +1360,7 @@ static MTLSharedEventListener *nvmtl_shared_event_listener(void) {
             // the GPU has finished this part: its surfaces' kernel marks are released (nvmtl_ws_part_landed) before the
             // surface work below, which takes the surface's own lock
             NSMutableArray *settled = [NSMutableArray new];
-            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled)) {
+            for (NVMTLTexture *texture in nvmtl_ws_part_landed(self, _nextPart, settled, &published)) {
                 BOOL fusedOk = YES;
                 if (nvmtl_part_consume_fused(part, texture, &fusedOk)) {
                     if (!fusedOk) published = NO;
@@ -1317,7 +1368,7 @@ static MTLSharedEventListener *nvmtl_shared_event_listener(void) {
                     published = NO;
                 }
             }
-            if (!nvmtl_ws_publish_settled(settled, self)) published = NO;
+            if (!nvmtl_ws_publish_settled(settled, self, part)) published = NO;
             nvmtl_part_release_fused(part, 0);
             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
         }

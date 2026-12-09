@@ -3252,6 +3252,8 @@ int nvmtl_vk_accel_surface_wait(void)
     /* the card this process was bound to (nvmultigpu=1), else the first accelerator as always */
     io_service_t s = nvmtl_card_registry_id ? IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IORegistryEntryIDMatching(nvmtl_card_registry_id))
                                             : IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("NVAccel"));
+    if (!s && !nvmtl_card_registry_id)
+        s = IOServiceGetMatchingService(NVMTL_IO_MAIN_PORT, IOServiceMatching("LsVkAccel"));
     if (!s) return 0;
     CFTypeRef v = IORegistryEntryCreateCFProperty(s, CFSTR("NVAccelSurfaceWait"), kCFAllocatorDefault, 0);
     int on = 0;
