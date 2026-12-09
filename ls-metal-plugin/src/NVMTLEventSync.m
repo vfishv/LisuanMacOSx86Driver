@@ -79,6 +79,7 @@ static int nvmtl_ws_diag_active(void) {
         atomic_store_explicit(&g_ws_diag_next_chk, now + 1000000000ull, memory_order_relaxed);
         const int on = (access("/tmp/nvmtl_ws_diag", F_OK) == 0) ? 1 : 0;
         const int prev = atomic_exchange_explicit(&g_ws_diag_on, on, memory_order_relaxed);
+        if (on != prev) nvmtl_vk_ws_probe_set(on);
         if (on && !prev) {
             os_unfair_lock_lock(&g_ws_diag_lock);
             g_ws_diag_scanout_ok = 0;
@@ -133,6 +134,7 @@ static void nvmtl_ws_diag_flush_locked(uint64_t now) {
                 (unsigned long long)ip[3], (unsigned long long)ip[4], (double)ip[5] / (1024.0 * 1024.0),
                 (unsigned long long)pend);
     }
+    nvmtl_vk_ws_probe_dump(fp);
     fclose(fp);
     chmod("/tmp/nvmtl_ws_fused_report.txt.tmp", 0644);
     rename("/tmp/nvmtl_ws_fused_report.txt.tmp", "/tmp/nvmtl_ws_fused_report.txt");
