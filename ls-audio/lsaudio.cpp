@@ -59,7 +59,7 @@
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.4", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.5", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -74,8 +74,9 @@ static int    gLsAudioActive    = 0;
 static int    gLsAudioMsi      = -1;
 static int    gLsAudioLpib     = 0;
 static SInt64 gLsAudioIrqCnt   = 0;
-static SInt64 gLsAudioTimerCnt = 0;
-static SInt64 gLsAudioStarts   = 0;
+static SInt64 gLsAudioTimerCnt   = 0;
+static SInt64 gLsAudioStarts     = 0;
+static SInt64 gLsAudioRecoveries = 0;
 
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_gcap, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAudioGcap, 0, "Lisuan 7G100 HDA GCAP register (0x00)");
@@ -101,6 +102,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_timer_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | C
             &gLsAudioTimerCnt, "Backup poll timer wrap timestamp fallback count");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_starts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gLsAudioStarts, "Total LsAudioEngine playback start count");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAudioRecoveries, "Total LsAudio runtime MSI/DMA stall self-recoveries");
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_verbose, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAudioVerbose, 0, "LsAudio verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
 
@@ -113,7 +116,8 @@ static constexpr uint32_t kNumFrames     = 4096u;
 static constexpr uint32_t kBdlCount      = 4u;
 static constexpr uint32_t kMaxFrameBytes = 8u; /* 2ch x 32-bit container */
 static constexpr uint32_t kMaxPcmBytes   = kNumFrames * kMaxFrameBytes; /* 32 KiB */
-static constexpr uint32_t kBackupPollMs  = 8u;
+static constexpr uint32_t kBackupPollMs   = 8u;
+static constexpr uint32_t kWatchdogPollMs = 250u;
 
 struct LsPinRoute {
     uint8_t  pinIdx;
@@ -166,6 +170,12 @@ class LsAudioEngine : public IOAudioEngine {
     uint32_t                  fLastPollFrame = 0u;
     uint64_t                  fIrqCountAtStart = 0u;
     bool                      fIrqSeenWhileRunning = false;
+    bool                      fWdArmed = false;
+    uint64_t                  fWdLastIrqCnt = 0u;
+    uint32_t                  fWdLastLpib = 0u;
+    uint32_t                  fWdStallTicks = 0u;
+    uint32_t                  fWdStreamResets = 0u;
+    uint32_t                  fWdCtrlResets = 0u;
 
 public:
     bool initWithRoute(LsAudioDevice *dev, const LsPinRoute &route) {
@@ -233,27 +243,8 @@ private:
         return kIOReturnSuccess;
     }
 
-    static void backupTimerFired(OSObject *owner, IOTimerEventSource *sender) {
-        LsAudioEngine *me = OSDynamicCast(LsAudioEngine, owner);
-        if (!me || !me->fRunning) return;
-
-        /* Once hardware MSI/INTx wrap IRQs are verified firing, disarm backup timer completely */
-        if (me->fIrqSeenWhileRunning &&
-            (uint64_t)gLsAudioIrqCnt >= me->fIrqCountAtStart + 2ULL) {
-            return;
-        }
-
-        uint32_t curFrame = me->getCurrentSampleFrame();
-        if (curFrame < me->fLastPollFrame && !me->fIrqSeenWhileRunning) {
-            OSAddAtomic64(1, &gLsAudioTimerCnt);
-            me->takeTimeStamp(true, nullptr);
-        }
-        me->fLastPollFrame = curFrame;
-
-        if (me->fRunning && sender) {
-            sender->setTimeoutMS(kBackupPollMs);
-        }
-    }
+    static void backupTimerFired(OSObject *owner, IOTimerEventSource *sender);
+    bool programAndStartHw(bool zeroBuffer);
 
     void rebuildBdl() {
         const uint32_t totalBytes = kNumFrames * fFrameBytes;
@@ -588,10 +579,14 @@ private:
             return false;
         }
 
-        /* Wait >= 5 ms for codecs to complete link enumeration & assert STATESTS */
+        /* Wait >= 5 ms for codecs to complete link enumeration & assert STATESTS, then W1C clear STATESTS
+         * so a stale SDI wake bit never holds INTSTS.CIS / GIS high under edge-triggered PCIe MSI. */
         IOSleep(10);
         fStatests = mmioR16(HDA_REG_STATESTS) & 0x7FFFu;
         gLsAudioStatests = (int)fStatests;
+        if (fStatests) {
+            mmioW16(HDA_REG_STATESTS, fStatests);
+        }
 
         /* Accept unsolicited responses at controller level (no RIRB IRQ enabled) */
         mmioW32(HDA_REG_GCTL, mmioR32(HDA_REG_GCTL) | HDA_GCTL_UNSOL);
@@ -894,36 +889,47 @@ private:
         LsAudioDevice *me = (LsAudioDevice *)owner;
         if (!me || me->fStopping || me->fInS3 || me->fNeedsWakeReinit || !me->fMmio) return false;
 
-        uint32_t intsts = me->mmioR32(HDA_REG_INTSTS);
-        if ((intsts & HDA_INTSTS_GIS) == 0u) return false;
-
-        /* Acknowledge any stray controller interrupt (RIRB/STATESTS) so level INTx cannot storm */
-        if (intsts & HDA_INTSTS_CIS) {
-            uint8_t rsts = me->mmioR8(HDA_REG_RIRBSTS);
-            if (rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS)) {
-                me->mmioW8(HDA_REG_RIRBSTS, rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS));
-            }
-            uint16_t ssts = me->mmioR16(HDA_REG_STATESTS);
-            if (ssts) me->mmioW16(HDA_REG_STATESTS, ssts);
-        }
-
+        /* 1.0.5 Edge-triggered MSI drain loop (HDA Spec §4.5.2): loop up to 4 passes until INTSTS.GIS
+         * reads 0 (which also flushes posted MMIO W1C writes) so a concurrent status bit can never
+         * leave GIS latched at 1 and silence future PCIe MSI rising edges. */
         bool wakeWorkLoop = false;
-        for (uint32_t i = 0u; i < me->fRouteCount; i++) {
-            const uint8_t sdIdx = me->fRoutes[i].sdIdx;
-            if ((intsts & (1u << sdIdx)) == 0u) continue;
-            const uint32_t base = HDA_SD_BASE(sdIdx);
-            uint8_t sdsts = me->mmioR8(base + HDA_SD_STS);
-            if (sdsts & HDA_SD_STS_W1C_MASK) {
-                me->mmioW8(base + HDA_SD_STS, sdsts & HDA_SD_STS_W1C_MASK);
-                if (sdsts & HDA_SD_STS_BCIS) {
-                    AbsoluteTime now;
-                    clock_get_uptime(&now);
-                    me->fPendingIrqTs[i] = now;
-                    __atomic_fetch_or(&me->fPendingIrqMask, (1u << i), __ATOMIC_RELEASE);
-                    OSAddAtomic64(1, &gLsAudioIrqCnt);
-                    wakeWorkLoop = true;
+        for (int pass = 0; pass < 4; pass++) {
+            uint32_t intsts = me->mmioR32(HDA_REG_INTSTS);
+            if ((intsts & HDA_INTSTS_GIS) == 0u) break;
+
+            bool clearedAny = false;
+            if (intsts & HDA_INTSTS_CIS) {
+                uint8_t rsts = me->mmioR8(HDA_REG_RIRBSTS);
+                if (rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS)) {
+                    me->mmioW8(HDA_REG_RIRBSTS, rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS));
+                    clearedAny = true;
+                }
+                uint16_t ssts = me->mmioR16(HDA_REG_STATESTS);
+                if (ssts) {
+                    me->mmioW16(HDA_REG_STATESTS, ssts);
+                    clearedAny = true;
                 }
             }
+
+            for (uint32_t i = 0u; i < me->fRouteCount; i++) {
+                const uint8_t sdIdx = me->fRoutes[i].sdIdx;
+                if ((intsts & (1u << sdIdx)) == 0u) continue;
+                const uint32_t base = HDA_SD_BASE(sdIdx);
+                uint8_t sdsts = me->mmioR8(base + HDA_SD_STS);
+                if (sdsts & HDA_SD_STS_W1C_MASK) {
+                    me->mmioW8(base + HDA_SD_STS, sdsts & HDA_SD_STS_W1C_MASK);
+                    clearedAny = true;
+                    if (sdsts & HDA_SD_STS_BCIS) {
+                        AbsoluteTime now;
+                        clock_get_uptime(&now);
+                        me->fPendingIrqTs[i] = now;
+                        __atomic_fetch_or(&me->fPendingIrqMask, (1u << i), __ATOMIC_RELEASE);
+                        OSAddAtomic64(1, &gLsAudioIrqCnt);
+                        wakeWorkLoop = true;
+                    }
+                }
+            }
+            if (!clearedAny) break;
         }
         return wakeWorkLoop;
     }
@@ -1025,6 +1031,35 @@ private:
         return true;
     }
 
+    /* 1.0.5 Runtime controller recovery (invoked on IOWorkLoop by LsAudioEngine watchdog when a running
+     * stream's HDA DMA LPIB remains frozen after a GPU soft-reset or controller fault). */
+    bool recoverControllerRuntime() {
+        if (fStopping || fInS3 || fNeedsWakeReinit || !fPci || !fMmio) return false;
+        fPci->setMemoryEnable(true);
+        fPci->setBusMasterEnable(true);
+        if (fIntSrc) fIntSrc->disable();
+        bool ok = resetController();
+        if (ok && fRouteCount > 0u && fCodecAddr != 0xFFu) {
+            sendVerb12(fCodecAddr, fRoutes[0].afgNid, HDA_VERB_SET_POWER_STATE, 0x00u);
+            IODelay(500);
+        }
+        __atomic_store_n(&fPendingIrqMask, 0u, __ATOMIC_RELEASE);
+        if (fIntSrc) fIntSrc->enable();
+        if (!ok) {
+            LSAUD_LOG("WARNING: runtime HDA controller recovery failed (gcap=0x%04x)", (unsigned)fGcap);
+            return false;
+        }
+        for (uint32_t i = 0u; i < fRouteCount; i++) {
+            if (fEngines[i] && fEngines[i]->fRunning) {
+                fEngines[i]->programAndStartHw(false);
+                fEngines[i]->takeTimeStamp(false);
+            }
+        }
+        LSAUD_LOG("runtime HDA controller recovery OK (gcap=0x%04x statests=0x%04x corb=%d)",
+                  (unsigned)fGcap, (unsigned)fStatests, fUseCorbRirb ? 1 : 0);
+        return true;
+    }
+
     /* Periodic hotplug poller: 1 Hz during first 20s after boot/wake (catches LsGopFB ELD writes),
      * then 2s steady-state to publish newly plugged monitors and unpublish unplugged ones. */
     static void eldRefreshFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -1101,6 +1136,7 @@ private:
         sysctl_register_oid(&sysctl__debug_lsaudio_irq_cnt);
         sysctl_register_oid(&sysctl__debug_lsaudio_timer_cnt);
         sysctl_register_oid(&sysctl__debug_lsaudio_starts);
+        sysctl_register_oid(&sysctl__debug_lsaudio_recoveries);
         sysctl_register_oid(&sysctl__debug_lsaudio_verbose);
         fSysctlInstalled = true;
     }
@@ -1119,6 +1155,7 @@ private:
         sysctl_unregister_oid(&sysctl__debug_lsaudio_irq_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_timer_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_starts);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_recoveries);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_verbose);
         fSysctlInstalled = false;
     }
@@ -1205,7 +1242,7 @@ public:
         }
 
         registerSysctls();
-        LSAUD_DBG("v1.0.4 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
+        LSAUD_DBG("v1.0.5 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
                   fRouteCount, (unsigned)gLsAudioPublished, (unsigned)gLsAudioEldMask,
                   fCodecVendorId, gLsAudioMsi, fExposeAllPins ? 1 : 0);
         return true;
@@ -1482,17 +1519,17 @@ IOReturn LsAudioEngine::performFormatChange(IOAudioStream *audioStream,
     return performFormatChange(audioStream, newFormat, newSampleRate);
 }
 
-IOReturn LsAudioEngine::performAudioEngineStart() {
-    if (!fDev || !fDev->fMmio || fDev->fInS3 || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
+bool LsAudioEngine::programAndStartHw(bool zeroBuffer) {
+    if (!fDev || !fDev->fMmio || fDev->fInS3 || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return false;
 
     const uint16_t sdFmt = lsaudio_encode_fmt(fSampleRate, fBitDepth, 2u);
     if (sdFmt == 0u) {
         LSAUD_LOG("route[%u]: unsupported format %u Hz / %u-bit", (unsigned)fRoute.pinIdx, fSampleRate, fBitDepth);
-        return kIOReturnUnsupported;
+        return false;
     }
 
     const uint32_t cbl = kNumFrames * fFrameBytes;
-    bzero(fPcmVirt, cbl);
+    if (zeroBuffer) bzero(fPcmVirt, cbl);
     rebuildBdl();
 
     /* 1. Reset Output Stream Descriptor OSD[k] */
@@ -1556,26 +1593,161 @@ IOReturn LsAudioEngine::performAudioEngineStart() {
     }
     fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_BEST);
 
-    /* 3. Program OSD registers and start DMA */
+    /* 3. Program OSD registers, clear stray status bits, re-arm GIE 0->1 (NO CIE — RIRB is polled!), and start DMA */
     fDev->mmioW32(sdBase + HDA_SD_CBL, cbl);
     fDev->mmioW16(sdBase + HDA_SD_LVI, (uint16_t)(kBdlCount - 1u));
     fDev->mmioW16(sdBase + HDA_SD_FMT, sdFmt);
     fDev->mmioW32(sdBase + HDA_SD_BDPL, (uint32_t)(fBdlPhys & 0xFFFFFFFFULL));
     fDev->mmioW32(sdBase + HDA_SD_BDPU, (uint32_t)(fBdlPhys >> 32));
     fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+    fDev->mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
+    uint16_t ssts = fDev->mmioR16(HDA_REG_STATESTS);
+    if (ssts) fDev->mmioW16(HDA_REG_STATESTS, ssts);
 
-    /* Enable controller GIE + this stream's SIE */
-    uint32_t intctl = fDev->mmioR32(HDA_REG_INTCTL);
-    fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE | HDA_INTCTL_CIE | (1u << fRoute.sdIdx));
+    uint32_t intctl = (fDev->mmioR32(HDA_REG_INTCTL) & ~HDA_INTCTL_CIE) | (1u << fRoute.sdIdx);
+    fDev->mmioW32(HDA_REG_INTCTL, intctl & ~HDA_INTCTL_GIE);
+    (void)fDev->mmioR32(HDA_REG_INTCTL);
+    fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE);
+
+    const uint32_t ctl = ((uint32_t)fRoute.streamTag << HDA_SD_CTL_STRM_SHIFT) |
+                         HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN;
+    fDev->mmioW32(sdBase + HDA_SD_CTL, ctl);
+
+    LSAUD_DBG("START route[%u] \"%s\": %uHz/%ubit/2ch fmt=0x%04x OSD=%u tag=%u cbl=%u dip=%s(%uB)",
+              (unsigned)fRoute.pinIdx, fRoute.label, fSampleRate, fBitDepth,
+              (unsigned)sdFmt, (unsigned)fRoute.sdIdx, (unsigned)fRoute.streamTag,
+              cbl, fRoute.isDp ? "DP" : "HDMI", dipLen);
+    return true;
+}
+
+void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender) {
+    LsAudioEngine *me = OSDynamicCast(LsAudioEngine, owner);
+    if (!me || !me->fRunning || !me->fDev || !me->fDev->fMmio ||
+        me->fDev->fStopping || me->fDev->fInS3 || me->fDev->fNeedsWakeReinit) {
+        return;
+    }
+
+    const uint64_t curIrq = (uint64_t)gLsAudioIrqCnt;
+
+    /* Phase 1: fast 8 ms poll right after start until hardware MSI/INTx is verified firing */
+    if (!me->fIrqSeenWhileRunning || curIrq < me->fIrqCountAtStart + 2ULL) {
+        uint32_t curFrame = me->getCurrentSampleFrame();
+        if (curFrame < me->fLastPollFrame && !me->fIrqSeenWhileRunning) {
+            OSAddAtomic64(1, &gLsAudioTimerCnt);
+            me->takeTimeStamp(true, nullptr);
+        }
+        me->fLastPollFrame = curFrame;
+        if (me->fRunning && sender) sender->setTimeoutMS(kBackupPollMs);
+        return;
+    }
+
+    /* Phase 2 (1.0.5): low-overhead 250 ms runtime watchdog while streaming (0 wakeups when idle).
+     * Detects lost MSI edges (LPIB advancing, IRQ stopped) or wedged HDA DMA (LPIB frozen, e.g. after GPU reset). */
+    const uint32_t sdBase = HDA_SD_BASE(me->fRoute.sdIdx);
+    const uint32_t lpib   = me->fDev->mmioR32(sdBase + HDA_SD_LPIB);
+    gLsAudioLpib = (int)lpib;
+
+    if (!me->fWdArmed) {
+        me->fWdArmed        = true;
+        me->fWdLastIrqCnt   = curIrq;
+        me->fWdLastLpib     = lpib;
+        me->fWdStallTicks   = 0u;
+        me->fWdStreamResets = 0u;
+        me->fWdCtrlResets   = 0u;
+        if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+        return;
+    }
+
+    if (curIrq != me->fWdLastIrqCnt) {
+        /* Healthy: hardware wrap IRQs are advancing normally */
+        me->fWdLastIrqCnt   = curIrq;
+        me->fWdLastLpib     = lpib;
+        me->fWdStallTicks   = 0u;
+        me->fWdStreamResets = 0u;
+        me->fWdCtrlResets   = 0u;
+        if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+        return;
+    }
+
+    /* Zero wrap IRQs in 250 ms (expected ~3 wraps/250 ms @ 48 kHz) */
+    if (lpib != me->fWdLastLpib) {
+        /* Level 1 recovery: DMA is running, only edge-triggered MSI stopped firing -> re-arm GIE 0->1 */
+        const uint8_t sdsts = me->fDev->mmioR8(sdBase + HDA_SD_STS);
+        const uint32_t intsts = me->fDev->mmioR32(HDA_REG_INTSTS);
+        me->fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+        me->fDev->mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
+        uint16_t ssts = me->fDev->mmioR16(HDA_REG_STATESTS);
+        if (ssts) me->fDev->mmioW16(HDA_REG_STATESTS, ssts);
+
+        uint32_t intctl = (me->fDev->mmioR32(HDA_REG_INTCTL) & ~HDA_INTCTL_CIE) | (1u << me->fRoute.sdIdx);
+        me->fDev->mmioW32(HDA_REG_INTCTL, intctl & ~HDA_INTCTL_GIE);
+        (void)me->fDev->mmioR32(HDA_REG_INTCTL);
+        me->fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE);
+
+        me->takeTimeStamp(true, nullptr);
+        me->fWdLastLpib   = lpib;
+        me->fWdStallTicks = 0u;
+        OSAddAtomic64(1, &gLsAudioRecoveries);
+        LSAUD_LOG("watchdog L1: MSI edge stalled on route[%u] (lpib=%u sdsts=0x%02x intsts=0x%08x) -> re-armed GIE (rec=%lld)",
+                  (unsigned)me->fRoute.pinIdx, lpib, (unsigned)sdsts, intsts, (long long)gLsAudioRecoveries);
+        if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+        return;
+    }
+
+    /* Level 2 recovery: LPIB itself is completely frozen */
+    me->fWdStallTicks++;
+    if (me->fWdStallTicks >= 2u) {
+        me->fWdStallTicks = 0u;
+        const uint32_t sdctl  = me->fDev->mmioR32(sdBase + HDA_SD_CTL);
+        const uint8_t  sdsts  = me->fDev->mmioR8(sdBase + HDA_SD_STS);
+        const uint32_t intsts = me->fDev->mmioR32(HDA_REG_INTSTS);
+        if (me->fWdStreamResets == 0u) {
+            me->fWdStreamResets = 1u;
+            OSAddAtomic64(1, &gLsAudioRecoveries);
+            LSAUD_LOG("watchdog L2A: DMA LPIB frozen at %u on route[%u] (ctl=0x%08x sts=0x%02x intsts=0x%08x) -> restarting stream (rec=%lld)",
+                      lpib, (unsigned)me->fRoute.pinIdx, sdctl, (unsigned)sdsts, intsts, (long long)gLsAudioRecoveries);
+            me->programAndStartHw(false);
+            me->takeTimeStamp(false);
+        } else if (me->fWdCtrlResets < 5u) {
+            me->fWdStreamResets = 0u;
+            me->fWdCtrlResets++;
+            OSAddAtomic64(1, &gLsAudioRecoveries);
+            LSAUD_LOG("watchdog L2B: DMA LPIB still frozen at %u on route[%u] (ctl=0x%08x sts=0x%02x intsts=0x%08x) -> full controller reset #%u (rec=%lld)",
+                      lpib, (unsigned)me->fRoute.pinIdx, sdctl, (unsigned)sdsts, intsts,
+                      me->fWdCtrlResets, (long long)gLsAudioRecoveries);
+            me->fDev->recoverControllerRuntime();
+        } else {
+            /* Back off if hardware remains wedged after 5 consecutive controller resets */
+            if (me->fRunning && sender) sender->setTimeoutMS(2000u);
+            return;
+        }
+        me->fWdLastIrqCnt = (uint64_t)gLsAudioIrqCnt;
+        me->fWdLastLpib   = me->fDev->mmioR32(sdBase + HDA_SD_LPIB);
+    }
+
+    if (me->fRunning && sender) {
+        sender->setTimeoutMS(kWatchdogPollMs);
+    }
+}
+
+IOReturn LsAudioEngine::performAudioEngineStart() {
+    if (!fDev || !fDev->fMmio || fDev->fInS3 || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
 
     fRunning             = true;
     fLastPollFrame       = 0u;
     fIrqCountAtStart     = (uint64_t)gLsAudioIrqCnt;
     fIrqSeenWhileRunning = false;
+    fWdArmed             = false;
+    fWdLastIrqCnt        = fIrqCountAtStart;
+    fWdLastLpib          = 0u;
+    fWdStallTicks        = 0u;
+    fWdStreamResets      = 0u;
+    fWdCtrlResets        = 0u;
 
-    const uint32_t ctl = ((uint32_t)fRoute.streamTag << HDA_SD_CTL_STRM_SHIFT) |
-                         HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN;
-    fDev->mmioW32(sdBase + HDA_SD_CTL, ctl);
+    if (!programAndStartHw(true)) {
+        fRunning = false;
+        return kIOReturnUnsupported;
+    }
 
     takeTimeStamp(false);
 
@@ -1585,10 +1757,6 @@ IOReturn LsAudioEngine::performAudioEngineStart() {
 
     gLsAudioActive |= (1 << fRoute.pinIdx);
     OSAddAtomic64(1, &gLsAudioStarts);
-    LSAUD_DBG("START route[%u] \"%s\": %uHz/%ubit/2ch fmt=0x%04x OSD=%u tag=%u cbl=%u dip=%s(%uB)",
-              (unsigned)fRoute.pinIdx, fRoute.label, fSampleRate, fBitDepth,
-              (unsigned)sdFmt, (unsigned)fRoute.sdIdx, (unsigned)fRoute.streamTag,
-              cbl, fRoute.isDp ? "DP" : "HDMI", dipLen);
     return kIOReturnSuccess;
 }
 
