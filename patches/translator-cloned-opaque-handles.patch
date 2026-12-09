@@ -1,0 +1,313 @@
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index 2ab7902b..63c3e2c9 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -228,9 +228,11 @@ pub(in crate::native::emitter) fn is_air_texture_operation(callee: &str) -> bool
+         || callee.starts_with("air.fence_texture")
+ }
+ 
+-fn sampler_operand_values(function: &LlFunction) -> HashSet<String> {
++fn sampler_operand_values_in_insts<'a>(
++    insts: impl IntoIterator<Item = &'a crate::native::tir::TirInst>,
++) -> HashSet<String> {
+     let mut out = HashSet::default();
+-    for instruction in function.carrier_insts() {
++    for instruction in insts {
+         let Some(call) = instruction.call().as_deref() else {
+             continue;
+         };
+@@ -246,9 +248,7 @@ fn sampler_operand_values(function: &LlFunction) -> HashSet<String> {
+     out
+ }
+ 
+-pub(in crate::native) fn opaque_resource_pointer_values_by_function(
+-    ir: &LlModule,
+-) -> HashMap<String, HashSet<String>> {
++pub(super) fn opaque_resource_params(ir: &LlModule) -> HashSet<(String, usize)> {
+     let functions = ir
+         .functions
+         .iter()
+@@ -315,52 +315,71 @@ pub(in crate::native) fn opaque_resource_pointer_values_by_function(
+         }
+     }
+ 
+-    ir.functions
+-        .iter()
+-        .map(|function| {
+-            let mut opaque = HashSet::default();
+-            for instruction in function.carrier_insts() {
+-                let Some(call) = instruction.call().as_deref() else {
+-                    continue;
+-                };
+-                for (index, argument) in call.args.iter().enumerate() {
+-                    let direct_texture = is_air_texture_operation(&call.callee)
+-                        && matches!(argument.ty, LlType::Ptr(1));
+-                    let helper_texture = opaque_params.contains(&(call.callee.clone(), index));
+-                    if direct_texture || helper_texture {
+-                        if let LlValue::Local(name) = &argument.value {
+-                            opaque.insert(name.clone());
+-                        }
+-                    }
++    opaque_params
++}
++
++fn collect_opaque_resource_pointer_values(
++    insts: &[&crate::native::tir::TirInst],
++    opaque_params: &HashSet<(String, usize)>,
++) -> HashSet<String> {
++    let mut opaque = HashSet::default();
++    for instruction in insts {
++        let Some(call) = instruction.call().as_deref() else {
++            continue;
++        };
++        for (index, argument) in call.args.iter().enumerate() {
++            let direct_texture =
++                is_air_texture_operation(&call.callee) && matches!(argument.ty, LlType::Ptr(1));
++            let helper_texture = opaque_params.contains(&(call.callee.clone(), index));
++            if direct_texture || helper_texture {
++                if let LlValue::Local(name) = &argument.value {
++                    opaque.insert(name.clone());
+                 }
+             }
+-            let mut changed = true;
+-            while changed {
+-                changed = false;
+-                for instruction in function.carrier_insts() {
+-                    let Some(result) = instruction.result.as_ref() else {
+-                        continue;
+-                    };
+-                    if !matches!(instruction.result_ty, Some(LlType::Ptr(1)))
+-                        || !matches!(
+-                            instruction.opcode.as_str(),
+-                            "bitcast" | "freeze" | "phi" | "select"
+-                        )
+-                    {
+-                        continue;
+-                    }
+-                    let mut operands = Vec::new();
+-                    instruction.visit_uses(|name| operands.push(name.to_owned()));
+-                    if opaque.contains(result) {
+-                        for operand in operands {
+-                            changed |= opaque.insert(operand);
+-                        }
+-                    } else if operands.iter().any(|operand| opaque.contains(operand)) {
+-                        changed |= opaque.insert(result.clone());
+-                    }
++        }
++    }
++    let mut changed = true;
++    while changed {
++        changed = false;
++        for instruction in insts {
++            let Some(result) = instruction.result.as_ref() else {
++                continue;
++            };
++            if !matches!(instruction.result_ty, Some(LlType::Ptr(1)))
++                || !matches!(
++                    instruction.opcode.as_str(),
++                    "bitcast" | "freeze" | "phi" | "select"
++                )
++            {
++                continue;
++            }
++            let mut operands = Vec::new();
++            instruction.visit_uses(|name| operands.push(name.to_owned()));
++            if opaque.contains(result) {
++                for operand in operands {
++                    changed |= opaque.insert(operand);
+                 }
++            } else if operands.iter().any(|operand| opaque.contains(operand)) {
++                changed |= opaque.insert(result.clone());
+             }
+-            (function.name.clone(), opaque)
++        }
++    }
++    opaque
++}
++
++#[cfg(test)]
++pub(in crate::native) fn opaque_resource_pointer_values_by_function(
++    ir: &LlModule,
++) -> HashMap<String, HashSet<String>> {
++    let opaque_params = opaque_resource_params(ir);
++    ir.functions
++        .iter()
++        .map(|function| {
++            let insts = function.carrier_insts().collect::<Vec<_>>();
++            (
++                function.name.clone(),
++                collect_opaque_resource_pointer_values(&insts, &opaque_params),
++            )
+         })
+         .collect()
+ }
+@@ -418,12 +437,8 @@ impl Emitter {
+         self.bda_direct_addresses.clear();
+         self.bda_aggregate_addresses.clear();
+         self.aggregate_pointer_values.clear();
+-        self.opaque_resource_pointers = self
+-            .opaque_resource_pointer_values
+-            .get(&f.name)
+-            .cloned()
+-            .unwrap_or_default();
+-        self.opaque_sampler_pointers = sampler_operand_values(f);
++        self.opaque_resource_pointers.clear();
++        self.opaque_sampler_pointers.clear();
+         self.pointer_payload_words.clear();
+         self.pointer_payload_values.clear();
+         self.pointer_phi_values.clear();
+@@ -1121,6 +1136,21 @@ impl Emitter {
+         reorder_forward_local_def_blocks(&mut body_blocks, &finalized_defuse)?;
+         crate::native::tir::canonicalize_single_predecessor_phis(&mut body_blocks);
+         let tir = crate::native::tir::build_from_blocks(&body_blocks)?;
++        {
++            // Structured CFG planning and cross-arm privatization clone blocks and rename their
++            // SSA values. Derive opaque texture and sampler operand sets from the finalized TIR
++            // so cloned loads keep their resource/sampler lowering instead of falling into BDA
++            // pointer loads (which leave texture ids undefined and dereference sampler handles).
++            let tir_insts = tir
++                .blocks
++                .iter()
++                .flat_map(|block| block.insts.iter())
++                .collect::<Vec<_>>();
++            self.opaque_resource_pointers =
++                collect_opaque_resource_pointer_values(&tir_insts, &self.opaque_resource_params);
++            self.opaque_sampler_pointers =
++                sampler_operand_values_in_insts(tir_insts.iter().copied());
++        }
+         {
+             let tir = &tir;
+             let mut fast_products = HashMap::default();
+diff --git a/translator/translator/src/native/emitter/mod.rs b/translator/translator/src/native/emitter/mod.rs
+index 57ae6187..50b8b4ed 100644
+--- a/translator/translator/src/native/emitter/mod.rs
++++ b/translator/translator/src/native/emitter/mod.rs
+@@ -92,7 +92,7 @@ pub(super) struct Emitter {
+     bda_pointer_addresses: HashMap<Word, Word>,
+     bda_aggregate_addresses: HashMap<String, HashMap<Vec<u32>, Word>>,
+     aggregate_pointer_values: HashMap<String, HashMap<Vec<u32>, TypedValue>>,
+-    opaque_resource_pointer_values: HashMap<String, HashSet<String>>,
++    opaque_resource_params: HashSet<(String, usize)>,
+     opaque_resource_pointers: HashSet<String>,
+     opaque_sampler_pointers: HashSet<String>,
+     opaque_resource_ids: HashSet<Word>,
+@@ -330,8 +330,7 @@ impl Emitter {
+         ir.fold_static_initializer_constants();
+         ir.prune_unreachable_function_bodies();
+         ir.inline_ordinary_leaf_helpers();
+-        let opaque_resource_pointer_values =
+-            functions::opaque_resource_pointer_values_by_function(&ir);
++        let opaque_resource_params = functions::opaque_resource_params(&ir);
+         let air_data_layout = ir.air_data_layout.clone();
+         let mut module = Module::new();
+         module.capabilities.push(Instruction::new(
+@@ -404,7 +403,7 @@ impl Emitter {
+             bda_pointer_addresses: HashMap::default(),
+             bda_aggregate_addresses: HashMap::default(),
+             aggregate_pointer_values: HashMap::default(),
+-            opaque_resource_pointer_values,
++            opaque_resource_params,
+             opaque_resource_pointers: HashSet::default(),
+             opaque_sampler_pointers: HashSet::default(),
+             opaque_resource_ids: HashSet::default(),
+diff --git a/translator/translator/src/native/tests/buffers.rs b/translator/translator/src/native/tests/buffers.rs
+index 1f984772..e6213a81 100644
+--- a/translator/translator/src/native/tests/buffers.rs
++++ b/translator/translator/src/native/tests/buffers.rs
+@@ -1028,6 +1028,96 @@ declare void @air.gather_depth_probe(ptr addrspace(1))
+     assert!(!kernel.contains("%element"));
+ }
+ 
++#[test]
++fn native_cloned_cfg_block_keeps_opaque_texture_and_sampler_lowering() {
++    // Cross-arm CFG forces `structured_plan` / `clone_crossarm` to duplicate `%shared` and
++    // rename its SSA values (`%tex`, `%smp`). With BDA active (from the UBO pointer load),
++    // the emitter must derive `opaque_resource_pointers` and `opaque_sampler_pointers` from
++    // the finalized post-cloning TIR; otherwise the cloned texture load falls into BDA pointer
++    // lowering (leaving the texture id undefined in OpSampledImage) and the cloned sampler
++    // load becomes a 64-bit BDA pointer dereference.
++    let ll = r#"
++%struct.Args = type { ptr addrspace(2), ptr addrspace(2), %"struct.metal::depth2d" }
++%"struct.metal::depth2d" = type { ptr addrspace(1) }
++
++define void @k(ptr addrspace(1) %out, ptr addrspace(2) %args, ptr addrspace(2) %flags_buf) {
++entry:
++  %flags = load i32, ptr addrspace(2) %flags_buf, align 4
++  %ubo_slot = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 0
++  %ubo = load ptr addrspace(2), ptr addrspace(2) %ubo_slot, align 8
++  %bias = load float, ptr addrspace(2) %ubo, align 4
++  %c0 = icmp ne i32 %flags, 0
++  br i1 %c0, label %arm_a, label %arm_b
++
++arm_a:
++  %a_bit = and i32 %flags, 2
++  %c1 = icmp ne i32 %a_bit, 0
++  br i1 %c1, label %shared, label %exit
++
++arm_b:
++  %b_bit = and i32 %flags, 4
++  %c2 = icmp ne i32 %b_bit, 0
++  br i1 %c2, label %shared, label %other
++
++other:
++  br label %exit
++
++shared:
++  %smp_slot = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 1
++  %smp = load ptr addrspace(2), ptr addrspace(2) %smp_slot, align 8
++  %tex_slot = getelementptr inbounds %struct.Args, ptr addrspace(2) %args, i64 0, i32 2, i32 0
++  %tex = load ptr addrspace(1), ptr addrspace(2) %tex_slot, align 8
++  %res = call { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, i32 1, <2 x float> zeroinitializer, float %bias, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
++  %s = extractvalue { float, i8 } %res, 0
++  br label %exit
++
++exit:
++  %val = phi float [ 0.000000e+00, %arm_a ], [ 1.000000e+00, %other ], [ %s, %shared ]
++  store float %val, ptr addrspace(1) %out, align 4
++  ret void
++}
++
++declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, float, i1, <2 x i32>, i1, float, float, i32)
++
++!air.kernel = !{!0}
++!0 = !{ptr @k, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5}
++!3 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}
++!4 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 24, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !6, !"air.arg_type_size", i32 24, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Args", !"air.arg_name", !"args"}
++!5 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 4, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"flags_buf"}
++!6 = !{i32 0, i32 8, i32 0, !"float", !"ubo", !"air.indirect_argument", !7, i32 8, i32 8, i32 0, !"sampler", !"smp", !"air.indirect_argument", !8, i32 16, i32 8, i32 0, !"depth2d<float, sample>", !"tex", !"air.indirect_argument", !9}
++!7 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"ubo"}
++!8 = !{i32 1, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
++!9 = !{i32 2, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.sample", !"air.arg_type_name", !"depth2d<float, sample>", !"air.arg_name", !"tex"}
++"#;
++    let spv = crate::with_argument_buffer_samplers(|| {
++        crate::translate_native_no_retry_constructed_with_options(
++            ll,
++            crate::passes::Stage::Kernel,
++            crate::passes::TransformOptions::default(),
++        )
++    })
++    .expect("cloned CFG block with argument-buffer texture & sampler must translate cleanly");
++    let asm = crate::disassemble(&spv).expect("disassemble");
++    assert!(
++        asm.contains("PhysicalStorageBuffer64"),
++        "must preserve BDA for the UBO pointer load:\n{asm}"
++    );
++    let sampled_images = asm.matches("OpSampledImage").count();
++    assert!(
++        sampled_images >= 2,
++        "expected cross-arm cloning to emit >=2 OpSampledImage sites, got {sampled_images}:\n{asm}"
++    );
++    // Only the UBO pointer load should use OpConvertUToPtr (1 site); a missed sampler clone
++    // would add a bogus OpConvertUToPtr dereferencing the sampler resource id.
++    let utoptr_count = asm.matches("OpConvertUToPtr").count();
++    assert_eq!(
++        utoptr_count, 1,
++        "expected exactly 1 OpConvertUToPtr (UBO only), got {utoptr_count}:\n{asm}"
++    );
++}
++
+ #[test]
+ fn native_device_address_model_constructs_dynamic_raw_helper_cursor_physically() {
+     let ll = r#"
