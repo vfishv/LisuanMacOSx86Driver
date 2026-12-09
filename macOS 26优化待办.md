@@ -24,9 +24,10 @@
 |---|---|---|
 | 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
 | `LsDRM.kext` | `1.3.54` (`9044D47E-BC24-3A41-ADA0-7150C4B32716`) | ✅ 加载正常 |
-| `LsAccel.kext` | `1.1.16` (`76C2BA0C-DB05-3584-9ABA-7F175641A142`) | ✅ 加载正常 |
-| `LsGopFB.kext` | `1.2.21` (`F2DB2657-62F7-3DA9-9840-6BF3E009BC7A`) | ✅ 加载正常 |
-| `LsAudio.kext` | `1.0.4` (`C3F83F72-BA84-392C-B2FB-3774478536C4`) | ✅ 加载正常 |
+| `LsAccel.kext` | `1.1.18` (`B0309434-E0F5-3E03-85A0-C74F874E7C1D`) | ✅ 加载正常 |
+| `LsGopFB.kext` | `1.2.22` (`80ED4DD7-826D-349A-9713-F35A2E9AC034`) | ✅ 加载正常 |
+| `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
+| `NVMTLDriver.bundle` | `A44F5001-67EA-3A99-87C8-E6981E1092C9`（Metal 3 / Metal 4） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
 | Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
@@ -60,8 +61,18 @@
   - **实现**：① `lib.rs` 仅在 `raw_buffers_first_on() && !primary_used_bda` 时才走无 BDA `construct_raw()`，保护已启用 `PhysicalStorageBufferAddresses` 的主路径结果；② `emitter/mod.rs` + `emitter/functions.rs` 改为在克隆完成后基于最终 `tir` 派生 `opaque_resource_pointers` 与 `opaque_sampler_pointers`；③ 补齐两项独立单测（`argument_buffer_sampler_retry_preserves_primary_bda_ubo_loads`、`native_cloned_cfg_block_keeps_opaque_texture_and_sampler_lowering`），全部 5 份 `patches/translator-*.patch` 在 `nvidia-macos-driver v3.2` 上单独及组合 `git apply --check` 全通。
   - **验收**：buffer/texture/retry 单元测试 **452/452 PASS**；本机缓存 **124/124** 个 MoltenVK 着色器零环境变量全部通过（`fail=0`，`9a644e27` `bda=True utoptr=158`、`0957ed83` `bda=True utoptr=160`）；零警告构建 `minos 15.0`（macOS 15/26 通用）`libnvmtl_translate.dylib`（UUID **`57D1E629-67BC-3008-A36C-17D1FD8E06A8`**）并热装后零环境变量实机验证：① `Godot9Rings` 编辑器 `3840×2010` 由全灰 `nonGray=0` 恢复全彩 **`nonGray=205,817/482,880, uniqueQ=64`**、**`0 mvk-error`**；② `Godot9Rings` 3D 主场景（九连环）由全灰/黑剪影恢复完整 PBR 彩色九环与金属金杆 **`nonGray=8,192/46,656, uniqueQ=64`**、**`0 mvk-error`**；③ Godot Project Manager (`opengl3`) 字体无黑块回归；④ `stage2_metal_test --ws-preflight` **9/9 ALL PASS (`[WS-5] 1410.9 FPS`)**。
 
+- [x] **根治 `LsGopFB` 硬件光标更新清零 `Epl0_Sw_Flip_Trig` 触发位导致的窗口水平拖动锯齿（`LsGopFB 1.2.22`，UUID `80ED4DD7-826D-349A-9713-F35A2E9AC034`，2026-12-09 冷启实机验通 ✅）**
+  - **依据**：Linux 官方驱动 `PLNS_register.h:736-750`、`disp_crtc.c:557-566`、`disp_pipe.c:383-385`、`disp_reg.h:47-53` + 实机零重启 A/B（`sudo sysctl -w debug.lsgopfb_hwcursor=0` 锯齿立刻消失）。
+  - **根因与实现**（[lsgopfb.cpp](ls-gopfb/lsgopfb.cpp)、[Info.plist](ls-gopfb/Info.plist)）：`hwCursorDisableLocked()` 与 `hwCursorProgramLocked()` 写 `Reg_Plns_Mmio_1`（`fPlnsOff + 0x04`）时采用 `(r1 & 0xFFFF0000u) | (1u << 18) | (1u << 2)`，在鼠标拖动窗口时主动清零低 16 位 RW 触发位（含 bit 0 `Epl0_Sw_Flip_Trig`），导致 `waitFlipReady()` 在 VSync 前提前放行并覆写正在扫描的前端帧缓冲。改为 `r1 | (1u << 18) | (1u << 2)` 保留全部待触发低 16 位，并在 `applyVsyncOnFlip()` / `flipToOffset()` 下复用现有叶自旋锁 `fCursorLock`（`IOSimpleLockLockDisableInterrupt`）串行化共享 `SR_2F` + `Reg_Plns_Mmio_1` RMW。
+  - **验收**：`-Wall -Werror -mno-sse -mno-sse2` 0 告警、0 条 xmm/ymm 指令、`NEW_EXT_SYMS=0`、`38/38` sysctl 对称、`kmutil libraries` 0 缺失符号；macOS `26.7.3 (25G342)` 7G100 主屏（`DELL U2725QE` 4K 30-bit）开启 `debug.lsgopfb_hwcursor=1` 实机运行 `50,951` 次光标移动 + `14,771` 帧 flip + `3,844` 次 `flip_waits`，**`flip_wait_timeouts=0`、`vbl_fallbacks=0`**。
+
+- [x] **根治 P1-3 下 `WindowServer` `nvmtl_buffer_sync_out` 回写已释放/只读主机页导致的 `SIGSEGV` 注销崩溃（`NVMTLDriver A44F5001-67EA-3A99-87C8-E6981E1092C9`，2026-12-09 双 SDK 零告警编译并实机 A/B 验通 ✅）**
+  - **依据**：崩溃日志 `WindowServer-2026-12-09-154850.ips`（Thread 6 `nvmtl.execution`，`NVMTLDriver D0165D86 +0xa4a0f`，`EXC_BAD_ACCESS / SIGSEGV` `trap 14, err 6`，内联 `nvmtl_buffer_sync_out` `memcpy` 回写已 `munmap` 的 16 KiB host 页）+ [NVMTLObjects.h](ls-metal-plugin/src/NVMTLObjects.h)、[NVMTLObjects.m](ls-metal-plugin/src/NVMTLObjects.m)、[NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m)。
+  - **根因与实现**：7G100 无 `VK_EXT_external_memory_host`，`newBufferWithBytesNoCopy:` 走 copy-backed `b->_hostPtr`；开启 P1-3（`wsKernelWaits`）后 `WindowServer` 的 `commitAndWaitUntilSubmitted` 在 `waitUntilScheduled` 提前返回并 `munmap` 只读源缓冲页，而 `nvmtlAdvancePart` 在 GPU 完成后仍对 `_resources` 中全部 `_hostPtr` 缓冲无条件 `memcpy` 回写。修复：① 新增 `_roHostBuffers`（`nvmtl_retain_buffer_ro`）区分严格只读源缓冲（blit src / index / indirect），`sync_in` 照常上传而 `sync_out` 仅回写仍在可写 `_resources` 中的缓冲；② `nvmtl_buffer_sync_out` 增加 `memcmp(b->_hostPtr, b->_b.map, b->_hostLen) != 0` 门控（同步保护 `PROT_READ` 着色器绑定页免触发 `SIGBUS`/`SIGSEGV`）；③ `nvmtlSealPartWithSignal` 在 `isLisuan && wsKernelWaits && part->hasHostCopies` 时置 `_scheduleAfterPublish = YES`，防止调用方在 `sync_in`/`sync_out` 完成前释放主机页。
+  - **验收**：`MacOSX15.2.sdk` / `MacOSX26.2.sdk`（`-mmacosx-version-min=15.0`）双 SDK 零告警；4 项专项回归 A/B：旧版 `D0165D86` 复现 Case 1 `SIGSEGV (sig=11)` + Case 2 `PROT_READ` `SIGBUS (sig=10)`，新版 `A44F5001` **4/4 ALL PASS**，`test_replace_order_dl` `bad_sched=0/200 bad_commit=0/200`，`stage2_metal_test --ws-preflight` **9/9 ALL PASS**；macOS `26.7.3` 实机 `184,116` 次提交 + `88,494` 次 `surface_gpu_marks` 全程 `WindowServer` 0 崩溃、`mhb_pf=0`、`reset_count=0`。
+
 - [ ] **完成 macOS 26.7.3 剩余 1 项真机全场景验收（纯单卡 7G100 与 S3 睡眠/唤醒均已验通 ✅）**
-  1. **DP VRR（48–120Hz）+ HDR10**：`DELL U2725QE` **`4K @ 120.00Hz`** 已在 7G100 上稳定点亮；待在系统设置切换可变刷新率（VRR）与 HDR，确认 Tahoe 下 `LsGopFB 1.2.21` 零黑屏、零闪烁且 `debug.lsgopfb_hdr_active` / VRR 正常。
+  1. **DP VRR（48–120Hz）+ HDR10**：`DELL U2725QE` **`4K @ 120.00Hz`** 已在 7G100 上稳定点亮；待在系统设置切换可变刷新率（VRR）与 HDR，确认 Tahoe 下 `LsGopFB 1.2.22` 零黑屏、零闪烁且 `debug.lsgopfb_hdr_active` / VRR 正常。
   2. **✅ macOS 26.7.3 真实 S3 睡眠 / 唤醒（2026-12-09 纯单卡 7G100 已实机验通！）**：`LsDRM 1.3.52`（`debug.lsdrm_s3_pageable=1`、`s3_invis=1`、`wake_count=1`）+ `LsAccel 1.1.15` + `LsGopFB 1.2.21` + `LsAudio 1.0.4` 完整保留 `~4.0 GiB` High VRAM 并一次唤醒恢复 4K@120Hz + 2K@60Hz 双屏及两路 DP 原生 48 kHz 音频（`DELL U2725QE` + `HD270 DP`）；唤醒后 `msi_vecs=2`、`irq_active=1`、`zc_blits=39,988/39,988 (100%)`、`surface_gpu_waits=33,063`（穿越 S3 全程 `timeouts=+0`）、`pageoff_ok=570/570 (fail=0)`、**`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`**，`--ws-preflight` **9/9 ALL PASS**（`38 °C / 56 W / 1041 RPM`）。
   3. **✅ 纯单卡 7G100（拔掉备用 AMD RX 6600）冷启动验收（2026-12-09 已实机验通！）**：
      - **踩坑归因**：OpenCore EFI 若保留 `NootRX.kext` 启用，反汇编实锤其 `0x185d → 0x1ca0` 在扫不到 AMD `0x1002:0x73xx` 显卡时会于内核启动 ~1 秒（进度条 ≈ 0）直接调用 `_panic("NootRX: @ Failed to find a compatible GPU")`；在 `config.plist` 中禁用 `NootRX.kext` 后，**纯单卡 7G100（Metal 4，零 AMD kext）一次冷启动直通 macOS 26.7.3 登录页与双屏扩展桌面**（`DELL U2725QE` 4K 30-bit + `HD270 DP` 2K 24-bit），全系统 100% 进程挂在 `LsVkAccel`，5 秒桌面 `frames_ok=494 (98.8 FPS)`、`hwblits=494/494`、`zc_blits=493/494`、`pageoffs=0`、`hw_vbl_cnt=120.0 Hz`，`--ws-preflight` **9/9 ALL PASS (`[WS-5] 1812.1 FPS`)**，`40 °C / 54 W`，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0`。
@@ -225,7 +236,7 @@
 
 ---
 
-## 7. macOS 26.5.2 专属验收与诊断命令速查
+## 7. macOS 26.7.3 专属验收与诊断命令速查
 
 ```bash
 # 1) 核对 KDK 与 4 份 kext 加载版本/UUID

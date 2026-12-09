@@ -26,9 +26,9 @@
 > Concise capability overview; for full engineering details, silicon benchmarks, and troubleshooting notes, see [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) and [macOS 26优化待办.md](macOS%2026优化待办.md) (Chinese).
 
 ### Display Output
-- ✅ **Pure Single-GPU Mixed-Refresh Dual-Display & Hot-Plug / DPMS** (`LsGopFB 1.2.21`): Standalone boot on macOS 15 / 26 without a secondary GPU; supports extended **4K@120Hz (HBR3 + DSC) + 2K@60Hz**, pre-reserved idle Head 1 for instant secondary DP hot-plug, Display Sleep HPD wake, and DPMS sleep/wake recovery.
+- ✅ **Pure Single-GPU Mixed-Refresh Dual-Display & Hot-Plug / DPMS** (`LsGopFB 1.2.22`): Standalone boot on macOS 15 / 26 without a secondary GPU; supports extended **4K@120Hz (HBR3 + DSC) + 2K@60Hz**, pre-reserved idle Head 1 for instant secondary DP hot-plug, Display Sleep HPD wake, and DPMS sleep/wake recovery.
 - ✅ **DP VRR, HDR10 & VESA Full Range Color** (`LsGopFB 1.2.16+`): Supports **DP Adaptive-Sync / FreeSync VRR** (48–120 Hz twin modes, `-lsvrroff`), **DP HDR10 static metadata** (native System Settings HDR switch, `-lshdroff`), 10-bit hardware scanout (`X2R10G10B10`), **DP VESA Full Range** (fixes washed-out blacks, live `debug.lsgopfb_dp_range=0/1`), and 256×30-bit hardware Gamma LUT with lossless identity/HDR bypass.
-- ✅ **Hardware Cursor, Real DPE IRQs & Tear-Free Flip** (`LsGopFB 1.2.19+` / `LsDRM 1.3.40+`): Native hardware cursor plane (`DISP_CURSOR_PLANE`), 100% hardware DMA Blit + VSync-edge atomic flip, and default-ON **Vector 1 hardware DPE VSync / HPD interrupts** (`-lsnodpeirq`).
+- ✅ **Hardware Cursor, Real DPE IRQs & Tear-Free Flip** (`LsGopFB 1.2.22` / `LsDRM 1.3.40+`): Native hardware cursor plane (`DISP_CURSOR_PLANE`), 100% hardware DMA Blit + VSync-edge atomic flip (`1.2.22` preserves pending flip triggers during cursor updates and serializes flip/cursor RMW), and default-ON **Vector 1 hardware DPE VSync / HPD interrupts** (`-lsnodpeirq`).
 
 ### Rendering & Performance
 - ✅ **Metal 3 / Metal 4 / Vulkan 1.3 / OpenCL & MetalFX** (`NVMTLDriver` + `libnvmtl_translate v3.2` + `libvulkan_lisuan`): Full hardware acceleration (**Geekbench 7 Metal `12010`** / OpenCL pass); **Metal 4** hot-path optimizations (Compute argument push `3.8–4.1×`, Render push `14.5–16.1×`, `Suspending/Resuming`, `test_metal4` 20/20 PASS) and native Apple **MetalFX** (`MTLFXSpatialScaler` / `MTLFXTemporalScaler` / `MTL4FXSpatialScaler`); zero-exclusion allowlist (`nvmtl-allow.txt` = `*`) with read-only shared shader cache prewarming.
@@ -53,7 +53,7 @@
 - ✅ **Native DP / HDMI Hardware Audio (PCI `4c54:5010`, `LsAudio 1.0.5` + `LsGopFB 1.2.16+`)**: Standalone `IOAudioFamily` kext (zero Lilu / `AppleALC`, coexists with onboard audio) with dynamic per-port hot-plug publishing (hides empty DP ports, `-lsaudioallpins` / `-lsaudiooff`), 44.1–192 kHz 16/24-bit LPCM, native Volume/Mute, pure MSI interrupts, plus `1.0.5` edge-MSI drain loop and 2-stage runtime DMA/IRQ stall watchdog.
 
 ### Power Management & Monitoring
-- ✅ **Full-Stack ACPI S3 Sleep / Wake** (`LsDRM 1.3.47+` + `LsGopFB 1.2.21` + `LsAudio 1.0.4+`): Ring1 GCE DMA backs up the 80 MiB CF table and live VRAM with default VM-compressible pageable storage (`debug.lsdrm_s3_pageable=1` for 16/32/64 GiB hosts; `-lss3wired` for wired direct DMA), restoring ReBAR / BAR0..5, artifact-free 4K@120 + 2K@60 dual displays, and DP audio on both macOS 15 and macOS 26.
+- ✅ **Full-Stack ACPI S3 Sleep / Wake** (`LsDRM 1.3.47+` + `LsGopFB 1.2.21+` + `LsAudio 1.0.4+`): Ring1 GCE DMA backs up the 80 MiB CF table and live VRAM with default VM-compressible pageable storage (`debug.lsdrm_s3_pageable=1` for 16/32/64 GiB hosts; `-lss3wired` for wired direct DMA), restoring ReBAR / BAR0..5, artifact-free 4K@120 + 2K@60 dual displays, and DP audio on both macOS 15 and macOS 26.
 - ✅ **Activity Monitor Per-Process GPU, `LisuanMonitor.app` & Dynamic Boost** (`LsDRM 1.3.51+` + `LsAccel 1.1.10+` + `LisuanMonitor 1.0.3`): Native Activity Monitor GPU tab with card-wide and **per-process `% GPU` / `GPU Time`** (`-lsprocstatsoff`); `LisuanMonitor.app` reports 6 thermal sensors, power, voltage, 7 clock domains, and utilization, with dual toggles for manual Boost Lock and hysteresis **Auto Dynamic MCU Boost** (1836 ↔ 1998 MHz, default OFF; `lsautoboost=1` / `-lsboostoff`).
 
 ### Roadmap
@@ -80,7 +80,7 @@
 |   IOAccelerator proxy/surf sync |   Hot-Plug + S3 + Watchdog Audio|
 +----------------+----------------+----------------+----------------+
 | LsGopFB.kext   |         LsDRM.kext (1.3.54)                      |
-| (1.2.21)       |  MMU/PT(64K) · DCC/CF · Ring0+1(GCE) · MSI2      |
+| (1.2.22)       |  MMU/PT(64K) · DCC/CF · Ring0+1(GCE) · MSI2      |
 | VRR/HDR/HAU/S3 |  Clock Gating · Boost · Evict · VPU-Split · S3   |
 +----------------+--------------------------------------------------+
 |   Lisuan LX 7G100 Founders Edition Hardware (4c54:5006 & 5010)    |

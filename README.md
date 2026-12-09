@@ -26,9 +26,9 @@
 > 以下为精简能力总览；完整技术细节、寄存器/实机压测数据与排障记录见 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) 与 [macOS 26优化待办.md](macOS%2026优化待办.md)。
 
 ### 显示输出
-- ✅ **纯单卡混刷双屏 & 热插拔 / DPMS**（`LsGopFB 1.2.21`）：拔掉副卡独立冷启 macOS 15 / 26，支持 **4K@120Hz（HBR3 + DSC）+ 2K@60Hz** 混刷扩展、单屏冷启预留空闲 Head 1 随时热插第二屏、息屏 HPD 唤醒与 DPMS 休眠恢复。
+- ✅ **纯单卡混刷双屏 & 热插拔 / DPMS**（`LsGopFB 1.2.22`）：拔掉副卡独立冷启 macOS 15 / 26，支持 **4K@120Hz（HBR3 + DSC）+ 2K@60Hz** 混刷扩展、单屏冷启预留空闲 Head 1 随时热插第二屏、息屏 HPD 唤醒与 DPMS 休眠恢复。
 - ✅ **DP VRR、HDR10 与 VESA Full Range 色彩**（`LsGopFB 1.2.16+`）：支持 **DP Adaptive-Sync / FreeSync VRR**（48–120 Hz 孪生模式，`-lsvrroff`）、**DP HDR10 静态元数据**（系统设置原生 HDR 开关，`-lshdroff`）、10-bit 硬件扫描（`X2R10G10B10`）、**DP VESA Full Range**（根治画面发白，`debug.lsgopfb_dp_range=0/1`）及 256×30-bit 硬件 Gamma LUT（恒等/HDR 自动无损旁路）。
-- ✅ **原生硬件光标、DPE 真中断与无撕裂翻页**（`LsGopFB 1.2.19+` / `LsDRM 1.3.40+`）：原生硬件光标平面（`DISP_CURSOR_PLANE`）、100% 硬件 DMA Blit + VSync 边沿原子硬 Flip，开机默认启用 **Vector 1 DPE 真硬件 VSync / HPD 中断**（`-lsnodpeirq`）。
+- ✅ **原生硬件光标、DPE 真中断与无撕裂翻页**（`LsGopFB 1.2.22` / `LsDRM 1.3.40+`）：原生硬件光标平面（`DISP_CURSOR_PLANE`）、100% 硬件 DMA Blit + VSync 边沿原子硬 Flip（`1.2.22` 修复光标更新清零翻页触发位并串行化翻页/光标寄存器），开机默认启用 **Vector 1 DPE 真硬件 VSync / HPD 中断**（`-lsnodpeirq`）。
 
 ### 渲染与性能优化
 - ✅ **Metal 3 / Metal 4 / Vulkan 1.3 / OpenCL & MetalFX**（`NVMTLDriver` + `libnvmtl_translate v3.2` + `libvulkan_lisuan`）：全栈硬件加速，**Geekbench 7 Metal `12010`** / OpenCL 全通；支持 **Metal 4** 热路径优化（Compute 推表 `3.8–4.1×`、Render 推表 `14.5–16.1×`、`Suspending/Resuming`、`test_metal4` 20/20 PASS）与 Apple 原生 **MetalFX**（`MTLFXSpatialScaler` / `MTLFXTemporalScaler` / `MTL4FXSpatialScaler`）；白名单零排除（`nvmtl-allow.txt` 仅 `*`，支持只读共享着色器缓存预热）。
@@ -53,7 +53,7 @@
 - ✅ **DP / HDMI 原生硬件音频（PCI `4c54:5010`，`LsAudio 1.0.5` + `LsGopFB 1.2.16+`）**：独立原生 `IOAudioFamily` 驱动（零 Lilu / AppleALC 补丁，与板载声卡共存），支持按需热插拔动态发布（空 DP 口自动隐藏，`-lsaudioallpins` / `-lsaudiooff`）、44.1–192 kHz 16/24-bit LPCM、原生音量/静音、纯 MSI 中断，以及 `1.0.5` 边沿 MSI 排空与运行期 DMA/中断两级自恢复看门狗。
 
 ### 电源管理与硬件监控
-- ✅ **整机 ACPI S3 睡眠 / 唤醒全栈支持**（`LsDRM 1.3.47+` + `LsGopFB 1.2.21` + `LsAudio 1.0.4+`）：休眠由 Ring1 GCE DMA 保存 80 MiB CF 表与全部活跃显存，默认启用可换页压缩模式（`debug.lsdrm_s3_pageable=1`，适配 16/32/64 GiB 机型，`-lss3wired` 可切高速 wired 直写）；唤醒恢复 ReBAR / BAR0..5、双屏 4K@120 + 2K@60 零花屏亮屏及 DP 音频（macOS 15 与 26 均已实机验通）。
+- ✅ **整机 ACPI S3 睡眠 / 唤醒全栈支持**（`LsDRM 1.3.47+` + `LsGopFB 1.2.21+` + `LsAudio 1.0.4+`）：休眠由 Ring1 GCE DMA 保存 80 MiB CF 表与全部活跃显存，默认启用可换页压缩模式（`debug.lsdrm_s3_pageable=1`，适配 16/32/64 GiB 机型，`-lss3wired` 可切高速 wired 直写）；唤醒恢复 ReBAR / BAR0..5、双屏 4K@120 + 2K@60 零花屏亮屏及 DP 音频（macOS 15 与 26 均已实机验通）。
 - ✅ **活动监视器逐进程 GPU、`LisuanMonitor.app` 与动态超频**（`LsDRM 1.3.51+` + `LsAccel 1.1.10+` + `LisuanMonitor 1.0.3`）：原生支持活动监视器 GPU 标签页整卡与**逐进程 `% GPU` / `GPU 时间`**（`-lsprocstatsoff`）；`LisuanMonitor.app` 实时展示 6 路温度、功耗、电压、7 路频率与占用率，并内置手动 Boost Lock 与滞回**自动动态 MCU Boost**（1836 ↔ 1998 MHz，默认关，支持 `lsautoboost=1` / `-lsboostoff`）双开关。
 
 ### 后续计划
@@ -80,7 +80,7 @@
 |   IOAccelerator 代理/遥测/同步  |   热插拔 + S3 + 恢复 DP 音频    |
 +----------------+----------------+----------------+----------------+
 | LsGopFB.kext   |         LsDRM.kext (1.3.54)                      |
-| (1.2.21)       |  MMU/PT(64K) · DCC/CF · Ring0+1(GCE) · MSI2      |
+| (1.2.22)       |  MMU/PT(64K) · DCC/CF · Ring0+1(GCE) · MSI2      |
 | VRR/HDR/HAU/S3 |  Clock Gating · Boost · Evict · VPU并锁 · S3     |
 +----------------+--------------------------------------------------+
 |     Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006 & 4c54:5010)   |
