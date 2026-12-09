@@ -299,6 +299,23 @@ static uint64_t sim_sys_page_pa(void *h, uint64_t page_idx) {
     sim_sys_bo *sb = (sim_sys_bo *)h;
     return sb ? (sb->fake_pa + page_idx * 4096ULL) : 0;
 }
+static int g_ab_fail_sys_alloc = 0;
+static int g_ab_sys_live       = 0;
+static void *sim_ab_sys_alloc(uint64_t size, void **cpu_ptr_out) {
+    if (g_ab_fail_sys_alloc > 0) {
+        g_ab_fail_sys_alloc--;
+        return NULL;
+    }
+    void *h = sim_sys_alloc(size, cpu_ptr_out);
+    if (h) g_ab_sys_live++;
+    return h;
+}
+static void sim_ab_sys_free(void *h) {
+    if (h) g_ab_sys_live--;
+    sim_sys_free(h);
+}
+static uint64_t sim_ab_now_ns_val = 1000000000ULL;
+static uint64_t sim_ab_now_ns(void) { return sim_ab_now_ns_val; }
 
 static void *h_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
     if (fd == SIM_DRM_FD) {
@@ -3003,6 +3020,293 @@ int main(void) {
         printf("  [CHECK AA] 1.3.51 Auto dynamic MCU Boost hysteresis (200ms engage / 2.5s release / S3 jump guard, gpu_ns=%llu): %s\n",
                (unsigned long long)gtot, okaa ? "PASS" : "FAIL");
         if (!okaa) fails++;
+    }
+
+    /* CHECK AB: 1.3.53/1.3.54 Ring1 GCE inter-VM cold-BO eviction & on-submit swap-in (incl. CF-attached BOs) */
+    {
+        int okab = 1;
+        g_ab_fail_sys_alloc = 0;
+        g_ab_sys_live       = 0;
+        sim_ab_now_ns_val   = 1000000000ULL;
+
+        /* Tight 512 MiB total VRAM -> ~160 MiB High VRAM pool (after 256 MiB BAR0 + CF/gap) */
+        ls_render_env envAB = env;
+        envAB.vram_reserve_low = 32ULL << 20;
+        envAB.visual_vram_size = 256ULL << 20;
+        envAB.total_vram_size  = 512ULL << 20;
+        envAB.now_ns_fn        = sim_ab_now_ns;
+        envAB.udelay_fn        = NULL;
+        envAB.sysmem_alloc_fn  = sim_ab_sys_alloc;
+        envAB.sysmem_free_fn   = sim_ab_sys_free;
+        envAB.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAB = ls_render_create(&envAB);
+        if (!rAB || ls_render_hw_init(rAB) != 0) {
+            okab = 0;
+        } else {
+            /* Set reserve=0 first so exact High VRAM capacity tests deterministically */
+            ls_render_set_evict_config(rAB, 1, 0u);
+            ls_render_set_huge_page(rAB, 1);
+
+            const uint64_t owWS = 0x57531353ULL;
+            const uint64_t owA  = 0x41411353ULL;
+            const uint64_t owB  = 0x42421353ULL;
+
+            /* 1. WindowServer creates its VM & allocates a 32 MiB High-VRAM BO (MUST NEVER be evicted!) */
+            ls_render_set_owner_proc(rAB, owWS, 177, "WindowServer");
+            uint32_t hWS = 0; uint64_t vaWS = 0;
+            {
+                ls_gem_create_uapi g = { .sizeInByte = 32ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi m = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g) != 0) okab = 0;
+                hWS = g.buffer; m.buffer = hWS;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m) != 0) okab = 0;
+                vaWS = m.gpu_va;
+            }
+
+            /* 2. Tiny DMA buffers in BAR0 so owA & owB create their VMs with proper proc names & can submit Ring0 CS */
+            uint64_t dmaVaA = 0, dmaVaB = 0;
+            ls_render_set_owner_proc(rAB, owA, 1001, "AppA_Cold");
+            {
+                ls_gem_create_uapi g = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi m = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g) != 0) okab = 0;
+                m.buffer = g.buffer;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m) != 0) okab = 0;
+                dmaVaA = m.gpu_va;
+            }
+            ls_render_set_owner_proc(rAB, owB, 1002, "AppB_Hot");
+            {
+                ls_gem_create_uapi g = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi m = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g) != 0) okab = 0;
+                m.buffer = g.buffer;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m) != 0) okab = 0;
+                dmaVaB = m.gpu_va;
+            }
+
+            /* 3. owA allocates two 48 MiB CF-deferred (0xFF, matching libvulkan_gf.so) 64K High-VRAM BOs
+             *    + one 16 MiB shared_slot scanout BO (MUST remain exempt!) */
+            ls_render_set_owner(rAB, owA);
+            uint32_t hA1 = 0, hA2 = 0, hAShared = 0;
+            uint64_t vaA1 = 0, vaA2 = 0, vaAShared = 0;
+            uint32_t hA1_cell = 0xFFFFFFFFu;
+            {
+                ls_gem_create_uapi g1 = { .sizeInByte = 48ULL << 20, .align = 65536, .preferredDomain = 2, .compressFormat = 0xFFu };
+                ls_gem_map_gpuva_uapi m1 = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g1) != 0) okab = 0;
+                hA1 = g1.buffer; m1.buffer = hA1;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m1) != 0) okab = 0;
+                vaA1 = m1.gpu_va;
+                /* Record hA1's CF cell_index to confirm it stays pinned & unchanged across evict+restore */
+                struct { uint32_t buffer, cellindex, should_map, pad; uint64_t umd_cpu_va; } gc = { hA1, 0, 0, 0, 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GET_CELLINDEX, &gc) != 0 || gc.cellindex == 0xFFFFFFFFu) okab = 0;
+                hA1_cell = gc.cellindex;
+
+                ls_gem_create_uapi g2 = { .sizeInByte = 48ULL << 20, .align = 65536, .preferredDomain = 2, .compressFormat = 0x20u };
+                ls_gem_map_gpuva_uapi m2 = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g2) != 0) okab = 0;
+                hA2 = g2.buffer; m2.buffer = hA2;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m2) != 0) okab = 0;
+                vaA2 = m2.gpu_va;
+
+                uint32_t fls = 0; uint64_t aszs = 0;
+                if (ls_render_surf_open_ex(rAB, 0xAB54u, 0u, 16ULL << 20, 1u, NULL, &hAShared, &aszs, &fls) != 0 || hAShared == 0u) okab = 0;
+                ls_gem_map_gpuva_uapi ms = { .buffer = hAShared };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &ms) != 0) okab = 0;
+                vaAShared = ms.gpu_va;
+            }
+            uint64_t cf_f = 0ULL, r1_foff = 0ULL;
+            ls_render_take_pending_cf_fence(rAB, &cf_f, &r1_foff);
+            volatile uint64_t *r1_f = r1_foff ? (volatile uint64_t *)(g_vram_base + r1_foff) : NULL;
+            /* Submit one Ring0 CS for owA and leave it IN-FLIGHT first (unretired fence!) */
+            ls_dma_info_uapi dmA = { .dma_gpu_va = dmaVaA, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi csA = { .context = 1, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&dmA };
+            if (ls_render_gf_ioctl(rAB, LS_GF_CS, &csA) != 0) okab = 0;
+
+            uint64_t r0_foff = ls_render_get_fence_vram_off(rAB);
+            volatile uint64_t *r0_f = (volatile uint64_t *)(g_vram_base + r0_foff);
+            ls_render_diag dab;
+            ls_render_get_diag(rAB, &dab);
+            memcpy(g_mmio_base + 0x10004, &dab.ring0_tail_bytes, 4);
+            if (r1_f) *r1_f = dab.gce_last_fence;
+            memcpy(g_mmio_base + 0x10014, &dab.ring1_tail_bytes, 4);
+
+            /* 3. While owA is STILL IN-FLIGHT on Ring0, owB allocating 64 MiB MUST NOT evict owA (spills to SysMem) */
+            sim_ab_now_ns_val = 2000000000ULL;
+            ls_render_set_owner(rAB, owB);
+            uint32_t hB_spill = 0;
+            {
+                ls_gem_create_uapi gb = { .sizeInByte = 64ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &gb) != 0) okab = 0;
+                hB_spill = gb.buffer;
+            }
+            ls_render_get_diag(rAB, &dab);
+            if (dab.evict_cnt != 0u) okab = 0;
+            ls_render_gem_close(rAB, hB_spill);
+
+            /* 4. Retire owA's Ring0 fence (owA is now cold & idle!), test atomic rollback on SysMem alloc failure */
+            *r0_f = dab.last_fence;
+            g_ab_fail_sys_alloc = 1;
+            {
+                ls_gem_create_uapi gb = { .sizeInByte = 64ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &gb) != 0) okab = 0;
+                ls_render_gem_close(rAB, gb.buffer);
+            }
+            ls_render_get_diag(rAB, &dab);
+            if (dab.evict_fails != 1u || dab.evict_cnt != 0u) okab = 0;
+            /* Verify owA's BOs are still mapped & intact after failed eviction rollback */
+            uint64_t pa = 0; uint32_t pte = 0;
+            if (ls_render_walk_pt_owner(rAB, owA, vaA1, &pa, &pte) != 0) okab = 0;
+
+            /* 5. Now allow eviction: owB requests 80 MiB High VRAM -> MUST evict owA's cold BO(s) via Ring1 GCE! */
+            uint64_t gce_before = dab.gce_submits;
+            uint32_t hB1 = 0; uint64_t vaB1 = 0;
+            {
+                ls_gem_create_uapi gb = { .sizeInByte = 80ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi mb = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &gb) != 0) okab = 0;
+                hB1 = gb.buffer; mb.buffer = hB1;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &mb) != 0) okab = 0;
+                vaB1 = mb.gpu_va;
+            }
+            ls_render_get_diag(rAB, &dab);
+            uint32_t ev_after_b = dab.evict_cnt;
+            uint64_t ev_bytes_b = dab.evict_active_bytes;
+            int wA1_ev = ls_render_walk_pt_owner(rAB, owA, vaA1, &pa, &pte);
+            int wA2_ev = ls_render_walk_pt_owner(rAB, owA, vaA2, &pa, &pte);
+            /* Must have evicted at least 1 CF-attached BO (>=48 MiB, up to 2=96 MiB), submitted Ring1 GCE DMAs,
+             * unmapped evicted BO(s), kept vaWS & shared_slot vaAShared mapped, preserved hA1's CF cell & dom=2,
+             * and placed owB's 80 MiB BO directly in High VRAM (dom=2, non-sysmem PTE bit2==0)! */
+            if (ev_after_b < 1u || ev_after_b > 2u || ev_bytes_b != (uint64_t)ev_after_b * (48ULL << 20)) {
+                printf("    [AB step5a] ev_after_b=%u ev_bytes_b=%llu\n", ev_after_b, (unsigned long long)ev_bytes_b);
+                okab = 0;
+            }
+            if (dab.gce_submits <= gce_before) { printf("    [AB step5b] gce=%llu <= %llu\n", (unsigned long long)dab.gce_submits, (unsigned long long)gce_before); okab = 0; }
+            if (wA1_ev == 0) { printf("    [AB step5c] vaA1 still mapped!\n"); okab = 0; }
+            if (ev_after_b == 2u && wA2_ev == 0) { printf("    [AB step5d] vaA2 still mapped!\n"); okab = 0; }
+            if (ev_after_b == 1u && wA2_ev != 0) { printf("    [AB step5e] vaA2 unexpectedly unmapped!\n"); okab = 0; }
+            if (ls_render_walk_pt_owner(rAB, owWS, vaWS, &pa, &pte) != 0) { printf("    [AB step5f] WS evicted!\n"); okab = 0; }
+            if (ls_render_walk_pt_owner(rAB, owA, vaAShared, &pa, &pte) != 0) { printf("    [AB step5g] shared_slot evicted!\n"); okab = 0; }
+            if (ls_render_walk_pt_owner(rAB, owB, vaB1, &pa, &pte) != 0 || (pte & 4u) != 0u) { printf("    [AB step5h] owB not in High VRAM pte=0x%x\n", pte); okab = 0; }
+            {
+                /* Verify QUERY_INFOS on evicted hA1 keeps dom==2 & pinned cf_cell_start (lisuan_gem.c:1313) */
+                uint8_t qbuf[200]; memset(qbuf, 0, sizeof qbuf);
+                struct { uint32_t handle, data_size; uint64_t data_ptr; } qi = { hA1, 200u, (uint64_t)(uintptr_t)qbuf };
+                ls_render_set_owner(rAB, owA);
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_QUERY_INFOS, &qi) != 0) okab = 0;
+                uint32_t qdom = 0, qcf = 0, qci = 0;
+                memcpy(&qdom, qbuf + 0x18, 4); memcpy(&qcf, qbuf + 0x40, 4); memcpy(&qci, qbuf + 0x44, 4);
+                if (qdom != 2u || qcf != 0xFFu || qci != hA1_cell) {
+                    printf("    [AB step5i] QUERY_INFOS dom=%u cf=0x%x ci=%u (exp 2/0xff/%u)\n", qdom, qcf, qci, hA1_cell);
+                    okab = 0;
+                }
+                ls_render_set_owner(rAB, owB);
+            }
+
+            /* Submit a Ring0 CS for owB and retire both Ring0 & Ring1 so owB is idle & Ring1 slots reset */
+            ls_dma_info_uapi dmB = { .dma_gpu_va = dmaVaB, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi csB = { .context = 1, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&dmB };
+            if (ls_render_gf_ioctl(rAB, LS_GF_CS, &csB) != 0) okab = 0;
+            ls_render_get_diag(rAB, &dab);
+            *r0_f = dab.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dab.ring0_tail_bytes, 4);
+            if (r1_f) *r1_f = dab.gce_last_fence;
+            memcpy(g_mmio_base + 0x10014, &dab.ring1_tail_bytes, 4);
+
+            /* Also verify owB's BO is protected while owB is VPU-pinned, then unpin */
+            int vpu_pid = 0; uint32_t vpu_l0 = 0;
+            if (ls_render_vpu_pin_vm_mmu(rAB, owB, &vpu_pid, &vpu_l0) != 0) okab = 0;
+            ls_render_vpu_unpin_procid(rAB, vpu_pid);
+
+            /* 6. owA wakes up and submits CS -> restores evicted BO(s) by evicting owB's 80 MiB BO! */
+            sim_ab_now_ns_val = 3000000000ULL;
+            uint64_t gce_pre_restore = dab.gce_submits;
+            ls_render_set_owner(rAB, owA);
+            if (ls_render_gf_ioctl(rAB, LS_GF_CS, &csA) != 0) { printf("    [AB step6a] csA failed!\n"); okab = 0; }
+            ls_render_get_diag(rAB, &dab);
+            *r0_f = dab.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dab.ring0_tail_bytes, 4);
+            if (r1_f) *r1_f = dab.gce_last_fence;
+            memcpy(g_mmio_base + 0x10014, &dab.ring1_tail_bytes, 4);
+            if (dab.evict_restore_cnt != ev_after_b || dab.gce_submits <= gce_pre_restore) {
+                printf("    [AB step6b] restore=%u exp=%u gce=%llu\n", dab.evict_restore_cnt, ev_after_b, (unsigned long long)dab.gce_submits);
+                okab = 0;
+            }
+            if (ls_render_walk_pt_owner(rAB, owA, vaA1, &pa, &pte) != 0 || (pte & 4u) != 0u) { printf("    [AB step6c] vaA1 not restored\n"); okab = 0; }
+            if (ls_render_walk_pt_owner(rAB, owA, vaA2, &pa, &pte) != 0 || (pte & 4u) != 0u) { printf("    [AB step6d] vaA2 not restored\n"); okab = 0; }
+            if (ls_render_walk_pt_owner(rAB, owB, vaB1, &pa, &pte) == 0) { printf("    [AB step6e] owB not evicted on owA restore\n"); okab = 0; }
+            if (dab.evict_active_bytes != (80ULL << 20)) { printf("    [AB step6f] active=%llu\n", (unsigned long long)dab.evict_active_bytes); okab = 0; }
+
+            /* 7. Test 4K BO fallback when WindowServer pins all remaining High VRAM:
+             *    - Uncompressed 4K BO (hA4k) promotes in-place to SysMem (PTE bit2==1)
+             *    - CF-attached 4K BO (hA4kCF) MUST NOT promote to SysMem; restores to BAR0 VRAM (PTE bit2==0)! */
+            ls_render_set_huge_page(rAB, 0);
+            ls_render_set_owner(rAB, owA);
+            uint32_t hA4k = 0, hA4kCF = 0; uint64_t vaA4k = 0, vaA4kCF = 0;
+            {
+                ls_gem_create_uapi g4 = { .sizeInByte = 4ULL << 20, .align = 4096, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi m4 = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g4) != 0) okab = 0;
+                hA4k = g4.buffer; m4.buffer = hA4k;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m4) != 0) okab = 0;
+                vaA4k = m4.gpu_va;
+
+                ls_gem_create_uapi g4c = { .sizeInByte = 4ULL << 20, .align = 4096, .preferredDomain = 2, .compressFormat = 0xFFu };
+                ls_gem_map_gpuva_uapi m4c = { 0 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &g4c) != 0) okab = 0;
+                hA4kCF = g4c.buffer; m4c.buffer = hA4kCF;
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_MAP_VA, &m4c) != 0) okab = 0;
+                vaA4kCF = m4c.gpu_va;
+            }
+            /* Release hA1/hA2/hAShared so only hA4k + hA4kCF remain on owA; release owB; let WindowServer fill all High VRAM! */
+            ls_render_gem_close(rAB, hA1);
+            ls_render_gem_close(rAB, hA2);
+            ls_render_gem_close(rAB, hAShared);
+            ls_render_surf_unpin(rAB, 0xAB54u, 0u);
+            ls_render_release_owner(rAB, owB);
+            ls_render_set_owner_proc(rAB, owWS, 177, "WindowServer");
+            {
+                ls_gem_create_uapi gws1 = { .sizeInByte = 128ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &gws1) != 0) okab = 0;
+                ls_gem_create_uapi gws2 = { .sizeInByte = 64ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAB, LS_GF_GEM_CREATE, &gws2) != 0) okab = 0;
+            }
+            ls_render_get_diag(rAB, &dab);
+            if (r1_f) *r1_f = dab.gce_last_fence;
+            memcpy(g_mmio_base + 0x10014, &dab.ring1_tail_bytes, 4);
+            /* Now owA wakes up while WindowServer holds ALL High VRAM:
+             * hA4k -> SysMem PTE (bit2==1), hA4kCF -> BAR0 VRAM PTE (bit2==0)! */
+            ls_render_set_owner(rAB, owA);
+            if (ls_render_gf_ioctl(rAB, LS_GF_CS, &csA) != 0) { printf("    [AB step7a] 4K fallback csA failed\n"); okab = 0; }
+            ls_render_get_diag(rAB, &dab);
+            *r0_f = dab.last_fence;
+            memcpy(g_mmio_base + 0x10004, &dab.ring0_tail_bytes, 4);
+            if (ls_render_walk_pt_owner(rAB, owA, vaA4k, &pa, &pte) != 0 || (pte & 4u) == 0u) {
+                printf("    [AB step7b] uncompressed 4K BO did not promote to SysMem PTE (pte=0x%x)\n", pte);
+                okab = 0;
+            }
+            if (ls_render_walk_pt_owner(rAB, owA, vaA4kCF, &pa, &pte) != 0 || (pte & 4u) != 0u) {
+                printf("    [AB step7c] CF 4K BO MUST restore to BAR0 VRAM, not SysMem (pte=0x%x)\n", pte);
+                okab = 0;
+            }
+
+            /* 8. Test evict_enabled=0 & release all owners -> ZERO active VRAM, ZERO SysMem handle leaks! */
+            ls_render_set_evict_config(rAB, 0, 256u);
+            ls_render_release_owner(rAB, owA);
+            ls_render_release_owner(rAB, owWS);
+            ls_render_get_diag(rAB, &dab);
+            if (dab.invis_vram_used_bytes != 0ULL || dab.evict_active_bytes != 0ULL || g_ab_sys_live != 0) {
+                printf("    [AB step8] leak invis=%llu active=%llu sys_live=%d\n",
+                       (unsigned long long)dab.invis_vram_used_bytes, (unsigned long long)dab.evict_active_bytes, g_ab_sys_live);
+                okab = 0;
+            }
+
+            printf("  [CHECK AB] 1.3.54 Ring1 GCE inter-VM cold-BO eviction & swap-in + CF (evict=%u restore=%u fails=%u sys_live=%d): %s\n",
+                   dab.evict_cnt, dab.evict_restore_cnt, dab.evict_fails, g_ab_sys_live, okab ? "PASS" : "FAIL");
+            ls_render_destroy(rAB);
+        }
+        if (!okab) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

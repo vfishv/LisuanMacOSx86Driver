@@ -230,6 +230,8 @@ void     ls_render_set_cf_enable(ls_render_dev *dev, int enabled);
 void     ls_render_set_huge_page(ls_render_dev *dev, int enabled);
 void     ls_render_set_irq_active(ls_render_dev *dev, int active);
 void     ls_render_set_cg_enable(ls_render_dev *dev, int enabled);
+/* 1.3.53 Ring1 GCE inter-VM cold-BO eviction toggle & High-VRAM reserve headroom for WindowServer/surfshare */
+void     ls_render_set_evict_config(ls_render_dev *dev, int enabled, uint32_t reserve_mb);
 int      ls_render_take_pending_cf_fence(ls_render_dev *dev, uint64_t *fence_out, uint64_t *fence_vram_off_out);
 
 /* 1.3.22/1.3.23 Read-only CF/DCC hardware probe (Ring1 GCE 1:1 bypass read -> 4 KiB BAR0 scratch page)
@@ -343,6 +345,8 @@ typedef struct ls_render_diag {
     uint32_t huge_page_enabled, pt_l2_64k_count, huge_bos, huge_active;
     uint32_t ban_enabled, ban_threshold, banned_vms_total, banned_cs_rejects;
     uint32_t surfshare_tiled_enabled, pageoffs_tiled;
+    uint32_t evict_enabled, evict_reserve_mb, evict_cnt, evict_restore_cnt, evict_fails, evict_pad;
+    uint64_t evict_bytes, evict_restore_bytes, evict_active_bytes;
 } ls_render_diag;
 
 /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */

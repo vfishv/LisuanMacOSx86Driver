@@ -283,6 +283,9 @@ static uint32_t  gAutoBoostSwitches   = 0; /* RO sysctl debug.lsdrm_auto_boost_s
 static int       gBanEnabled          = 1; /* RW sysctl debug.lsdrm_ban_enable (1.3.28 default ON; -lsnoban locks OFF) */
 static int       gBanBootOff          = 0; /* set by boot-arg -lsnoban */
 static uint32_t  gBanThreshold        = 1; /* RW sysctl debug.lsdrm_ban_threshold (1..16, default 1 hang -> ban) */
+static int       gEvictEnabled        = 1; /* RW sysctl debug.lsdrm_evict_en (1.3.53 default ON; -lsevictoff locks OFF) */
+static int       gEvictBootOff        = 0; /* set by boot-arg -lsevictoff */
+static uint32_t  gEvictReserveMb      = 256u; /* RW sysctl debug.lsdrm_evict_reserve_mb (High VRAM reserve for WindowServer/surfshare) */
 static int64_t   gCfProbeAddr         = -1; /* RW sysctl debug.lsdrm_cf_probe_addr (-1=auto cf_vram_off, >=0 exact VRAM off) */
 static int       gCfProbeGl2          = 0;  /* RW sysctl debug.lsdrm_cf_probe_gl2 (0=direct GCE DRAM, 1=pre-GL2-flush 0xb7851004) */
 static int64_t   gMmioDumpAddr        = 0x18000; /* RW sysctl debug.lsdrm_mmio_addr (4B-aligned BAR2 RO dump offset) */
@@ -646,6 +649,7 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_set_huge_page(sl.rdev, (gHugePageBootOff == 0) ? gHugePageEnabled : 0);
     ls_render_set_ban_config(sl.rdev, (gBanBootOff == 0) ? gBanEnabled : 0, gBanThreshold);
     ls_render_set_cg_enable(sl.rdev, (gCgBootOff == 0) ? gCgEnabled : 0);
+    ls_render_set_evict_config(sl.rdev, (gEvictBootOff == 0) ? gEvictEnabled : 0, gEvictReserveMb);
     ls_render_set_va_inv_cb(sl.rdev, lsdrm_on_va_invalidate_locked, &sl);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
@@ -3625,6 +3629,11 @@ bool LsDRMDevice::start(IOService *provider) {
         gBanEnabled = 0;
         LSDRM_LOG("Guilty VM fault isolation locked OFF by -lsnoban boot-arg");
     }
+    if (PE_parse_boot_argn("-lsevictoff", nullptr, 0)) {
+        gEvictBootOff = 1;
+        gEvictEnabled = 0;
+        LSDRM_LOG("Ring1 GCE inter-VM cold-BO eviction locked OFF by -lsevictoff boot-arg");
+    }
     if (PE_parse_boot_argn("-lsnoirq", nullptr, 0)) {
         gIrqBootOff     = 1;
         gIrqWaitEnabled = 0;
@@ -5428,6 +5437,11 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
                 case 26: val = dg.banned_vms_total; break;
                 case 27: val = dg.banned_cs_rejects; break;
                 case 28: val = dg.pageoffs_tiled; break;
+                case 29: val = dg.evict_cnt; break;
+                case 30: val = (uint32_t)(dg.evict_bytes >> 20); break;
+                case 31: val = dg.evict_restore_cnt; break;
+                case 32: val = (uint32_t)(dg.evict_active_bytes >> 20); break;
+                case 33: val = dg.evict_fails; break;
                 default: break;
                 }
             }
@@ -5828,6 +5842,47 @@ static int lsdrm_sysctl_ban_threshold SYSCTL_HANDLER_ARGS {
         IOLockUnlock(gLock);
     }
     LSDRM_LOG("debug.lsdrm_ban_threshold set to %u", gBanThreshold);
+    return 0;
+}
+
+static int lsdrm_sysctl_evict_en SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gEvictBootOff != 0) ? 0 : gEvictEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gEvictBootOff != 0 && val != 0) return EPERM;
+    gEvictEnabled = (val != 0) ? 1 : 0;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_evict_config(gSlots[i].rdev, gEvictEnabled, gEvictReserveMb);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("debug.lsdrm_evict_en set to %d", gEvictEnabled);
+    return 0;
+}
+
+static int lsdrm_sysctl_evict_reserve_mb SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (int)gEvictReserveMb;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0) val = 0;
+    if (val > 2048) val = 2048;
+    gEvictReserveMb = (uint32_t)val;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_evict_config(gSlots[i].rdev, (gEvictBootOff == 0) ? gEvictEnabled : 0, gEvictReserveMb);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("debug.lsdrm_evict_reserve_mb set to %u", gEvictReserveMb);
     return 0;
 }
 
@@ -6451,6 +6506,13 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_wakes,CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wait_irq_tmo,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWaitIrqTimeouts,  0, "LsDRM fence wait sleeps hitting 10 ms safety cap");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg,            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg, "I", "Enable 7G100 hardware clock gating 0x10768/0x1076c (1=Linux default ON, 0=off; lscg=0 / -lscgoff)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_cg_regs,       CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_cg_regs, "A", "LsDRM live BAR2 clock gating register readback (0x10768/0x1076c)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_en,         CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_evict_en, "I", "Enable Ring1 GCE inter-VM cold-BO eviction (1.3.53 default 1; -lsevictoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_reserve_mb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_evict_reserve_mb, "I", "High-VRAM headroom MiB reserved for WindowServer/surfshare before non-WS allocs trigger eviction (0..2048, default 256)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_cnt,        CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 29, lsdrm_sysctl_stat, "IU", "LsDRM cumulative cold BOs evicted from High VRAM to SysMem via Ring1 GCE");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_mb,         CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 30, lsdrm_sysctl_stat, "IU", "LsDRM cumulative MiB evicted from High VRAM to SysMem via Ring1 GCE");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_restore_cnt,CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 31, lsdrm_sysctl_stat, "IU", "LsDRM cumulative evicted BOs restored on-submit via Ring1 GCE");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_active_mb,  CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 32, lsdrm_sysctl_stat, "IU", "LsDRM currently evicted BO MiB resident in SysMem");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_fails,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 33, lsdrm_sysctl_stat, "IU", "LsDRM Ring1 GCE eviction or swap-in restore failures");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_verbose,       CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gLsDrmVerbose, 0, "LsDRM verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
 
 static bool gSysctlRegistered = false;
@@ -6607,11 +6669,18 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
         sysctl_register_oid(&sysctl__debug_lsdrm_cg);
         sysctl_register_oid(&sysctl__debug_lsdrm_cg_regs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_en);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_reserve_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_cnt);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_restore_cnt);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_active_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_evict_fails);
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.52 GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.54 Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -6734,6 +6803,13 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wait_irq_tmo);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cg);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_cg_regs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_en);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_reserve_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_cnt);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_restore_cnt);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_active_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_fails);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = false;
     }

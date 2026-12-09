@@ -140,8 +140,10 @@ typedef struct ls_bo {
     uint32_t cf_cell_count; /* number of CF cells owned by this BO */
     uint8_t  cf_has_node;   /* 1 = owns [cf_cell_start .. cf_cell_start + cf_cell_count) */
     uint8_t  is_tiled;      /* from LS_GF_GEM_CREATE */
+    uint8_t  is_evicted;    /* 1.3.53: 1 = High VRAM freed, contents in evict_sys_handle, PTEs unmapped, gpu_va held */
     void    *sys_handle;
     void    *sys_cpu_ptr;
+    void    *evict_sys_handle;
 } ls_bo;
 
 /* Cross-process IOSurface shared high-VRAM backing entry */
@@ -249,6 +251,7 @@ typedef struct ls_vm {
     uint32_t   bo_cap;
     uint32_t   bo_count;
     uint32_t   bo_alloc_cursor;
+    uint32_t   evicted_bo_count; /* 1.3.53: count of BOs in bos[] currently evicted to host SysMem */
     uint64_t   va_unmap_gen;    /* incremented on any VA unmap / VM reset (invalidates SURF_PUBLISH PT cache) */
     uint32_t   hang_count;      /* 1.3.28 GPU hangs attributed to this VM */
     uint8_t    banned;          /* 1.3.28 1 = quarantined after hang_count >= ban_threshold */
@@ -293,6 +296,16 @@ struct ls_render_dev {
     uint64_t      invis_vram_base;
     uint64_t      invis_vram_size;
     uint64_t      invis_vram_used;
+
+    /* 1.3.53 Ring1 GCE inter-VM cold-BO eviction state (lisuan_gem.c:1973-2180) */
+    int           evict_enabled;
+    uint64_t      evict_reserve_bytes;
+    uint32_t      evict_cnt;
+    uint32_t      evict_restore_cnt;
+    uint32_t      evict_fails;
+    uint64_t      evict_bytes;
+    uint64_t      evict_restore_bytes;
+    uint64_t      evict_active_bytes;
 
     /* Hardware compression table (CF/CL) reserved below MHB gap_size (lisuan_device.c:450-459,607, lisuan_vm.c:662-763) */
     uint64_t      cf_gap_size;
@@ -2034,6 +2047,298 @@ static ls_bo *find_bo(ls_render_dev *d, uint32_t h) {
     return b->used ? b : NULL;
 }
 
+/* ---- 1.3.53/1.3.54 Ring1 GCE inter-VM cold-BO eviction & on-submit swap-in ----
+ * Grounded in Linux lisuan_gem.c:532,656,1313,1973-2180, gf_trans.c:93-159, and ls_render_s3_dma_chunk().
+ * Policy:
+ *   - Only evict idle, non-pinned, non-WindowServer, non-VPU-pinned other VMs (LRU by last_submit_abs).
+ *   - Only evict non-shared (shared_slot==0), non-bypass High-VRAM BOs >= 1 MiB.
+ *   - 1.3.54: CF-attached BOs (cf_has_node==1, incl. libvulkan_gf.so default compressFormat=0xFF) ARE evictable:
+ *     keep [cf_cell_start..+cf_cell_count) pinned in the 80 MiB CF/CL pool (decoupled from vram_off) and
+ *     copy raw GDDR6 payload via Ring1 GCE with GL2 flush (gf_trans.c:138-145); never promote CF BOs to SysMem.
+ *   - Preserve b->gpu_va / mapped_size / mapped_64k while unmapping L2 PTEs and freeing High VRAM.
+ *   - Restore all evicted BOs of a VM transparently before its next Ring0 CS, unmapped MAP_VA, or VPU pin. */
+#define LS_EVICT_MIN_BO_BYTES    (1ULL << 20)
+#define LS_EVICT_MAX_BOS_PER_TRY 8u
+
+typedef struct {
+    ls_render_dev *d;
+    void          *sys_handle;
+    uint64_t       base_page;
+} ls_evict_pa_ctx;
+
+static uint64_t evict_sysmem_page_pa_cb(void *ctx, uint64_t page_idx) {
+    const ls_evict_pa_ctx *ec = (const ls_evict_pa_ctx *)ctx;
+    return ec->d->env.sysmem_page_pa_fn(ec->sys_handle, ec->base_page + page_idx);
+}
+
+static int invis_vram_can_fit(const ls_render_dev *d, uint64_t size, uint64_t align, uint64_t reserve) {
+    if (!d || d->invis_vram_size == 0ULL) return 0;
+    if (size < LS_PAGE_SIZE) size = LS_PAGE_SIZE;
+    size = align_up(size, LS_PAGE_SIZE);
+    if (align < LS_PAGE_SIZE) align = LS_PAGE_SIZE;
+    if (reserve > 0ULL && (size + reserve > d->invis_vram_size ||
+                           d->invis_vram_used + size + reserve > d->invis_vram_size)) {
+        return 0;
+    }
+    for (uint32_t i = 0; i < d->invis_nspans; i++) {
+        if (!d->invis_spans[i].free) continue;
+        uint64_t s_off = d->invis_spans[i].off;
+        uint64_t s_end = s_off + d->invis_spans[i].size;
+        uint64_t a_off = align_up(s_off, align);
+        if (a_off >= s_off && a_off + size <= s_end) return 1;
+    }
+    return 0;
+}
+
+static int evict_dma_bo_locked(ls_render_dev *d, uint64_t vram_off, void *sys_handle,
+                               uint64_t size, int vram_to_sys) {
+    if (!d || !sys_handle || size == 0ULL) return -EINVAL;
+    uint64_t off = 0ULL;
+    while (off < size) {
+        uint64_t chunk = size - off;
+        if (chunk > LS_S3_DMA_MAX_CHUNK) chunk = LS_S3_DMA_MAX_CHUNK;
+        int pre_flush  = (vram_to_sys && off == 0ULL) ? 1 : 0;
+        int post_flush = (!vram_to_sys && (off + chunk >= size)) ? 1 : 0;
+        ls_evict_pa_ctx ctx;
+        ctx.d          = d;
+        ctx.sys_handle = sys_handle;
+        ctx.base_page  = off >> LS_PAGE_SHIFT;
+        int rc = ls_render_s3_dma_chunk(d, vram_off + off, chunk, vram_to_sys,
+                                        pre_flush, post_flush, evict_sysmem_page_pa_cb, &ctx);
+        if (rc != 0) return rc;
+        off += chunk;
+    }
+    return 0;
+}
+
+static int bo_is_evictable_locked(const ls_bo *b) {
+    if (!b || !b->used) return 0;
+    if (!b->is_invis || b->is_evicted || b->is_sysmem || b->is_bypass) return 0;
+    if (b->shared_slot != 0u) return 0;
+    if (b->size < LS_EVICT_MIN_BO_BYTES) return 0;
+    return 1;
+}
+
+static int vm_is_evictable_locked(const ls_render_dev *d, uint8_t vm_idx,
+                                  uint64_t exclude_owner_id, uint64_t hw_f, uint64_t hw_f1) {
+    const ls_vm *vm = &d->vms[vm_idx];
+    if (!vm->used || !vm->bos || vm->bo_count == 0u) return 0;
+    if (vm->owner_id == 0ULL || vm->owner_id == exclude_owner_id) return 0;
+    if (vm->owner_id == LS_BLIT_OWNER_ID) return 0;
+    if (d->ws_owner_id != 0ULL && vm->owner_id == d->ws_owner_id) return 0;
+    if (is_windowserver_name(vm->proc_name)) return 0;
+    if (vm->procid >= 1 && vm->procid <= LS_HW_PROCID_MAX) {
+        if (d->hw_pid_vpu_pins[vm->procid] > 0u) return 0;
+        if (d->gce_inited && d->hw_pid_fence_gce[vm->procid] > hw_f1) return 0;
+    }
+    if (vm->last_ring0_fence > hw_f) return 0;
+    return 1;
+}
+
+static int evict_one_bo_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, ls_bo *b) {
+    if (!d || !vm || !b || !bo_is_evictable_locked(b)) return -EINVAL;
+    if (!d->hw_inited || !d->gce_inited ||
+        !d->env.sysmem_alloc_fn || !d->env.sysmem_free_fn || !d->env.sysmem_page_pa_fn) {
+        return -ENOTSUP;
+    }
+    void *cpu_ptr = NULL;
+    void *sh = d->env.sysmem_alloc_fn(b->size, &cpu_ptr);
+    if (!sh) {
+        d->evict_fails++;
+        return -ENOMEM;
+    }
+    int rc = evict_dma_bo_locked(d, b->vram_off, sh, b->size, 1 /* vram_to_sys */);
+    if (rc != 0) {
+        d->env.sysmem_free_fn(sh);
+        d->evict_fails++;
+        return rc;
+    }
+    if (b->gpu_va && b->mapped_size) {
+        uint64_t unmap_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
+        pt_map_bo_range(d, vm, vm_idx, b->gpu_va, b, unmap_bytes, b->mapped_64k ? 1 : 0, 1 /* unmap */);
+        vm->dirty_l1 = 1;
+        vm->dirty_l2 = 1;
+        vm->va_unmap_gen++;
+        if (b->mapped_64k && d->huge_active > 0u) d->huge_active--;
+    }
+    invis_vram_free(d, b->vram_off, b->size);
+    b->vram_off         = 0ULL;
+    b->is_evicted       = 1u;
+    b->evict_sys_handle = sh;
+    vm->evicted_bo_count++;
+    d->evict_cnt++;
+    d->evict_bytes        += b->size;
+    d->evict_active_bytes += b->size;
+    return 0;
+}
+
+static int evict_cold_vram_locked(ls_render_dev *d, uint64_t need_size, uint64_t need_align,
+                                  uint64_t exclude_owner_id, uint64_t reserve) {
+    if (!d || !d->evict_enabled || !d->hw_inited || !d->gce_inited || d->invis_vram_size == 0ULL) return 0;
+    if (!d->env.sysmem_alloc_fn || !d->env.sysmem_free_fn || !d->env.sysmem_page_pa_fn) return 0;
+    if (invis_vram_can_fit(d, need_size, need_align, reserve)) return 1;
+
+    uint64_t hw_f  = ls_hw_fence_now(d);
+    uint64_t hw_f1 = ls_gce_fence_now(d);
+    int evicted_any = 0;
+
+    for (uint32_t step = 0u; step < LS_EVICT_MAX_BOS_PER_TRY; step++) {
+        uint8_t  best_vm_idx = LS_MAX_VMS;
+        uint64_t best_lru    = ~0ULL;
+        ls_bo   *best_bo     = NULL;
+
+        for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
+            if (!vm_is_evictable_locked(d, i, exclude_owner_id, hw_f, hw_f1)) continue;
+            ls_vm *vm = &d->vms[i];
+            if (vm->last_submit_abs > best_lru) continue;
+            /* Pick the largest evictable BO in the coldest idle VM */
+            ls_bo *cand = NULL;
+            for (uint32_t j = 0; j < vm->bo_cap; j++) {
+                ls_bo *b = &vm->bos[j];
+                if (!bo_is_evictable_locked(b)) continue;
+                if (!cand || b->size > cand->size) cand = b;
+            }
+            if (cand && (best_vm_idx >= LS_MAX_VMS || vm->last_submit_abs < best_lru ||
+                         (vm->last_submit_abs == best_lru && cand->size > best_bo->size))) {
+                best_vm_idx = i;
+                best_lru    = vm->last_submit_abs;
+                best_bo     = cand;
+            }
+        }
+        if (best_vm_idx >= LS_MAX_VMS || !best_bo) break;
+        if (evict_one_bo_locked(d, &d->vms[best_vm_idx], best_vm_idx, best_bo) != 0) break;
+        evicted_any = 1;
+        if (invis_vram_can_fit(d, need_size, need_align, reserve)) return 1;
+        hw_f  = ls_hw_fence_now(d);
+        hw_f1 = ls_gce_fence_now(d);
+    }
+    return evicted_any && invis_vram_can_fit(d, need_size, need_align, reserve);
+}
+
+static int restore_bo_from_sysmem_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, ls_bo *b) {
+    if (!d || !vm || !b || !b->used || !b->is_evicted) return 0;
+    if (!b->evict_sys_handle) {
+        d->evict_fails++;
+        return -EFAULT;
+    }
+
+    uint64_t align   = b->mapped_64k ? LS_HUGE_PAGE_SIZE : LS_PAGE_SIZE;
+    uint64_t new_off = 0ULL;
+    int got_invis    = 0;
+    int got_bar0     = 0;
+
+    if (invis_vram_alloc(d, b->size, align, &new_off) == 0) {
+        got_invis = 1;
+    } else {
+        /* Evict other idle VMs first (never this VM itself) */
+        evict_cold_vram_locked(d, b->size, align, vm->owner_id, 0ULL);
+        if (invis_vram_alloc(d, b->size, align, &new_off) == 0) {
+            got_invis = 1;
+        } else if (d->last_fence > ls_hw_fence_now(d)) {
+            /* Brief drain of in-flight Ring0 frames so another process's BOs become evictable */
+            wait_ring0_fence(d, d->last_fence);
+            evict_cold_vram_locked(d, b->size, align, vm->owner_id, 0ULL);
+            if (invis_vram_alloc(d, b->size, align, &new_off) == 0) {
+                got_invis = 1;
+            }
+        }
+    }
+
+    if (!got_invis) {
+        if (!b->mapped_64k && !b->cf_has_node) {
+            /* Uncompressed 4K BO fallback: promote directly to live SysMem backing in-place (zero DMA, zero failure).
+             * CF-attached BOs must NEVER promote to SysMem — restore to High VRAM or BAR0 only (lisuan_gem.c:2079-2087). */
+            b->is_sysmem        = 1;
+            b->is_invis         = 0;
+            b->sys_handle       = b->evict_sys_handle;
+            b->evict_sys_handle = NULL;
+            b->sys_cpu_ptr      = NULL;
+            b->is_evicted       = 0u;
+            if (b->gpu_va && b->mapped_size) {
+                uint64_t map_bytes = align_up(b->size, LS_PAGE_SIZE);
+                int mrc = pt_map_bo_range(d, vm, vm_idx, b->gpu_va, b, map_bytes, 0, 0 /* map */);
+                if (mrc != 0) {
+                    b->is_sysmem        = 0;
+                    b->is_invis         = 1;
+                    b->evict_sys_handle = b->sys_handle;
+                    b->sys_handle       = NULL;
+                    b->is_evicted       = 1u;
+                    d->evict_fails++;
+                    return mrc;
+                }
+                vm->dirty_l1 = 1;
+                vm->dirty_l2 = 1;
+            }
+            if (vm->evicted_bo_count > 0u) vm->evicted_bo_count--;
+            if (d->evict_active_bytes >= b->size) d->evict_active_bytes -= b->size;
+            else d->evict_active_bytes = 0ULL;
+            d->evict_restore_cnt++;
+            d->evict_restore_bytes += b->size;
+            return 0;
+        }
+        /* 64K or CF-attached BO fallback: try BAR0 with 8 MiB bypass reserve (matches lisuan_gem.c:2081-2086) */
+        uint64_t bar0_pool = (d->env.visual_vram_size > d->pt_arena_end)
+                           ? (d->env.visual_vram_size - d->pt_arena_end) : 0ULL;
+        uint64_t bar0_res  = (bar0_pool > (16ULL << 20)) ? (8ULL << 20) : 0ULL;
+        if (d->vram_used + b->size + bar0_res <= bar0_pool &&
+            vram_alloc(d, b->size, align, &new_off) == 0) {
+            got_bar0 = 1;
+        } else {
+            d->evict_fails++;
+            return -ENOMEM;
+        }
+    }
+
+    int rc = evict_dma_bo_locked(d, new_off, b->evict_sys_handle, b->size, 0 /* sys_to_vram */);
+    if (rc != 0) {
+        if (got_invis) invis_vram_free(d, new_off, b->size);
+        else if (got_bar0) vram_free(d, new_off, b->size);
+        d->evict_fails++;
+        return rc;
+    }
+
+    b->vram_off = new_off;
+    b->is_invis = got_invis ? 1 : 0;
+    if (b->gpu_va && b->mapped_size) {
+        uint64_t map_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
+        int mrc = pt_map_bo_range(d, vm, vm_idx, b->gpu_va, b, map_bytes, b->mapped_64k ? 1 : 0, 0 /* map */);
+        if (mrc != 0) {
+            if (got_invis) invis_vram_free(d, new_off, b->size);
+            else if (got_bar0) vram_free(d, new_off, b->size);
+            b->vram_off = 0ULL;
+            b->is_invis = 1;
+            d->evict_fails++;
+            return mrc;
+        }
+        vm->dirty_l1 = 1;
+        vm->dirty_l2 = 1;
+        if (b->mapped_64k) d->huge_active++;
+    }
+
+    void *sh = b->evict_sys_handle;
+    b->evict_sys_handle = NULL;
+    b->is_evicted       = 0u;
+    if (sh && d->env.sysmem_free_fn) d->env.sysmem_free_fn(sh);
+    if (vm->evicted_bo_count > 0u) vm->evicted_bo_count--;
+    if (d->evict_active_bytes >= b->size) d->evict_active_bytes -= b->size;
+    else d->evict_active_bytes = 0ULL;
+    d->evict_restore_cnt++;
+    d->evict_restore_bytes += b->size;
+    return 0;
+}
+
+static int restore_vm_evicted_bos_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx) {
+    if (!d || !vm || vm->evicted_bo_count == 0u || !vm->bos) return 0;
+    for (uint32_t i = 0; i < vm->bo_cap && vm->evicted_bo_count > 0u; i++) {
+        ls_bo *b = &vm->bos[i];
+        if (b->used && b->is_evicted) {
+            int rc = restore_bo_from_sysmem_locked(d, vm, vm_idx, b);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
 /* want_dom: 0=BAR0 visual VRAM, 1=sysmem, 2=invisual high VRAM [256 MiB..top-CF) */
 static ls_bo *alloc_bo_slot(ls_render_dev *d, uint64_t size, uint64_t align, int is_bypass, int want_dom) {
     uint8_t vm_idx = 0;
@@ -2080,10 +2385,20 @@ static ls_bo *alloc_bo_slot(ls_render_dev *d, uint64_t size, uint64_t align, int
         b->sys_cpu_ptr = cpu_ptr;
     } else if (!is_bypass && want_dom == 2 && d->invis_vram_size > 0) {
         uint64_t off = 0;
-        if (invis_vram_alloc(d, size, align ? align : LS_PAGE_SIZE, &off) == 0) {
+        uint64_t req_align = align ? align : LS_PAGE_SIZE;
+        int is_ws = (d->cur_owner_id != 0ULL && d->ws_owner_id != 0ULL && d->cur_owner_id == d->ws_owner_id) ||
+                    is_windowserver_name(vm->proc_name);
+        uint64_t reserve = is_ws ? 0ULL : d->evict_reserve_bytes;
+        if (!invis_vram_can_fit(d, size, req_align, reserve) && d->evict_enabled) {
+            evict_cold_vram_locked(d, size, req_align, d->cur_owner_id, reserve);
+        }
+        int within_reserve = (reserve == 0ULL) ||
+                             (size + reserve <= d->invis_vram_size &&
+                              d->invis_vram_used + size + reserve <= d->invis_vram_size);
+        if (within_reserve && invis_vram_alloc(d, size, req_align, &off) == 0) {
             b->vram_off = off;
             b->is_invis = 1;
-        } else if (bar0_ok_for_user && vram_alloc(d, size, align ? align : LS_PAGE_SIZE, &off) == 0) {
+        } else if (bar0_ok_for_user && vram_alloc(d, size, req_align, &off) == 0) {
             b->vram_off = off;
             memset(d->env.vram_cpu_base + off, 0, (size_t)size);
         } else if (d->env.sysmem_alloc_fn && d->env.sysmem_page_pa_fn) {
@@ -2270,6 +2585,8 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->huge_page_enabled  = 1; /* 1.3.26: 64 KiB VRAM huge pages ON by default (-lsnohugepage & live RW sysctl override) */
     d->ban_enabled        = 1; /* 1.3.28: guilty VM isolation ON by default (-lsnoban & live RW sysctl override) */
     d->ban_threshold      = 1u;
+    d->evict_enabled      = 1; /* 1.3.53: Ring1 GCE inter-VM cold-BO eviction ON by default (-lsevictoff & RW sysctl) */
+    d->evict_reserve_bytes = (d->invis_vram_size > (512ULL << 20)) ? (256ULL << 20) : 0ULL;
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
         d->hw_pid_vm[pid]        = -1;
         d->hw_pid_fence[pid]     = 0;
@@ -2316,6 +2633,10 @@ void ls_render_destroy(ls_render_dev *d) {
                 if (d->vms[i].bos[j].used && d->vms[i].bos[j].is_sysmem &&
                     d->vms[i].bos[j].sys_handle && d->env.sysmem_free_fn) {
                     d->env.sysmem_free_fn(d->vms[i].bos[j].sys_handle);
+                }
+                if (d->vms[i].bos[j].used && d->vms[i].bos[j].is_evicted &&
+                    d->vms[i].bos[j].evict_sys_handle && d->env.sysmem_free_fn) {
+                    d->env.sysmem_free_fn(d->vms[i].bos[j].evict_sys_handle);
                 }
             }
             g_core_ops.zfree(d->vms[i].bos);
@@ -2370,6 +2691,10 @@ int ls_render_vpu_pin_vm_mmu(ls_render_dev *d, uint64_t owner_id,
     uint8_t vm_idx = 0;
     ls_vm *vm = vm_get_or_alloc(d, owner_id, &vm_idx);
     if (!vm) return -ENOMEM;
+    if (vm->evicted_bo_count > 0u) {
+        int rrc = restore_vm_evicted_bos_locked(d, vm, vm_idx);
+        if (rrc != 0) return rrc;
+    }
     int pid = vm_acquire_hw_procid(d, vm, vm_idx);
     if (pid < 0) return pid;
     d->hw_pid_vpu_pins[pid]++;
@@ -2571,6 +2896,10 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         uint8_t vm_idx = 0;
         ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
         if (!vm) return -ENOMEM;
+        if (b->is_evicted) {
+            int rrc = restore_bo_from_sysmem_locked(d, vm, vm_idx, b);
+            if (rrc != 0) return rrc;
+        }
 
         /* lisuan_gem.c:126,528,625 & lisuan_vm.c:575-579: map full BO size aligned to >=64KB.
          * Use segregated pure-64K VA arena [LS_VA64K_BASE..+64GiB) for eligible VRAM BOs (MEM_TYPE_64KB),
@@ -2640,11 +2969,13 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         ls_bo *b = find_bo(d, fi->map_buffer);
         if (b && b->gpu_va && b->mapped_size && b->vm_idx < LS_MAX_VMS && d->vms[b->vm_idx].used) {
             ls_vm *vm = &d->vms[b->vm_idx];
-            uint64_t unmap_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
-            pt_map_bo_range(d, vm, b->vm_idx, b->gpu_va, b, unmap_bytes, b->mapped_64k ? 1 : 0, 1);
+            if (!b->is_evicted) {
+                uint64_t unmap_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
+                pt_map_bo_range(d, vm, b->vm_idx, b->gpu_va, b, unmap_bytes, b->mapped_64k ? 1 : 0, 1);
+                if (b->mapped_64k && d->huge_active > 0u) d->huge_active--;
+            }
             if (b->va_from_pool == 2) va64_free_vm(vm, b->gpu_va, b->mapped_size);
             else if (b->va_from_pool == 1) va_free_vm(vm, b->gpu_va, b->mapped_size);
-            if (b->mapped_64k && d->huge_active > 0u) d->huge_active--;
             b->gpu_va       = 0;
             b->mapped_size  = 0;
             b->va_from_pool = 0;
@@ -2841,6 +3172,10 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
             uint8_t vm_idx = 0;
             ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
             if (!vm) { rc = -ENOMEM; goto cs_done; }
+            if (vm->evicted_bo_count > 0u) {
+                rc = restore_vm_evicted_bos_locked(d, vm, vm_idx);
+                if (rc != 0) goto cs_done;
+            }
             rc = ring0_submit_dmas(d, vm, vm_idx, dmas, cs->dma_count);
             if (rc != 0) goto cs_done;
         }
@@ -3158,11 +3493,13 @@ static void gem_close_bo_in_vm(ls_render_dev *d, ls_vm *vm, uint32_t handle) {
     if (!b->used) return;
     if (!b->is_bypass && b->gpu_va && b->mapped_size && b->vm_idx < LS_MAX_VMS && d->vms[b->vm_idx].used) {
         ls_vm *mvm = &d->vms[b->vm_idx];
-        uint64_t unmap_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
-        pt_map_bo_range(d, mvm, b->vm_idx, b->gpu_va, b, unmap_bytes, b->mapped_64k ? 1 : 0, 1);
+        if (!b->is_evicted) {
+            uint64_t unmap_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
+            pt_map_bo_range(d, mvm, b->vm_idx, b->gpu_va, b, unmap_bytes, b->mapped_64k ? 1 : 0, 1);
+            if (b->mapped_64k && d->huge_active > 0u) d->huge_active--;
+        }
         if (b->va_from_pool == 2) va64_free_vm(mvm, b->gpu_va, b->mapped_size);
         else if (b->va_from_pool == 1) va_free_vm(mvm, b->gpu_va, b->mapped_size);
-        if (b->mapped_64k && d->huge_active > 0u) d->huge_active--;
         b->gpu_va       = 0;
         b->mapped_size  = 0;
         b->va_from_pool = 0;
@@ -3177,7 +3514,14 @@ static void gem_close_bo_in_vm(ls_render_dev *d, ls_vm *vm, uint32_t handle) {
         b->compress_fmt  = 0u;
     }
     b->is_tiled = 0u;
-    if (d->shared_surfs && b->shared_slot > 0u && b->shared_slot <= LS_MAX_SHARED_SURFS) {
+    if (b->is_evicted) {
+        if (b->evict_sys_handle && d->env.sysmem_free_fn) d->env.sysmem_free_fn(b->evict_sys_handle);
+        b->evict_sys_handle = NULL;
+        b->is_evicted       = 0u;
+        if (vm->evicted_bo_count > 0u) vm->evicted_bo_count--;
+        if (d->evict_active_bytes >= b->size) d->evict_active_bytes -= b->size;
+        else d->evict_active_bytes = 0ULL;
+    } else if (d->shared_surfs && b->shared_slot > 0u && b->shared_slot <= LS_MAX_SHARED_SURFS) {
         shared_surf_release_ref(d, &d->shared_surfs[b->shared_slot - 1u]);
         b->shared_slot = 0;
     } else if (b->is_sysmem) {
@@ -3384,6 +3728,16 @@ void ls_render_set_irq_active(ls_render_dev *d, int active) {
 void ls_render_set_cg_enable(ls_render_dev *d, int enabled) {
     if (!d) return;
     d->cg_enabled = enabled ? 1 : 0;
+}
+
+void ls_render_set_evict_config(ls_render_dev *d, int enabled, uint32_t reserve_mb) {
+    if (!d) return;
+    d->evict_enabled = enabled ? 1 : 0;
+    uint64_t req = (uint64_t)reserve_mb << 20;
+    if (d->invis_vram_size > 0ULL && req > d->invis_vram_size / 2ULL) {
+        req = d->invis_vram_size / 2ULL;
+    }
+    d->evict_reserve_bytes = req;
 }
 
 void ls_render_set_ban_config(ls_render_dev *d, int enabled, uint32_t threshold) {
@@ -3731,6 +4085,7 @@ int ls_render_lookup_mmap(ls_render_dev *d, uint64_t cookie, uint64_t *vram_off_
     uint32_t h = (uint32_t)(cookie >> 32);
     ls_bo *b = find_bo(d, h);
     if (!b) return -ENOENT;
+    if (b->is_evicted) return -EACCES;
     if (vram_off_out)   *vram_off_out   = b->vram_off;
     if (size_out)       *size_out       = b->size;
     if (is_sysmem_out)  *is_sysmem_out  = b->is_sysmem;
@@ -3809,6 +4164,15 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->banned_cs_rejects = d->banned_cs_rejects;
     out->surfshare_tiled_enabled = (uint32_t)(d->surfshare_tiled_enabled ? 1u : 0u);
     out->pageoffs_tiled          = d->pageoffs_tiled;
+    out->evict_enabled           = (uint32_t)(d->evict_enabled ? 1u : 0u);
+    out->evict_reserve_mb        = (uint32_t)(d->evict_reserve_bytes >> 20);
+    out->evict_cnt               = d->evict_cnt;
+    out->evict_restore_cnt       = d->evict_restore_cnt;
+    out->evict_fails             = d->evict_fails;
+    out->evict_pad               = 0u;
+    out->evict_bytes             = d->evict_bytes;
+    out->evict_restore_bytes     = d->evict_restore_bytes;
+    out->evict_active_bytes      = d->evict_active_bytes;
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
@@ -4520,8 +4884,13 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
         int16_t free_ss = shared_surf_alloc_slot(d);
         if (free_ss < 0) return -ENOMEM;
         if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) {
-            shared_surf_free_slot(d, free_ss);
-            return -ENOMEM;
+            if (d->evict_enabled) {
+                evict_cold_vram_locked(d, aligned_sz, 65536ULL, d->cur_owner_id, 0ULL);
+            }
+            if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) {
+                shared_surf_free_slot(d, free_ss);
+                return -ENOMEM;
+            }
         }
         ss_idx        = (int)free_ss;
         ss_size       = aligned_sz;

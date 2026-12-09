@@ -23,8 +23,8 @@
 | 组件 / 验收项 | 版本 / UUID / 实测数据 | 状态 |
 |---|---|---|
 | 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
-| `LsDRM.kext` | `1.3.52` (`E2A23ECB-1B28-3A5E-83B5-6B29FBCB27CF`) | ✅ 加载正常 |
-| `LsAccel.kext` | `1.1.15` (`4A5C7E49-8DF4-3599-B759-046642FB55BA`) | ✅ 加载正常 |
+| `LsDRM.kext` | `1.3.54` (`9044D47E-BC24-3A41-ADA0-7150C4B32716`) | ✅ 加载正常 |
+| `LsAccel.kext` | `1.1.16` (`76C2BA0C-DB05-3584-9ABA-7F175641A142`) | ✅ 加载正常 |
 | `LsGopFB.kext` | `1.2.21` (`F2DB2657-62F7-3DA9-9840-6BF3E009BC7A`) | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.4` (`C3F83F72-BA84-392C-B2FB-3774478536C4`) | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
@@ -192,9 +192,18 @@
 
 - [ ] **用户态 Ring1 GCE 独立硬件拷贝环（`QF[1]`，`VK_QUEUE_TRANSFER_BIT`）**
   - 内核 `LsDRM` 在 `LS_GF_CS` 尊重用户态 `ctx->rb_index == RB_INDEX_GCE (1)` 并跨 Ring0/Ring1 维护 syncobj fence；`NVMTLDriver` 启用独立 `QF[1]` 承接大纹理异步上传与 Metal 3/4 Blit，实现 3D 渲染与数据搬运真正硬件并行。
-- [ ] **MMU 稀疏显存（`LS_GF_UPDATE_GPUVA`）+ 显存满载自动换出（Ring1 GCE Eviction）**
-  - 补实 `ls_render_core.c:2983` 中空桩的 `LS_GF_UPDATE_GPUVA` 动态 L2 PTE 绑定/解绑，同步解锁 Metal 3 `MTLSparseTexture`、Metal 4 队列级 `updateTextureMappings` / `updateBufferMappings`（`NVMTLMetal4.m:631-634`）以及 macOS 26.4 Placement Sparse；
-  - 接入 Ring1 GCE 冷 BO 自动换出至系统内存，防止大型 3D / 剪辑 / 本地 AI 超出 11.31 GiB Invisible VRAM 后直接 `-ENOMEM` 闪退。
+- [x] **显存满载跨进程自动换出与按需换入（Ring1 GCE Eviction，2026-12-09 `LsDRM 1.3.54` 冷启动实机验通 ✅）**
+  - **依据**：Linux 官方驱动 `lisuan_gem.c:532,656,1313,1973-2180` + `gf_trans.c:93-159` + 实机 `debug.lsdrm_cf_probe`（`9,502/9,502` 高端显存分配全带 `compressFormat=0xFF, cf_has_node=1`）。
+  - **实现**（[`ls-drm/ls_render_core.c`](ls-drm/ls_render_core.c)、[`ls-drm/ls_render_core.h`](ls-drm/ls_render_core.h)、[`ls-drm/lsdrm.cpp`](ls-drm/lsdrm.cpp)，`LsDRM.kext 1.3.54` `UUID=9044D47E-BC24-3A41-ADA0-7150C4B32716`，macOS 26 & `MacOSX15.4.sdk` 零警告、`test_render_core_offline` `CHECK A..AB` **28/28 PASS**）：
+    1. 复用已过 S3 验通的 `ls_render_s3_dma_chunk()`（Ring1 GCE DMA + GL2 flush），按进程 LRU 自动将闲置后台进程的高端显存 BO（含 `cf_has_node==1` 延迟/硬件压缩 BO，保持其 `[cf_cell_start..+cf_cell_count)` 在独立 80 MiB CF/CL 池不动）换出至 host SysMem 并释放 High VRAM，保留 `gpu_va`；严格豁免 `WindowServer`、`shared_slot != 0`、VPU-pin 与在途 Ring0/Ring1；为 `WindowServer` 保留默认 `256 MiB` 余量；
+    2. 后台进程唤醒提交 `LS_GF_CS` / `MAP_VA` / VPU pin 时自动经 Ring1 GCE 换回 High VRAM（带 CF 的 BO 严禁降级 SysMem，仅回 High VRAM 或 BAR0），支持 `debug.lsdrm_evict_{en,reserve_mb,cnt,mb,restore_cnt,active_mb,fails}` 7 项 sysctl（`evict_en=0` 秒级热关）与 `-lsevictoff` 启动急停；
+  - **实机验收（macOS 26.7.3 纯单卡 7G100，连续两轮双进程 `19×256 MiB Buffer + 8192×8192 256 MiB 压缩 Tiled Render Target = 5.0 GiB/进程`，叠加桌面合计 `~14 GiB` 工作集）**：
+    - 累计 Ring1 GCE 换出 **`97 BOs / 12,191 MiB (~11.9 GiB)`**，按需换入 **`65 BOs`**（含真实桌面后台应用透明唤醒恢复）；
+    - `ProcB` 高速显存命中由换出前 `9/20`（11 块掉到 `0.89 GB/s` SysMem）提升至 **`19/19`（`9.23..33.33 GB/s`，均速 `23.50 GB/s`，约 26× 提升）**；
+    - 两进程两轮唤醒校验全部 **`bufErrs=0`（2×1,245,184 页）+ `texErrs=0`（2×67,108,864 像素）**，换回后显存带宽 **`49.79–78.42 GB/s`**；
+    - 全程 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`、`banned_vms=0`、`syncobj_timeouts=0`**，退出后无显存/SysMem 泄漏，压测后 `--ws-preflight` **9/9 ALL PASS**、`test_metal4` **20/20 PASS**。
+- [ ] **MMU 稀疏显存（`LS_GF_UPDATE_GPUVA`）**
+  - 补实 `ls_render_core.c` 中空桩的 `LS_GF_UPDATE_GPUVA` 动态 L2 PTE 绑定/解绑，同步解锁 Metal 3 `MTLSparseTexture`、Metal 4 队列级 `updateTextureMappings` / `updateBufferMappings`（`NVMTLMetal4.m:631-634`）以及 macOS 26.4 Placement Sparse。
 - [ ] **VPU ↔ GPU 零拷贝直通、VPU 真 MSI 中断唤醒与第 3 条硬件环 VEM（`RB_INDEX_VEM = 2`）**
   - 评估在 Vector 1 解除 VPU IRQ（`0x3c000000`）屏蔽并做风暴防护，替代 200 µs 轮询压低多路视频并发 CPU 开销；
   - 探索用 GPU Compute 或第 3 条环 VEM（硬件缩放 + YUV↔RGB CSC）消除 4K10 解码（`1.64 ms/f` CPU 拷贝）与 4K BGRA 录屏（`0.89 ms/f` CPU 转换）的 CPU/PCIe 瓶颈。
