@@ -267,6 +267,8 @@ static SInt64   gCntPageoffOk    = 0;
 static SInt64   gCntPageoffFail  = 0;
 static SInt64   gCntCopyPageoffOk   = 0;
 static SInt64   gCntCopyPageoffSkip = 0;
+static SInt64   gCntCopyPageoffLockMiss = 0;
+static SInt64   gCntCopyPageoffNotFound = 0;
 static SInt64   gCntSurfPins     = 0;
 static SInt64   gCntSurfUnpins   = 0;
 static int      gLsAccelGpuUtil  = 0;
@@ -398,6 +400,10 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_copy_pageoff_ok, CTLFLAG_RD | CTLFLAG_LOCK
             &gCntCopyPageoffOk, "CPU display-fallback frames whose dirty shared VRAM was paged off to SysMem");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_copy_pageoff_skip, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntCopyPageoffSkip, "CPU display-fallback frames held back while waiting for shared-VRAM pageoff");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_copy_pageoff_lock_miss, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntCopyPageoffLockMiss, "CPU display-fallback frames that timed out acquiring lsFamLock");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_copy_pageoff_notfound, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntCopyPageoffNotFound, "CPU display-fallback frames whose surface had no LsDRM shared-VRAM entry (proceeded directly)");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_pins, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntSurfPins, "Cross-process IOSurface kernel-pinned VRAM registrations");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_unpins, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -423,7 +429,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.16", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.17", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -506,6 +512,7 @@ public:
     }
     IODeviceMemory *fApDesc = nullptr;
     uint32_t        fSharedSurfId = 0;
+    uint32_t        fDirtySeq = 0;
     bool addToAperture() APPLE_KEXT_OVERRIDE;
     void removeFromAperture() APPLE_KEXT_OVERRIDE {}
     void *getApertureMemoryDescriptor(unsigned long long *a0) APPLE_KEXT_OVERRIDE;
@@ -1636,6 +1643,8 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_pageoff_fail);
             sysctl_register_oid(&sysctl__debug_lsaccel_copy_pageoff_ok);
             sysctl_register_oid(&sysctl__debug_lsaccel_copy_pageoff_skip);
+            sysctl_register_oid(&sysctl__debug_lsaccel_copy_pageoff_lock_miss);
+            sysctl_register_oid(&sysctl__debug_lsaccel_copy_pageoff_notfound);
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_pins);
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_unpins);
             sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
@@ -1668,7 +1677,7 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.16 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+        LSACCEL_LOG("started v1.1.17 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
         return true;
     }
@@ -1697,6 +1706,8 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_pageoff_fail);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_copy_pageoff_ok);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_copy_pageoff_skip);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_copy_pageoff_lock_miss);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_copy_pageoff_notfound);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_pins);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_unpins);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
@@ -1949,6 +1960,7 @@ IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool wait
                 _ZN20IOSurfaceDeviceCache10setCurrentEv(cache);
                 valid[6] |= (unsigned short)(1u << plane);
                 valid[0] &= (unsigned short)~(1u << plane);
+                res->fDirtySeq++;
                 st = LS_SS_STATUS_OK;
             }
         }
@@ -2142,10 +2154,19 @@ IOAccelMemory *LsVkDisplayPipe::initFramebufferResource(unsigned int index, IOAc
 
 /* Ensure IOSurface SysMem holds the newest pixels before CPU-fallback presentation
  * (e.g., 10-bit l10r login/lock screen on 8-bit scanout, BGRA on 10-bit scanout, RGhA HDR,
- * or pitch mismatch). Grounded in NullMoth nvrm-accel.cpp:1545-1546, 2683-2710.
- * Lock order matches LsVkResource::pageoff(): lsFamLock -> gSurfPendLock -> LsDRM::gLock. */
-static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, uint32_t *heldCount) {
-    if (!gLsAccelCopyPageoff || !a || !s || !a->hasDRMBlit() || gCntSurfDirty == 0) {
+ * or pitch mismatch). Grounded in NullMoth nvrm-accel.cpp:1545-1546, 1737-1740, 2683-2710.
+ *
+ * 1.1.17 Unlocked-DMA protocol:
+ *   - Phase 1 (<1 us under lsFamLock): read valid[0]/valid[6] + seedBefore + fDirtySeq,
+ *     then UNLOCK lsFamLock immediately so dual-head display pipes and WindowServer SURF_DIRTY
+ *     never contend on lsFamLock across a 33 MB 4K GPU DMA pageoff.
+ *   - Phase 2 (no lsFamLock held): call a->pageoffSurface() directly (lsSurfWaitReady()
+ *     already completed in performTransaction). Treat kIOReturnNotFound as ready (surface
+ *     not in LsDRM shared_surfs -> SysMem is already canonical; avoids 4-frame skip loops).
+ *   - Phase 3 (best-effort <1 us trylock): stamp valid[0] |= 1 only if neither IOSurface seed
+ *     nor res->fDirtySeq advanced concurrently during DMA, so static frames skip redundant DMA. */
+static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, IOMemoryDescriptor *md, uint32_t *heldCount) {
+    if (!gLsAccelCopyPageoff || !a || !s || !md || !a->hasDRMBlit() || gCntSurfDirty == 0) {
         if (heldCount) *heldCount = 0u;
         return true;
     }
@@ -2155,45 +2176,81 @@ static bool lsAccelSurfCopyReady(LsVkAccel *a, IOSurface *s, uint32_t *heldCount
         return true;
     }
 
-    bool ready = false;
     bool locked = false;
     for (unsigned i = 0; i < 8u && !(locked = lsFamLock(a, true)); i++) {
         IOSleep(1);
     }
-    if (locked) {
-        void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, (void *)s, 0);
-        OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
-        LsVkResource *res = OSDynamicCast(LsVkResource, ctx);
-        LsVkVidMemory *vm = res ? lsvk_res_vidmem(res) : nullptr;
-        volatile unsigned char *r = (volatile unsigned char *)res;
-        volatile unsigned short *valid = res ? *(unsigned short *volatile *)(r + kNvResValid) : nullptr;
-        const enum LsCopyPageoffAction act = lsCopyPageoffDecide(
-            (res && valid) ? 1 : 0,
-            res ? r[kNvResType] : 0u,
-            res ? *(volatile unsigned int *)(r + kNvResFlags) : 0u,
-            (vm && vm->fScanout) ? 1 : 0,
-            valid ? valid[0] : 0u,
-            valid ? valid[6] : 0u);
-        if (act == LS_CP_ALREADY_READY) {
-            ready = true;
-        } else {
-            bool out = false;
-            res->pageoff(nullptr, true, &out, 0);
-            valid = *(unsigned short *volatile *)(r + kNvResValid);
-            ready = out || (valid && (valid[0] & 1u));
-            if (ready) {
-                SInt64 n = OSAddAtomic64(1, &gCntCopyPageoffOk);
-                if (n < 8 || (n & 1023) == 0) {
-                    LSACCEL_LOG("copy-fallback pageoff: surf=0x%x -> OK (ok=%lld skip=%lld)",
-                                sid, (long long)(n + 1), (long long)gCntCopyPageoffSkip);
-                }
-            }
+    if (!locked) {
+        OSAddAtomic64(1, &gCntCopyPageoffLockMiss);
+        if (lsCopyPageoffStep(0, heldCount, LS_COPY_PAGEOFF_MAX_HELD)) {
+            return true;
         }
-        if (cache) ((OSObject *)cache)->release();
-        lsFamUnlock(a);
+        OSAddAtomic64(1, &gCntCopyPageoffSkip);
+        return false;
     }
 
-    if (lsCopyPageoffStep(ready ? 1 : 0, heldCount, LS_COPY_PAGEOFF_MAX_HELD)) {
+    void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, (void *)s, 0);
+    OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
+    LsVkResource *res = OSDynamicCast(LsVkResource, ctx);
+    LsVkVidMemory *vm = res ? lsvk_res_vidmem(res) : nullptr;
+    volatile unsigned char *r = (volatile unsigned char *)res;
+    volatile unsigned short *valid = res ? *(unsigned short *volatile *)(r + kNvResValid) : nullptr;
+    const enum LsCopyPageoffAction act = lsCopyPageoffDecide(
+        (res && valid) ? 1 : 0,
+        res ? r[kNvResType] : 0u,
+        res ? *(volatile unsigned int *)(r + kNvResFlags) : 0u,
+        (vm && vm->fScanout) ? 1 : 0,
+        valid ? valid[0] : 0u,
+        valid ? valid[6] : 0u);
+    const uint32_t seedBefore = s->getLockSeed();
+    const uint32_t dirtySeqBefore = res ? res->fDirtySeq : 0u;
+    if (cache) ((OSObject *)cache)->release();
+    lsFamUnlock(a);
+
+    if (act == LS_CP_ALREADY_READY) {
+        if (heldCount) *heldCount = 0u;
+        return true;
+    }
+
+    uint32_t timedOut = 0;
+    const IOReturn ret = a->pageoffSurface(sid, 0u, md, (uint32_t)md->getLength(), &timedOut);
+    enum LsCopyPageoffOutcome outcome = LS_CPO_ERROR;
+    if (ret == kIOReturnSuccess) {
+        __sync_synchronize();
+        if (lsFamLock(a, true)) {
+            void *c2 = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, (void *)s, 0);
+            OSObject *ctx2 = c2 ? *(OSObject *volatile *)((unsigned char *)c2 + 0x20) : nullptr;
+            LsVkResource *res2 = OSDynamicCast(LsVkResource, ctx2);
+            if (res2 && lsCopyPageoffShouldMarkValid(seedBefore, s->getLockSeed(), dirtySeqBefore, res2->fDirtySeq)) {
+                volatile unsigned short *v2 = *(unsigned short *volatile *)((volatile unsigned char *)res2 + kNvResValid);
+                if (v2) v2[0] |= 1u;
+            }
+            if (c2) ((OSObject *)c2)->release();
+            lsFamUnlock(a);
+        }
+        OSAddAtomic64(1, &gCntPageoffOk);
+        SInt64 n = OSAddAtomic64(1, &gCntCopyPageoffOk);
+        if (n < 8 || (n & 1023) == 0) {
+            LSACCEL_LOG("copy-fallback pageoff: surf=0x%x %llu B -> OK (ok=%lld skip=%lld lock_miss=%lld nf=%lld)",
+                        sid, (unsigned long long)md->getLength(), (long long)(n + 1),
+                        (long long)gCntCopyPageoffSkip, (long long)gCntCopyPageoffLockMiss,
+                        (long long)gCntCopyPageoffNotFound);
+        }
+        outcome = LS_CPO_OK;
+    } else if (ret == kIOReturnNotFound) {
+        OSAddAtomic64(1, &gCntCopyPageoffNotFound);
+        outcome = LS_CPO_NOT_FOUND;
+    } else {
+        SInt64 nf = OSAddAtomic64(1, &gCntPageoffFail);
+        if (nf < 8 || (nf & 1023) == 0) {
+            LSACCEL_ERR("copy-fallback pageoff: surf=0x%x %llu B -> ERR 0x%x timedOut=%u (ok=%lld fail=%lld)",
+                        sid, (unsigned long long)md->getLength(), (unsigned)ret, timedOut,
+                        (long long)gCntPageoffOk, (long long)(nf + 1));
+        }
+        outcome = LS_CPO_ERROR;
+    }
+
+    if (lsCopyPageoffStep(lsCopyPageoffReadyFromOutcome(outcome), heldCount, LS_COPY_PAGEOFF_MAX_HELD)) {
         return true;
     }
     OSAddAtomic64(1, &gCntCopyPageoffSkip);
@@ -2288,7 +2345,7 @@ IOReturn LsVkDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn
         }
     }
 
-    if (!lsAccelSurfCopyReady(a, s, &fCopyHeld)) {
+    if (!lsAccelSurfCopyReady(a, s, md, &fCopyHeld)) {
         return kIOReturnSuccess; /* hold previous frame while shared VRAM pageoff catches up */
     }
 

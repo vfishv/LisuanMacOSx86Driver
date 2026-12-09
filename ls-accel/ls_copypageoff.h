@@ -1,9 +1,9 @@
 /*
  * ls_copypageoff.h - Pure-C decision & holdback state machine for LsVkDisplayPipe
- *                    CPU-fallback shared-VRAM pageoff (LsAccel 1.1.16).
+ *                    CPU-fallback shared-VRAM pageoff (LsAccel 1.1.16 / 1.1.17).
  *
  * Grounded in NullMoth nvidia-macos-driver/kexts/NVRM/accel/nvrm-accel.cpp:1545-1546,
- * 2683-2710 (nvAccelSurfCopyReady) and LsVkResource::pageoff() (lsaccel.cpp:2033-2081).
+ * 1737-1740, 2683-2710 (nvAccelSurfCopyReady) and LsVkResource::pageoff() (lsaccel.cpp:2033-2081).
  *
  * Kept header-only with zero kernel dependencies so test_copypageoff_offline.c
  * compiles and tests the exact production decision logic on the host.
@@ -22,6 +22,12 @@ extern "C" {
 enum LsCopyPageoffAction {
     LS_CP_ALREADY_READY = 0, /* SysMem already valid or resource not backed by dirty shared VRAM */
     LS_CP_NEED_PAGEOFF  = 1  /* Non-scanout 0xc0 IOSurface with !(valid0 & 1) && (valid6 & 1) */
+};
+
+enum LsCopyPageoffOutcome {
+    LS_CPO_OK        = 0, /* LsDRMPageoffSurface DMA succeeded */
+    LS_CPO_NOT_FOUND = 1, /* Surface not in LsDRM shared_surfs -> SysMem is already canonical */
+    LS_CPO_ERROR     = 2  /* Transient busy/timeout/DMA error -> hold back up to MAX_HELD */
 };
 
 /* Decide whether a CPU-fallback display frame needs a shared-VRAM -> SysMem pageoff.
@@ -46,6 +52,26 @@ static inline enum LsCopyPageoffAction lsCopyPageoffDecide(
         return LS_CP_ALREADY_READY;
     }
     return LS_CP_NEED_PAGEOFF;
+}
+
+/* Map LsDRMPageoffSurface outcome to ready flag:
+ *   - OK / NOT_FOUND -> ready = 1 (proceed immediately, zero bogus skips)
+ *   - ERROR          -> ready = 0 (enter bounded holdback) */
+static inline int lsCopyPageoffReadyFromOutcome(enum LsCopyPageoffOutcome outcome)
+{
+    return (outcome == LS_CPO_OK || outcome == LS_CPO_NOT_FOUND) ? 1 : 0;
+}
+
+/* After unlocked DMA completes, only stamp valid[0] |= 1 when neither IOSurface lock seed
+ * (CPU IOSurfaceUnlock) nor the per-resource LS_ACCEL_SURF_DIRTY sequence counter advanced
+ * during DMA. */
+static inline int lsCopyPageoffShouldMarkValid(
+    uint32_t seedBefore,
+    uint32_t seedAfter,
+    uint32_t dirtySeqBefore,
+    uint32_t dirtySeqAfter)
+{
+    return (seedBefore == seedAfter && dirtySeqBefore == dirtySeqAfter) ? 1 : 0;
 }
 
 /* Per-pipe holdback step (matches nvrm-accel.cpp:2706-2709):
