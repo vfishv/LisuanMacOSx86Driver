@@ -54,4 +54,6 @@ ls-vk-bridge/test_metal_to_g100
 ls-vk-bridge/*.ppm
 
 ls-gpu-monitor/build/
+tools/build/
+tools/stress-reports/
 dist/
