@@ -33,6 +33,8 @@ static NSColor *colPurple(void)  { return [NSColor colorWithSRGBRed:0.655 green:
 static NSColor *colGreen(void)   { return [NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:1.0]; }
 static NSColor *colAmber(void)   { return [NSColor colorWithSRGBRed:0.961 green:0.620 blue:0.043 alpha:1.0]; }
 static NSColor *colRed(void)     { return [NSColor colorWithSRGBRed:0.973 green:0.443 blue:0.443 alpha:1.0]; }
+static NSColor *colBlue(void)    { return [NSColor colorWithSRGBRed:0.376 green:0.647 blue:0.980 alpha:1.0]; }
+static NSColor *colPink(void)    { return [NSColor colorWithSRGBRed:0.957 green:0.447 blue:0.714 alpha:1.0]; }
 
 static NSColor *colorForTemp(double t) {
     if (t <= 0)  return colMuted();
@@ -86,7 +88,118 @@ typedef struct {
     BOOL     gpuFaulted;
     uint32_t faultTrips;
     char     faultReason[64];
+
+    /* Extended VRAM partition / CF / HugePage / Eviction telemetry */
+    BOOL     hasExtVram;
+    uint32_t ptL2Huge64k;
+    uint32_t cfEnable;
+    uint32_t cfActive;
+    uint32_t cfCellsUsed;
+    uint32_t hugeActive;
+    uint32_t evictEn;
+    uint32_t evictReserveMb;
+    uint32_t evictCnt;
+    uint32_t evictTotalMb;
+    uint32_t evictActiveMb;
+    uint32_t mhbPf;
 } GpuSnapshot;
+
+/* ---- Dynamic Physical VRAM Partition Layout (mirrors ls_render_core.c:2574-2625) ---- */
+typedef struct {
+    uint64_t totalBytes;
+    uint64_t visualBytes;
+    uint32_t mhbNum;
+
+    uint64_t gopBase,  gopSize;
+    uint64_t ptBase,   ptSize;
+    uint64_t bar0Base, bar0Size;
+    uint64_t cfBase,   cfSize;
+    uint64_t cfLogicalBytes;
+    uint32_t cfSlotTotal;
+    uint64_t highBase, highSize;
+    uint64_t gapBase,  gapSize;
+} VramLayout;
+
+static uint64_t alignUp64(uint64_t v, uint64_t a) {
+    return (v + (a - 1ULL)) & ~(a - 1ULL);
+}
+
+static VramLayout computeVramLayout(uint64_t totalBytes, uint64_t visualBytes, uint32_t mhbNum) {
+    VramLayout L;
+    memset(&L, 0, sizeof(L));
+    uint64_t vramTotal = totalBytes ? totalBytes : (12ULL << 30);
+    uint64_t visBytes  = visualBytes ? visualBytes : (256ULL << 20);
+    uint32_t mhb       = mhbNum ? mhbNum : 6u;
+
+    uint64_t low = 128ULL << 20;
+    uint64_t ptBytes = 64ULL << 20;
+    if (low + ptBytes + (16ULL << 20) > visBytes) {
+        if (visBytes > low + (16ULL << 20)) {
+            ptBytes = (visBytes - low - (16ULL << 20)) & ~((64ULL << 10) - 1ULL);
+        } else {
+            low = 0;
+            if (ptBytes >= visBytes) ptBytes = (visBytes / 2ULL) & ~((64ULL << 10) - 1ULL);
+        }
+    }
+    uint64_t boBase = low + ptBytes;
+
+    uint64_t cfSz = (mhb >= 5u) ? (64ULL << 20) : (mhb == 4u) ? (32ULL << 20)
+                  : (mhb == 3u) ? (16ULL << 20) : (8ULL << 20);
+    uint32_t cfCellSz = (mhb >= 3u) ? 256u : 128u;
+
+    uint64_t gapSz = 0ULL;
+    if (mhb == 6u) {
+        gapSz = (((vramTotal * 4ULL / (22ULL * 6ULL)) >> 20) + 1ULL) << 20;
+    } else if (mhb == 3u) {
+        gapSz = (((vramTotal / (43ULL * 3ULL)) >> 20) + 1ULL) << 20;
+    }
+    uint64_t usableTop  = (vramTotal > gapSz) ? (vramTotal - gapSz) : vramTotal;
+    uint64_t cfOff      = alignUp64(visBytes, 8ULL << 20);
+    uint64_t clPhysEnd  = (mhb == 6u)
+                        ? (((cfOff + cfSz) * 22ULL + 20ULL) / 21ULL)
+                        : (cfOff + cfSz + (cfSz >> 2));
+    uint64_t invisStart = alignUp64(clPhysEnd, 8ULL << 20);
+
+    L.totalBytes     = vramTotal;
+    L.visualBytes    = visBytes;
+    L.mhbNum         = mhb;
+    L.gopBase        = 0;
+    L.gopSize        = low;
+    L.ptBase         = low;
+    L.ptSize         = ptBytes;
+    L.bar0Base       = boBase;
+    L.bar0Size       = (visBytes > boBase) ? (visBytes - boBase) : 0;
+    L.cfLogicalBytes = cfSz;
+    L.cfSlotTotal    = (uint32_t)(cfSz / (uint64_t)cfCellSz);
+    if (usableTop > invisStart) {
+        L.cfBase   = cfOff;
+        L.cfSize   = invisStart - cfOff;
+        L.highBase = invisStart;
+        L.highSize = usableTop - invisStart;
+    }
+    L.gapBase = usableTop;
+    L.gapSize = gapSz;
+    return L;
+}
+
+static NSString *fmtHexAddr(uint64_t addr) {
+    if (addr > 0xFFFFFFFFULL) {
+        return [NSString stringWithFormat:@"0x%llX_%05llX",
+                (unsigned long long)(addr >> 20),
+                (unsigned long long)(addr & 0xFFFFFULL)];
+    }
+    return [NSString stringWithFormat:@"0x%04llX_%04llX",
+            (unsigned long long)((addr >> 16) & 0xFFFFULL),
+            (unsigned long long)(addr & 0xFFFFULL)];
+}
+
+static NSString *fmtCompactBytes(uint64_t bytes) {
+    double mib = (double)bytes / (1024.0 * 1024.0);
+    if (mib >= 1024.0) {
+        return [NSString stringWithFormat:@"%.2fG", mib / 1024.0];
+    }
+    return [NSString stringWithFormat:@"%.0fM", mib];
+}
 
 static BOOL readSysctlU32(const char *name, uint32_t *out) {
     uint32_t v = 0;
@@ -370,6 +483,507 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
 }
 @end
 
+/* ---- Interactive Real-Time Physical VRAM Partition Map View ---- */
+@interface VramMapView : NSView
+@property (nonatomic, assign) BOOL bar0Zoom;
+@property (nonatomic, assign) NSInteger selectedIdx;
+@property (nonatomic, assign) NSInteger hoveredIdx;
+@property (nonatomic, copy) void (^onSelectionChanged)(void);
+- (void)updateWithSnapshot:(const GpuSnapshot *)snap totalBytes:(uint64_t)totalBytes;
+- (NSString *)activeDetailText:(NSColor * _Nullable * _Nullable)outColor;
+@end
+
+@implementation VramMapView {
+    GpuSnapshot     _snap;
+    VramLayout      _layout;
+    BOOL            _hasData;
+    NSRect          _segRects[6];
+    NSInteger       _segCount;
+    NSTrackingArea *_trackingArea;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _bar0Zoom = NO;
+        _selectedIdx = 4; /* High GPU VRAM selected by default */
+        _hoveredIdx = -1;
+        _segCount = 6;
+        _layout = computeVramLayout(12ULL << 30, 256ULL << 20, 6u);
+    }
+    return self;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackingArea) {
+        [self removeTrackingArea:_trackingArea];
+        _trackingArea = nil;
+    }
+    _trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                 options:(NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                                          NSTrackingActiveInActiveApp | NSTrackingInVisibleRect)
+                                                   owner:self
+                                                userInfo:nil];
+    [self addTrackingArea:_trackingArea];
+}
+
+- (void)updateWithSnapshot:(const GpuSnapshot *)snap totalBytes:(uint64_t)totalBytes {
+    _snap = *snap;
+    _hasData = YES;
+    uint64_t vis = (snap->hasSensors && snap->s.vram_visual_bytes > 0) ? snap->s.vram_visual_bytes : (256ULL << 20);
+    uint32_t mhb = (snap->hasSensors && snap->s.mhb_num > 0) ? snap->s.mhb_num : 6u;
+    _layout = computeVramLayout(totalBytes, vis, mhb);
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setBar0Zoom:(BOOL)bar0Zoom {
+    if (_bar0Zoom != bar0Zoom) {
+        _bar0Zoom = bar0Zoom;
+        _hoveredIdx = -1;
+        _selectedIdx = bar0Zoom ? 3 : 4; /* Default to BAR0 BO pool or High VRAM */
+        [self setNeedsDisplay:YES];
+        if (self.onSelectionChanged) self.onSelectionChanged();
+    }
+}
+
+- (NSInteger)activeIdx {
+    NSInteger maxIdx = _bar0Zoom ? 3 : 5;
+    NSInteger idx = (_hoveredIdx >= 0 && _hoveredIdx <= maxIdx) ? _hoveredIdx : _selectedIdx;
+    if (idx < 0 || idx > maxIdx) idx = _bar0Zoom ? 3 : 4;
+    return idx;
+}
+
+- (void)computeSegmentRects {
+    NSRect barR = NSMakeRect(0, 17, self.bounds.size.width, 38);
+    if (_bar0Zoom) {
+        _segCount = 4;
+        CGFloat w = barR.size.width / 4.0;
+        for (int i = 0; i < 4; i++) {
+            CGFloat x = floor(i * w);
+            CGFloat nextX = (i == 3) ? barR.size.width : floor((i + 1) * w);
+            _segRects[i] = NSMakeRect(x, barR.origin.y, nextX - x, barR.size.height);
+        }
+    } else {
+        static const double weights[6] = { 11.0, 10.0, 10.0, 10.0, 47.0, 12.0 };
+        _segCount = 6;
+        double acc = 0.0;
+        for (int i = 0; i < 6; i++) {
+            CGFloat x = floor(barR.size.width * (acc / 100.0));
+            acc += weights[i];
+            CGFloat nextX = (i == 5) ? barR.size.width : floor(barR.size.width * (acc / 100.0));
+            _segRects[i] = NSMakeRect(x, barR.origin.y, nextX - x, barR.size.height);
+        }
+    }
+}
+
+- (NSInteger)hitIndexAtPoint:(NSPoint)pt {
+    [self computeSegmentRects];
+    for (NSInteger i = 0; i < _segCount; i++) {
+        if (NSPointInRect(pt, _segRects[i])) return i;
+    }
+    return -1;
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger hit = [self hitIndexAtPoint:pt];
+    if (hit != _hoveredIdx) {
+        _hoveredIdx = hit;
+        [self setNeedsDisplay:YES];
+        if (self.onSelectionChanged) self.onSelectionChanged();
+    }
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    (void)event;
+    if (_hoveredIdx != -1) {
+        _hoveredIdx = -1;
+        [self setNeedsDisplay:YES];
+        if (self.onSelectionChanged) self.onSelectionChanged();
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSInteger hit = [self hitIndexAtPoint:pt];
+    if (hit >= 0) {
+        _selectedIdx = hit;
+        [self setNeedsDisplay:YES];
+        if (self.onSelectionChanged) self.onSelectionChanged();
+    }
+}
+
+- (void)drawHatchInRect:(NSRect)r color:(NSColor *)col {
+    [NSGraphicsContext saveGraphicsState];
+    [[NSBezierPath bezierPathWithRect:r] addClip];
+    [col setStroke];
+    NSBezierPath *h = [NSBezierPath bezierPath];
+    [h setLineWidth:1.0];
+    CGFloat step = 7.0;
+    for (CGFloat x = r.origin.x - r.size.height; x < r.origin.x + r.size.width + r.size.height; x += step) {
+        [h moveToPoint:NSMakePoint(x, r.origin.y)];
+        [h lineToPoint:NSMakePoint(x + r.size.height, r.origin.y + r.size.height)];
+    }
+    [h stroke];
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+- (NSString *)activeDetailText:(NSColor * _Nullable * _Nullable)outColor {
+    NSInteger idx = [self activeIdx];
+    double visUsedMiB   = (_hasData && _snap.hasSensors) ? (double)_snap.s.vram_used_vis_bytes / (1024.0 * 1024.0) : 0.0;
+    double highUsedMiB  = (_hasData && _snap.hasSensors) ? (double)_snap.s.vram_used_invis_bytes / (1024.0 * 1024.0) : 0.0;
+    double bar0CapMiB   = (double)_layout.bar0Size / (1024.0 * 1024.0);
+    double highCapMiB   = (double)_layout.highSize / (1024.0 * 1024.0);
+    uint32_t ptCapPages = (uint32_t)(_layout.ptSize / 4096ULL);
+    uint32_t l2Cnt      = (_hasData && _snap.hasSensors) ? _snap.s.pt_l2_count : 0;
+    uint32_t ptFree     = (_hasData && _snap.hasSensors) ? _snap.s.pt_free_pages : 0;
+
+    if (_bar0Zoom) {
+        uint64_t halfGop = _layout.gopSize / 2ULL;
+        switch (idx) {
+            case 0:
+                if (outColor) *outColor = colBlue();
+                return [NSString stringWithFormat:@"Head 0 主显示 GOP [%@–%@]  %.0f MiB 固定 · 4K 双缓冲 A/B + 128K 硬件光标 SW_FLIP",
+                        fmtHexAddr(0), fmtHexAddr(halfGop), (double)halfGop / (1024.0 * 1024.0)];
+            case 1:
+                if (outColor) *outColor = colMuted();
+                return [NSString stringWithFormat:@"Head 1 副屏/热插拔预留 [%@–%@]  %.0f MiB 保留槽 · 保障双屏与热插拔物理零冲突",
+                        fmtHexAddr(halfGop), fmtHexAddr(_layout.gopSize), (double)halfGop / (1024.0 * 1024.0)];
+            case 2:
+                if (outColor) *outColor = colGreen();
+                return [NSString stringWithFormat:@"PT 页表专池 [%@–%@]  L2 %u 页 (64K大页 %u) · 可复用空页 %u / %u 页 (%.0fM)",
+                        fmtHexAddr(_layout.ptBase), fmtHexAddr(_layout.ptBase + _layout.ptSize),
+                        l2Cnt, _snap.ptL2Huge64k, ptFree, ptCapPages, (double)_layout.ptSize / (1024.0 * 1024.0)];
+            default: {
+                if (outColor) *outColor = colAmber();
+                double pct = (bar0CapMiB > 0) ? (100.0 * visUsedMiB / bar0CapMiB) : 0.0;
+                double freeM = (bar0CapMiB > visUsedMiB) ? (bar0CapMiB - visUsedMiB) : 0.0;
+                return [NSString stringWithFormat:@"BAR0 CPU 可见池 (dom=1) [%@–%@]  已用 %.1f / %.0f MiB (%.1f%%) · 剩余 %.1fM · WC 直写",
+                        fmtHexAddr(_layout.bar0Base), fmtHexAddr(_layout.bar0Base + _layout.bar0Size),
+                        visUsedMiB, bar0CapMiB, pct, freeM];
+            }
+        }
+    }
+
+    switch (idx) {
+        case 0:
+            if (outColor) *outColor = colBlue();
+            return [NSString stringWithFormat:@"EFI GOP / 显示扫描区 [%@–%@]  %.0f MiB 固定保留 (Head 0 4K 双缓冲 + Head 1 预留槽)",
+                    fmtHexAddr(_layout.gopBase), fmtHexAddr(_layout.gopBase + _layout.gopSize),
+                    (double)_layout.gopSize / (1024.0 * 1024.0)];
+        case 1:
+            if (outColor) *outColor = colGreen();
+            return [NSString stringWithFormat:@"PT 页表专池 [%@–%@]  L2 %u 页 (64K大页 %u) · 空页 %u / %u 页 · 含 Ring0/1 与 Fence",
+                    fmtHexAddr(_layout.ptBase), fmtHexAddr(_layout.ptBase + _layout.ptSize),
+                    l2Cnt, _snap.ptL2Huge64k, ptFree, ptCapPages];
+        case 2: {
+            if (outColor) *outColor = colAmber();
+            double pct = (bar0CapMiB > 0) ? (100.0 * visUsedMiB / bar0CapMiB) : 0.0;
+            double freeM = (bar0CapMiB > visUsedMiB) ? (bar0CapMiB - visUsedMiB) : 0.0;
+            return [NSString stringWithFormat:@"BAR0 CPU 可见池 (dom=1) [%@–%@]  已用 %.1f / %.0f MiB (%.1f%%) · 剩余 %.1f MiB",
+                    fmtHexAddr(_layout.bar0Base), fmtHexAddr(_layout.bar0Base + _layout.bar0Size),
+                    visUsedMiB, bar0CapMiB, pct, freeM];
+        }
+        case 3: {
+            if (outColor) *outColor = colPink();
+            double cfPct = (_layout.cfSlotTotal > 0) ? (100.0 * (double)_snap.cfCellsUsed / (double)_layout.cfSlotTotal) : 0.0;
+            return [NSString stringWithFormat:@"硬件 CF/DCC 压缩表 [%@–%@]  %.0fM 对齐保留 · 活跃 %u BO · %u/%u cells (%.1f%%)",
+                    fmtHexAddr(_layout.cfBase), fmtHexAddr(_layout.cfBase + _layout.cfSize),
+                    (double)_layout.cfSize / (1024.0 * 1024.0), _snap.cfActive, _snap.cfCellsUsed, _layout.cfSlotTotal, cfPct];
+        }
+        case 5:
+            if (outColor) *outColor = colMuted();
+            return [NSString stringWithFormat:@"%u-MHB 通道交织死区 [%@–%@]  %.0f MiB 硬件禁区 · 永不映射 · MHB Page Fault = %u",
+                    _layout.mhbNum, fmtHexAddr(_layout.gapBase), fmtHexAddr(_layout.totalBytes),
+                    (double)_layout.gapSize / (1024.0 * 1024.0), _snap.mhbPf];
+        default: {
+            if (outColor) *outColor = colPurple();
+            double pct = (highCapMiB > 0) ? (100.0 * highUsedMiB / highCapMiB) : 0.0;
+            uint32_t evRes = _snap.hasExtVram ? _snap.evictReserveMb : 256u;
+            return [NSString stringWithFormat:@"High 主显存 [%@–%@]  %.0f/%.0fM (%.1f%%) · 64K大页 %u BO · 换出余量 %uM (SysMem %uM)",
+                    fmtHexAddr(_layout.highBase), fmtHexAddr(_layout.highBase + _layout.highSize),
+                    highUsedMiB, highCapMiB, pct, _snap.hugeActive, evRes, _snap.evictActiveMb];
+        }
+    }
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    [self computeSegmentRects];
+
+    double totalMiB     = (double)_layout.totalBytes / (1024.0 * 1024.0);
+    double visUsedMiB   = (_hasData && _snap.hasSensors) ? (double)_snap.s.vram_used_vis_bytes / (1024.0 * 1024.0) : 0.0;
+    double highUsedMiB  = (_hasData && _snap.hasSensors) ? (double)_snap.s.vram_used_invis_bytes / (1024.0 * 1024.0) : 0.0;
+    double bar0CapMiB   = (double)_layout.bar0Size / (1024.0 * 1024.0);
+    double highCapMiB   = (double)_layout.highSize / (1024.0 * 1024.0);
+    double evResMiB     = _snap.hasExtVram ? (double)_snap.evictReserveMb : 256.0;
+    if (evResMiB > highCapMiB * 0.25) evResMiB = highCapMiB * 0.25;
+
+    double activeUsedMiB = visUsedMiB + highUsedMiB;
+    double freeAllocMiB  = ((bar0CapMiB > visUsedMiB) ? (bar0CapMiB - visUsedMiB) : 0.0)
+                         + ((highCapMiB > highUsedMiB) ? (highCapMiB - highUsedMiB) : 0.0);
+
+    /* 1. Top Scale Header (y = 72..84) */
+    NSDictionary *mutedAttr = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: colMuted()
+    };
+    NSString *leftHdr = _bar0Zoom
+        ? [NSString stringWithFormat:@"PCIe BAR0 %.0f MiB 等比例物理分布 (4 × %.0f MiB)",
+           (double)_layout.visualBytes / (1024.0 * 1024.0),
+           (double)_layout.visualBytes / (4.0 * 1024.0 * 1024.0)]
+        : [NSString stringWithFormat:@"真实比例尺 (%.0f MiB) · 点击或悬停下方分区查看详情", totalMiB];
+    [leftHdr drawAtPoint:NSMakePoint(0, 71) withAttributes:mutedAttr];
+
+    NSString *rightHdr = _bar0Zoom
+        ? [NSString stringWithFormat:@"BAR0 BO 已用 %.1f / %.0f MiB (%.1f%%)",
+           visUsedMiB, bar0CapMiB, (bar0CapMiB > 0 ? 100.0 * visUsedMiB / bar0CapMiB : 0.0)]
+        : [NSString stringWithFormat:@"已分配 %.0fM (%.1f%%) · 可用 %.0fM",
+           activeUsedMiB, (totalMiB > 0 ? 100.0 * activeUsedMiB / totalMiB : 0.0), freeAllocMiB];
+    NSSize rSz = [rightHdr sizeWithAttributes:mutedAttr];
+    [rightHdr drawAtPoint:NSMakePoint(b.size.width - rSz.width, 71) withAttributes:mutedAttr];
+
+    /* 2. True-Scale Thin Proportional Ribbon (y = 60..68) */
+    NSRect ribR = NSMakeRect(0, 60, b.size.width, 8);
+    [NSGraphicsContext saveGraphicsState];
+    NSBezierPath *ribClip = [NSBezierPath bezierPathWithRoundedRect:ribR xRadius:3.5 yRadius:3.5];
+    [ribClip addClip];
+    [[NSColor colorWithSRGBRed:0.12 green:0.15 blue:0.21 alpha:1.0] setFill];
+    [ribClip fill];
+
+    if (_bar0Zoom) {
+        CGFloat qw = ribR.size.width / 4.0;
+        [[colBlue() colorWithAlphaComponent:0.80] setFill];
+        NSRectFill(NSMakeRect(0, ribR.origin.y, qw, ribR.size.height));
+        [[colMuted() colorWithAlphaComponent:0.35] setFill];
+        NSRectFill(NSMakeRect(qw, ribR.origin.y, qw, ribR.size.height));
+        [self drawHatchInRect:NSMakeRect(qw, ribR.origin.y, qw, ribR.size.height) color:[colMuted() colorWithAlphaComponent:0.45]];
+        double ptFill = (_layout.ptSize > 0 && _hasData && _snap.hasSensors)
+                      ? (double)(_snap.s.pt_l2_count + _snap.s.pt_free_pages) / (double)(_layout.ptSize / 4096ULL) : 0.0;
+        if (ptFill > 1.0) ptFill = 1.0;
+        [[colGreen() colorWithAlphaComponent:0.22] setFill];
+        NSRectFill(NSMakeRect(qw * 2.0, ribR.origin.y, qw, ribR.size.height));
+        [[colGreen() colorWithAlphaComponent:0.85] setFill];
+        NSRectFill(NSMakeRect(qw * 2.0, ribR.origin.y, qw * ptFill, ribR.size.height));
+        double boFill = (bar0CapMiB > 0) ? (visUsedMiB / bar0CapMiB) : 0.0;
+        if (boFill > 1.0) boFill = 1.0;
+        [[colAmber() colorWithAlphaComponent:0.22] setFill];
+        NSRectFill(NSMakeRect(qw * 3.0, ribR.origin.y, qw, ribR.size.height));
+        [[colAmber() colorWithAlphaComponent:0.90] setFill];
+        NSRectFill(NSMakeRect(qw * 3.0, ribR.origin.y, qw * boFill, ribR.size.height));
+    } else if (totalMiB > 0) {
+        double lowReserveMiB = (double)(_layout.gopSize + _layout.ptSize + _layout.bar0Size + _layout.cfSize) / (1024.0 * 1024.0);
+        double hiUsedClamped = highUsedMiB > highCapMiB ? highCapMiB : highUsedMiB;
+        double hiFreeNoEv = (highCapMiB > hiUsedClamped + evResMiB) ? (highCapMiB - hiUsedClamped - evResMiB) : 0.0;
+        double evDrawMiB = (highCapMiB > hiUsedClamped) ? ((highCapMiB - hiUsedClamped < evResMiB) ? (highCapMiB - hiUsedClamped) : evResMiB) : 0.0;
+
+        CGFloat x = 0;
+        CGFloat wLow  = b.size.width * (lowReserveMiB / totalMiB);
+        CGFloat wUsed = b.size.width * (hiUsedClamped / totalMiB);
+        CGFloat wFree = b.size.width * (hiFreeNoEv / totalMiB);
+        CGFloat wEv   = b.size.width * (evDrawMiB / totalMiB);
+        CGFloat wGap  = b.size.width - (wLow + wUsed + wFree + wEv);
+
+        [[colBlue() colorWithAlphaComponent:0.85] setFill];
+        NSRectFill(NSMakeRect(x, ribR.origin.y, wLow, ribR.size.height)); x += wLow;
+        [[colPurple() colorWithAlphaComponent:0.95] setFill];
+        NSRectFill(NSMakeRect(x, ribR.origin.y, wUsed, ribR.size.height)); x += wUsed;
+        [[colPurple() colorWithAlphaComponent:0.18] setFill];
+        NSRectFill(NSMakeRect(x, ribR.origin.y, wFree, ribR.size.height)); x += wFree;
+        [[colAmber() colorWithAlphaComponent:0.55] setFill];
+        NSRectFill(NSMakeRect(x, ribR.origin.y, wEv, ribR.size.height));
+        [self drawHatchInRect:NSMakeRect(x, ribR.origin.y, wEv, ribR.size.height) color:[colBG() colorWithAlphaComponent:0.45]];
+        x += wEv;
+        if (wGap > 0) {
+            [[colMuted() colorWithAlphaComponent:0.45] setFill];
+            NSRectFill(NSMakeRect(x, ribR.origin.y, wGap, ribR.size.height));
+            [self drawHatchInRect:NSMakeRect(x, ribR.origin.y, wGap, ribR.size.height) color:[colBG() colorWithAlphaComponent:0.55]];
+        }
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    [[colBorder() colorWithAlphaComponent:0.8] setStroke];
+    [ribClip setLineWidth:0.8];
+    [ribClip stroke];
+
+    /* 3. Interactive Segmented Partition Bar (y = 17..55) */
+    NSRect barR = NSMakeRect(0, 17, b.size.width, 38);
+    NSBezierPath *barClip = [NSBezierPath bezierPathWithRoundedRect:barR xRadius:6 yRadius:6];
+    [NSGraphicsContext saveGraphicsState];
+    [barClip addClip];
+
+    NSInteger active = [self activeIdx];
+    double ptFrac = (_layout.ptSize > 0 && _hasData && _snap.hasSensors)
+                  ? (double)(_snap.s.pt_l2_count + _snap.s.pt_free_pages) / (double)(_layout.ptSize / 4096ULL) : 0.0;
+    if (ptFrac > 1.0) ptFrac = 1.0;
+    double bar0Frac = (bar0CapMiB > 0) ? (visUsedMiB / bar0CapMiB) : 0.0;
+    if (bar0Frac > 1.0) bar0Frac = 1.0;
+    double cfFrac = (_layout.cfSlotTotal > 0) ? ((double)_snap.cfCellsUsed / (double)_layout.cfSlotTotal) : 0.0;
+    if (cfFrac > 1.0) cfFrac = 1.0;
+    double highFrac = (highCapMiB > 0) ? (highUsedMiB / highCapMiB) : 0.0;
+    if (highFrac > 1.0) highFrac = 1.0;
+
+    for (NSInteger i = 0; i < _segCount; i++) {
+        NSRect sr = _segRects[i];
+        NSColor *c = colPurple();
+        NSString *title = @"";
+        NSString *sub = @"";
+        double fillFrac = 0.0;
+        BOOL hasDynamicFill = NO;
+        BOOL hatched = NO;
+        BOOL hasEvictStripe = NO;
+
+        if (_bar0Zoom) {
+            uint64_t halfGop = _layout.gopSize / 2ULL;
+            if (i == 0) {
+                c = colBlue(); title = @"Head 0 4K"; sub = fmtCompactBytes(halfGop);
+            } else if (i == 1) {
+                c = colMuted(); title = @"Head 1 预留"; sub = fmtCompactBytes(halfGop); hatched = YES;
+            } else if (i == 2) {
+                c = colGreen(); title = @"PT 页表池"; sub = fmtCompactBytes(_layout.ptSize);
+                hasDynamicFill = YES; fillFrac = ptFrac;
+            } else {
+                c = colAmber(); title = @"BAR0 BO (dom=1)"; sub = fmtCompactBytes(_layout.bar0Size);
+                hasDynamicFill = YES; fillFrac = bar0Frac;
+            }
+        } else {
+            if (i == 0) {
+                c = colBlue(); title = @"GOP"; sub = fmtCompactBytes(_layout.gopSize);
+            } else if (i == 1) {
+                c = colGreen(); title = @"PT页表"; sub = fmtCompactBytes(_layout.ptSize);
+                hasDynamicFill = YES; fillFrac = ptFrac;
+            } else if (i == 2) {
+                c = colAmber(); title = @"BAR0"; sub = fmtCompactBytes(_layout.bar0Size);
+                hasDynamicFill = YES; fillFrac = bar0Frac;
+            } else if (i == 3) {
+                c = colPink(); title = @"CF表"; sub = fmtCompactBytes(_layout.cfSize);
+                hasDynamicFill = YES; fillFrac = cfFrac;
+            } else if (i == 4) {
+                c = colPurple(); title = [NSString stringWithFormat:@"High GPU 主显存 (已用 %.1f%%)", highFrac * 100.0];
+                sub = fmtCompactBytes(_layout.highSize);
+                hasDynamicFill = YES; fillFrac = highFrac; hasEvictStripe = YES;
+            } else {
+                c = colMuted(); title = @"MHB死区"; sub = fmtCompactBytes(_layout.gapSize); hatched = YES;
+            }
+        }
+
+        /* Segment base fill */
+        CGFloat baseAlpha = hasDynamicFill ? 0.13 : 0.24;
+        [[c colorWithAlphaComponent:baseAlpha] setFill];
+        NSRectFill(sr);
+
+        /* Inner live occupancy fill */
+        if (hasDynamicFill && fillFrac > 0.002) {
+            CGFloat fw = sr.size.width * fillFrac;
+            if (fw < 2.0) fw = 2.0;
+            [[c colorWithAlphaComponent:0.38] setFill];
+            NSRectFill(NSMakeRect(sr.origin.x, sr.origin.y, fw, sr.size.height));
+            [[c colorWithAlphaComponent:0.95] setFill];
+            NSRectFill(NSMakeRect(sr.origin.x + fw - 1.5, sr.origin.y, 1.5, sr.size.height));
+        }
+
+        /* Right-edge 256M Ring1 GCE eviction reserve stripe inside High VRAM */
+        if (hasEvictStripe && highCapMiB > 0 && evResMiB > 0) {
+            CGFloat ew = sr.size.width * (evResMiB / highCapMiB);
+            if (ew < 10.0) ew = 10.0;
+            NSRect er = NSMakeRect(sr.origin.x + sr.size.width - ew, sr.origin.y, ew, sr.size.height);
+            [[colAmber() colorWithAlphaComponent:0.24] setFill];
+            NSRectFill(er);
+            [self drawHatchInRect:er color:[colAmber() colorWithAlphaComponent:0.45]];
+            [[colAmber() colorWithAlphaComponent:0.75] setFill];
+            NSRectFill(NSMakeRect(er.origin.x, er.origin.y, 1.0, er.size.height));
+        }
+
+        if (hatched) {
+            [self drawHatchInRect:sr color:[colText() colorWithAlphaComponent:0.13]];
+        }
+
+        /* Divider line */
+        if (i < _segCount - 1) {
+            [[colBorder() colorWithAlphaComponent:0.95] setFill];
+            NSRectFill(NSMakeRect(NSMaxX(sr) - 1.0, sr.origin.y, 1.0, sr.size.height));
+        }
+
+        /* Active/hovered crisp inner frame */
+        if (i == active) {
+            [[colText() colorWithAlphaComponent:0.88] setStroke];
+            NSBezierPath *hl = [NSBezierPath bezierPathWithRect:NSInsetRect(sr, 1.0, 1.0)];
+            [hl setLineWidth:1.5];
+            [hl stroke];
+        }
+
+        /* Centered 2-line label */
+        NSDictionary *tAttr = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: colText()
+        };
+        NSDictionary *sAttr = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [colText() colorWithAlphaComponent:0.78]
+        };
+        NSSize ts = [title sizeWithAttributes:tAttr];
+        NSSize ss = [sub sizeWithAttributes:sAttr];
+        if (ts.width <= sr.size.width - 4) {
+            [title drawAtPoint:NSMakePoint(sr.origin.x + (sr.size.width - ts.width) * 0.5, sr.origin.y + 19) withAttributes:tAttr];
+        } else {
+            /* Compact fallback if label slightly tight */
+            NSDictionary *tSmall = @{
+                NSFontAttributeName: [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: colText()
+            };
+            NSSize ts2 = [title sizeWithAttributes:tSmall];
+            [title drawAtPoint:NSMakePoint(sr.origin.x + (sr.size.width - ts2.width) * 0.5, sr.origin.y + 19) withAttributes:tSmall];
+        }
+        [sub drawAtPoint:NSMakePoint(sr.origin.x + (sr.size.width - ss.width) * 0.5, sr.origin.y + 5) withAttributes:sAttr];
+    }
+
+    [NSGraphicsContext restoreGraphicsState];
+    [colBorder() setStroke];
+    [barClip setLineWidth:1.0];
+    [barClip stroke];
+
+    /* 4. Bottom Physical Address Ruler Ticks (y = 0..13) */
+    NSDictionary *tickAttr = @{
+        NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: colMuted()
+    };
+    if (_bar0Zoom) {
+        NSArray<NSString *> *ticks = @[
+            @"0x0000_0000",
+            fmtCompactBytes(_layout.gopSize / 2ULL),
+            fmtCompactBytes(_layout.gopSize),
+            fmtCompactBytes(_layout.bar0Base),
+            [NSString stringWithFormat:@"%@ (BAR0)", fmtCompactBytes(_layout.visualBytes)]
+        ];
+        for (int i = 0; i < 5; i++) {
+            CGFloat x = (i == 4) ? b.size.width : _segRects[i].origin.x;
+            NSSize sz = [ticks[i] sizeWithAttributes:tickAttr];
+            CGFloat tx = (i == 0) ? 0 : (i == 4 ? b.size.width - sz.width : x - sz.width * 0.5);
+            [ticks[i] drawAtPoint:NSMakePoint(tx, 1) withAttributes:tickAttr];
+        }
+    } else {
+        NSArray<NSString *> *ticks = @[
+            @"0x0",
+            fmtCompactBytes(_layout.gopSize),
+            fmtCompactBytes(_layout.bar0Base),
+            fmtCompactBytes(_layout.cfBase),
+            fmtCompactBytes(_layout.highBase),
+            fmtCompactBytes(_layout.gapBase),
+            fmtCompactBytes(_layout.totalBytes)
+        ];
+        for (int i = 0; i < 7; i++) {
+            CGFloat x = (i == 6) ? b.size.width : _segRects[i].origin.x;
+            NSSize sz = [ticks[i] sizeWithAttributes:tickAttr];
+            CGFloat tx = (i == 0) ? 0 : (i == 6 ? b.size.width - sz.width : x - sz.width * 0.5);
+            if (tx < 0) tx = 0;
+            if (tx + sz.width > b.size.width) tx = b.size.width - sz.width;
+            [ticks[i] drawAtPoint:NSMakePoint(tx, 1) withAttributes:tickAttr];
+        }
+    }
+}
+@end
+
 /* ---- Helper Label Factory ---- */
 static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFontWeight weight, NSColor *color, NSTextAlignment align, BOOL mono) {
     NSTextField *tf = [[NSTextField alloc] initWithFrame:frame];
@@ -432,7 +1046,13 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     /* Power / Voltage / Display card */
     NSTextField   *_pwrDetail[6];
 
-    /* Pool bar */
+    /* Pool & Visual VRAM Map card */
+    NSTextField   *_vramMapTitle;
+    NSButton      *_vramFullBtn;
+    NSButton      *_vramBar0Btn;
+    VramMapView   *_vramMapView;
+    NSView        *_vramDetailDot;
+    NSTextField   *_vramDetailLbl;
     NSTextField   *_poolLbl;
 
     /* Telemetry state */
@@ -495,6 +1115,21 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     if (sysctlbyname("debug.lsdrm_sensors", &snap.s, &sz, NULL, 0) == 0 &&
         sz >= sizeof(snap.s) && snap.s.version == LS_DRM_SENSORS_ABI_VERSION) {
         snap.hasSensors = YES;
+    }
+    /* Extended VRAM partition / CF / HugePage / Eviction counters (LsDRM 1.3.25+) */
+    snap.evictReserveMb = 256u;
+    if (readSysctlU32("debug.lsdrm_cf_enable", &snap.cfEnable)) {
+        snap.hasExtVram = YES;
+        readSysctlU32("debug.lsdrm_cf_active", &snap.cfActive);
+        readSysctlU32("debug.lsdrm_cf_cells_used", &snap.cfCellsUsed);
+        readSysctlU32("debug.lsdrm_pt_l2_64k", &snap.ptL2Huge64k);
+        readSysctlU32("debug.lsdrm_huge_active", &snap.hugeActive);
+        readSysctlU32("debug.lsdrm_evict_en", &snap.evictEn);
+        readSysctlU32("debug.lsdrm_evict_reserve_mb", &snap.evictReserveMb);
+        readSysctlU32("debug.lsdrm_evict_cnt", &snap.evictCnt);
+        readSysctlU32("debug.lsdrm_evict_mb", &snap.evictTotalMb);
+        readSysctlU32("debug.lsdrm_evict_active_mb", &snap.evictActiveMb);
+        readSysctlU32("debug.lsdrm_mhb_pf", &snap.mhbPf);
     }
     uint32_t boostVal = 0;
     if (readSysctlU32("debug.lsdrm_boost", &boostVal)) {
@@ -894,8 +1529,50 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
 }
 
+- (void)updateVramModeButtons {
+    BOOL isBar0 = _vramMapView.bar0Zoom;
+    NSArray<NSButton *> *btns = @[_vramFullBtn, _vramBar0Btn];
+    NSArray<NSString *> *titles = @[@"全景分布", @"BAR0 256M"];
+    for (NSUInteger i = 0; i < 2; i++) {
+        BOOL active = (i == 0) ? !isBar0 : isBar0;
+        NSButton *b = btns[i];
+        NSColor *fg = active ? colCyan() : colMuted();
+        b.attributedTitle = [[NSAttributedString alloc] initWithString:titles[i] attributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:(active ? NSFontWeightSemibold : NSFontWeightMedium)],
+            NSForegroundColorAttributeName: fg,
+        }];
+        b.layer.backgroundColor = active
+            ? [NSColor colorWithSRGBRed:0.06 green:0.22 blue:0.28 alpha:0.95].CGColor
+            : [NSColor colorWithSRGBRed:0.13 green:0.16 blue:0.22 alpha:0.90].CGColor;
+        b.layer.borderColor = active
+            ? [colCyan() colorWithAlphaComponent:0.75].CGColor
+            : [colBorder() colorWithAlphaComponent:0.85].CGColor;
+    }
+}
+
+- (void)refreshVramDetailLine {
+    NSColor *dotCol = colPurple();
+    NSString *txt = [_vramMapView activeDetailText:&dotCol];
+    _vramDetailDot.layer.backgroundColor = (dotCol ?: colPurple()).CGColor;
+    _vramDetailLbl.stringValue = txt ?: @"";
+}
+
+- (void)vramModeFullAction:(id)sender {
+    (void)sender;
+    _vramMapView.bar0Zoom = NO;
+    [self updateVramModeButtons];
+    [self refreshVramDetailLine];
+}
+
+- (void)vramModeBar0Action:(id)sender {
+    (void)sender;
+    _vramMapView.bar0Zoom = YES;
+    [self updateVramModeButtons];
+    [self refreshVramDetailLine];
+}
+
 - (void)buildUI {
-    const CGFloat W = 680.0, H = 696.0;
+    const CGFloat W = 680.0, H = 772.0;
     NSRect frame = NSMakeRect(0, 0, W, H);
     _win = [[NSWindow alloc] initWithContentRect:frame
                                        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
@@ -1061,11 +1738,58 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
     [root addSubview:pwrCard];
 
-    /* ---- Row 4: LsDRM Kernel Pool Telemetry Bar ---- */
-    y -= 66.0;
-    CardView *poolCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 54)];
-    [poolCard addSubview:makeLabel(NSMakeRect(14, 30, 300, 16), @"LsDRM 内核显存与页表池水位", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
-    _poolLbl = makeLabel(NSMakeRect(14, 10, W - 68, 17), @"等待内核连接…", 11.5, NSFontWeightMedium, colText(), NSTextAlignmentLeft, YES);
+    /* ---- Row 4: Real-Time Visual VRAM Partition Map & LsDRM Kernel Pool Card ---- */
+    y -= 182.0;
+    CardView *poolCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 170)];
+    _vramMapTitle = makeLabel(NSMakeRect(14, 144, 420, 18), @"显存物理分区实时分布 (12 GiB GDDR6 · 6×MHB)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO);
+    [poolCard addSubview:_vramMapTitle];
+
+    _vramFullBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 40 - 166, 143, 68, 20)];
+    _vramFullBtn.bordered = NO;
+    _vramFullBtn.bezelStyle = NSBezelStyleInline;
+    _vramFullBtn.wantsLayer = YES;
+    _vramFullBtn.layer.cornerRadius = 10.0;
+    _vramFullBtn.layer.borderWidth = 1.0;
+    _vramFullBtn.target = self;
+    _vramFullBtn.action = @selector(vramModeFullAction:);
+    [poolCard addSubview:_vramFullBtn];
+
+    _vramBar0Btn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 40 - 92, 143, 78, 20)];
+    _vramBar0Btn.bordered = NO;
+    _vramBar0Btn.bezelStyle = NSBezelStyleInline;
+    _vramBar0Btn.wantsLayer = YES;
+    _vramBar0Btn.layer.cornerRadius = 10.0;
+    _vramBar0Btn.layer.borderWidth = 1.0;
+    _vramBar0Btn.target = self;
+    _vramBar0Btn.action = @selector(vramModeBar0Action:);
+    [poolCard addSubview:_vramBar0Btn];
+
+    _vramMapView = [[VramMapView alloc] initWithFrame:NSMakeRect(14, 52, W - 68, 86)];
+    __weak typeof(self) weakSelf = self;
+    _vramMapView.onSelectionChanged = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s refreshVramDetailLine];
+    };
+    [poolCard addSubview:_vramMapView];
+    [self updateVramModeButtons];
+
+    /* Selected / Hovered Zone Detail Strip */
+    _vramDetailDot = [[NSView alloc] initWithFrame:NSMakeRect(14, 34, 8, 8)];
+    _vramDetailDot.wantsLayer = YES;
+    _vramDetailDot.layer.cornerRadius = 2.0;
+    _vramDetailDot.layer.backgroundColor = colPurple().CGColor;
+    [poolCard addSubview:_vramDetailDot];
+
+    _vramDetailLbl = makeLabel(NSMakeRect(27, 30, W - 82, 16), @"等待内核显存布局遥测…", 10.8, NSFontWeightMedium, colText(), NSTextAlignmentLeft, YES);
+    [poolCard addSubview:_vramDetailLbl];
+
+    /* Subtle Divider */
+    NSView *poolDiv = [[NSView alloc] initWithFrame:NSMakeRect(14, 25, W - 68, 1)];
+    poolDiv.wantsLayer = YES;
+    poolDiv.layer.backgroundColor = [colBorder() colorWithAlphaComponent:0.65].CGColor;
+    [poolCard addSubview:poolDiv];
+
+    _poolLbl = makeLabel(NSMakeRect(14, 6, W - 68, 16), @"等待内核连接…", 10.8, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
     [poolCard addSubview:_poolLbl];
     [root addSubview:poolCard];
 }
@@ -1254,7 +1978,12 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         _pwrDetail[5].stringValue = @"--";
     }
 
-    /* 7. LsDRM Pool Bar */
+    /* 7. Visual VRAM Map & LsDRM Pool Bar */
+    _vramMapTitle.stringValue = [NSString stringWithFormat:@"显存物理分区实时分布 (%.0f GiB GDDR6 · %u×MHB)", totalGiB, mhb];
+    uint64_t mapTotalBytes = totalVramBytes ? totalVramBytes : (uint64_t)(totalGiB * 1024.0 * 1024.0 * 1024.0);
+    [_vramMapView updateWithSnapshot:&snap totalBytes:mapTotalBytes];
+    [self refreshVramDetailLine];
+
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
         NSString *boostTag = @"";
         if (snap.hasBoost || snap.hasAutoBoost) {
@@ -1266,10 +1995,11 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
                 boostTag = @"  ·  Boost: OFF";
             }
         }
+        NSString *pfTag = snap.hasExtVram ? [NSString stringWithFormat:@"  ·  PF: %u", snap.mhbPf] : @"";
         _poolLbl.stringValue = [NSString stringWithFormat:
-            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu%@",
+            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu%@%@",
             snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
-            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, boostTag];
+            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, pfTag, boostTag];
     } else {
         _poolLbl.stringValue = [NSString stringWithFormat:
             @"Metal: %s  ·  总显存: %.1f GiB  ·  安装 LsDRM 1.2.7 后显示内核池水位",
@@ -1392,6 +2122,16 @@ static int runCliOnce(void) {
                    (double)snap.s.vram_used_vis_bytes / (1024.0*1024.0),
                    (double)snap.s.vram_used_invis_bytes / (1024.0*1024.0),
                    (double)snap.s.vram_total_bytes / (1024.0*1024.0*1024.0));
+            VramLayout vl = computeVramLayout(snap.s.vram_total_bytes, snap.s.vram_visual_bytes, snap.s.mhb_num);
+            printf("VRAM Layout  : GOP=%.0fM PT=%.0fM BAR0=%.0fM CF=%.0fM High=%.0fM Gap=%.0fM (MHB=%u)\n",
+                   (double)vl.gopSize/(1024.0*1024.0), (double)vl.ptSize/(1024.0*1024.0),
+                   (double)vl.bar0Size/(1024.0*1024.0), (double)vl.cfSize/(1024.0*1024.0),
+                   (double)vl.highSize/(1024.0*1024.0), (double)vl.gapSize/(1024.0*1024.0), vl.mhbNum);
+            if (snap.hasExtVram) {
+                printf("VRAM Detail  : CF=%u BO (%u/%u cells) Huge64K=%u BO (L2_64K=%u) EvictRes=%uM SysMem=%uM PF=%u\n",
+                       snap.cfActive, snap.cfCellsUsed, vl.cfSlotTotal, snap.hugeActive,
+                       snap.ptL2Huge64k, snap.evictReserveMb, snap.evictActiveMb, snap.mhbPf);
+            }
             printf("DRM Pool     : BOs=%u VMs=%u L2_PT=%u PT_Free=%u Umaps=%u Submits=%llu RingBusy=%u\n",
                    snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
                    snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, snap.s.ring_busy);
