@@ -705,8 +705,8 @@ static int g100_os_wait_from_cpu_impl(void *dev, const ls_pil_signal_wait_arg *a
             int rc = sync_wait_fn(drm_fd, sync_handle, target);
             if (rc != 0) {
                 int err = errno;
-                if (err == EIO || err == ETIMEDOUT || err == ENXIO) {
-                    return 4; /* Guilty-VM banned, timed out, or device detached: exit cleanly */
+                if (err == EIO || err == ETIMEDOUT || err == ENXIO || err == ENODEV) {
+                    return 4; /* Guilty-VM banned, timed out, faulted, or device detached: exit cleanly */
                 }
                 fallback_needed = 1;
                 break;
@@ -758,6 +758,34 @@ static void patch_libvulkan_os_wait_from_cpu(elfhost_module *vk) {
     __atomic_store_n(&slots[match_idx], (uint64_t)(uintptr_t)g100_os_wait_from_cpu_hook, __ATOMIC_RELEASE);
     if (getenv("LS_VK_TRACE")) {
         fprintf(stderr, "[ls-vk-icd] hooked device_icdlinux_c::os_wait_from_cpu (vtable slot %zu)\n", match_idx);
+    }
+}
+
+/* Grounding: libvulkan_gf.so _ZN3pil8device_c21driver_assert_controlEv (0x17d0c0)
+ * clears g_pil_runtime_assert_enabled (0x6e56eb) and g_driver_runtime_assert_enabled (0x6e56ea)
+ * to 0 when Lisuan's disable_driver_assert option is active. Clearing them on load prevents
+ * transient allocation/sync/OOM failures from calling __assert_fail -> abort() (SIGABRT) inside
+ * WindowServer or user apps; instead PIL returns VkResult errors cleanly.
+ * Set LS_ENABLE_PIL_ASSERT=1 to restore upstream debug abort() behavior for diagnostics. */
+static void disable_libvulkan_runtime_asserts(elfhost_module *vk) {
+    const char *env = getenv("LS_ENABLE_PIL_ASSERT");
+    if (env && strcmp(env, "1") == 0) return;
+
+    static const char *const kSyms[2] = {
+        "g_pil_runtime_assert_enabled",
+        "g_driver_runtime_assert_enabled",
+    };
+    int cleared = 0;
+    for (size_t i = 0; i < 2; i++) {
+        size_t sz = 0;
+        uint8_t *flag = (uint8_t *)elfhost_symtab_sym(vk, kSyms[i], &sz);
+        if (flag && sz == 1u) {
+            __atomic_store_n(flag, (uint8_t)0u, __ATOMIC_RELEASE);
+            cleared++;
+        }
+    }
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] disabled libvulkan_gf runtime assert traps (%d/2 flags cleared)\n", cleared);
     }
 }
 
@@ -844,6 +872,7 @@ static void icd_init_once(void) {
         return;
     }
     patch_libvulkan_os_wait_from_cpu(g_vk_mod);
+    disable_libvulkan_runtime_asserts(g_vk_mod);
     p_gipa = (PFN_vkGetInstanceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetInstanceProcAddr");
     p_gpda = (PFN_vk_icdGetPhysicalDeviceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetPhysicalDeviceProcAddr");
     p_neg  = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)elfhost_sym(g_vk_mod, "vk_icdNegotiateLoaderICDInterfaceVersion");

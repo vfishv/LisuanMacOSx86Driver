@@ -188,7 +188,15 @@ static int iokit_lookup_fd(int fd, io_connect_t *conn_out, int *minor_out) {
     return found;
 }
 
+static int ls_drm_marker_disabled(void) {
+    return access("/Library/GPUBundles/ls-gpu-disabled", F_OK) == 0;
+}
+
 static int iokit_open_lsdrm(int minor) {
+    if (ls_drm_marker_disabled()) {
+        errno = ENODEV;
+        return -1;
+    }
     io_connect_t conn = IO_OBJECT_NULL;
     const char *via = NULL;
 
@@ -636,6 +644,9 @@ static int b_drmGetDevices2(uint32_t flags, l_drmDevice **devices, int max_devic
         if (!devices || max_devices <= 0) return 1;
         devices[0] = make_mock_device();
         return 1;
+    }
+    if (ls_drm_marker_disabled()) {
+        return 0;
     }
     int found = 0;
     int force_devfs = (getenv("LS_DRM_FORCE_DEVFS") != NULL);

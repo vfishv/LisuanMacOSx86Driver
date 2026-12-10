@@ -317,6 +317,21 @@ static void sim_ab_sys_free(void *h) {
 static uint64_t sim_ab_now_ns_val = 1000000000ULL;
 static uint64_t sim_ab_now_ns(void) { return sim_ab_now_ns_val; }
 
+static int g_ac_sys_live = 0;
+static void *sim_ac_sys_alloc(uint64_t size, void **cpu_ptr_out) {
+    (void)size;
+    if (cpu_ptr_out) *cpu_ptr_out = NULL;
+    g_ac_sys_live++;
+    return (void *)(uintptr_t)0xAC550000ULL;
+}
+static void sim_ac_sys_free(void *h) {
+    if (h) g_ac_sys_live--;
+}
+static uint64_t sim_ac_sys_page_pa(void *h, uint64_t page_idx) {
+    (void)h;
+    return 0x100000000ULL + ((page_idx & 0xFFFFFu) << 12);
+}
+
 static void *h_mmap(void *addr, size_t len, int prot, int flags, int fd, int64_t off) {
     if (fd == SIM_DRM_FD) {
         uint64_t vram_off = 0, bo_sz = 0;
@@ -3307,6 +3322,150 @@ int main(void) {
             ls_render_destroy(rAB);
         }
         if (!okab) fails++;
+    }
+
+    /* CHECK AC: 1.3.55 64 MiB PT arena (16384 pages), O(1) L2 PT hash/freelist, and compact 4 KiB SysMem VA packing */
+    {
+        int okac = 1;
+        g_ac_sys_live = 0;
+        ls_render_env envAC = env;
+        envAC.vram_reserve_low  = 128ULL << 20; /* Real 7G100 GOP reserve */
+        envAC.visual_vram_size  = 256ULL << 20;
+        envAC.total_vram_size   = 1024ULL << 20;
+        envAC.sysmem_alloc_fn   = sim_ac_sys_alloc;
+        envAC.sysmem_free_fn    = sim_ac_sys_free;
+        envAC.sysmem_page_pa_fn = sim_ac_sys_page_pa;
+
+        ls_render_dev *rAC = ls_render_create(&envAC);
+        uint32_t l2_compact = 0u, l2_peak = 0u, arena_peak = 0u, l2_after_free = 0u, free_after_rel = 0u;
+        if (!rAC || ls_render_hw_init(rAC) != 0) {
+            okac = 0;
+        } else {
+            /* Part 1: Compact 4 KiB SysMem VA packing (2048 x 4 KiB = 8 MiB -> <= 3 L2 pages vs old 32 L2 pages),
+             * while align=64K SysMem BOs and VRAM BOs preserve 64 KiB GPUVA alignment. */
+            const uint64_t owPack = 0xAC135500ULL;
+            ls_render_set_owner(rAC, owPack);
+            ls_render_diag d0, dpack;
+            ls_render_get_diag(rAC, &d0);
+            uint32_t first_h = 0u, last_h = 0u;
+            uint64_t first_va = 0ULL, second_va = 0ULL, last_va = 0ULL;
+            for (int k = 0; k < 2048 && okac; k++) {
+                ls_gem_create_uapi cg = { .sizeInByte = 4096ULL, .align = 4096ULL, .preferredDomain = 3u };
+                ls_gem_map_gpuva_uapi mg = { 0 };
+                if (ls_render_gf_ioctl(rAC, LS_GF_GEM_CREATE, &cg) != 0 || cg.buffer == 0) { okac = 0; break; }
+                mg.buffer = cg.buffer; mg.map_size = 4096ULL;
+                if (ls_render_gf_ioctl(rAC, LS_GF_GEM_MAP_VA, &mg) != 0 || mg.gpu_va == 0) { okac = 0; break; }
+                if (k == 0) { first_h = cg.buffer; first_va = mg.gpu_va; }
+                if (k == 1) { second_va = mg.gpu_va; }
+                if (k == 2047) { last_h = cg.buffer; last_va = mg.gpu_va; }
+            }
+            ls_render_get_diag(rAC, &dpack);
+            l2_compact = dpack.pt_l2_count - d0.pt_l2_count;
+            if (okac && (second_va != first_va + 4096ULL || l2_compact > 3u)) {
+                printf("    [AC part1] expected 4K packing (va0=0x%llx va1=0x%llx l2=%u)\n",
+                       (unsigned long long)first_va, (unsigned long long)second_va, l2_compact);
+                okac = 0;
+            }
+            /* Verify align=64K SysMem BO and VRAM BO keep 64 KiB VA alignment */
+            if (okac) {
+                ls_gem_create_uapi c64 = { .sizeInByte = 0x198000ULL, .align = 65536ULL, .preferredDomain = 3u };
+                ls_gem_map_gpuva_uapi m64 = { 0 };
+                if (ls_render_gf_ioctl(rAC, LS_GF_GEM_CREATE, &c64) != 0) okac = 0;
+                m64.buffer = c64.buffer;
+                if (okac && (ls_render_gf_ioctl(rAC, LS_GF_GEM_MAP_VA, &m64) != 0 || (m64.gpu_va & 0xFFFFULL) != 0ULL)) okac = 0;
+
+                ls_gem_create_uapi cv = { .sizeInByte = 4096ULL, .align = 4096ULL, .preferredDomain = 2u };
+                ls_gem_map_gpuva_uapi mv = { 0 };
+                if (okac && ls_render_gf_ioctl(rAC, LS_GF_GEM_CREATE, &cv) != 0) okac = 0;
+                mv.buffer = cv.buffer;
+                if (okac && (ls_render_gf_ioctl(rAC, LS_GF_GEM_MAP_VA, &mv) != 0 || (mv.gpu_va & 0xFFFFULL) != 0ULL)) okac = 0;
+            }
+            /* Verify walk + FREE_VA reclaim works cleanly */
+            if (okac) {
+                uint64_t wpa = 0; uint32_t wpte = 0;
+                if (ls_render_walk_pt_owner(rAC, owPack, first_va, &wpa, &wpte) != 0 ||
+                    ls_render_walk_pt_owner(rAC, owPack, last_va, &wpa, &wpte) != 0) okac = 0;
+                ls_gem_free_gpuva_uapi fu = { .map_buffer = first_h };
+                if (ls_render_gf_ioctl(rAC, LS_GF_GEM_FREE_VA, &fu) != 0) okac = 0;
+                if (ls_render_walk_pt_owner(rAC, owPack, first_va, &wpa, &wpte) == 0) okac = 0;
+                if (ls_render_walk_pt_owner(rAC, owPack, last_va, &wpa, &wpte) != 0) okac = 0;
+                (void)last_h;
+            }
+            ls_render_release_owner(rAC, owPack);
+
+            /* Part 2: Exceed old 8,192 PT ceiling -> allocate >10,000 live L2 PT pages across 40 VMs,
+             * verify PTE lookup, mid-run FREE_VA reclaim + hash reuse, and 100% zero-leak release. */
+            const int kVms = 40;
+            const int kBosPerVm = 16; /* 16 x 64 MiB = 1 GiB -> 256 L2 pages/VM; 40 x 256 = 10,240 L2 pages > 8,192! */
+            uint32_t sample_h[40];
+            uint64_t sample_va[40];
+            memset(sample_h, 0, sizeof sample_h);
+            memset(sample_va, 0, sizeof sample_va);
+            for (int v = 0; v < kVms && okac; v++) {
+                uint64_t ow = 0xAC135510ULL + (uint64_t)v;
+                ls_render_set_owner(rAC, ow);
+                for (int j = 0; j < kBosPerVm && okac; j++) {
+                    ls_gem_create_uapi cg = { .sizeInByte = 64ULL << 20, .align = 4096ULL, .preferredDomain = 3u };
+                    ls_gem_map_gpuva_uapi mg = { 0 };
+                    if (ls_render_gf_ioctl(rAC, LS_GF_GEM_CREATE, &cg) != 0 || cg.buffer == 0) { okac = 0; break; }
+                    mg.buffer = cg.buffer;
+                    if (ls_render_gf_ioctl(rAC, LS_GF_GEM_MAP_VA, &mg) != 0 || mg.gpu_va == 0) { okac = 0; break; }
+                    if (j == kBosPerVm - 1) { sample_h[v] = cg.buffer; sample_va[v] = mg.gpu_va; }
+                }
+            }
+            ls_render_diag dp;
+            ls_render_get_diag(rAC, &dp);
+            l2_peak    = dp.pt_l2_count;
+            arena_peak = dp.pt_arena_used_pages;
+            if (okac && (l2_peak < 10000u || arena_peak <= 8192u || arena_peak > 16384u)) {
+                printf("    [AC part2] peak l2=%u arena=%u (expected l2>=10000, 8192<arena<=16384)\n", l2_peak, arena_peak);
+                okac = 0;
+            }
+            /* Walk last BO of every VM, unmap VM 0's last BO to trigger maybe_reclaim_l2 (16 L2 pages), then remap */
+            for (int v = 0; v < kVms && okac; v++) {
+                uint64_t ow = 0xAC135510ULL + (uint64_t)v;
+                uint64_t wpa = 0; uint32_t wpte = 0;
+                if (ls_render_walk_pt_owner(rAC, ow, sample_va[v] + (63ULL << 20), &wpa, &wpte) != 0 || (wpte & 4u) == 0u) {
+                    printf("    [AC part2 walk] vm=%d failed\n", v);
+                    okac = 0;
+                }
+            }
+            if (okac) {
+                ls_render_set_owner(rAC, 0xAC135510ULL);
+                ls_gem_free_gpuva_uapi fu = { .map_buffer = sample_h[0] };
+                if (ls_render_gf_ioctl(rAC, LS_GF_GEM_FREE_VA, &fu) != 0) okac = 0;
+                ls_render_diag df;
+                ls_render_get_diag(rAC, &df);
+                l2_after_free = df.pt_l2_count;
+                if (l2_after_free + 16u != l2_peak) {
+                    printf("    [AC part2 reclaim] l2_after_free=%u expected %u\n", l2_after_free, l2_peak - 16u);
+                    okac = 0;
+                }
+                ls_gem_map_gpuva_uapi mr = { .buffer = sample_h[0] };
+                if (ls_render_gf_ioctl(rAC, LS_GF_GEM_MAP_VA, &mr) != 0) okac = 0;
+                ls_render_get_diag(rAC, &df);
+                if (df.pt_l2_count != l2_peak) okac = 0;
+            }
+            /* Release all 40 VMs -> verify 100% L0/L1/L2 pages returned to pt_free_pages & zero sysmem leaks */
+            for (int v = 0; v < kVms; v++) {
+                ls_render_release_owner(rAC, 0xAC135510ULL + (uint64_t)v);
+            }
+            ls_render_diag dend;
+            ls_render_get_diag(rAC, &dend);
+            free_after_rel = dend.pt_free_pages;
+            if (okac && (dend.pt_l2_count != d0.pt_l2_count || dend.pt_l1_count != d0.pt_l1_count ||
+                         dend.active_vms != d0.active_vms || dend.bo_count != d0.bo_count ||
+                         g_ac_sys_live != 0 || free_after_rel < 10000u)) {
+                printf("    [AC part2 release] l2=%u(exp %u) l1=%u(exp %u) vms=%u bos=%u sys=%d free=%u\n",
+                       dend.pt_l2_count, d0.pt_l2_count, dend.pt_l1_count, d0.pt_l1_count,
+                       dend.active_vms, dend.bo_count, g_ac_sys_live, free_after_rel);
+                okac = 0;
+            }
+            ls_render_destroy(rAC);
+        }
+        printf("  [CHECK AC] 1.3.55 64MiB PT arena + O(1) L2 hash + 4K SysMem VA (pack_l2=%u peak_l2=%u arena=%u reclaim=%u free=%u): %s\n",
+               l2_compact, l2_peak, arena_peak, l2_after_free, free_after_rel, okac ? "PASS" : "FAIL");
+        if (!okac) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

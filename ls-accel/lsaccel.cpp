@@ -492,7 +492,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.18", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.19", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -994,6 +994,7 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
     IOLock                   *fLock = nullptr;
     uint32_t                  fFBRegisteredMask = 0;
     bool                      fSysctlInstalled = false;
+    bool                      fDisplayPipeBootOff = false;
 
     /* Pre-cached platform-function OSSymbols (avoids ~750 pool lookup+retain/release ops/s at 120Hz+60Hz) */
     const OSSymbol           *fSymScanout   = nullptr;
@@ -1385,7 +1386,7 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
                 for (uint32_t i = 0; i < kLsMaxFB; i++) if (me->fFBs[i]) cnt++;
                 me->fAgdc->fFBCount = cnt;
             }
-            shouldArm = !PE_parse_boot_argn("-lsaccelfboff", nullptr, 0);
+            shouldArm = !me->fDisplayPipeBootOff;
             LSACCEL_LOG("observed LsGopFB head %u (%p) (auto-arm=%d)", idx, svc, shouldArm ? 1 : 0);
         }
         if (me->fLock) IOLockUnlock(me->fLock);
@@ -1657,9 +1658,15 @@ public:
         if (!pci) return false;
         fPCI = pci;
         const bool drmReady = (pci->getProperty("lsdrm-claimed") == kOSBooleanTrue);
-        /* Pre-probe LsGopFB BEFORE IOGraphicsAccelerator2::start() so configIsHeadless()
-         * returns false during family initialization (matches NullMoth nvrm-accel.cpp). */
-        if (!PE_parse_boot_argn("-lsaccelfboff", nullptr, 0)) {
+        int gopOn = 1;
+        fDisplayPipeBootOff = PE_parse_boot_argn("-lsaccelfboff", nullptr, 0) ||
+                              PE_parse_boot_argn("-lsgopfboff", nullptr, 0) ||
+                              (PE_parse_boot_argn("lsgopfb", &gopOn, sizeof gopOn) && !gopOn);
+        /* Pre-probe LsGopFB BEFORE IOGraphicsAccelerator2::start(). Even if LsGopFB is still
+         * running cold DPE PHY init / DP AUX detection on another thread, configIsHeadless()
+         * returns fDisplayPipeBootOff so IOGraphicsAccelerator2 still allocates fDM and
+         * fbPublished() can arm LsVkDisplayPipe as soon as LsGopFB publishes (matches nvrm-accel.cpp). */
+        if (!fDisplayPipeBootOff) {
             if (OSDictionary *gm0 = serviceMatching("LsGopFB")) {
                 if (OSIterator *it = getMatchingServices(gm0)) {
                     if (it->getNextObject() != nullptr) {
@@ -1732,7 +1739,7 @@ public:
 
         (void)lsCopyDirtyLock();
         enableAccelerator();
-        if (fFBs[0] && !PE_parse_boot_argn("-lsaccelfboff", nullptr, 0)) {
+        if (fFBs[0] && !fDisplayPipeBootOff) {
             gLsAccelFb = 1;
             armDisplayPipe();
         }
@@ -1740,7 +1747,7 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.18 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+        LSACCEL_LOG("started v1.1.19 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
                     gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
         return true;
     }
@@ -1884,7 +1891,7 @@ public:
 
     bool configureDevice(IOPCIDevice *) APPLE_KEXT_OVERRIDE { return true; }
     void teardownDevice(IOPCIDevice *) APPLE_KEXT_OVERRIDE  {}
-    bool configIsHeadless() APPLE_KEXT_OVERRIDE             { return gLsAccelHeadless != 0; }
+    bool configIsHeadless() APPLE_KEXT_OVERRIDE             { return fDisplayPipeBootOff; }
     uint64_t tmpTotalVRAM() APPLE_KEXT_OVERRIDE             { return 12ULL << 30; }
     uint64_t totalTextureMemory() APPLE_KEXT_OVERRIDE       { return 12ULL << 30; }
 

@@ -74,8 +74,11 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261209";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.52)";
+static const char kDriverDate[] = "20261210";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.56)";
+#ifndef LS_GOPFB_FAULT_OFFLINE_FN
+#define LS_GOPFB_FAULT_OFFLINE_FN "LsGopFBFaultOffline"
+#endif
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
 static constexpr uint32_t kHw24gLocalValue          = 0x24242424u;
@@ -210,9 +213,13 @@ struct LsDRMSlot {
     bool             used;
     bool             gone;
     bool             suspended;
+    bool             faulted;
     bool             readOnly;
     bool             initMhbPci;
     bool             hwInited;
+    uint32_t         consecResetFails;
+    uint32_t         resetBurstCount;
+    uint64_t         resetBurstStartNs;
     LsDRMDevice     *dev;
     ls_drm_pciinfo   pci;
     ls_adapter_info  cardInfo;
@@ -347,6 +354,13 @@ static volatile SInt32 gWsPid           = 0; /* cached WindowServer BSD PID for 
 static int       gAutoResetOnHang    = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
 static uint32_t  gResetCount      = 0; /* RO sysctl debug.lsdrm_reset_count */
 static uint32_t  gWakeCount       = 0; /* RO sysctl debug.lsdrm_wake_count */
+/* 1.3.56 Dual-GPU soft-disable & fatal-fault circuit breaker (-lsnofaultbreaker disables auto-trip) */
+static int       gUserDisabled        = 0; /* RW sysctl debug.lsdrm_disabled (0=active, 1=soft-disabled for dual-GPU isolation) */
+static int       gFaultBreakerBootOff = 0; /* set by boot-arg -lsnofaultbreaker */
+static int       gFaultBreakerEnabled = 1; /* RW sysctl debug.lsdrm_fault_breaker (1=default ON) */
+static int       gGpuFaulted          = 0; /* RO sysctl debug.lsdrm_faulted (1=hardware faulted offline) */
+static uint32_t  gFaultTrips          = 0; /* RO sysctl debug.lsdrm_fault_trips */
+static char      gFaultReason[64]     = "none"; /* RO sysctl debug.lsdrm_fault_reason */
 /* VPU Phase 0 read-only HWID probe (VC9000D/subsys_cfg.h:57-66, VC9000E/vcx_vcmd_cfg.h:91,106) */
 static uint32_t  gVpuVdec0Id      = 0; /* BAR2 + 0x50000 VCMD HWID */
 static uint32_t  gVpuVdec1Id      = 0; /* BAR2 + 0x58000 VCMD HWID */
@@ -432,6 +446,21 @@ static void lsdrm_on_va_invalidate_locked(void *ctx, uint64_t ownerId,
 static void lsdrm_arm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
 static void lsdrm_disarm_slot_irq_locked(LsDRMSlot &sl, uint8_t *mmio);
 static void lsdrm_sync_all_auto_boost_timers();
+static bool lsdrm_slot_pci_alive(const LsDRMSlot &sl);
+static void lsdrm_retain_device(LsDRMDevice *dev);
+static void lsdrm_release_device(LsDRMDevice *dev);
+static void lsdrm_notify_device_fault_offline(LsDRMDevice *dev);
+
+static void lsdrm_trip_fault_locked(LsDRMSlot &sl, const char *reason, uint8_t *mmio, bool pciAlive) {
+    sl.faulted = true;
+    gGpuFaulted = 1;
+    gFaultTrips++;
+    strlcpy(gFaultReason, (reason && reason[0]) ? reason : "hw_fault", sizeof(gFaultReason));
+    lsdrm_disarm_slot_irq_locked(sl, pciAlive ? mmio : nullptr);
+    lsdrm_wake_fence_waiters();
+    LSDRM_ERR("FAULT CIRCUIT BREAKER TRIPPED #%u (reason=%s, pci_alive=%d) — 7G100 quarantined offline",
+              gFaultTrips, gFaultReason, pciAlive ? 1 : 0);
+}
 
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
     if (slotIdx < 0 || slotIdx >= kMaxDevices || !gMailboxLock || !gVpuDecLock || !gVpuEncLock || !gLock) return ENXIO;
@@ -449,42 +478,79 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
     LsDRMSlot &sl = gSlots[slotIdx];
     int rc = 0;
     uint8_t *boostMmio = nullptr;
+    LsDRMDevice *faultNotifyDev = nullptr;
     ls_guilty_info guilty {};
-    if (!sl.used || sl.gone || sl.readOnly || sl.suspended || !sl.hwInited || !sl.rdev) {
-        rc = EAGAIN;
+    if (!sl.used || sl.gone || sl.readOnly || sl.suspended || sl.faulted || !sl.hwInited || !sl.rdev) {
+        rc = sl.faulted ? ENODEV : EAGAIN;
     } else {
         uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
                       ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
-        if (mmio) lsdrm_disarm_slot_irq_locked(sl, mmio);
-        rc = ls_render_recover_gpu_ex(sl.rdev, 1, banGuilty ? 1 : 0, &guilty);
-        if (rc == 0) {
-            for (int i = 0; i < kMaxScanoutSurfs; i++) {
-                bzero(sl.vramSurfs[i].ptCache, sizeof(sl.vramSurfs[i].ptCache));
-                sl.vramSurfs[i].ptNext = 0;
-            }
-            if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
-            if (mmio) lsdrm_arm_slot_irq_locked(sl, mmio);
-            if (gBoostLockEnabled && !gBoostBootOff && mmio) {
-                boostMmio = mmio;
-            }
-            gResetCount++;
-            lsdrm_wake_fence_waiters();
-            if (guilty.found) {
-                LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
-                          gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0,
-                          guilty.proc_name[0] ? guilty.proc_name : "unknown", guilty.bsd_pid,
-                          (unsigned long long)guilty.fence, guilty.hang_count,
-                          (unsigned)guilty.banned, (unsigned)guilty.exempt_ws);
+        const bool breakerOn = (gFaultBreakerEnabled != 0 && gFaultBreakerBootOff == 0);
+        bool pciAlive = lsdrm_slot_pci_alive(sl);
+        if (!pciAlive && breakerOn) {
+            lsdrm_trip_fault_locked(sl, "pcie_link_lost", mmio, false);
+            faultNotifyDev = sl.dev;
+            if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+            rc = -ENODEV;
+        } else {
+            if (mmio) lsdrm_disarm_slot_irq_locked(sl, mmio);
+            rc = ls_render_recover_gpu_ex(sl.rdev, 1, banGuilty ? 1 : 0, &guilty);
+            if (rc == 0) {
+                sl.consecResetFails = 0;
+                for (int i = 0; i < kMaxScanoutSurfs; i++) {
+                    bzero(sl.vramSurfs[i].ptCache, sizeof(sl.vramSurfs[i].ptCache));
+                    sl.vramSurfs[i].ptNext = 0;
+                }
+                if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
+                gResetCount++;
+                lsdrm_wake_fence_waiters();
+                if (guilty.found) {
+                    LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
+                              gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0,
+                              guilty.proc_name[0] ? guilty.proc_name : "unknown", guilty.bsd_pid,
+                              (unsigned long long)guilty.fence, guilty.hang_count,
+                              (unsigned)guilty.banned, (unsigned)guilty.exempt_ws);
+                } else {
+                    LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=none)",
+                              gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0);
+                }
+
+                /* Sliding 30s reset-storm guard: >= 5 resets in 30s -> quarantine offline */
+                const uint64_t nowNs = k_now_ns();
+                if (sl.resetBurstStartNs == 0ULL || nowNs < sl.resetBurstStartNs ||
+                    (nowNs - sl.resetBurstStartNs) > 30000000000ULL) {
+                    sl.resetBurstStartNs = nowNs;
+                    sl.resetBurstCount   = 1u;
+                } else {
+                    sl.resetBurstCount++;
+                }
+                if (breakerOn && sl.resetBurstCount >= 5u && (!reason || strcmp(reason, "sysctl") != 0)) {
+                    lsdrm_trip_fault_locked(sl, "reset_storm", mmio, true);
+                    faultNotifyDev = sl.dev;
+                    if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+                } else {
+                    if (mmio) lsdrm_arm_slot_irq_locked(sl, mmio);
+                    if (gBoostLockEnabled && !gBoostBootOff && !gUserDisabled && mmio) {
+                        boostMmio = mmio;
+                    }
+                }
             } else {
-                LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=none)",
-                          gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0);
+                sl.consecResetFails++;
+                pciAlive = lsdrm_slot_pci_alive(sl);
+                LSDRM_ERR("GPU soft-reset FAILED rc=%d (consec=%u pci_alive=%d reason=%s)",
+                          rc, sl.consecResetFails, pciAlive ? 1 : 0, reason ? reason : "manual");
+                if (breakerOn && (!pciAlive || sl.consecResetFails >= 2u)) {
+                    lsdrm_trip_fault_locked(sl, pciAlive ? "reset_failed" : "pcie_link_lost", mmio, pciAlive);
+                    faultNotifyDev = sl.dev;
+                    if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+                }
             }
         }
     }
     IOLockUnlock(gLock);
     IOLockUnlock(gVpuEncLock);
     IOLockUnlock(gVpuDecLock);
-    if (boostMmio) {
+    if (boostMmio && !faultNotifyDev) {
         ls_gf_set_boost_lock(boostMmio, 1u);
         IOSleep(10);
         gBoostHwActive = 1;
@@ -493,7 +559,12 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
         gBoostHwActive = 0;
     }
     IOLockUnlock(gMailboxLock);
-    if (rc == 0) lsdrm_sync_all_auto_boost_timers();
+    if (faultNotifyDev) {
+        lsdrm_notify_device_fault_offline(faultNotifyDev);
+        lsdrm_release_device(faultNotifyDev);
+    } else if (rc == 0) {
+        lsdrm_sync_all_auto_boost_timers();
+    }
     return rc < 0 ? -rc : rc;
 }
 
@@ -726,6 +797,9 @@ static int lsdrm_open(dev_t dev, int flags, int devtype, struct proc *p) {
     task_t t = current_task();
     IOLockLock(gLock);
     int err = (gSlots[s].used && !gSlots[s].gone) ? 0 : ENXIO;
+    if (!err && (gSlots[s].faulted || gUserDisabled != 0)) {
+        err = ENODEV;
+    }
     if (!err) {
         lsdrm_task_acquire_locked(gSlots[s], t);
         OSIncrementAtomic(&gOpenCount);
@@ -821,6 +895,10 @@ static int lsdrm_wait_fence_irq_loop(volatile uint64_t *fv, uint64_t target,
     IOLockLock(gFenceWaitLock);
     for (;;) {
         __sync_synchronize();
+        if (gGpuFaulted != 0) {
+            result = ENODEV;
+            break;
+        }
         if (*fv >= target) {
             OSIncrementAtomic((volatile SInt32 *)&gWaitIrqHits);
             result = 0;
@@ -874,6 +952,7 @@ static inline uint32_t lsdrm_effective_spin_us(bool irqReady) {
  * Setting debug.lsdrm_fastwait=0 restores the legacy 100 us + IOSleep(1) path live for A/B benchmarking. */
 static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t maxMs,
                             const volatile bool *goneFlag, const uint32_t *startResetOpt) {
+    if (gGpuFaulted != 0) return ENODEV;
     if (*fv >= target) {
         OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits);
         return 0;
@@ -891,6 +970,7 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
             if (irc >= 0) return irc;
         }
         for (uint32_t ms = 0; ms < maxMs; ms++) {
+            if (gGpuFaulted != 0) return ENODEV;
             if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
             if (startResetOpt && gResetCount != *startResetOpt) {
                 if (*fv < target) *fv = target;
@@ -920,6 +1000,7 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
         if (irc >= 0) return irc;
     }
     for (uint32_t i = 0; i < 20; i++) {
+        if (gGpuFaulted != 0) return ENODEV;
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitUsHits); return 0; }
         if (startResetOpt && gResetCount != *startResetOpt) {
             if (*fv < target) *fv = target;
@@ -931,6 +1012,7 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
         clock_delay_until(dl);
     }
     for (uint32_t ms = 0; ms < maxMs; ms++) {
+        if (gGpuFaulted != 0) return ENODEV;
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
         if (startResetOpt && gResetCount != *startResetOpt) {
             if (*fv < target) *fv = target;
@@ -948,6 +1030,7 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
 static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
                                      uint64_t deadlineNs, uint32_t infCapMs,
                                      const volatile bool *goneFlag, const uint32_t *startResetOpt) {
+    if (gGpuFaulted != 0) return ENODEV;
     if (*fv >= target) {
         OSIncrementAtomic((volatile SInt32 *)&gWaitSpinHits);
         return 0;
@@ -984,6 +1067,7 @@ static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
         uint64_t usEnd = now + 4200000ULL;
         if (usEnd > effDeadline) usEnd = effDeadline;
         for (;;) {
+            if (gGpuFaulted != 0) return ENODEV;
             if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitUsHits); return 0; }
             if (startResetOpt && gResetCount != *startResetOpt) return 0;
             if (goneFlag && *goneFlag) return ENXIO;
@@ -1000,6 +1084,7 @@ static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
 
     /* Stage 3 (>4.2 ms): 1 ms IOSleep up to effDeadline */
     for (;;) {
+        if (gGpuFaulted != 0) return ENODEV;
         if (*fv >= target) { OSIncrementAtomic((volatile SInt32 *)&gWaitMsHits); return 0; }
         if (startResetOpt && gResetCount != *startResetOpt) return 0;
         if (goneFlag && *goneFlag) return ENXIO;
@@ -1025,23 +1110,25 @@ static int lsdrm_backpressure_wait_unlocked(int s, volatile uint64_t *fv, uint64
                                             bool *didReset) {
     LsDRMSlot &sl = gSlots[s];
     if (sl.gone) return ENXIO;
+    if (sl.faulted || gGpuFaulted != 0) return ENODEV;
     uint64_t now = k_now_ns();
     if (now >= budgetEndNs) {
-        if (gAutoResetOnHang && !sl.suspended && didReset && !(*didReset)) {
+        if (gAutoResetOnHang && !sl.suspended && !sl.faulted && didReset && !(*didReset)) {
             *didReset = true;
             lsdrm_do_soft_reset(s, "submit_backpressure_timeout", true, startReset);
-            return 0;
+            return sl.faulted ? ENODEV : 0;
         }
         return ETIMEDOUT;
     }
     if (waitFence > 0ULL && fv) {
         int wr = lsdrm_wait_fence_deadline(fv, waitFence, budgetEndNs, 5000u, &sl.gone, &startReset);
         if (wr == ENXIO) return ENXIO;
+        if (wr == ENODEV) return ENODEV;
         if (wr == ETIMEDOUT) {
-            if (gAutoResetOnHang && !sl.suspended && didReset && !(*didReset)) {
+            if (gAutoResetOnHang && !sl.suspended && !sl.faulted && didReset && !(*didReset)) {
                 *didReset = true;
                 lsdrm_do_soft_reset(s, "submit_backpressure_timeout", true, startReset);
-                return 0;
+                return sl.faulted ? ENODEV : 0;
             }
             return ETIMEDOUT;
         }
@@ -1089,8 +1176,10 @@ static void lsdrm_cleanup_task(int s, task_t t) {
             if (sl.rdev) ls_render_blit_vram_invalidate(sl.rdev, sid);
         }
     }
-    if (sl.vpu)  ls_vpu_cleanup_owner(sl.vpu, oid);
-    if (sl.rdev) ls_render_release_owner(sl.rdev, oid);
+    if (!sl.faulted) {
+        if (sl.vpu)  ls_vpu_cleanup_owner(sl.vpu, oid);
+        if (sl.rdev) ls_render_release_owner(sl.rdev, oid);
+    }
     IOLockUnlock(gLock);
     if (gVpuEncLock) IOLockUnlock(gVpuEncLock);
     if (gVpuDecLock) IOLockUnlock(gVpuDecLock);
@@ -1576,6 +1665,11 @@ static int lsdrm_dispatch_vpu_ioctl(int s, uint32_t gfCmd, void *data, uint64_t 
             IOLockUnlock(vpuLock);
             return ENXIO;
         }
+        if (sl.faulted) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(vpuLock);
+            return ENODEV;
+        }
         if (sl.suspended) {
             IOLockUnlock(gLock);
             IOLockUnlock(vpuLock);
@@ -1813,6 +1907,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
     IOLockLock(gLock);
     LsDRMSlot &sl = gSlots[s];
     if (!sl.used || sl.gone) { IOLockUnlock(gLock); return ENXIO; }
+    if (sl.faulted) { IOLockUnlock(gLock); return ENODEV; }
     if (sl.suspended) { IOLockUnlock(gLock); return EAGAIN; }
 
     int initErr = ensureRenderInitedLocked(sl);
@@ -2211,6 +2306,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             }
             IOLockLock(gLock);
             if (!sl.used || sl.gone || !sl.rdev) { IOLockUnlock(gLock); return ENXIO; }
+            if (sl.faulted) { IOLockUnlock(gLock); return ENODEV; }
             if (sl.suspended) { IOLockUnlock(gLock); return EAGAIN; }
         }
         if (rc != 0 && gfCmd == LS_GF_CS) {
@@ -2453,9 +2549,42 @@ public:
     void refreshMiscIrqMaskLocked(uint8_t *mmio);
     void syncAutoBoostTimer();
     void pauseAutoBoostTimer();
+    void notifyDpeFaultOffline();
     int slotIndex() const { return fSlot; }
     IOPCIDevice *pciDevice() const { return fPci; }
 };
+
+void LsDRMDevice::notifyDpeFaultOffline() {
+    pauseAutoBoostTimer();
+    if (!fDpeSinkLock) return;
+    IOService *sink = nullptr;
+    IOLockLock(fDpeSinkLock);
+    sink = fDpeSink;
+    if (sink) sink->retain();
+    IOLockUnlock(fDpeSinkLock);
+    if (sink) {
+        sink->callPlatformFunction(LS_GOPFB_FAULT_OFFLINE_FN, false, nullptr, nullptr, nullptr, nullptr);
+        sink->release();
+    }
+}
+
+static bool lsdrm_slot_pci_alive(const LsDRMSlot &sl) {
+    if (!sl.dev || !sl.dev->pciDevice()) return true;
+    uint16_t vid = sl.dev->pciDevice()->configRead16(kIOPCIConfigVendorID);
+    return vid == 0x4c54u;
+}
+
+static void lsdrm_retain_device(LsDRMDevice *dev) {
+    if (dev) dev->retain();
+}
+
+static void lsdrm_release_device(LsDRMDevice *dev) {
+    if (dev) dev->release();
+}
+
+static void lsdrm_notify_device_fault_offline(LsDRMDevice *dev) {
+    if (dev) dev->notifyDpeFaultOffline();
+}
 
 void LsDRMDevice::pauseAutoBoostTimer() {
     fAutoBoostResetPending = 1;
@@ -2465,7 +2594,8 @@ void LsDRMDevice::pauseAutoBoostTimer() {
 void LsDRMDevice::syncAutoBoostTimer() {
     fAutoBoostResetPending = 1;
     if (!fBoostTimer) return;
-    if (!gBoostBootOff && !gAutoBoostBootOff && gAutoBoostEnabled != 0 && gBoostLockEnabled == 0) {
+    if (!gBoostBootOff && !gAutoBoostBootOff && !gUserDisabled && !gGpuFaulted &&
+        gAutoBoostEnabled != 0 && gBoostLockEnabled == 0) {
         fBoostTimer->setTimeoutMS(kAutoBoostTickMs);
     } else {
         fBoostTimer->cancelTimeout();
@@ -2474,7 +2604,8 @@ void LsDRMDevice::syncAutoBoostTimer() {
 
 void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
     (void)sender;
-    if (gBoostBootOff != 0 || gAutoBoostBootOff != 0 || gAutoBoostEnabled == 0 || gBoostLockEnabled != 0 ||
+    if (gBoostBootOff != 0 || gAutoBoostBootOff != 0 || gUserDisabled != 0 || gGpuFaulted != 0 ||
+        gAutoBoostEnabled == 0 || gBoostLockEnabled != 0 ||
         fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock) {
         ls_auto_boost_reset(&fAutoBoostSt);
         return;
@@ -3109,6 +3240,8 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             return kIOReturnBadArgument;
         auto *outClient = (IOUserClient **)param2;
         *outClient = nullptr;
+        if (gUserDisabled != 0 || gGpuFaulted != 0 || gSlots[fSlot].faulted)
+            return kIOReturnNotReady;
         auto *uc = OSTypeAlloc(IOAccelLsDRMClient);
         if (!uc) return kIOReturnNoMemory;
         uc->setBoundSlot(fSlot);
@@ -3147,7 +3280,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                     req->ring_busy       = ls_render_is_busy(sl.rdev) ? 1u : 0u;
                     req->valid_mask     |= LS_DRM_TEL_VALID_POOL;
                 }
-                if (!sl.readOnly && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                if (!sl.readOnly && !sl.faulted && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                     canMailbox = true;
                 }
             }
@@ -3269,7 +3402,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             IOLockLock(gLock);
             if (fSlot >= 0 && fSlot < kMaxDevices) {
                 LsDRMSlot &sl = gSlots[fSlot];
-                if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                if (sl.used && !sl.gone && !sl.suspended && !sl.faulted && sl.hwInited && sl.rdev && sl.bar0Map) {
                     lsdrm_set_current_owner_locked(sl.rdev);
                     lsdrm_record_scanout_surf_locked(sl, req->surface_id);
                     if (gZeroCopyEnabled != 0) {
@@ -3375,7 +3508,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                 IOLockLock(gLock);
                 if (fSlot >= 0 && fSlot < kMaxDevices) {
                     LsDRMSlot &sl = gSlots[fSlot];
-                    if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                    if (sl.used && !sl.gone && !sl.suspended && !sl.faulted && sl.hwInited && sl.rdev && sl.bar0Map) {
                         lsdrm_set_current_owner_locked(sl.rdev);
                         rc = ls_render_blit_submit(sl.rdev, req->surface_id, (uint64_t)req->bytes,
                                                    req->dst_vram_off, k_md_page_pa, md,
@@ -3443,7 +3576,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         IOLockLock(gLock);
         {
             LsDRMSlot &sl = gSlots[fSlot];
-            if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+            if (sl.used && !sl.gone && !sl.suspended && !sl.faulted && sl.hwInited && sl.rdev && sl.bar0Map) {
                 lookRc = ls_render_lookup_shared_surf_ex(sl.rdev, req->surface_id, req->plane, nullptr, &ssSize, &ssTiled);
             } else {
                 lookRc = -EAGAIN;
@@ -3478,7 +3611,7 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             IOLockLock(gLock);
             {
                 LsDRMSlot &sl = gSlots[fSlot];
-                if (sl.used && !sl.gone && !sl.suspended && sl.hwInited && sl.rdev && sl.bar0Map) {
+                if (sl.used && !sl.gone && !sl.suspended && !sl.faulted && sl.hwInited && sl.rdev && sl.bar0Map) {
                     lsdrm_set_current_owner_locked(sl.rdev);
                     rc = ls_render_pageoff_submit(sl.rdev, req->surface_id, req->plane, xfer,
                                                   k_md_page_pa, md, &targetFence, &fenceOff);
@@ -3556,6 +3689,10 @@ IOReturn LsDRMDevice::newUserClient(task_t owningTask, void *securityID, UInt32 
                                     OSDictionary *properties, IOUserClient **handler) {
     if (!handler) return kIOReturnBadArgument;
     *handler = nullptr;
+    if (gUserDisabled != 0 || gGpuFaulted != 0 ||
+        (fSlot >= 0 && fSlot < kMaxDevices && gSlots[fSlot].faulted)) {
+        return kIOReturnNotReady;
+    }
     auto *uc = OSTypeAlloc(IOAccelLsDRMClient);
     if (!uc) return kIOReturnNoMemory;
     if (!uc->initWithTask(owningTask, securityID, type, properties) ||
@@ -5489,7 +5626,7 @@ static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
                 s.ring_busy             = ls_render_is_busy(sl.rdev);
                 s.valid_mask           |= LS_SENSOR_VALID_POOL;
             }
-            if (!sl.suspended && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+            if (!sl.suspended && !sl.faulted && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                 mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
                 allowMailbox = !sl.readOnly;
             }
@@ -5743,6 +5880,11 @@ static int lsdrm_sysctl_boost SYSCTL_HANDLER_ARGS {
         if (!sl.used || sl.gone) continue;
         sawAny = true;
         if (sl.readOnly) { sawRO = true; continue; }
+        if (sl.faulted) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(gMailboxLock);
+            return ENODEV;
+        }
         if (sl.suspended) { sawSusp = true; continue; }
         if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
             mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
@@ -6513,6 +6655,97 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_mb,         CTLTYPE_INT | CTLFLAG_RD |
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_restore_cnt,CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 31, lsdrm_sysctl_stat, "IU", "LsDRM cumulative evicted BOs restored on-submit via Ring1 GCE");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_active_mb,  CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 32, lsdrm_sysctl_stat, "IU", "LsDRM currently evicted BO MiB resident in SysMem");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_evict_fails,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 33, lsdrm_sysctl_stat, "IU", "LsDRM Ring1 GCE eviction or swap-in restore failures");
+static int lsdrm_sysctl_disabled SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = gUserDisabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    int want = (val != 0) ? 1 : 0;
+    if (want == gUserDisabled) return 0;
+
+    if (want != 0) {
+        gUserDisabled = 1;
+        /* Drop boost clocks to idle immediately when soft-disabling 7G100 in dual-GPU mode */
+        if (gMailboxLock && gLock) {
+            IOLockLock(gMailboxLock);
+            uint8_t *mmios[kMaxDevices];
+            int nMmio = 0;
+            IOLockLock(gLock);
+            for (int i = 0; i < kMaxDevices; i++) {
+                LsDRMSlot &sl = gSlots[i];
+                if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended && !sl.faulted &&
+                    sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                    mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                }
+            }
+            IOLockUnlock(gLock);
+            if ((gBoostLockEnabled || gBoostHwActive) && nMmio > 0) {
+                for (int i = 0; i < nMmio; i++) {
+                    ls_gf_set_boost_lock(mmios[i], 0u);
+                }
+                IOSleep(10);
+            }
+            gBoostLockEnabled = 0;
+            gAutoBoostEnabled = 0;
+            gBoostHwActive    = 0;
+            IOLockUnlock(gMailboxLock);
+        }
+        lsdrm_sync_all_auto_boost_timers();
+        IOLog("LsDRM: debug.lsdrm_disabled -> 1 (7G100 soft-disabled for new clients, clocks dropped to idle)\n");
+    } else {
+        gUserDisabled = 0;
+        lsdrm_sync_all_auto_boost_timers();
+        IOLog("LsDRM: debug.lsdrm_disabled -> 0 (7G100 re-enabled for new clients)\n");
+    }
+    return 0;
+}
+
+static int lsdrm_sysctl_fault_breaker SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gFaultBreakerBootOff != 0) ? 0 : gFaultBreakerEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gFaultBreakerBootOff != 0 && val != 0) return EPERM;
+    gFaultBreakerEnabled = (val != 0) ? 1 : 0;
+    return 0;
+}
+
+static int lsdrm_sysctl_fault_clear SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int trig = 0;
+    int err = sysctl_handle_int(oidp, &trig, 0, req);
+    if (err || !req->newptr || trig == 0) return err;
+    if (!gLock) return ENXIO;
+    IOLockLock(gLock);
+    for (int i = 0; i < kMaxDevices; i++) {
+        LsDRMSlot &sl = gSlots[i];
+        if (!sl.used || sl.gone) continue;
+        sl.faulted           = false;
+        sl.consecResetFails  = 0;
+        sl.resetBurstCount   = 0;
+        sl.resetBurstStartNs = 0ULL;
+    }
+    gGpuFaulted = 0;
+    strlcpy(gFaultReason, "none", sizeof(gFaultReason));
+    IOLockUnlock(gLock);
+    lsdrm_sync_all_auto_boost_timers();
+    IOLog("LsDRM: fault circuit breaker state cleared via sysctl\n");
+    return 0;
+}
+
+static int lsdrm_sysctl_fault_reason SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[64];
+    strlcpy(buf, gFaultReason, sizeof(buf));
+    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_disabled,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_disabled, "I", "Soft-disable 7G100 for new clients & drop clocks to idle (0=active, 1=disabled)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_breaker, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_breaker, "I", "Auto-quarantine 7G100 offline on fatal PCIe loss / reset failure / reset storm (1=default ON; -lsnofaultbreaker locks OFF)");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_faulted,       CTLFLAG_RD | CTLFLAG_LOCKED, &gGpuFaulted, 0, "1 when 7G100 fatal-fault circuit breaker has quarantined GPU offline");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_fault_trips,   CTLFLAG_RD | CTLFLAG_LOCKED, &gFaultTrips, 0, "Cumulative 7G100 fatal-fault circuit breaker trips");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_reason,  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_reason, "A", "Reason for last 7G100 fatal-fault circuit breaker trip");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_clear,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_clear, "I", "Write 1 to clear 7G100 fault circuit breaker offline state");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_verbose,       CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gLsDrmVerbose, 0, "LsDRM verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
 
 static bool gSysctlRegistered = false;
@@ -6520,6 +6753,10 @@ static bool gSysctlRegistered = false;
 extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
     if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsDrmVerbose = 1;
+    if (PE_parse_boot_argn("-lsnofaultbreaker", nullptr, 0)) {
+        gFaultBreakerBootOff = 1;
+        gFaultBreakerEnabled = 0;
+    }
     if (PE_parse_boot_argn("-lss3wired", nullptr, 0)) {
         gS3PageableEnabled = 0;
     } else if (PE_parse_boot_argn("-lss3pageable", nullptr, 0)) {
@@ -6676,11 +6913,17 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_evict_restore_cnt);
         sysctl_register_oid(&sysctl__debug_lsdrm_evict_active_mb);
         sysctl_register_oid(&sysctl__debug_lsdrm_evict_fails);
+        sysctl_register_oid(&sysctl__debug_lsdrm_disabled);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fault_breaker);
+        sysctl_register_oid(&sysctl__debug_lsdrm_faulted);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fault_trips);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fault_reason);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fault_clear);
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.54 Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.56 DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -6810,6 +7053,12 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_restore_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_active_mb);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_fails);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_disabled);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_breaker);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_faulted);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_trips);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_reason);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_clear);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = false;
     }
@@ -6823,4 +7072,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.52", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.56", lsdrm_kmod_start, lsdrm_kmod_stop) }

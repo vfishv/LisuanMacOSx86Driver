@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -263,7 +264,27 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
+static int ls_vpu_gpu_disabled_or_faulted(void) {
+    if (access("/Library/GPUBundles/ls-gpu-disabled", F_OK) == 0) {
+        return 1;
+    }
+    int v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("debug.lsdrm_disabled", &v, &sz, NULL, 0) == 0 && v != 0) {
+        return 1;
+    }
+    v = 0;
+    sz = sizeof(v);
+    if (sysctlbyname("debug.lsdrm_faulted", &v, &sz, NULL, 0) == 0 && v != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 static int iokit_open_drm(void) {
+    if (ls_vpu_gpu_disabled_or_faulted()) {
+        return -1;
+    }
     io_connect_t conn = IO_OBJECT_NULL;
 
     /* 1. Prefer LsVkAccel (IOAccelerator, type 0x4C530001) for Seatbelt sandbox compatibility */

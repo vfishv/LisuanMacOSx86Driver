@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.16 - Multi-head macOS 15 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.23 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -11,6 +11,8 @@
  *   - Per-port DPMS sleep / wake
  *   - 1 Hz HPD hotplug & short-pulse IRQ_HPD link maintenance + Display Sleep hotplug wake
  *   - Pre-reserved idle Head 1 at boot so single-display boots hotplug a 2nd monitor on any DP port
+ *   - Non-UEFI-GOP secondary GPU bringup (when UEFI console is on AMD/iGPU): cold DPE PHY init +
+ *     idle Head 0/1 hotplug so monitors moved from AMD to 7G100 light up immediately
  *   - Per-head hardware cursor plane (DISP_CURSOR_PLANE, debug.lsgopfb_hwcursor)
  *   - DP Adaptive-Sync / FreeSync VRR (kIORangeSupportsVRR + kIOFBVariableRefreshRate, default OFF)
  *   - DP HDR10 static metadata output (BT.2020/BT.2100 10-bpc VSC SDP + DRM InfoFrame SDP + kIOFBHDRMetaDataAttribute)
@@ -18,6 +20,7 @@
  *
  * Safety boot-args:
  *   -lsgopfboff      : decline completely
+ *   -lsnogopoff      : decline if UEFI GOP console is not on 7G100 (1.2.22 legacy behavior)
  *   -lsmodesetoff    : disable hardware modesetting (stay on boot GOP resolution)
  *   -lshpdoff        : disable 1 Hz DP hotplug poller
  *   -lshpdwakeoff    : disable Display Sleep hotplug wake via IODisplayWrangler
@@ -88,12 +91,16 @@ static int    gLsGopDpeBound        = 0;  /* RO sysctl debug.lsgopfb_dpe_bound (
 static SInt64 gCntHwVblDeliveries   = 0;  /* RO sysctl debug.lsgopfb_hw_vbl_cnt */
 static SInt64 gCntHwHpdEvents       = 0;  /* RO sysctl debug.lsgopfb_hw_hpd_cnt */
 static SInt64 gCntVblFallbacks      = 0;  /* RO sysctl debug.lsgopfb_vbl_fallbacks */
+static int    gLsGopUefiGop         = 0;  /* RO sysctl debug.lsgopfb_uefi_gop (1=adopted UEFI GOP, 0=non-GOP synthetic BAR0) */
+static int    gLsGopDisabled        = 0;  /* RW sysctl debug.lsgopfb_disable (1=soft-disable/detach 7G100 displays in dual-GPU mode) */
+static int    gLsGopConnMask        = 0;  /* RO sysctl debug.lsgopfb_conn_mask (bitmask bit 0..3 of currently connected 7G100 heads) */
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_dp_range SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_verbose SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_disable SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
@@ -171,11 +178,18 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_hw_hpd_cnt, CTLFLAG_RD | CTLFLAG_LOCKED | 
             &gCntHwHpdEvents, "Number of HPD wakeups triggered by hardware DPE HPD IRQ");
 SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_vbl_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntVblFallbacks, "Number of times HW VSync watchdog seamlessly fell back to software Rback_Vcounter VBL");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_uefi_gop, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopUefiGop, 0, "1 = Head 0 adopted UEFI GOP console on 7G100; 0 = non-GOP secondary/headless BAR0 bringup");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_disable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_disable, "I", "Soft-disable and detach all 7G100 displays in dual-GPU mode (0=active, 1=detached)");
+SYSCTL_INT(_debug, OID_AUTO, lsgopfb_conn_mask, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsGopConnMask, 0, "Bitmask (bit 0..3) of currently connected 7G100 LsGopFB heads");
 
-#define LS_DRM_REG_DPE_SINK_FN  "LsDRMRegisterDpeSink"
-#define LS_GOPFB_DPE_IRQ_FN     "LsGopFBDpeIrq"
-#define LS_DRM_S3_WAIT_READY_FN "LsDRMS3WaitReady"
-#define LS_DRM_S3_FB_RESUMED_FN "LsDRMS3FbResumed"
+#define LS_DRM_REG_DPE_SINK_FN    "LsDRMRegisterDpeSink"
+#define LS_GOPFB_DPE_IRQ_FN       "LsGopFBDpeIrq"
+#define LS_GOPFB_FAULT_OFFLINE_FN "LsGopFBFaultOffline"
+#define LS_DRM_S3_WAIT_READY_FN   "LsDRMS3WaitReady"
+#define LS_DRM_S3_FB_RESUMED_FN   "LsDRMS3FbResumed"
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
 static constexpr uint16_t kLisuan7G100     = 0x5006u;
@@ -225,7 +239,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.22", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.24", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -350,8 +364,10 @@ class LsGopFB : public IOFramebuffer {
 
     /* Multi-head & double-buffered hardware page flip */
     uint32_t          fHeadIndex = 0;   /* 0..3 */
-    uint32_t          fPortIdx = 0;     /* physical DP port 0..3 (DP_A..DP_D) */
+    uint32_t          fPortIdx = 0;     /* physical DP port 0..3 (DP_A..DP_D), or kUnboundPort when idle */
     bool              fIsSecondary = false;
+    bool              fFromUefiGop = false; /* true only when Head 0 adopted the UEFI GOP console on 7G100 */
+    volatile bool     fFaultOffline = false; /* true after LsGopFBFaultOffline: skip all MMIO on faulted GPU */
     LsGopHeadNub     *fHeadNubs[kMaxHeads] = {};
     LsGopFB          *fHeadFBs[kMaxHeads] = {};
     LsGopFB          *fPortToHead[LS_DDM_MAX_PORTS] = {};
@@ -1007,7 +1023,7 @@ private:
     }
 
     IOReturn waitFlipReady() const {
-        if (!fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
+        if (fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
             return kIOReturnSuccess;
         /* Reg_Plns_Mmio_1 bit 0 (Epl0_Sw_Flip_Trig) stays 1 while pending and auto-clears to 0
          * when hardware latches the new buffer at the VSync rising edge (disp_crtc.c:552-562). */
@@ -1017,17 +1033,17 @@ private:
             IODelay(50);
         }
         for (int ms = 0; ms < 25 && (mmioR32(fPlnsOff + 0x04u) & 1u); ms++) {
-            if (fStopping || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
+            if (fStopping || fFaultOffline || gLsGopDisabled != 0 || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
             IOSleep(1);
         }
-        if (mmioR32(fPlnsOff + 0x04u) & 1u) {
+        if (!fFaultOffline && gLsGopDisabled == 0 && (mmioR32(fPlnsOff + 0x04u) & 1u)) {
             OSAddAtomic64(1, &gCntFlipWaitTimeouts);
         }
         return kIOReturnSuccess;
     }
 
     IOReturn flipToOffset(uint64_t vramOff) {
-        if (!fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
+        if (fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
         if (vramOff != fBar0Off && vramOff != fBackOff) return kIOReturnBadArgument;
         /* Serialize shared SR_2F + Reg_Plns_Mmio_1 RMW with interrupt-context hardware cursor updates. */
         if (fCursorLock) {
@@ -1276,10 +1292,24 @@ private:
         return true;
     }
 
+    void syncConnMask() {
+        if (fIsSecondary) {
+            if (gHead0Fb) gHead0Fb->syncConnMask();
+            return;
+        }
+        int mask = 0;
+        for (uint32_t h = 0; h < kMaxHeads; h++) {
+            LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
+            if (fb && fb->fConnected) mask |= (1 << h);
+        }
+        gLsGopConnMask = mask;
+    }
+
     /* ---- Stage 5: Hotplug event handlers ---- */
-    void onHotplugOut() {
+    void onHotplugOut(bool skipHwMmio = false) {
         const uint32_t port = fPortIdx;
-        LSFB_LOG("head %u (DP_%c): HOTPLUG OUT -> blanking & notifying macOS", fHeadIndex, portChar(port));
+        LSFB_LOG("head %u (DP_%c): HOTPLUG OUT -> blanking & notifying macOS (skip_mmio=%d)",
+                 fHeadIndex, portChar(port), skipHwMmio ? 1 : 0);
         fConnected          = false;
         fEdidBlocks         = 0;
         fGammaCached        = false;
@@ -1298,12 +1328,18 @@ private:
         fHdrEotfMask    = 0u;
         fHdrEdidMaxNits = 0u;
         syncHdrHead0Sysctls();
-        hwCursorDisableSafe(true);
-        syncAudioPort(false);
-        if (fDdm && fDpmsEnabled && port < LS_DDM_MAX_PORTS) {
-            ls_ddm_dpms(fDdm, port, 0);
+        if (!skipHwMmio) {
+            hwCursorDisableSafe(true);
+            syncAudioPort(false);
+            if (fDdm && fDpmsEnabled && port < LS_DDM_MAX_PORTS) {
+                ls_ddm_dpms(fDdm, port, 0);
+            }
+        } else {
+            fCurVisible   = false;
+            fCurHwEnabled = false;
+            if (port < LS_DDM_MAX_PORTS) gLsGopAudioMask &= ~(1 << port);
         }
-        if (fIsSecondary) {
+        if (fIsSecondary || !fFromUefiGop) {
             if (fStateLock) IOLockLock(fStateLock);
             fPortIdx       = kUnboundPort;
             fPlnsOff       = 0;
@@ -1312,6 +1348,7 @@ private:
             fHwModeApplied = false;
             if (fStateLock) IOLockUnlock(fStateLock);
         }
+        syncConnMask();
         if (fConnect.proc) {
             fConnect.proc(fConnect.target, fConnect.ref);
         }
@@ -1356,9 +1393,12 @@ private:
             if (pi.connected && pi.edid_blocks > 0) {
                 fEdidBlocks = pi.edid_blocks;
                 memcpy(fEdid, pi.edid, (size_t)fEdidBlocks * 128u);
-                if (pi.native_w && pi.native_h) {
-                    prefW = pi.native_w;
-                    prefH = pi.native_h;
+                if (pi.native_w && pi.native_h && pi.native_w <= 3840u && pi.native_h <= 2160u) {
+                    const uint64_t natBytes = (uint64_t)alignPitch(pi.native_w) * (uint64_t)pi.native_h;
+                    if (natBytes <= fSlotBytes) {
+                        prefW = pi.native_w;
+                        prefH = pi.native_h;
+                    }
                 }
             }
             updateVrrCapsFromPort(pi);
@@ -1400,12 +1440,34 @@ private:
                 }
             }
         }
+        if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
+            ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
+        }
         syncAudioPort(true);
+        syncHdrHead0Sysctls();
+        syncConnMask();
         if (fConnect.proc) {
             fConnect.proc(fConnect.target, fConnect.ref);
         }
         if (!fPoweredOn) {
             requestDisplayWake();
+        }
+    }
+
+    void handleFaultOffline() {
+        if (fIsSecondary) {
+            if (gHead0Fb) gHead0Fb->handleFaultOffline();
+            return;
+        }
+        IOLog("LsGopFB: received LsGopFBFaultOffline from LsDRM -> detaching all 7G100 displays (no MMIO)\n");
+        gLsGopDisabled = 1;
+        fFaultOffline  = true;
+        for (uint32_t h = 1; h < kMaxHeads; h++) {
+            if (fHeadFBs[h]) fHeadFBs[h]->fFaultOffline = true;
+        }
+        __sync_synchronize();
+        if (fHpdTimer && !fStopping && !fInS3) {
+            thread_call_enter_delayed(fHpdTimer, mach_absolute_time());
         }
     }
 
@@ -1415,6 +1477,36 @@ private:
 
         if (!me->fDrmService) {
             me->tryBindDpeSink();
+        }
+
+        if (gLsGopDisabled != 0 || me->fFaultOffline) {
+            bool anyDetached = false;
+            for (uint32_t h = 0; h < kMaxHeads; h++) {
+                LsGopFB *head = (h == 0u) ? me : me->fHeadFBs[h];
+                if (!head || !head->fConnected) continue;
+                const uint32_t oldPort = head->fPortIdx;
+                head->onHotplugOut(me->fFaultOffline);
+                if ((head->fIsSecondary || !head->fFromUefiGop) &&
+                    oldPort < LS_DDM_MAX_PORTS && me->fPortToHead[oldPort] == head) {
+                    me->fPortToHead[oldPort] = nullptr;
+                    if (head->fIsSecondary && head->fHeadIndex < kMaxHeads && me->fHeadNubs[head->fHeadIndex]) {
+                        me->fHeadNubs[head->fHeadIndex]->setProperty("ls-port-index", (UInt64)kUnboundPort, 32);
+                    }
+                }
+                anyDetached = true;
+            }
+            me->fLastHpdMask = 0u;
+            me->syncConnMask();
+            if (anyDetached) {
+                IOLog("LsGopFB: detached 7G100 display(s) (disable=%d fault=%d)\n",
+                      gLsGopDisabled, me->fFaultOffline ? 1 : 0);
+            }
+            if (!me->fStopping && !me->fInS3 && me->fHpdTimer) {
+                uint64_t d = 0;
+                clock_interval_to_deadline(5000u, kMillisecondScale, &d);
+                thread_call_enter_delayed(me->fHpdTimer, d);
+            }
+            return;
         }
 
         uint8_t states[LS_DDM_MAX_PORTS] = {};
@@ -1433,20 +1525,23 @@ private:
             if (LsGopFB *head = me->fPortToHead[p]) {
                 if (!nowConn) {
                     head->onHotplugOut();
-                    if (head->fIsSecondary) {
+                    if (head->fIsSecondary || !head->fFromUefiGop) {
                         me->fPortToHead[p] = nullptr;
-                        if (head->fHeadIndex < kMaxHeads && me->fHeadNubs[head->fHeadIndex]) {
+                        if (head->fIsSecondary && head->fHeadIndex < kMaxHeads && me->fHeadNubs[head->fHeadIndex]) {
                             me->fHeadNubs[head->fHeadIndex]->setProperty("ls-port-index", (UInt64)kUnboundPort, 32);
                         }
                     }
                 } else {
                     head->onHotplugIn();
                 }
-            } else if (nowConn && !PE_parse_boot_argn("-lsdualoff", nullptr, 0)) {
-                /* Prefer binding to a pre-reserved idle head already opened by WindowServer at boot */
+            } else if (nowConn) {
+                const bool dualOff = PE_parse_boot_argn("-lsdualoff", nullptr, 0);
+                /* Prefer binding to a pre-reserved idle head already opened by WindowServer at boot
+                 * (including idle Head 0 when 7G100 booted headless with UEFI console on another GPU). */
                 LsGopFB *idleHead = nullptr;
-                for (uint32_t h = 1; h < kMaxHeads; h++) {
-                    LsGopFB *cand = me->fHeadFBs[h];
+                const uint32_t maxSearch = dualOff ? 1u : kMaxHeads;
+                for (uint32_t h = 0; h < maxSearch; h++) {
+                    LsGopFB *cand = (h == 0u) ? me : me->fHeadFBs[h];
                     if (cand && !cand->fConnected && cand->fPortIdx >= LS_DDM_MAX_PORTS) {
                         idleHead = cand;
                         break;
@@ -1457,7 +1552,7 @@ private:
                     idleHead->fPortIdx = p;
                     idleHead->fPlnsOff = kPlnsOffTable[p];
                     if (idleHead->fStateLock) IOLockUnlock(idleHead->fStateLock);
-                    if (idleHead->fHeadIndex < kMaxHeads && me->fHeadNubs[idleHead->fHeadIndex]) {
+                    if (idleHead->fIsSecondary && idleHead->fHeadIndex < kMaxHeads && me->fHeadNubs[idleHead->fHeadIndex]) {
                         me->fHeadNubs[idleHead->fHeadIndex]->setProperty("ls-port-index", (UInt64)p, 32);
                     }
                     me->fPortToHead[p] = idleHead;
@@ -1465,7 +1560,7 @@ private:
                           portChar(p), idleHead->fHeadIndex, idleHead->fConnect.proc ? "registered" : "none");
                     idleHead->onHotplugIn();
                     if (!me->fPoweredOn) me->requestDisplayWake();
-                } else {
+                } else if (!dualOff) {
                     /* Fallback: dynamically spawn a new head if all pre-reserved heads are in use */
                     uint32_t freeHead = 0;
                     for (uint32_t h = 1; h < kMaxHeads; h++) {
@@ -1487,6 +1582,7 @@ private:
             }
         }
         me->fLastHpdMask = mask;
+        me->syncConnMask();
 
         if (!me->fStopping && !me->fInS3 && me->fHpdTimer) {
             uint64_t d = 0;
@@ -1524,7 +1620,7 @@ private:
     }
 
     void handleDpeIrq(uint32_t vsyncMask, uint32_t hpdMask) {
-        if (fIsSecondary || fStopping || fInS3) return;
+        if (fIsSecondary || fStopping || fInS3 || fFaultOffline || gLsGopDisabled != 0) return;
         if (vsyncMask && gLsGopHwVsync != 0) {
             const uint64_t nowNs = nowUptimeNs();
             for (uint32_t p = 0; p < LS_DDM_MAX_PORTS; p++) {
@@ -1717,7 +1813,7 @@ private:
         } else {
             fPowerOffNs = 0;
         }
-        if (!fDdm || !fDpmsEnabled || fPortIdx >= LS_DDM_MAX_PORTS) return;
+        if (fFaultOffline || gLsGopDisabled != 0 || !fDdm || !fDpmsEnabled || fPortIdx >= LS_DDM_MAX_PORTS) return;
         if (on && !fConnected) return;
 
         if (!on) {
@@ -1813,6 +1909,7 @@ private:
         }
         uint64_t nextDelayNs = frameNs;
         if (gLsGopVsyncFlip != 0 && !me->fVrrOn && !me->fVblPaused && me->fPoweredOn &&
+            !me->fFaultOffline && gLsGopDisabled == 0 &&
             me->fMmio && me->fPlnsOff && me->fVtotal > me->fVdisplay && me->fVdisplay > 0u) {
             /* Phase-lock VBL timer to live hardware vertical scanline Rback_Vcounter (PLNS+0xb0,
              * gf_kms.c:1611: [0..vdisplay-1] active, [vdisplay..vtotal-1] VBlank). */
@@ -1847,10 +1944,10 @@ private:
         }
     }
 
-    bool adoptFirmwareFramebuffer(IOPCIDevice *pci, uint64_t desiredSlotBytes) {
+    bool probeFirmwareGop(IOPCIDevice *pci, GopGeom *out, uint64_t *bar0PhysOut) {
         PE_Video v {};
         if (IOService::getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) {
-            LSFB_LOG("no console info - leaving firmware screen");
+            LSFB_LOG("no console info - UEFI GOP not on this GPU");
             return false;
         }
         BarDesc bars[6];
@@ -1866,13 +1963,19 @@ private:
                 n++;
             }
         }
-        GopGeom g {};
-        if (!validateGopGeometry(v, bars, n, &g)) {
-            LSFB_LOG("console 0x%llx %lux%lu pitch=%lu bpp=%lu failed geometry/BAR check",
+        if (!validateGopGeometry(v, bars, n, out)) {
+            LSFB_LOG("console 0x%llx %lux%lu pitch=%lu bpp=%lu is not in 7G100 BAR0",
                      (unsigned long long)v.v_baseAddr, v.v_width, v.v_height, v.v_rowBytes, v.v_depth);
             return false;
         }
-        fBar0PhysBase = (g.bar == 0) ? bars[0].phys : g.phys;
+        if (bar0PhysOut) {
+            *bar0PhysOut = (out->bar == 0) ? bars[0].phys : out->phys;
+        }
+        return true;
+    }
+
+    bool mapFirmwareFramebuffer(const GopGeom &g, uint64_t bar0Phys, uint64_t desiredSlotBytes) {
+        fBar0PhysBase = bar0Phys;
         uint64_t mapBytes = g.bytes;
         if (g.bar == 0 && g.bar_off == 0) {
             if (desiredSlotBytes >= g.bytes && desiredSlotBytes <= kGopReserveBytes) {
@@ -1894,9 +1997,66 @@ private:
         fWidth = fGopWidth = g.width;
         fHeight = fGopHeight = g.height;
         fRowBytes = fGopRowBytes = g.pitch;
+        fFromUefiGop = true;
         LSFB_LOG("adopted GOP %ux%u pitch=%u at 0x%llx (BAR%u +0x%llx, pre-mapped %llu MiB WC)",
                  fWidth, fHeight, fRowBytes, (unsigned long long)fPhys, g.bar,
                  (unsigned long long)g.bar_off, (unsigned long long)(mapBytes >> 20));
+        return true;
+    }
+
+    /* Non-UEFI-GOP secondary/headless GPU bringup (UEFI console lives on AMD/iGPU):
+     * LsDRM unconditionally reserves BAR0 [0..128 MiB) (kGopReserveBytes) for display scanout,
+     * so Head 0 safely maps BAR0 [0..slotSize) WC directly without touching the primary GPU console. */
+    bool adoptSyntheticBar0Framebuffer(IOPCIDevice *pci, uint64_t slotBytes, uint32_t initW, uint32_t initH) {
+        IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+        if (!bar0) {
+            LSFB_ERR("non-GOP bringup failed: BAR0 unavailable");
+            return false;
+        }
+        const uint64_t bar0Phys = bar0->getPhysicalAddress();
+        const uint64_t bar0Len  = bar0->getLength();
+        if (!bar0Phys || slotBytes == 0 || slotBytes > kGopReserveBytes || bar0Len < slotBytes) {
+            LSFB_ERR("non-GOP bringup failed: BAR0 phys=0x%llx len=%llu < slot=%llu",
+                     (unsigned long long)bar0Phys, (unsigned long long)bar0Len, (unsigned long long)slotBytes);
+            return false;
+        }
+        if (initW == 0u || initH == 0u || initW > 3840u || initH > 2160u ||
+            (uint64_t)alignPitch(initW) * (uint64_t)initH > slotBytes) {
+            initW = 1920u;
+            initH = 1080u;
+        }
+        const uint32_t initPitch = alignPitch(initW);
+        const uint64_t initBytes = (uint64_t)initPitch * (uint64_t)initH;
+
+        const IOOptionBits kCacheShift = 28;
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(
+            bar0Phys, slotBytes,
+            kIODirectionInOut | kIOMemoryMapperNone | (kIOWriteCombineCache << kCacheShift),
+            TASK_NULL);
+        fSurfMap = md ? md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (md) md->release();
+        if (!fSurfMap) {
+            LSFB_ERR("non-GOP WC map failed for BAR0 0x%llx (%llu B)",
+                     (unsigned long long)bar0Phys, (unsigned long long)slotBytes);
+            return false;
+        }
+        const uint64_t slice = (initBytes + 0xFFFFFULL) & ~0xFFFFFULL;
+        const uint64_t clearBytes = (2ULL * slice <= slotBytes) ? (2ULL * slice) : initBytes;
+        bzero((void *)fSurfMap->getVirtualAddress(), (size_t)clearBytes);
+        __sync_synchronize();
+
+        fBar0PhysBase = bar0Phys;
+        fPhys         = bar0Phys;
+        fBar0Off      = 0ULL;
+        fSlotBytes    = slotBytes;
+        fBytes        = initBytes;
+        fWidth = fGopWidth = initW;
+        fHeight = fGopHeight = initH;
+        fRowBytes = fGopRowBytes = initPitch;
+        fFromUefiGop  = false;
+        IOLog("LsGopFB: non-GOP bringup mapped BAR0 0x%llx (%llu MiB WC, init=%ux%u pitch=%u)\n",
+              (unsigned long long)fPhys, (unsigned long long)(slotBytes >> 20),
+              fWidth, fHeight, fRowBytes);
         return true;
     }
 
@@ -1934,7 +2094,7 @@ public:
             fSleepTap = addFramebufferNotification(&LsGopFB::sleepTap, this, nullptr);
             armVbl();
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.22 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.23 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -1982,6 +2142,21 @@ public:
         if (!pci->getProperty("VRAM,totalMB"))
             pci->setProperty("VRAM,totalMB", (UInt64)(kVramBytes >> 20), 32);
 
+        /* Probe whether UEFI GOP console lives on 7G100 BEFORE touching any display registers:
+         *   - UEFI GOP on 7G100: zero display_device_hw_init (preserves seamless boot screen).
+         *   - UEFI GOP on another GPU (e.g. AMD RX 6600): cold-init 7G100 DPE/DP AUX+HPD PHYs
+         *     (Linux gf_kms_dm.c:69 -> disp_device.c:173 -> disp_dp_phy.c:2650-2725) so monitors
+         *     connected now OR hotplugged later on any DP port wake up cleanly. */
+        GopGeom uefiGeom {};
+        uint64_t uefiBar0Phys = 0ULL;
+        const bool hasUefiGop = probeFirmwareGop(pci, &uefiGeom, &uefiBar0Phys);
+        if (!hasUefiGop && PE_parse_boot_argn("-lsnogopoff", nullptr, 0)) {
+            if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+            if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
+            if (fS3ResumeLock) { IOLockFree(fS3ResumeLock); fS3ResumeLock = nullptr; }
+            return false;
+        }
+
         /* Pre-map BAR2 MMIO first so we know how many heads are active before choosing 64 MiB vs 32 MiB slot */
         LsDdmProbeResult ddmRes {};
         if (IODeviceMemory *bar2 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2)) {
@@ -1991,6 +2166,10 @@ public:
                 if (!PE_parse_boot_argn("-lsddmoff", nullptr, 0)) {
                     fDdm = ls_ddm_create(fMmio, (uint32_t)bar2->getLength());
                     if (fDdm) {
+                        if (!hasUefiGop) {
+                            int hwRc = ls_ddm_resume_hw(fDdm);
+                            IOLog("LsGopFB: non-GOP cold boot display_device_hw_init -> rc=%d\n", hwRc);
+                        }
                         ls_ddm_detect_ports(fDdm, 0x0Fu, &ddmRes);
                         fLastHpdMask = ddmRes.detected_mask;
                     }
@@ -1998,9 +2177,27 @@ public:
             }
         }
 
-        /* 1-2 monitors -> 64 MiB/head (dual 4K double-buffered!); 3-4 monitors -> 32 MiB/head */
+        /* 0-2 monitors -> 64 MiB/head (dual 4K double-buffered!); 3-4 monitors -> 32 MiB/head */
         const uint64_t slotSize = (ddmRes.connected_count <= 2u) ? (64ULL << 20) : (32ULL << 20);
-        if (!adoptFirmwareFramebuffer(pci, slotSize)) {
+        bool mapped = false;
+        uint32_t firstNonGopPort = kUnboundPort;
+        if (hasUefiGop) {
+            mapped = mapFirmwareFramebuffer(uefiGeom, uefiBar0Phys, slotSize);
+        } else if (fDdm) {
+            uint32_t initW = 1920u, initH = 1080u;
+            for (uint32_t i = 0; i < LS_DDM_MAX_PORTS; i++) {
+                if (ddmRes.ports[i].connected) {
+                    firstNonGopPort = i;
+                    if (ddmRes.ports[i].native_w && ddmRes.ports[i].native_h) {
+                        initW = ddmRes.ports[i].native_w;
+                        initH = ddmRes.ports[i].native_h;
+                    }
+                    break;
+                }
+            }
+            mapped = adoptSyntheticBar0Framebuffer(pci, slotSize, initW, initH);
+        }
+        if (!mapped) {
             if (fDdm) { ls_ddm_destroy(fDdm); fDdm = nullptr; }
             OSSafeReleaseNULL(fMmioMap); fMmio = nullptr;
             if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
@@ -2008,20 +2205,37 @@ public:
             if (fS3ResumeLock) { IOLockFree(fS3ResumeLock); fS3ResumeLock = nullptr; }
             return false;
         }
+        gLsGopUefiGop = fFromUefiGop ? 1 : 0;
+        pci->setProperty("lsgopfb-claimed", kOSBooleanTrue);
 
-        discoverActivePlns();
-        if (fActivePlnsCount > 0) {
-            fPlnsOff = fActivePlns[0];
-            fPortIdx = fActivePlnsIdx[0];
-        } else {
-            /* Pick first connected DP port if PLNS wasn't matched */
-            for (uint32_t i = 0; i < LS_DDM_MAX_PORTS; i++) {
-                if (ddmRes.ports[i].connected) { fPortIdx = i; fPlnsOff = kPlnsOffTable[i]; break; }
+        if (fFromUefiGop) {
+            fConnected = true;
+            discoverActivePlns();
+            if (fActivePlnsCount > 0) {
+                fPlnsOff = fActivePlns[0];
+                fPortIdx = fActivePlnsIdx[0];
+            } else {
+                /* Pick first connected DP port if PLNS wasn't matched */
+                for (uint32_t i = 0; i < LS_DDM_MAX_PORTS; i++) {
+                    if (ddmRes.ports[i].connected) { fPortIdx = i; fPlnsOff = kPlnsOffTable[i]; break; }
+                }
             }
+            if (fPortIdx < LS_DDM_MAX_PORTS) {
+                fPortToHead[fPortIdx] = this;
+            }
+        } else if (firstNonGopPort < LS_DDM_MAX_PORTS) {
+            fConnected = true;
+            fPortIdx   = firstNonGopPort;
+            fPlnsOff   = kPlnsOffTable[firstNonGopPort];
+            fPortToHead[fPortIdx] = this;
+        } else {
+            /* Headless 7G100 boot (all monitors on AMD/iGPU): publish idle Head 0 ready for instant hotplug */
+            fConnected = false;
+            fPortIdx   = kUnboundPort;
+            fPlnsOff   = 0;
         }
-        fPortToHead[fPortIdx] = this;
 
-        if (fPortIdx < LS_DDM_MAX_PORTS && ddmRes.ports[fPortIdx].connected) {
+        if (fConnected && fPortIdx < LS_DDM_MAX_PORTS && ddmRes.ports[fPortIdx].connected) {
             if (ddmRes.ports[fPortIdx].edid_blocks > 0) {
                 fEdidBlocks = ddmRes.ports[fPortIdx].edid_blocks;
                 memcpy(fEdid, ddmRes.ports[fPortIdx].edid, (size_t)fEdidBlocks * 128u);
@@ -2031,25 +2245,40 @@ public:
         }
 
         updateDoubleBufferGeometry(fGopWidth, fGopHeight, fGopRowBytes);
-        if (fMmio && fPortIdx < 4u) {
+        if (fMmio && fConnected && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            LSFB_LOG("v1.2.22 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
-                  'A' + (int)fPortIdx, gLsGopSr2fBoot, gLsGopVsyncFlip,
+            LSFB_LOG("v1.2.23 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
+                  portChar(fPortIdx), gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
                   fAudioBootOff ? 1 : 0, fS3DdmBootOff ? 0 : 1);
         }
-        if (fFlipReady && fMmio && fPlnsOff) {
+        if (fFlipReady && fMmio && fPlnsOff && fFromUefiGop) {
             uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
             mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16));
         }
         rebuildModeList(fGopWidth, fGopHeight);
 
+        /* Non-GOP boot with a monitor already plugged into 7G100: bring up Head 0 via DDM modeset now */
+        if (!fFromUefiGop && fConnected && fPortIdx < LS_DDM_MAX_PORTS && fDdm && fModesetEnabled && fModeCount > 0) {
+            int rc = ls_ddm_set_mode(fDdm, fPortIdx, &fModes[0], fBar0Off, fGopRowBytes, 8u);
+            fHwModeApplied     = (rc == 0);
+            fModeSwitchedByDdm = (rc == 0);
+            if (rc == 0) {
+                updateDoubleBufferGeometry(fModes[0].hdisplay, fModes[0].vdisplay, fGopRowBytes);
+                applyVsyncOnFlip(gLsGopVsyncFlip != 0);
+                updateTimingLocked(fModes[0]);
+            }
+            IOLog("LsGopFB: v1.2.24 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
+                  portChar(fPortIdx), fModes[0].hdisplay, fModes[0].vdisplay, fModes[0].vrefresh, rc);
+        }
+
         setProperty("IOFBDependentID", kLsDependentID, 64);
         setProperty("IOFBDependentIndex", 0ULL, 32);
         publishTimingCaps();
         if (!IOFramebuffer::start(provider)) {
+            pci->removeProperty("lsgopfb-claimed");
             if (fDdm) { ls_ddm_destroy(fDdm); fDdm = nullptr; }
             OSSafeReleaseNULL(fMmioMap); fMmio = nullptr;
             OSSafeReleaseNULL(fSurfMap);
@@ -2099,6 +2328,9 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_hw_vbl_cnt);
             sysctl_register_oid(&sysctl__debug_lsgopfb_hw_hpd_cnt);
             sysctl_register_oid(&sysctl__debug_lsgopfb_vbl_fallbacks);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_uefi_gop);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_disable);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_conn_mask);
             fSysctlInstalled = true;
         }
         armVbl();
@@ -2107,8 +2339,9 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.22 head 0 (DP_%c) started %ux%u slot=%lluMiB (edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
-                 'A' + (int)fPortIdx, fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
+        LSFB_LOG("v1.2.24 head 0 (DP_%c) started %ux%u slot=%lluMiB (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+                 portChar(fPortIdx), fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
+                 fFromUefiGop ? 1 : 0, fConnected ? 1 : 0,
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                  gLsGopHwVsync, gLsGopHwHpd,
                  vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0,
@@ -2147,6 +2380,7 @@ public:
             }
         }
 
+        syncConnMask();
         tryBindDpeSink();
         armHpdPoller();
         return true;
@@ -2219,7 +2453,13 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hw_vbl_cnt);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_hw_hpd_cnt);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_vbl_fallbacks);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_uefi_gop);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_disable);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_conn_mask);
             fSysctlInstalled = false;
+        }
+        if (!fIsSecondary && fPci) {
+            fPci->removeProperty("lsgopfb-claimed");
         }
         hwCursorDisableSafe(true);
         if (fSleepTap) {
@@ -2253,7 +2493,7 @@ public:
     }
 
     IOReturn enableController() override { return kIOReturnSuccess; }
-    bool isConsoleDevice() override { return fHeadIndex == 0; }
+    bool isConsoleDevice() override { return fHeadIndex == 0 && fFromUefiGop; }
     IODeviceMemory *getApertureRange(IOPixelAperture ap) override {
         if (ap != kIOFBSystemAperture) return nullptr;
         return IODeviceMemory::withRange(fPhys, (IOPhysicalLength)(fSlotBytes ? fSlotBytes : fBytes));
@@ -2300,12 +2540,12 @@ public:
         const IOIndex maxDepth = modeSupports10Bit(m) ? 1 : 0;
         if (depth < 0 || depth > maxDepth)
             return kIOReturnUnsupportedMode;
-        if (!fConnected || fPortIdx >= LS_DDM_MAX_PORTS) {
+        if (!fConnected || fPortIdx >= LS_DDM_MAX_PORTS || fFaultOffline || gLsGopDisabled != 0) {
             return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
         }
         if (mode == fCurModeId && depth == fCurDepth && fHwModeApplied && !fHdrForced) return kIOReturnSuccess;
         if (mode == 1 && depth == 0 && !fHwModeApplied && !fHdrActive &&
-            !fIsSecondary && fWidth == m.hdisplay && fHeight == m.vdisplay &&
+            fFromUefiGop && !fIsSecondary && fWidth == m.hdisplay && fHeight == m.vdisplay &&
             fRowBytes == alignPitch(m.hdisplay)) {
             fHwModeApplied = true;
             return kIOReturnSuccess; /* already live on UEFI GOP mode 1 (8-bit) */
@@ -2503,20 +2743,41 @@ public:
         ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
     }
 
+    void requestDisableState(bool disable) {
+        if (fIsSecondary) {
+            if (gHead0Fb) gHead0Fb->requestDisableState(disable);
+            return;
+        }
+        gLsGopDisabled = disable ? 1 : 0;
+        if (!disable) {
+            fFaultOffline = false;
+            for (uint32_t h = 1; h < kMaxHeads; h++) {
+                if (fHeadFBs[h]) fHeadFBs[h]->fFaultOffline = false;
+            }
+        }
+        __sync_synchronize();
+        IOLog("LsGopFB: debug.lsgopfb_disable -> %d (waking HPD poller)\n", gLsGopDisabled);
+        if (fHpdTimer && !fStopping && !fInS3) {
+            thread_call_enter_delayed(fHpdTimer, mach_absolute_time());
+        }
+    }
+
     void setGlobalDpRange(bool ceaLimited) {
         gLsGopDpRange = ceaLimited ? 1 : 0;
+        if (gLsGopDisabled != 0 || fFaultOffline) return;
         for (uint32_t h = 0; h < kMaxHeads; h++) {
             LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
-            if (!fb || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
+            if (!fb || fb->fFaultOffline || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
             ls_ddm_set_dp_range(fb->fDdm, fb->fPortIdx, ceaLimited ? 1 : 0);
         }
     }
 
     void setGlobalGammaEnabled(bool on) {
         gLsGopGamma = on ? 1 : 0;
+        if (gLsGopDisabled != 0 || fFaultOffline) return;
         for (uint32_t h = 0; h < kMaxHeads; h++) {
             LsGopFB *fb = (h == 0u) ? this : fHeadFBs[h];
-            if (!fb || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
+            if (!fb || fb->fFaultOffline || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
             if (on && !fb->fHdrActive && !fb->fGammaIdentity && fb->fGammaEnabled && fb->fGammaCached) {
                 ls_ddm_set_gamma(fb->fDdm, fb->fPortIdx, fb->fGammaR, fb->fGammaG, fb->fGammaB, 1);
             } else {
@@ -2618,7 +2879,7 @@ public:
                   fGammaIdentity ? 1 : 0, wantHwGam ? 1 : 0);
         }
 
-        if (fDdm && fConnected && fPoweredOn && !fInS3 && fPortIdx < LS_DDM_MAX_PORTS) {
+        if (!fFaultOffline && gLsGopDisabled == 0 && fDdm && fConnected && fPoweredOn && !fInS3 && fPortIdx < LS_DDM_MAX_PORTS) {
             if (wantHwGam) {
                 ls_ddm_set_gamma(fDdm, fPortIdx, fGammaR, fGammaG, fGammaB, 1);
             } else if (fGammaIdentity) {
@@ -2637,7 +2898,7 @@ public:
         return applyGammaTable(channelCount, dataCount, dataWidth, data);
     }
     IOReturn setCursorImage(void *cursorImage) override {
-        if (fInS3) return kIOReturnUnsupported;
+        if (fInS3 || fFaultOffline || gLsGopDisabled != 0) return kIOReturnUnsupported;
         if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorLock ||
             !fConnected || !fPoweredOn || fVblPaused) {
             hwCursorDisableSafe(true);
@@ -2722,6 +2983,7 @@ public:
     }
 
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
+        if (fFaultOffline || gLsGopDisabled != 0) return kIOReturnUnsupported;
         if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorLock) {
             if (fCurHwEnabled) hwCursorDisableSafe(false);
             return kIOReturnUnsupported;
@@ -2817,7 +3079,7 @@ public:
         }
         if (attr == kIOWindowServerActiveAttribute) { if (val) *val = 1; return kIOReturnSuccess; }
         if (attr == kIOHardwareCursorAttribute) {
-            const bool canCur = fCurReady || (fIsSecondary && !fConnected && fSurfMap && fSlotBytes >= kCurTotalBytes);
+            const bool canCur = fCurReady || (!fConnected && fSurfMap && fSlotBytes >= kCurTotalBytes);
             if (val) *val = (gLsGopHwCursor != 0 && !fHwCursorBootOff && canCur) ? 1 : 0;
             return kIOReturnSuccess;
         }
@@ -2949,6 +3211,10 @@ public:
             handleDpeIrq((uint32_t)(uintptr_t)p1, (uint32_t)(uintptr_t)p2);
             return kIOReturnSuccess;
         }
+        if (fn && fn->isEqualTo(LS_GOPFB_FAULT_OFFLINE_FN)) {
+            handleFaultOffline();
+            return kIOReturnSuccess;
+        }
         return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
     }
 };
@@ -3032,5 +3298,19 @@ static int lsgopfb_sysctl_verbose SYSCTL_HANDLER_ARGS {
     if (err || !req->newptr) return err;
     gLsFbVerbose = val ? 1 : 0;
     ls_ddm_set_verbose(gLsFbVerbose);
+    return 0;
+}
+
+static int lsgopfb_sysctl_disable SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = gLsGopDisabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    LsGopFB *root = gHead0Fb;
+    if (!root) {
+        gLsGopDisabled = val ? 1 : 0;
+        return 0;
+    }
+    root->requestDisableState(val != 0);
     return 0;
 }

@@ -821,6 +821,23 @@ static bool nvmtl_gpu_policy_allows(const char *me)
     nvlog("  gpu policy for %s: %s (%s)", me, give ? "NVIDIA device" : "no NVIDIA device", why);
     return give != 0;
 }
+static bool nvmtl_lisuan_disabled_or_faulted(void)
+{
+    if (access("/Library/GPUBundles/ls-gpu-disabled", F_OK) == 0) {
+        return true;
+    }
+    int v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("debug.lsdrm_disabled", &v, &sz, NULL, 0) == 0 && v != 0) {
+        return true;
+    }
+    v = 0;
+    sz = sizeof(v);
+    if (sysctlbyname("debug.lsdrm_faulted", &v, &sz, NULL, 0) == 0 && v != 0) {
+        return true;
+    }
+    return false;
+}
 static bool nvmtl_process_is_allowed(void)
 {
     const char *me = getprogname();
@@ -830,6 +847,10 @@ static bool nvmtl_process_is_allowed(void)
     // WindowServer before its "!WindowServer" line is reached.
     { int hv = 0; size_t hn = sizeof hv;
       uint16_t vend = nvmtl_vk_vendor();
+      if (vend == 0x4c54 && nvmtl_lisuan_disabled_or_faulted()) {
+          nvlog("  Lisuan 7G100 soft-disabled or faulted offline: no Metal device for %s", me);
+          return false;
+      }
       bool wsBlocked = (vend == 0x4c54)
           ? (sysctlbyname("debug.lsaccel_headless", &hv, &hn, NULL, 0) == 0 && hv != 0)
           : (vend != 0x10de || (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv));

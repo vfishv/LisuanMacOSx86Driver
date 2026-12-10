@@ -15,7 +15,10 @@
 #include <sys/sysctl.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 #include "ls_drm_sensors_abi.h"
+
+#define LS_GPU_DISABLED_MARKER "/Library/GPUBundles/ls-gpu-disabled"
 
 #define HISTORY_LEN 60
 
@@ -69,6 +72,19 @@ typedef struct {
     char     pciPath[64];
     uint32_t pciVendor;
     uint32_t pciDevice;
+
+    /* Dual-GPU & Fault Containment state */
+    BOOL     hasOtherGpu;
+    char     otherGpuName[128];
+    int      otherOnlineDisplays;
+    BOOL     hasDisableCtl;
+    BOOL     drmDisabled;
+    BOOL     fbDisabled;
+    BOOL     markerDisabled;
+    BOOL     gpuDisabled;
+    BOOL     gpuFaulted;
+    uint32_t faultTrips;
+    char     faultReason[64];
 } GpuSnapshot;
 
 static BOOL readSysctlU32(const char *name, uint32_t *out) {
@@ -79,6 +95,60 @@ static BOOL readSysctlU32(const char *name, uint32_t *out) {
         return YES;
     }
     return NO;
+}
+
+static BOOL readSysctlString(const char *name, char *buf, size_t bufLen) {
+    if (!buf || bufLen == 0) return NO;
+    size_t len = bufLen - 1;
+    if (sysctlbyname(name, buf, &len, NULL, 0) == 0) {
+        if (len >= bufLen) len = bufLen - 1;
+        buf[len] = '\0';
+        return YES;
+    }
+    buf[0] = '\0';
+    return NO;
+}
+
+static id<MTLDevice> findLisuanMetalDevice(void) {
+    NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
+    for (id<MTLDevice> d in devs) {
+        if (d.name && ([d.name localizedCaseInsensitiveContainsString:@"Lisuan"] ||
+                       [d.name localizedCaseInsensitiveContainsString:@"7G100"])) {
+            return d;
+        }
+    }
+    return nil;
+}
+
+static int countNonLisuanOnlineDisplays(void) {
+    int count = 0;
+    CFMutableDictionaryRef matching = IOServiceMatching("IOFramebuffer");
+    if (!matching) return 0;
+    io_iterator_t it = 0;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, matching, &it) != KERN_SUCCESS) return 0;
+
+    io_object_t fb;
+    while ((fb = IOIteratorNext(it)) != 0) {
+        if (!IOObjectConformsTo(fb, "LsGopFB") && !IOObjectConformsTo(fb, "IONDRVFramebuffer")) {
+            io_iterator_t childIt = 0;
+            if (IORegistryEntryGetChildIterator(fb, kIOServicePlane, &childIt) == KERN_SUCCESS) {
+                io_object_t child;
+                BOOL hasDisp = NO;
+                while ((child = IOIteratorNext(childIt)) != 0) {
+                    if (IOObjectConformsTo(child, "IODisplayConnect")) {
+                        hasDisp = YES;
+                    }
+                    IOObjectRelease(child);
+                    if (hasDisp) break;
+                }
+                IOObjectRelease(childIt);
+                if (hasDisp) count++;
+            }
+        }
+        IOObjectRelease(fb);
+    }
+    IOObjectRelease(it);
+    return count;
 }
 
 static BOOL readSysctlU64OrU32(const char *name, uint64_t *out) {
@@ -101,6 +171,8 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
     snap->pciVendor = 0x4c54;
     snap->pciDevice = 0x5006;
     strlcpy(snap->pciPath, "PCIe 4c54:5006", sizeof(snap->pciPath));
+    snap->hasOtherGpu = NO;
+    snap->otherGpuName[0] = '\0';
 
     CFMutableDictionaryRef matching = IOServiceMatching("IOPCIDevice");
     if (!matching) return;
@@ -111,13 +183,19 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
     while ((obj = IOIteratorNext(it)) != 0) {
         CFDataRef ven = IORegistryEntryCreateCFProperty(obj, CFSTR("vendor-id"), kCFAllocatorDefault, 0);
         CFDataRef dev = IORegistryEntryCreateCFProperty(obj, CFSTR("device-id"), kCFAllocatorDefault, 0);
-        uint32_t v = 0, d = 0;
+        CFDataRef cls = IORegistryEntryCreateCFProperty(obj, CFSTR("class-code"), kCFAllocatorDefault, 0);
+        uint32_t v = 0, d = 0, cc = 0;
         if (ven && CFDataGetLength(ven) >= 2) memcpy(&v, CFDataGetBytePtr(ven), 2);
         if (dev && CFDataGetLength(dev) >= 2) memcpy(&d, CFDataGetBytePtr(dev), 2);
+        if (cls && CFDataGetLength(cls) >= 3) {
+            size_t clen = (size_t)CFDataGetLength(cls);
+            memcpy(&cc, CFDataGetBytePtr(cls), clen >= 4 ? 4 : 3);
+        }
         if (ven) CFRelease(ven);
         if (dev) CFRelease(dev);
+        if (cls) CFRelease(cls);
 
-        if (v == 0x4c54) {
+        if (v == 0x4c54 && ((cc >> 16) & 0xffu) == 0x03u) {
             snap->pciVendor = v;
             snap->pciDevice = d;
             CFStringRef loc = IORegistryEntryCreateCFProperty(obj, CFSTR("pcidebug"), kCFAllocatorDefault, 0);
@@ -125,8 +203,31 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
                 CFStringGetCString(loc, snap->pciPath, sizeof(snap->pciPath), kCFStringEncodingUTF8);
             }
             if (loc) CFRelease(loc);
-            IOObjectRelease(obj);
-            break;
+        } else if (v != 0 && v != 0xffff && ((cc >> 16) & 0xffu) == 0x03u) {
+            snap->hasOtherGpu = YES;
+            if (!snap->otherGpuName[0]) {
+                CFTypeRef mod = IORegistryEntryCreateCFProperty(obj, CFSTR("model"), kCFAllocatorDefault, 0);
+                if (mod) {
+                    if (CFGetTypeID(mod) == CFDataGetTypeID()) {
+                        CFIndex ml = CFDataGetLength((CFDataRef)mod);
+                        if (ml > 0) {
+                            size_t copyLen = (size_t)ml;
+                            if (copyLen >= sizeof(snap->otherGpuName)) copyLen = sizeof(snap->otherGpuName) - 1;
+                            memcpy(snap->otherGpuName, CFDataGetBytePtr((CFDataRef)mod), copyLen);
+                            snap->otherGpuName[copyLen] = '\0';
+                        }
+                    } else if (CFGetTypeID(mod) == CFStringGetTypeID()) {
+                        CFStringGetCString((CFStringRef)mod, snap->otherGpuName, sizeof(snap->otherGpuName), kCFStringEncodingUTF8);
+                    }
+                    CFRelease(mod);
+                }
+                if (!snap->otherGpuName[0]) {
+                    const char *vname = (v == 0x1002) ? "AMD Radeon"
+                                      : (v == 0x8086) ? "Intel GPU"
+                                      : (v == 0x10de) ? "NVIDIA GPU" : "Other GPU";
+                    snprintf(snap->otherGpuName, sizeof(snap->otherGpuName), "%s (%04x:%04x)", vname, v, d);
+                }
+            }
         }
         IOObjectRelease(obj);
     }
@@ -272,8 +373,10 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     NSWindow      *_win;
     NSStatusItem  *_statusItem;
     NSMenuItem    *_floatItem;
+    NSMenuItem    *_gpuToggleItem;
     NSMenuItem    *_autoBoostItem;
     NSMenuItem    *_boostItem;
+    NSButton      *_gpuToggleBtn;
     NSButton      *_autoBoostBtn;
     NSButton      *_boostBtn;
     BOOL           _boostBusy;
@@ -343,8 +446,29 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         snap.metalMaxWorkingSet = 12ULL << 30;
     }
 
-    /* 2. IOKit PCIe */
+    /* 2. IOKit PCIe & Dual-GPU / Fault state */
     queryIOKitPCI(&snap);
+    snap.otherOnlineDisplays = countNonLisuanOnlineDisplays();
+    snap.markerDisabled = (access(LS_GPU_DISABLED_MARKER, F_OK) == 0);
+    uint32_t drmDis = 0, fbDis = 0, faultVal = 0, fTrips = 0;
+    if (readSysctlU32("debug.lsdrm_disabled", &drmDis)) {
+        snap.hasDisableCtl = YES;
+        snap.drmDisabled = (drmDis != 0);
+    }
+    if (readSysctlU32("debug.lsgopfb_disable", &fbDis)) {
+        snap.hasDisableCtl = YES;
+        snap.fbDisabled = (fbDis != 0);
+    }
+    snap.gpuDisabled = (snap.markerDisabled || snap.drmDisabled || snap.fbDisabled);
+    if (readSysctlU32("debug.lsdrm_faulted", &faultVal) && faultVal != 0) {
+        snap.gpuFaulted = YES;
+    }
+    if (readSysctlU32("debug.lsdrm_fault_trips", &fTrips)) {
+        snap.faultTrips = fTrips;
+    }
+    if (!readSysctlString("debug.lsdrm_fault_reason", snap.faultReason, sizeof(snap.faultReason)) || !snap.faultReason[0]) {
+        strlcpy(snap.faultReason, "none", sizeof(snap.faultReason));
+    }
 
     /* 3. LsDRM 1.2.7+ MCU & Pool Sensors + 1.3.27 Boost Lock + 1.3.51 Auto Dynamic Boost */
     size_t sz = sizeof(snap.s);
@@ -421,6 +545,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LisuanMonitor"];
     [menu addItemWithTitle:@"显示监控窗口" action:@selector(showWindowAction:) keyEquivalent:@"o"];
     _floatItem = [menu addItemWithTitle:@"窗口置顶" action:@selector(toggleFloatAction:) keyEquivalent:@"t"];
+    _gpuToggleItem = [menu addItemWithTitle:@"⏻ 停用 Lisuan 7G100 (双卡)" action:@selector(toggleGpuDisableAction:) keyEquivalent:@"d"];
+    _gpuToggleItem.hidden = YES;
     _autoBoostItem = [menu addItemWithTitle:@"⚡ 自动动态 Boost (负载自动 1998 MHz)" action:@selector(toggleAutoBoostAction:) keyEquivalent:@"a"];
     _autoBoostItem.hidden = YES;
     _boostItem = [menu addItemWithTitle:@"🔒 手动锁定 Boost Lock (1998 MHz)" action:@selector(toggleBoostAction:) keyEquivalent:@"b"];
@@ -444,11 +570,64 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 }
 
 - (void)updateBoostButtons:(const GpuSnapshot *)snap {
-    BOOL hasBoost = snap->hasBoost;
+    BOOL hasBoost = snap->hasBoost && !snap->gpuDisabled && !snap->gpuFaulted;
     BOOL lockOn   = snap->boostOn;
-    BOOL hasAuto  = snap->hasAutoBoost;
+    BOOL hasAuto  = snap->hasAutoBoost && !snap->gpuDisabled && !snap->gpuFaulted;
     BOOL autoOn   = snap->autoBoostOn;
     BOOL hwActive = snap->boostActive;
+
+    BOOL showGpuToggle = (snap->hasOtherGpu || snap->gpuDisabled || snap->gpuFaulted);
+    _gpuToggleBtn.hidden  = !showGpuToggle;
+    _gpuToggleItem.hidden = !showGpuToggle;
+    if (showGpuToggle) {
+        _gpuToggleBtn.enabled  = !_boostBusy;
+        _gpuToggleItem.enabled = !_boostBusy;
+        NSString *otherName = snap->otherGpuName[0]
+                            ? [NSString stringWithUTF8String:snap->otherGpuName]
+                            : @"其他显卡";
+        NSString *gTitle = nil;
+        NSColor *gFg = nil;
+        CGColorRef gBg = NULL;
+        CGColorRef gBorder = NULL;
+        if (_boostBusy) {
+            gTitle  = @"切换中…";
+            gFg     = colMuted();
+            gBg     = [NSColor colorWithSRGBRed:0.16 green:0.19 blue:0.25 alpha:0.95].CGColor;
+            gBorder = [NSColor colorWithWhite:0.32 alpha:0.75].CGColor;
+        } else if (snap->gpuFaulted) {
+            gTitle  = @"↻ 恢复 7G100";
+            gFg     = colRed();
+            gBg     = [NSColor colorWithSRGBRed:0.32 green:0.10 blue:0.10 alpha:0.95].CGColor;
+            gBorder = [colRed() colorWithAlphaComponent:0.85].CGColor;
+            _gpuToggleItem.title = @"↻ 解除 7G100 故障离线状态";
+            _gpuToggleBtn.toolTip = [NSString stringWithFormat:
+                @"7G100 故障熔断已触发（原因：%s），点击尝试解除离线状态；若硬件已掉线请冷重启",
+                snap->faultReason];
+        } else if (snap->gpuDisabled) {
+            gTitle  = @"▶ 启用 7G100";
+            gFg     = colGreen();
+            gBg     = [NSColor colorWithSRGBRed:0.06 green:0.26 blue:0.18 alpha:0.96].CGColor;
+            gBorder = [colGreen() colorWithAlphaComponent:0.85].CGColor;
+            _gpuToggleItem.title = @"▶ 重新启用 Lisuan 7G100";
+            _gpuToggleBtn.toolTip = @"重新启用 7G100：恢复显示输出（自动重探 DP 热插拔）与新应用 Metal/Vulkan/VPU 加速";
+        } else {
+            gTitle  = @"⏻ 停用 7G100";
+            gFg     = [NSColor colorWithSRGBRed:0.98 green:0.65 blue:0.65 alpha:1.0];
+            gBg     = [NSColor colorWithSRGBRed:0.24 green:0.11 blue:0.13 alpha:0.95].CGColor;
+            gBorder = [colRed() colorWithAlphaComponent:0.65].CGColor;
+            _gpuToggleItem.title = [NSString stringWithFormat:@"⏻ 停用 Lisuan 7G100 (保留 %@)", otherName];
+            _gpuToggleBtn.toolTip = [NSString stringWithFormat:
+                @"双卡模式（检测到 %@）：软停用 7G100（断开 7G100 显示输出、降频待机、新应用改用 %@；不强杀已运行进程）",
+                otherName, otherName];
+        }
+        NSAttributedString *gat = [[NSAttributedString alloc] initWithString:gTitle attributes:@{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: gFg,
+        }];
+        _gpuToggleBtn.attributedTitle = gat;
+        _gpuToggleBtn.layer.backgroundColor = gBg;
+        _gpuToggleBtn.layer.borderColor = gBorder;
+    }
 
     _boostBtn.hidden      = !hasBoost;
     _boostItem.hidden     = !hasBoost;
@@ -578,6 +757,123 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     [self applySysctlToggle:"debug.lsdrm_auto_boost" target:(cur ? 0 : 1) failTitle:@"切换自动动态 Boost 失败"];
 }
 
+- (void)runAdminShellCommand:(NSString *)shellCmd failTitle:(NSString *)failTitle {
+    if (_boostBusy) return;
+    _boostBusy = YES;
+    GpuSnapshot curSnap = [self collectSnapshot];
+    [self updateBoostButtons:&curSnap];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL ok = NO;
+        BOOL cancelled = NO;
+        NSString *errMsg = nil;
+
+        NSTask *task = [[NSTask alloc] init];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
+        NSString *escaped = [shellCmd stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+        escaped = [escaped stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+        NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with administrator privileges", escaped];
+        task.arguments = @[ @"-e", script ];
+        NSPipe *errPipe = [NSPipe pipe];
+        task.standardError = errPipe;
+        task.standardOutput = [NSPipe pipe];
+        NSError *launchErr = nil;
+        if ([task launchAndReturnError:&launchErr]) {
+            [task waitUntilExit];
+            if (task.terminationStatus == 0) {
+                ok = YES;
+            } else {
+                NSData *ed = [errPipe.fileHandleForReading readDataToEndOfFile];
+                NSString *es = [[NSString alloc] initWithData:ed encoding:NSUTF8StringEncoding] ?: @"";
+                if ([es containsString:@"-128"] || [es containsString:@"User canceled"] || [es containsString:@"用户已取消"]) {
+                    cancelled = YES;
+                } else {
+                    errMsg = [es stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                }
+            }
+        } else {
+            errMsg = launchErr.localizedDescription;
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_boostBusy = NO;
+            self->_mtlDev = findLisuanMetalDevice();
+            [self refreshUI];
+            if (!ok && !cancelled && errMsg.length > 0) {
+                NSAlert *al = [[NSAlert alloc] init];
+                al.messageText = failTitle;
+                al.informativeText = errMsg;
+                al.alertStyle = NSAlertStyleWarning;
+                if (self->_win.isVisible) [al beginSheetModalForWindow:self->_win completionHandler:nil];
+                else [al runModal];
+            }
+        });
+    });
+}
+
+- (void)toggleGpuDisableAction:(id)sender {
+    (void)sender;
+    if (_boostBusy) return;
+    GpuSnapshot snap = [self collectSnapshot];
+    NSString *otherName = snap.otherGpuName[0]
+                        ? [NSString stringWithUTF8String:snap.otherGpuName]
+                        : @"其他显卡";
+
+    if (snap.gpuDisabled || snap.gpuFaulted) {
+        NSString *cmd = @"/bin/rm -f /Library/GPUBundles/ls-gpu-disabled && "
+                        @"(/usr/sbin/sysctl -w debug.lsdrm_fault_clear=1 >/dev/null 2>&1 || true) && "
+                        @"(/usr/sbin/sysctl -w debug.lsdrm_disabled=0 >/dev/null 2>&1 || true) && "
+                        @"(/usr/sbin/sysctl -w debug.lsgopfb_disable=0 >/dev/null 2>&1 || true)";
+        [self runAdminShellCommand:cmd failTitle:@"重新启用 Lisuan 7G100 失败"];
+        return;
+    }
+
+    if (!snap.hasOtherGpu) {
+        NSAlert *al = [[NSAlert alloc] init];
+        al.messageText = @"当前为单显卡环境，无法停用 7G100";
+        al.informativeText = @"仅当系统同时存在其他独立/集成显卡时，才允许单独关闭 Lisuan 7G100。";
+        al.alertStyle = NSAlertStyleWarning;
+        if (_win.isVisible) [al beginSheetModalForWindow:_win completionHandler:nil];
+        else [al runModal];
+        return;
+    }
+
+    if (snap.otherOnlineDisplays <= 0) {
+        NSAlert *al = [[NSAlert alloc] init];
+        al.messageText = @"无法停用 Lisuan 7G100（防黑屏保护）";
+        al.informativeText = [NSString stringWithFormat:
+            @"未检测到 %@ 上有已点亮的在线显示器。\n\n为防止停用 7G100 后整个系统黑屏，请先将至少一台显示器接入 %@ 并确认显示正常，再执行停用。",
+            otherName, otherName];
+        al.alertStyle = NSAlertStyleWarning;
+        if (_win.isVisible) [al beginSheetModalForWindow:_win completionHandler:nil];
+        else [al runModal];
+        return;
+    }
+
+    NSAlert *confirm = [[NSAlert alloc] init];
+    confirm.messageText = @"停用 Lisuan 7G100 独立显卡？";
+    confirm.informativeText = [NSString stringWithFormat:
+        @"已检测到 %@ 上有 %d 台在线显示器。\n\n停用后将立即：\n• 断开 7G100 的显示输出（窗口自动移至 %@）\n• 将 7G100 降频至待机状态\n• 阻止新启动的 Metal / Vulkan / VPU 任务使用 7G100（改用 %@）\n\n不会强杀已运行的进程，可随时点击「启用 7G100」立即恢复。",
+        otherName, snap.otherOnlineDisplays, otherName, otherName];
+    confirm.alertStyle = NSAlertStyleInformational;
+    [confirm addButtonWithTitle:@"停用 7G100"];
+    [confirm addButtonWithTitle:@"取消"];
+
+    void (^proceedBlock)(NSModalResponse) = ^(NSModalResponse resp) {
+        if (resp != NSAlertFirstButtonReturn) return;
+        NSString *cmd = @"/usr/bin/touch /Library/GPUBundles/ls-gpu-disabled && "
+                        @"/bin/chmod 644 /Library/GPUBundles/ls-gpu-disabled && "
+                        @"(/usr/sbin/sysctl -w debug.lsgopfb_disable=1 >/dev/null 2>&1 || true) && "
+                        @"(/usr/sbin/sysctl -w debug.lsdrm_disabled=1 >/dev/null 2>&1 || true)";
+        [self runAdminShellCommand:cmd failTitle:@"停用 Lisuan 7G100 失败"];
+    };
+    if (_win.isVisible) {
+        [confirm beginSheetModalForWindow:_win completionHandler:proceedBlock];
+    } else {
+        proceedBlock([confirm runModal]);
+    }
+}
+
 - (void)buildUI {
     const CGFloat W = 680.0, H = 696.0;
     NSRect frame = NSMakeRect(0, 0, W, H);
@@ -600,9 +896,20 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     CGFloat y = H - 54.0;
 
     /* ---- Header ---- */
-    [root addSubview:makeLabel(NSMakeRect(20, y + 18, 340, 24), @"Lisuan LX 7G100", 19, NSFontWeightBold, colText(), NSTextAlignmentLeft, NO)];
+    [root addSubview:makeLabel(NSMakeRect(20, y + 18, 260, 24), @"Lisuan LX 7G100", 19, NSFontWeightBold, colText(), NSTextAlignmentLeft, NO)];
     _hdrSub = makeLabel(NSMakeRect(20, y - 2, 420, 18), @"48 CU (3072 FP32) · 12 GiB GDDR6 · 1 MiB L2 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
     [root addSubview:_hdrSub];
+
+    _gpuToggleBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 386, y + 19, 126, 22)];
+    _gpuToggleBtn.bordered = NO;
+    _gpuToggleBtn.bezelStyle = NSBezelStyleInline;
+    _gpuToggleBtn.wantsLayer = YES;
+    _gpuToggleBtn.layer.cornerRadius = 11.0;
+    _gpuToggleBtn.layer.borderWidth = 1.0;
+    _gpuToggleBtn.target = self;
+    _gpuToggleBtn.action = @selector(toggleGpuDisableAction:);
+    _gpuToggleBtn.hidden = YES;
+    [root addSubview:_gpuToggleBtn];
 
     _autoBoostBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 252, y + 19, 114, 22)];
     _autoBoostBtn.bordered = NO;
@@ -746,8 +1053,35 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 - (void)refreshUI {
     GpuSnapshot snap = [self collectSnapshot];
 
-    /* Banner visibility */
-    _bannerBox.hidden = snap.hasSensors;
+    /* Banner visibility & dynamic status */
+    NSString *otherName = snap.otherGpuName[0]
+                        ? [NSString stringWithUTF8String:snap.otherGpuName]
+                        : @"其他显卡";
+    if (snap.gpuFaulted) {
+        _bannerBox.hidden = NO;
+        _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.30 green:0.09 blue:0.10 alpha:0.92].CGColor;
+        _bannerBox.layer.borderColor = [colRed() colorWithAlphaComponent:0.65].CGColor;
+        _bannerLbl.textColor = colRed();
+        _bannerLbl.stringValue = [NSString stringWithFormat:
+            @"⚠ 7G100 故障熔断已触发（原因：%s · 累计 %u 次）— 已隔离离线，系统由 %@ 接管",
+            snap.faultReason, snap.faultTrips, otherName];
+    } else if (snap.gpuDisabled) {
+        _bannerBox.hidden = NO;
+        _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90].CGColor;
+        _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.55].CGColor;
+        _bannerLbl.textColor = colAmber();
+        _bannerLbl.stringValue = [NSString stringWithFormat:
+            @"⏸ 7G100 已停用（显示已断开，时钟待机，新应用改用 %@）— 点击「启用 7G100」随时恢复",
+            otherName];
+    } else if (!snap.hasSensors) {
+        _bannerBox.hidden = NO;
+        _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90].CGColor;
+        _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.50].CGColor;
+        _bannerLbl.textColor = colAmber();
+        _bannerLbl.stringValue = @"等待 LsDRM 1.2.7 传感器接口（安装 LsDRM 1.2.7 并冷启动后自动显示温度 / 风扇 / 功耗 / 频率）";
+    } else {
+        _bannerBox.hidden = YES;
+    }
 
     /* Header */
     [self updateBoostButtons:&snap];
@@ -757,7 +1091,13 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     uint32_t mhb = (snap.hasSensors && snap.s.mhb_num) ? snap.s.mhb_num : 6;
     _hdrSub.stringValue = [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · 12 GiB GDDR6 · %@", mhb, pciStr];
 
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FM) && snap.s.fm_version[0]) {
+    if (snap.gpuFaulted) {
+        _hdrBadge.stringValue = @"● 已熔断离线";
+        _hdrBadge.textColor = colRed();
+    } else if (snap.gpuDisabled) {
+        _hdrBadge.stringValue = @"● 已停用 (双卡)";
+        _hdrBadge.textColor = colAmber();
+    } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FM) && snap.s.fm_version[0]) {
         _hdrBadge.stringValue = [NSString stringWithFormat:@"● FW %s", snap.s.fm_version];
         _hdrBadge.textColor = colGreen();
     } else if (snap.hasAccel) {
@@ -915,7 +1255,11 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
 
     /* 8. Menu Bar Title */
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+    if (snap.gpuFaulted) {
+        _statusItem.button.title = @"7G100 ⚠离线";
+    } else if (snap.gpuDisabled) {
+        _statusItem.button.title = @"7G100 ⏸已停用";
+    } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
         _statusItem.button.title = [NSString stringWithFormat:@"7G100%s %.0f°C · %.0f%% · %.1fG",
                                     ((snap.hasBoost || snap.hasAutoBoost) && snap.boostActive) ? "⚡" : "",
                                     avgTemp, snap.gpuUtilPct, usedGiB];
@@ -958,7 +1302,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
-    _mtlDev = MTLCreateSystemDefaultDevice();
+    _mtlDev = findLisuanMetalDevice();
     [self setupMenuBar];
     [self buildUI];
     [self refreshUI];
@@ -978,7 +1322,7 @@ static int runCliOnce(void) {
     @autoreleasepool {
         LisuanMonitorApp *app = [[LisuanMonitorApp alloc] init];
         /* Populate Metal device directly */
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLDevice> dev = findLisuanMetalDevice();
         GpuSnapshot snap = [app collectSnapshot];
         printf("=== Lisuan LX 7G100 Monitor (CLI) ===\n");
         printf("Metal Device : %s (workingSet=%.2f GiB, curAlloc=%.1f MiB)\n",
@@ -986,6 +1330,15 @@ static int runCliOnce(void) {
                dev ? (double)dev.recommendedMaxWorkingSetSize / (1024.0*1024.0*1024.0) : 0.0,
                dev ? (double)dev.currentAllocatedSize / (1024.0*1024.0) : 0.0);
         printf("PCIe Device  : %04x:%04x (%s)\n", snap.pciVendor, snap.pciDevice, snap.pciPath);
+        printf("Dual-GPU     : %s%s%s (non-Lisuan online displays=%d)\n",
+               snap.hasOtherGpu ? "YES — " : "NO",
+               snap.hasOtherGpu ? snap.otherGpuName : "",
+               snap.hasOtherGpu ? "" : "",
+               snap.otherOnlineDisplays);
+        printf("7G100 State  : %s (marker=%d drm_dis=%d fb_dis=%d faulted=%d reason=%s trips=%u)\n",
+               snap.gpuFaulted ? "FAULTED_OFFLINE" : (snap.gpuDisabled ? "SOFT_DISABLED" : "ACTIVE"),
+               snap.markerDisabled ? 1 : 0, snap.drmDisabled ? 1 : 0, snap.fbDisabled ? 1 : 0,
+               snap.gpuFaulted ? 1 : 0, snap.faultReason, snap.faultTrips);
         if (snap.hasAccel) {
             printf("LsAccel      : hwblits=%llu flips=%llu frames_ok=%llu\n",
                    (unsigned long long)snap.accelBlits,
