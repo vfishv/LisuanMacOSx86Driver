@@ -42,7 +42,7 @@
 
 ### 显存、稳定性与中断/节能
 - ✅ **12 GiB GDDR6 零泄漏管理、大页表池 & 满载自动换出/换入**（`LsDRM 1.3.56`）：128 并发 VM、每进程动态 65,536 BO、262K O(1) Umap、退出 100% 零泄漏；`1.3.54` 新增 **Ring1 GCE 跨进程冷 BO 自动换出与按需换入**（含压缩纹理，`-lsevictoff`），14 GiB 超显存双进程实测 0 误差；`1.3.55` 升级 **64 MiB 页表池 + O(1) L2 哈希 + 4K SysMem VA 紧排**（彻底根除多应用重载下的 L2 页表耗尽）。
-- ✅ **全应用沙箱直连、双卡崩溃隔离与故障熔断**（`LsDRM 1.3.56` + `LsGopFB 1.2.25` + `LsAccel 1.1.20` + `libvulkan_lisuan`）：`IOAccelerator` 沙箱代理、日志限速与无锁显示管线 `pageoff`；完整 Ring0 流控 / 真实 `drm_syncobj` / `os_wait_from_cpu` 挂死修补、92 步 GPU Hang 软复位 + VPU 自动重建与 **Guilty VM 隔离**；`1.3.56` 新增**内核故障熔断器**（PCIe 掉线 / 连续复位失败 / 30 秒复位风暴自动离线隔离并零 MMIO 摘除 7G100 显示，`-lsnofaultbreaker`）并关闭 `libvulkan_gf.so` 运行期断言自杀（`g_pil_runtime_assert_enabled=0`，根治双卡下 `WindowServer` `SIGABRT` 崩回登录界面）。
+- ✅ **全应用沙箱直连、双卡崩溃隔离与故障熔断**（`LsDRM 1.3.56` + `LsGopFB 1.2.25` + `LsAccel 1.1.20` + `libvulkan_lisuan`）：`IOAccelerator` 沙箱代理、日志限速与无锁显示管线 `pageoff`；完整 Ring0 流控 / 真实 `drm_syncobj` / `os_wait_from_cpu` 挂死修补、92 步 GPU Hang 软复位 + VPU 自动重建与 **Guilty VM 隔离**；`1.3.56` 新增**内核故障熔断器**（PCIe 掉线 / 连续复位失败 / 30 秒复位风暴自动离线隔离并零 MMIO 摘除 7G100 显示，`-lsnofaultbreaker`）并关闭 `libvulkan_gf.so` 运行期断言自杀（`g_pil_runtime_assert_enabled=0`，根治双卡下 `WindowServer` `SIGABRT` 崩回登录界面），**已实机验通超显存换出、`2.36s` 死循环软复位与 5 连 Hang 熔断无缝切副卡不死机**。
 - ✅ **双向量 PCIe MSI、A1 时钟门控与静默日志**（`LsDRM 1.3.32+` / 全栈四 kext）：Vector 0 围栏中断快路径 + Vector 1 MHB 故障/热告警/DPE 中断（`-lsnomiscirq`）、默认开启 **A1 硬件时钟门控**（`-lscgoff`），以及四份 kext 日常日志默认静默（`-lsverbose` / `debug.ls*_verbose=0/1`）。
 
 ### 视频硬件编解码（VideoToolbox）
@@ -101,6 +101,7 @@
 | `ls-metal-plugin/` | `NVMTLDriver.bundle` Metal 3 / 4 插件、`stage2_metal_test` / `test_metal4` 回归测试与部署脚本 |
 | `ls-vpu/` | `liblsvt_h264.dylib` VideoToolbox 硬件视频解码（VC9000D）与硬件视频编码（VC9000E，含 Main10） |
 | `ls-gpu-monitor/` | `LisuanMonitor.app` 原生 macOS GPU 实时监控应用（Cocoa + IOKit + Metal） |
+| `tools/` | 一键构建/安装脚本与 `ls_gpu_stress.sh` / `ls_metal_burn.m`（7G100 压力测试、性能分析与零泄漏对账套件） |
 | [LICENSE](LICENSE) | PolyForm Noncommercial License 1.0.0 完整许可协议文本 |
 | [how2Build.md](how2Build.md) | 完整环境配置、AMFI 参数说明、编译构建、安装部署与排障指南 |
 | [lisuan_ai.md](lisuan_ai.md) | Ollama / `llama.cpp` 原生 Vulkan 后端本地 AI 推理适配指南 |

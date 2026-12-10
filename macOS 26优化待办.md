@@ -1,8 +1,8 @@
 # Lisuan LX 7G100 — macOS 26 (Tahoe) 优化与待办清单
 
-> **创建日期**：2026-12-08（最近更新：2026-12-09）  
+> **创建日期**：2026-12-08（最近更新：2026-12-10）  
 > **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
-> **基准提交**：`02638aa`（`main`）  
+> **基准提交**：`e268b76`（`main`）  
 > **关联文档**：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -23,17 +23,43 @@
 | 组件 / 验收项 | 版本 / UUID / 实测数据 | 状态 |
 |---|---|---|
 | 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
-| `LsDRM.kext` | `1.3.54` (`9044D47E-BC24-3A41-ADA0-7150C4B32716`) | ✅ 加载正常 |
-| `LsAccel.kext` | `1.1.18` (`B0309434-E0F5-3E03-85A0-C74F874E7C1D`) | ✅ 加载正常 |
-| `LsGopFB.kext` | `1.2.22` (`80ED4DD7-826D-349A-9713-F35A2E9AC034`) | ✅ 加载正常 |
+| `LsDRM.kext` | `1.3.56` (`B800FCE4-ACBB-32B7-BEC9-5D48A5664FAD`)（含 64 MiB 页表池 + 双卡软停用 + 内核故障熔断） | ✅ 加载正常 |
+| `LsAccel.kext` | `1.1.19` (`534DF508-915D-3D04-8E46-F9EF52C06E83`) / 磁盘最新 `1.1.20`（动态显存探测） | ✅ 加载正常 |
+| `LsGopFB.kext` | `1.2.24` (`E8998EDE-25A2-387B-9B9E-CBBFDA80FE17`) / 磁盘最新 `1.2.25`（动态显存探测） | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
-| `NVMTLDriver.bundle` | `A44F5001-67EA-3A99-87C8-E6981E1092C9`（Metal 3 / Metal 4） | ✅ 加载正常 |
+| `NVMTLDriver.bundle` | `5359CF74-9604-3E52-825C-E4DBBEE4F14F` + `libvulkan_lisuan F1C10040`（关闭 PIL assert 自杀） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
 | Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
 | VPU 硬件解码（VC9000D） | `26.7.3` 实测 H.264 720p (**`499.5 FPS`**) · HEVC Main10 720p (**`536.2 FPS`**) · AV1 8-bit (**`539.2 FPS`**)，`IOSurface 90/90` 全通 | ✅ 通过 |
 | VPU 硬件编解码闭环（VC9000E+D） | `26.7.3` 实测 `test_vt_enc` **10/10 ALL PASS**（全命中 `VC9000E`，H.264 / HEVC Main / HEVC Main10 720p/1080p/4K / `l10r` / BGRA，Y-PSNR `58.27–60.74 dB`） | ✅ 通过 |
 | 内核健康计数器 | `26.7.3` 全套压测后 `vpu_dec_jobs=495` · `vpu_enc_jobs=225` · `vpu_err_resets=0` · `msi_vecs=2` · **`mhb_pf=0`** · **`mhb_cl_ill=0`** · **`reset_count=0`**（`LisuanMonitor` `41 °C` / `58 W` / `1352 RPM`） | ✅ 零错误 |
+
+### 1.3 2026-12-10 双卡压力测试、性能分析与三档故障注入验收（7G100 + AMD RX 6600，全通 ✅）
+
+> 工具：[tools/ls_gpu_stress.sh](tools/ls_gpu_stress.sh) + [tools/ls_metal_burn.m](tools/ls_metal_burn.m)（纯用户态 Metal，严格绑定 Lisuan 7G100，内置 1 Hz 内核遥测看门狗与零泄漏对账）。
+
+#### A. 性能基准与硬件/调度特征（`--quick` + 逐秒算力探针）
+| 压测项 | 实测指标 | 校验与内核健康 |
+|---|---|---|
+| **FP32 满载算力（FMA）** | 峰值 **`14.174 TFLOPS`**（`1809 MHz`）→ 稳态 **`6.96 TFLOPS`**（硬件降半频 `904 MHz`） | 与 CPU 参考值 **`diff = 0.00e+00`**，0 NaN/Inf |
+| **GDDR6 显存带宽 & 完整性** | STREAM Copy **`227.3 GB/s`** · Triad **`236.9 GB/s`**（54.8% 理论 `432 GB/s`） | 常驻 `4096 MiB` 滚动校验 **`772.00 GiB` → `0` 错码** |
+| **4K 离屏 3D 重片元渲染** | **`591.4 ~ 792.6 FPS`**（`4.91 ~ 6.57 GPix/s`，`p50 = 1.87 ~ 3.40 ms`） | `0` 错误，桌面翻页 `+4,019` 流畅 |
+| **高 Draw-Call（2,000 Draw/帧）** | **`908.6 FPS`（`1,817.1 kDraws/s`）** | `0` 错误 |
+| **双进程 BO / 纹理 / L2 页表搅动** | **`969.2 alloc+touch+free/s`（`3.63 GiB/s`，11,660 对象）** | 退出 3s 后 `VMs=+0, L2_PT=-8`，**0 泄漏** |
+| **温控与功耗余量** | 连续烤机 + 5 连死循环后最高片上热点仅 **`74 °C`**（`Max: 65/59/55/73/74/70`），风扇自动拉起至 `1901 RPM` 后回落 `39 °C / 57 W / 1236 RPM` | 散热余量充足（安全线 `88 °C`） |
+
+- **硬件与调度观察**：
+  1. **持续满载硬件降半频**：持续重负载 3–6 秒后，7G100 硬件 DPM 会将 GPC 精确降至半频（`Boost OFF`: `1809 → 904 MHz`；`Auto Boost ON`: `1998 → 999 MHz`）；但在满载与半频两档下，同条件 `Auto Boost` 实测均保持 **`+8.8% ~ +10.5%`** 更高吞吐与 `+17.1%` 更高 GL2 频率（`864` vs `738 MHz`）。
+  2. **前台游戏防卡顿调度实证**：前台运行小游戏时 `debug.lsdrm_ws_app_cap=1` 自动触发后台流控（`sched_throttles +4,641`），后台压测带宽相应让出 ~20% 以确保前台游戏与桌面流畅；做精确基准对比时建议先暂停前台 3D/视频。
+
+#### B. 双卡开关与三档故障注入验收（证明双卡下 7G100 崩溃不拖死系统）
+| 验收项 | 故障 / 操作场景 | 实测结果 |
+|---|---|---|
+| **双卡一键软停用/启用** | `LisuanMonitor 1.0.4` 顶栏点击「停用 / 启用 7G100」（带防黑屏在线显示器校验） | `< 1 ms` 摘除 7G100 显示（`dp[3] dpms off`），桌面归并至 AMD；启用后 `23 ms` 重训通过（`LT Result: 3 PASS`）并恢复 `4K@120Hz` |
+| **第 1 档：超 12 GiB 显存撞墙** | `bash tools/ls_gpu_stress.sh --stages oversub`（双进程各 `5.5 GiB` + 桌面，峰值 VRAM `9,558 MiB`） | 触发 **59 次 Ring1 GCE 换出（5,153 MiB）/ 45 次换入**，**`WindowServer` 零 `SIGABRT`**、`resets=0`、`mhb_pf=0`、退出零泄漏（注：双进程同时活跃 11 GiB 时出现 `evict_fails=2`，已记入下方微优化项） |
+| **第 2 档：单次死循环 Hang** | 向 7G100 注入无限循环 Compute Shader（`pid=16286`） | **`2.36 秒`** 内自动完成 92 步硬件软复位（`reset_count: 0 → 1`），恶意任务干净报错退出（`cb.status=5`），桌面不断线，复位后立刻复检 **`12.174 TFLOPS` (0 错)** |
+| **第 3 档：30 秒 5 连 Hang 风暴** | 5 个独立短命子进程连续提交 5 次死循环 Shader，触发 `>= 5 次 / 30s` 复位风暴 | 第 5 次 `< 1 ms` 触发 `LsDRM 1.3.56` 内核故障熔断（`faulted=1, reason=reset_storm`）→ 阻断全部 MMIO + `LsGopFB` **零 MMIO 摘除 7G100 显示** → 桌面无缝切到 **AMD RX 6600**、新 Metal 进程返回空设备自动走 AMD、**系统完全不死机不崩登录页**；点击 `LisuanMonitor`「↻ 恢复 7G100」免重启恢复 `10.464 TFLOPS` |
 
 ---
 
@@ -218,6 +244,9 @@
 - [ ] **VPU ↔ GPU 零拷贝直通、VPU 真 MSI 中断唤醒与第 3 条硬件环 VEM（`RB_INDEX_VEM = 2`）**
   - 评估在 Vector 1 解除 VPU IRQ（`0x3c000000`）屏蔽并做风暴防护，替代 200 µs 轮询压低多路视频并发 CPU 开销；
   - 探索用 GPU Compute 或第 3 条环 VEM（硬件缩放 + YUV↔RGB CSC）消除 4K10 解码（`1.64 ms/f` CPU 拷贝）与 4K BGRA 录屏（`0.89 ms/f` CPU 转换）的 CPU/PCIe 瓶颈。
+- [ ] **双卡熔断与超显存换出微优化（2026-12-10 故障注入实测暴露的 2 项低优收口）**
+  - `lsdrm_sysctl_fault_clear` 解除熔断状态后，若 PCIe 在线则顺手调用 `lsdrm_arm_slot_irq_locked` 自动重新使能 MSI 中断（当前需额外 `sysctl -w debug.lsdrm_reset=1` 才能从轮询切回 `irq_active=1`）；
+  - 双进程同时高频活跃占用 >11 GiB 显存时，评估在 `restore_bo_from_sysmem_locked` 的 `-ENOMEM` 路径做短暂退让/重试，减少极端超活跃工作集下的 `evict_fails`。
 - [ ] **显示管线既有细项收口**（同 macOS 15 待办）：
   - 切换 Dell 显示器分辨率/缩放时的闪烁排查；
   - `zerocopy=1` 偶发轻微闪烁与重度 WebGL / Safari 视频横线撕裂定位。
@@ -263,4 +292,7 @@ sudo sample WindowServer 5 -file /tmp/ws-tahoe-sample.txt
 
 # 6) macOS 26 手动更新 kext 与重建 AuxKC（已内置 AppleCentauriManager/AppleSunrise 排除）
 sudo bash ls-drm/install-kexts.sh
+
+# 7) 7G100 一键压力测试与性能分析（严格绑定 Lisuan 7G100，支持 --quick / --standard / --soak / --oversub）
+bash tools/ls_gpu_stress.sh --quick
 ```
