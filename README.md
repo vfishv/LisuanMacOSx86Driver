@@ -37,7 +37,7 @@
   - **2D Tiled 跨进程 `IOSurface` 共享显存默认启用**（`row % 32` + 浏览器/Electron 沙箱直通 + Ring1 GCE 硬件 2D 解块，`-lssurfshareoff`），消除 `WindowServer` 4K/2K 中间合成表面 `99.99%` PCIe 回读（桌面合成 `62.4 → 146.4 FPS`、CPU `-64%`、GPU `-85%`）；
   - **P1-3 内核表面同步异步提交**（`debug.lsaccel_surface_gpu_on=1`，`-lssurfgpuoff`）、256 槽整图 LRU 纹理池 `g_ipark`（`cf_allocs -97.9%`）与 AVX2 4 路异步上传。
 - ✅ **硬件 DCC/CF 显存压缩 + 64 KiB 显存大页**（`LsDRM 1.3.26+`）：开机默认开启 80 MiB 硬件 DCC/CF 压缩池（`-lscfoff`）与 64 KiB 显存大页（`-lsnohugepage`），4K RT 写带宽在 DCC 之上再提 **`+9.8% ~ +15.6%`**（高达 `419 GB/s`）。
-- ✅ **高 Draw-Call 四波优化与应用兼容修复**（`NVMTLDriver` + `libnvmtl_translate`）：分级精简描述符布局 + SPIR-V 紧凑重映射 + 增量绑定 + 零 ARC 与解锁异步提交，**Chrome WebGL Aquarium 10,000 鱼 `10 → 60 FPS (6.0×)`**、Metal 10k-draw `12.6 → 132.2 FPS (10.5×)`；同步修复 WebGL 单元素采样器数组、3D Memoji（`Half3`）、Android Studio/JBR 2× HiDPI 非 POT `NEAREST` UV 截断、Godot 4 `opengl3` 字体黑块及 MoltenVK Argument Buffers PBR 渲染。
+- ✅ **高 Draw-Call 四波优化与应用兼容修复**（`NVMTLDriver` + `libnvmtl_translate` + `libvulkan_lisuan`）：分级精简描述符布局 + SPIR-V 紧凑重映射 + 增量绑定 + 零 ARC 与解锁异步提交，**Chrome WebGL Aquarium 10,000 鱼 `10 → 60 FPS (6.0×)`**、Metal 10k-draw `12.6 → 132.2 FPS (10.5×)`；桌面/系统进程自动启用 32 MiB 内部 CB 池（单进程省 **`224 MiB`** 物理内存，游戏与 `WindowServer` 保持 256 MiB，`NVMTL_SMALL_CB_POOL=0/1`）并预触碰 ELF 客体跨页分配以免疫 macOS x86_64 XNU `_fpnoextflt` XMM 清零导致的 `dxil_emit_*` 崩溃；同步修复 WebGL 单元素采样器数组、3D Memoji（`Half3`）、Android Studio/JBR 2× HiDPI 非 POT `NEAREST` UV 截断、Godot 4 `opengl3` 字体黑块及 MoltenVK Argument Buffers PBR 渲染。
 - ✅ **本地 AI 推理（Vulkan LLM）**：提供 [lisuan_ai.md](lisuan_ai.md) 与 `llama.cpp` / Ollama 原生 Vulkan 后端补丁（修复 `Q8_0` 算子与 `mul_mm` 溢出，可用显存 `~9.7 GiB`，实机 `100% GPU` 推理）。
 
 ### 显存、稳定性与中断/节能

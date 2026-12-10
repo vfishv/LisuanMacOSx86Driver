@@ -273,6 +273,86 @@ typedef struct { size_t v[10]; } lmallinfo2;
 static lmallinfo2 s_mallinfo2(void) { lmallinfo2 z; memset(&z, 0, sizeof z); return z; }
 typedef struct { int v[10]; } lmallinfo;
 static lmallinfo s_mallinfo(void) { lmallinfo z; memset(&z, 0, sizeof z); return z; }
+
+/*
+ * Workaround for macOS x86_64 XNU bug (xnu-12377 / macOS 15.7.9 & 26.7.3):
+ * _ml_fp_save_area_prealloc() tail-jumps into _fpnoextflt(), which executes
+ * `fninit; ldmxcsr 0x1f80; call _vzeroall` when called while live FPU state
+ * is in CPU registers (fp_valid == 0) — or on the 2nd back-to-back call inside
+ * task_generate_corpse_internal() (_task_create_internal -> sub_2be890 ->
+ * _task_copy_vmobjects). When a process crosses ActiveSoftMemoryLimit on a
+ * demand-zero #PF mid-function (e.g. libvulkan_gf.so dxil_emit_* writing the
+ * tail of a 0x830-byte dxil_instr on page P+1 while holding live pointers in
+ * %xmm0/%xmm1/%xmm3), AST_LEDGER runs task_generate_corpse on the faulting
+ * thread and silently zeroes %xmm0..15, causing movups to store NULL pointers
+ * and SIGSEGV (cr2=0).
+ *
+ * Pre-faulting every 4 KiB page spanned by a Linux guest allocation BEFORE
+ * returning from malloc/calloc/realloc/posix_memalign forces any demand-zero
+ * #PF (and any resulting EXC_RESOURCE corpse) to occur inside the allocator
+ * call, where all %xmm0..15 are caller-saved under the System V AMD64 ABI;
+ * MXCSR is saved and restored around the touch.
+ */
+#define LNX_PREFAULT_MAX_BYTES (4u << 20)
+static inline void lnx_prefault_pages(void *p, size_t sz, int zero_write) {
+    if (!p || sz == 0) return;
+    uint32_t mx0 = 0, mx1 = 0;
+#if defined(__x86_64__)
+    __asm__ volatile ("stmxcsr %0" : "=m"(mx0));
+#endif
+    volatile unsigned char *b = (volatile unsigned char *)p;
+    uintptr_t off0 = (uintptr_t)p & 4095u;
+    if (zero_write) {
+        b[0] = 0;
+        if (off0 + sz > 4096u) {
+            if (sz <= LNX_PREFAULT_MAX_BYTES) {
+                for (size_t off = 4096u - off0; off < sz; off += 4096u)
+                    b[off] = 0;
+            }
+            b[sz - 1] = 0;
+        }
+    } else {
+        b[0] = b[0];
+        if (off0 + sz > 4096u) {
+            if (sz <= LNX_PREFAULT_MAX_BYTES) {
+                for (size_t off = 4096u - off0; off < sz; off += 4096u)
+                    b[off] = b[off];
+            }
+            b[sz - 1] = b[sz - 1];
+        }
+    }
+#if defined(__x86_64__)
+    __asm__ volatile ("stmxcsr %0" : "=m"(mx1));
+    if (__builtin_expect(mx1 != mx0, 0))
+        __asm__ volatile ("ldmxcsr %0" : : "m"(mx0));
+#endif
+}
+
+static void *s_malloc(size_t sz) {
+    void *p = malloc(sz);
+    lnx_prefault_pages(p, sz, 0);
+    return p;
+}
+
+static void *s_calloc(size_t nmemb, size_t sz) {
+    void *p = calloc(nmemb, sz);
+    if (p && nmemb && sz && nmemb <= SIZE_MAX / sz)
+        lnx_prefault_pages(p, nmemb * sz, 1);
+    return p;
+}
+
+static void *s_realloc(void *ptr, size_t sz) {
+    void *p = realloc(ptr, sz);
+    lnx_prefault_pages(p, sz, 0);
+    return p;
+}
+
+static int s_posix_memalign(void **memptr, size_t alignment, size_t sz) {
+    int rc = posix_memalign(memptr, alignment, sz);
+    if (rc == 0 && memptr)
+        lnx_prefault_pages(*memptr, sz, 0);
+    return rc;
+}
 static char *s_strerror_r(int e, char *b, size_t n) { strerror_r(e, b, n); return b; }
 static int s_ioctl(int fd, unsigned long req, ...) { LLOG("ioctl(%d, 0x%lx) -> ENOTTY\n", fd, req); errno = ENOTTY; return -1; }
 static int s_ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *tmo, const void *sigmask) {
@@ -482,6 +562,7 @@ static const struct { const char *name; void *addr; } g_lnx[] = {
     {"getpwuid_r", (void *)s_getpwuid_r}, {"getpwnam_r", (void *)s_getpwnam_r}, {"uname", (void *)s_uname},
     {"fegetenv", (void *)s_fegetenv}, {"fesetenv", (void *)s_fesetenv},
     {"mallinfo", (void *)s_mallinfo}, {"mallinfo2", (void *)s_mallinfo2}, {"malloc_usable_size", (void *)malloc_size},
+    {"malloc", (void *)s_malloc}, {"calloc", (void *)s_calloc}, {"realloc", (void *)s_realloc}, {"posix_memalign", (void *)s_posix_memalign},
     {"strerror_r", (void *)s_strerror_r}, {"ioctl", (void *)s_ioctl}, {"ppoll", (void *)s_ppoll},
     {"memfd_create", (void *)s_memfd_create},
     {"__assert_fail", (void *)s_assert_fail},

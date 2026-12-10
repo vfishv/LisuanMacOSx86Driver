@@ -1343,8 +1343,34 @@ static int nvmtl_vk_initialize(void)
     pvkCreateInstance = (PFN_vkCreateInstance)pvkGetInstanceProcAddr(NULL, "vkCreateInstance");
     if (!pvkCreateInstance) { nvlog("vk: no vkCreateInstance"); return -1; }
 
-    VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "NVMTLDriver", 1, "NVMTL", 1, VK_API_VERSION_1_3 };
+    /* Lisuan libvulkan_gf.so gf_CreateDevice (0x9be62..0x9c4b3) pre-allocates 1024 x 256 KiB (256 MiB)
+     * of internal staging buffers whenever VkApplicationInfo has a non-NULL app/engine name, vs.
+     * 128 x 256 KiB (32 MiB) when both are NULL. Use the 32 MiB desktop tier for ordinary macOS
+     * apps/daemons (saving 224 MiB/process and preventing low-watermark processes such as Activity
+     * Monitor / ControlCenter / NotificationCenter / iconservicesagent from crossing ActiveSoftMemoryLimit),
+     * while keeping the full 256 MiB tier for WindowServer and game processes.
+     * Override: NVMTL_SMALL_CB_POOL=0 (force 256 MiB) or =1 (force 32 MiB). */
+    int small_cb_pool = 1;
+    {
+        extern int nvmtl_process_is_game(void);
+        const char *scb = getenv("NVMTL_SMALL_CB_POOL");
+        if (scb && *scb) {
+            small_cb_pool = atoi(scb) != 0;
+        } else {
+            const char *pn = getprogname();
+            if ((pn && strcmp(pn, "WindowServer") == 0) || nvmtl_process_is_game())
+                small_cb_pool = 0;
+        }
+    }
+    VkApplicationInfo ai = {
+        VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL,
+        small_cb_pool ? NULL : "NVMTLDriver", 1,
+        small_cb_pool ? NULL : "NVMTL", 1,
+        VK_API_VERSION_1_3
+    };
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
+    nvlog("vk: instance appInfo=%s (NVMTL_SMALL_CB_POOL=%d)",
+          small_cb_pool ? "NULL/NULL (32 MiB CB pool)" : "NVMTLDriver (256 MiB CB pool)", small_cb_pool);
     VKCK(nvmtl_vkmsg_create_instance(&ici), "vkCreateInstance");
     nvmtl_vkmsg_arm();
     INSTANCE_FNS(LOAD_I)

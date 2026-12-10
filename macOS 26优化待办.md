@@ -2,7 +2,7 @@
 
 > **创建日期**：2026-12-08（最近更新：2026-12-10）  
 > **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
-> **基准提交**：`e268b76`（`main`）  
+> **基准提交**：`cb2af60`（`main`）  
 > **关联文档**：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -27,7 +27,7 @@
 | `LsAccel.kext` | `1.1.19` (`534DF508-915D-3D04-8E46-F9EF52C06E83`) / 磁盘最新 `1.1.20`（动态显存探测） | ✅ 加载正常 |
 | `LsGopFB.kext` | `1.2.24` (`E8998EDE-25A2-387B-9B9E-CBBFDA80FE17`) / 磁盘最新 `1.2.25`（动态显存探测） | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
-| `NVMTLDriver.bundle` | `5359CF74-9604-3E52-825C-E4DBBEE4F14F` + `libvulkan_lisuan F1C10040`（关闭 PIL assert 自杀） | ✅ 加载正常 |
+| `NVMTLDriver.bundle` | `151E1F86-E407-3B81-8236-B0C614F8FF2B` + `libvulkan_lisuan 28C5F6CE`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` XMM 清零） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
 | Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
@@ -96,6 +96,14 @@
   - **依据**：崩溃日志 `WindowServer-2026-12-09-154850.ips`（Thread 6 `nvmtl.execution`，`NVMTLDriver D0165D86 +0xa4a0f`，`EXC_BAD_ACCESS / SIGSEGV` `trap 14, err 6`，内联 `nvmtl_buffer_sync_out` `memcpy` 回写已 `munmap` 的 16 KiB host 页）+ [NVMTLObjects.h](ls-metal-plugin/src/NVMTLObjects.h)、[NVMTLObjects.m](ls-metal-plugin/src/NVMTLObjects.m)、[NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m)。
   - **根因与实现**：7G100 无 `VK_EXT_external_memory_host`，`newBufferWithBytesNoCopy:` 走 copy-backed `b->_hostPtr`；开启 P1-3（`wsKernelWaits`）后 `WindowServer` 的 `commitAndWaitUntilSubmitted` 在 `waitUntilScheduled` 提前返回并 `munmap` 只读源缓冲页，而 `nvmtlAdvancePart` 在 GPU 完成后仍对 `_resources` 中全部 `_hostPtr` 缓冲无条件 `memcpy` 回写。修复：① 新增 `_roHostBuffers`（`nvmtl_retain_buffer_ro`）区分严格只读源缓冲（blit src / index / indirect），`sync_in` 照常上传而 `sync_out` 仅回写仍在可写 `_resources` 中的缓冲；② `nvmtl_buffer_sync_out` 增加 `memcmp(b->_hostPtr, b->_b.map, b->_hostLen) != 0` 门控（同步保护 `PROT_READ` 着色器绑定页免触发 `SIGBUS`/`SIGSEGV`）；③ `nvmtlSealPartWithSignal` 在 `isLisuan && wsKernelWaits && part->hasHostCopies` 时置 `_scheduleAfterPublish = YES`，防止调用方在 `sync_in`/`sync_out` 完成前释放主机页。
   - **验收**：`MacOSX15.2.sdk` / `MacOSX26.2.sdk`（`-mmacosx-version-min=15.0`）双 SDK 零告警；4 项专项回归 A/B：旧版 `D0165D86` 复现 Case 1 `SIGSEGV (sig=11)` + Case 2 `PROT_READ` `SIGBUS (sig=10)`，新版 `A44F5001` **4/4 ALL PASS**，`test_replace_order_dl` `bad_sched=0/200 bad_commit=0/200`，`stage2_metal_test --ws-preflight` **9/9 ALL PASS**；macOS `26.7.3` 实机 `184,116` 次提交 + `88,494` 次 `surface_gpu_marks` 全程 `WindowServer` 0 崩溃、`mhb_pf=0`、`reset_count=0`。
+
+- [x] **根治活动监视器 / `iconservicesagent` / `mediaanalysisd` / `NotificationCenter` 在 `dxil_emit_*` 处因 XNU `_fpnoextflt` bug 清零 XMM 寄存器引发的空指针 `SIGSEGV`（`NVMTLDriver 151E1F86` + `libvulkan_lisuan 28C5F6CE`，2026-12-10 纯用户态实机验通，单进程立省 224 MiB ✅）**
+  - **依据**：19 份同族崩溃报告（`Activity Monitor` ×13、`iconservicesagent` ×3、`mediaanalysisd` ×2、`NotificationCenter` ×1，**17/19 跨 4 KiB 页边界**，其中 `Activity Monitor` 13/13、非传播源头 6/6 全跨页）+ 反汇编 `/System/Library/Kernels/kernel`（`xnu-12377`，`_ml_fp_save_area_prealloc` `0xffffff80003e6420` → `_fpnoextflt` `0xffffff80003dc5d0`，被内联进 `_task_create_internal` → `sub_2be890` `0xffffff80002be8a4` 与 `_task_copy_vmobjects` `0xffffff80002be9ce` 连调两次）+ 本机纯汇编 `syscall` 100% 实机复现（同线程 `fork`/`task_threads` 保留 `xmm0`/`mxcsr`，自线程 `task_generate_corpse` 100% 触发 `fninit; ldmxcsr 0x1f80; vzeroall`）+ 反汇编 `libvulkan_gf.so` `gf_CreateDevice`（`0x9be62..0x9c4b3`）。
+  - **根因**：① `NVMTLDriver` 在 `VkApplicationInfo` 中传非空 `"NVMTLDriver"/"NVMTL"`，导致 `libvulkan_gf.so` 对所有 macOS 进程均按重度 3D 引擎预分配 `1,024 × 256 KiB = 256 MiB` 内部 staging buffer（每进程基线 IOKit 占用 `282 MiB`），叠加 QuartzCore 巨型着色器编译（~337 MiB）冲破低限额进程 `ActiveSoftMemoryLimit`（活动监视器 800 MB 等）；② 跨页写 `dxil_instr` 尾部触发新页 `#PF` → `AST_LEDGER` 在当前线程生成 corpse → XNU `_fpnoextflt` 两次调用清零 `%xmm0/%xmm1/%xmm3` → 返回后 `movups` 将 `NULL` 写入 `value.type` / `operands` / `cast.value` / `store.value+ptr` 导致 `SIGSEGV (cr2=0x0)`。
+  - **实现**（纯用户态，免改 kext / 免重启）：
+    1. [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c)：非游戏且非 `WindowServer` 的普通桌面/系统进程在 `VkApplicationInfo` 默认传 `NULL / NULL`，命中 `libvulkan_gf.so` 官方 `128 × 256 KiB = 32 MiB` 档位（`WindowServer` 与游戏进程保持 `256 MiB`，提供 `NVMTL_SMALL_CB_POOL=0/1` 开关）；
+    2. [lnxlibc.c](ls-vk-bridge/lnxlibc.c)：包装供 ELF 客体（`libvulkan_gf.so` / `libSC.so`）调用的 `malloc` / `calloc` / `realloc` / `posix_memalign`，返回前预触碰所跨全部 4 KiB 页（≤ 4 MiB 逐页、> 4 MiB 首尾页）并保护 `MXCSR`，将缺页导致的 `EXC_RESOURCE` corpse 限定在 AMD64 ABI caller-saved 边界内。
+  - **验收**：实机热装 `NVMTLDriver 151E1F86-E407-3B81-8236-B0C614F8FF2B` + `libvulkan_lisuan 28C5F6CE-C911-39CF-B7E2-BD30E2151AD9` 后实测：① 空进程 `MTLCreateSystemDefaultDevice()` 物理内存 **`332.7 → 106.3 MiB`（-68%）**、IOKit **`282.2 → 58.2 MiB`（-224 MiB / 减少 896 次 BO 分配映射）**；② 活动监视器物理内存 **`384.1 → 137.9 MiB`（峰值 `150.3 MiB`，远低于 800 MiB 水位）**，0 高水位告警、0 崩溃；③ `test_nvmtl_live` 默认与 `NVMTL_SMALL_CB_POOL=0` 均 PASS；④ 通过已部署 `libvulkan_lisuan.dylib` 编译原崩溃 795 KB 巨型 QuartzCore 片元着色器（`42ac88ff...c3.spv`）返回 **`VK_SUCCESS`（`4.35 s`，峰值 `319.3 MiB`，0 崩溃）**。
 
 - [ ] **完成 macOS 26.7.3 剩余 1 项真机全场景验收（纯单卡 7G100 与 S3 睡眠/唤醒均已验通 ✅）**
   1. **DP VRR（48–120Hz）+ HDR10**：`DELL U2725QE` **`4K @ 120.00Hz`** 已在 7G100 上稳定点亮；待在系统设置切换可变刷新率（VRR）与 HDR，确认 Tahoe 下 `LsGopFB 1.2.22` 零黑屏、零闪烁且 `debug.lsgopfb_hdr_active` / VRR 正常。
