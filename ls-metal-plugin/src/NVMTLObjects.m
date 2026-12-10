@@ -4406,52 +4406,70 @@ static inline uint8_t nvmtl_topo_class_for_type(MTLPrimitiveType type) {
     _topoFor = p; _topoCls = wantClass; _topoSel = v;
     return v;
 }
-- (BOOL)nvmtlBindSamplerPipelineWithTopoClass:(uint8_t)wantClass {
-    if (!_ps) return NO;
-    if (_ps->_p.view_mask) {   // an amplified pipeline: the encoder must have asked for the views it renders
-        const char *why = _ampWhy ?: nvmtl_mv_draw_refusal(_ps->_p.view_mask, _ampCount ? _ampCount : 1u);
-        if (why) { static int said; if (said++ < 16) nvlog("encoder: amplified draw REFUSED (pipeline views 0x%x, encoder count %u): %s", _ps->_p.view_mask, _ampCount, why); return NO; }
+static inline BOOL nvmtl_bind_sampler_pipeline_fast(__unsafe_unretained NVMTLRenderCommandEncoder *self, uint8_t wantClass) {
+    __unsafe_unretained NVMTLRenderPipelineState *ps = self->_ps;
+    if (__builtin_expect(!ps, 0)) return NO;
+    if (__builtin_expect(ps->_p.view_mask != 0u, 0)) {   // an amplified pipeline: the encoder must have asked for the views it renders
+        const char *why = self->_ampWhy ?: nvmtl_mv_draw_refusal(ps->_p.view_mask, self->_ampCount ? self->_ampCount : 1u);
+        if (why) { static int said; if (said++ < 16) nvlog("encoder: amplified draw REFUSED (pipeline views 0x%x, encoder count %u): %s", ps->_p.view_mask, self->_ampCount, why); return NO; }
     }
-    if (_cb->_c.hz_draw_due || _cb->_c.hz_wm_dirty) {   // hazard model: only a draw with something new is checked
-      const int hzr = nvmtl_hz_draw(&_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
+    if (__builtin_expect(self->_cb->_c.hz_draw_due || self->_cb->_c.hz_wm_dirty, 0)) {   // hazard model: only a draw with something new is checked
+      const int hzr = nvmtl_hz_draw(&self->_cb->_c);   // 1: restart behind a barrier; 2: a restart storm, keep a render pass
       if (hzr == 1) [self nvmtlHzRestart:NO]; else if (hzr == 2) [self nvmtlHzRestart:YES];
-      if (hzr && !_begun) return NO; }
-    __unsafe_unretained NVMTLRenderPipelineState *selected = _ps;
+      if (hzr && !self->_begun) return NO; }
+    __unsafe_unretained NVMTLRenderPipelineState *selected = ps;
     NVMTLRenderPipelineState *selectedKeep = nil;
-    if ((_vertexSamplers && _vertexSamplers.count) || (_fragmentSamplers && _fragmentSamplers.count)) {
-        selectedKeep = [self nvmtlSamplerPipeline];
-        if (!selectedKeep) return NO;
-        selected = selectedKeep;
+    if (__builtin_expect(self->_vertexSamplers != nil || self->_fragmentSamplers != nil, 0)) {
+        if ((self->_vertexSamplers && self->_vertexSamplers.count) || (self->_fragmentSamplers && self->_fragmentSamplers.count)) {
+            static int svMemo = -1;
+            if (__builtin_expect(svMemo < 0, 0)) svMemo = !nvmtl_switch_is_off(getenv("NVMTL_NO_SV_MEMO"));
+            if (__builtin_expect(svMemo && self->_svFor == ps && self->_pixelSamplerKey != nil && self->_svKey == self->_pixelSamplerKey && self->_svSel != nil, 1)) {
+                if (self->_svSel == (id)[NSNull null]) return NO;
+                selected = (NVMTLRenderPipelineState *)self->_svSel;
+            } else {
+                selectedKeep = [self nvmtlSamplerPipeline];
+                if (!selectedKeep) return NO;
+                selected = selectedKeep;
+            }
+        }
     }
-    if (wantClass && __builtin_expect(!nvmtl_vk_topo_any() && selected->_p.topo_class != wantClass, 0)) {
+    if (wantClass && __builtin_expect(selected->_p.topo_class != wantClass && !nvmtl_vk_topo_any(), 0)) {
         NVMTLRenderPipelineState *tv = [self nvmtlTopologyVariant:selected forClass:wantClass];
         if (tv) { selectedKeep = tv; selected = tv; }
     }
-    if (selected != _lastRetainedPs) {
-        if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
-        [_cb->_resources addObject:selected];
-        _lastRetainedPs = selected;
+    if (__builtin_expect(selected != self->_lastRetainedPs, 0)) {
+        if (!self->_cb->_resources) self->_cb->_resources = [NVMTLResSet new];
+        [self->_cb->_resources addObject:selected];
+        self->_lastRetainedPs = selected;
     }
-    if (selected->_p.fetch_copy && _begun && ![self nvmtlFetchCopy:&selected->_p]) return NO;
-    nvmtl_vk_cmd_bind_pipeline(&_cb->_c, &selected->_p);
+    if (__builtin_expect(selected->_p.fetch_copy != 0u && self->_begun, 0) && ![self nvmtlFetchCopy:&selected->_p]) return NO;
+    if (__builtin_expect(selected->_p.gl_uniform_alt != NULL || self->_cb->_c.graphics_pipeline != selected->_p.pipe, 0))
+        nvmtl_vk_cmd_bind_pipeline(&self->_cb->_c, &selected->_p);
     {
-        __unsafe_unretained NVMTLFunction *vf = _ps->_vertFn;
+        __unsafe_unretained NVMTLFunction *vf = ps->_vertFn;
         if (vf) {
-            if (__builtin_expect(__atomic_load_n(&vf->_embState, __ATOMIC_ACQUIRE) == 1u, 1))
-                nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_VERTEX, 0);
-            else
-                nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, vf, _vbufAt, _vbufOff);
+            if (__builtin_expect(__atomic_load_n(&vf->_embState, __ATOMIC_ACQUIRE) == 1u, 1)) {
+                if (__builtin_expect(self->_cb->_c.has_parked_samplers, 0))
+                    nvmtl_vk_parked_samplers_keep(&self->_cb->_c, NVMTL_SET_VERTEX, 0);
+            } else {
+                nvmtl_bind_embedded(self->_cb, NVMTL_SET_VERTEX, vf, self->_vbufAt, self->_vbufOff);
+            }
         }
-        __unsafe_unretained NVMTLFunction *ff = _ps->_fragFn;
+        __unsafe_unretained NVMTLFunction *ff = ps->_fragFn;
         if (ff) {
-            if (__builtin_expect(__atomic_load_n(&ff->_embState, __ATOMIC_ACQUIRE) == 1u, 1))
-                nvmtl_vk_parked_samplers_keep(&_cb->_c, NVMTL_SET_FRAGMENT, 0);
-            else
-                nvmtl_bind_embedded(_cb, NVMTL_SET_FRAGMENT, ff, _fbufAt, _fbufOff);
+            if (__builtin_expect(__atomic_load_n(&ff->_embState, __ATOMIC_ACQUIRE) == 1u, 1)) {
+                if (__builtin_expect(self->_cb->_c.has_parked_samplers, 0))
+                    nvmtl_vk_parked_samplers_keep(&self->_cb->_c, NVMTL_SET_FRAGMENT, 0);
+            } else {
+                nvmtl_bind_embedded(self->_cb, NVMTL_SET_FRAGMENT, ff, self->_fbufAt, self->_fbufOff);
+            }
         }
     }
-    nvmtl_vk_cmd_bind_set(&_cb->_c, &selected->_p);
+    nvmtl_vk_cmd_bind_set(&self->_cb->_c, &selected->_p);
     return YES;
+}
+- (BOOL)nvmtlBindSamplerPipelineWithTopoClass:(uint8_t)wantClass {
+    return nvmtl_bind_sampler_pipeline_fast(self, wantClass);
 }
 - (BOOL)nvmtlBindSamplerPipeline {
     return [self nvmtlBindSamplerPipelineWithTopoClass:0];
@@ -4823,29 +4841,35 @@ static MTLPixelFormat nvmtl_swizzle_twin_mtl(MTLPixelFormat f) { return (MTLPixe
 }
 static void *nvmtl_bytes_ring_ptr(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
 static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off);
-- (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
+static inline void nvmtl_bind_bytes_impl(__unsafe_unretained NVMTLRenderCommandEncoder *self,
+                                         const void *bytes, NSUInteger len, NSUInteger i, uint32_t set) {
     size_t roff = 0;
-    __unsafe_unretained NVMTLBuffer *nb = (__bridge NVMTLBuffer *)nvmtl_bytes_ring_ptr(_cb, len, &roff);
+    __unsafe_unretained NVMTLBuffer *nb = (__bridge NVMTLBuffer *)nvmtl_bytes_ring_ptr(self->_cb, len, &roff);
     NVMTLBuffer *nbAlloc = nil;
     const BOOL ring = nb != nil;
-    if (!ring) {
+    if (__builtin_expect(!ring, 0)) {
         nbAlloc = [NVMTLBuffer new];
         if (nvmtl_vk_buffer_create(len < 16 ? 16 : len, 1, &nbAlloc->_b)) { nvlog("setBytes: buffer create FAILED"); return; }
         nb = nbAlloc;
     }
-    if (nb->_b.map) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
-    if (nvmtl_hz_bind_buffer(&_cb->_c, 1, set, (uint32_t)i, &nb->_b, roff)) nvlog("setBytes: bind FAILED");
+    if (__builtin_expect(nb->_b.map != NULL, 1)) memcpy((uint8_t *)nb->_b.map + roff, bytes, len);
+    if (__builtin_expect(nvmtl_hz_bind_buffer(&self->_cb->_c, 1, set, (uint32_t)i, &nb->_b, roff) != 0, 0)) nvlog("setBytes: bind FAILED");
     if (__builtin_expect(nvmtl_trace_on(), 0))
         nvtrace_floats(set == NVMTL_SET_VERTEX ? "VBYTES" : "FBYTES", (unsigned long)i, 0, len >= 4 ? bytes : NULL, (int)(len / 4 > 24 ? 24 : len / 4));
-    if (!ring) {
-        if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
-        [_cb->_scratch addObject:nb];
+    if (__builtin_expect(!ring, 0)) {
+        if (!self->_cb->_scratch) self->_cb->_scratch = [NSMutableArray new];
+        [self->_cb->_scratch addObject:nb];
     }
-    if (i < NVMTL_NBUFAT && set == NVMTL_SET_VERTEX)        { if (_vbufAt[i] != nb) _vbufAt[i] = nb; _vbufOff[i] = roff; }
-    else if (i < NVMTL_NBUFAT && set == NVMTL_SET_FRAGMENT) { if (_fbufAt[i] != nb) _fbufAt[i] = nb; _fbufOff[i] = roff; }
+    if (i < NVMTL_NBUFAT) {
+        if (set == NVMTL_SET_VERTEX)        { if (self->_vbufAt[i] != nb) self->_vbufAt[i] = nb; self->_vbufOff[i] = roff; }
+        else if (set == NVMTL_SET_FRAGMENT) { if (self->_fbufAt[i] != nb) self->_fbufAt[i] = nb; self->_fbufOff[i] = roff; }
+    }
 }
-- (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_VERTEX]; }
-- (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { [self nvmtlBindBytes:b length:l atIndex:i set:NVMTL_SET_FRAGMENT]; }
+- (void)nvmtlBindBytes:(const void *)bytes length:(NSUInteger)len atIndex:(NSUInteger)i set:(uint32_t)set {
+    nvmtl_bind_bytes_impl(self, bytes, len, i, set);
+}
+- (void)setVertexBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { nvmtl_bind_bytes_impl(self, b, l, i, NVMTL_SET_VERTEX); }
+- (void)setFragmentBytes:(const void *)b length:(NSUInteger)l atIndex:(NSUInteger)i { nvmtl_bind_bytes_impl(self, b, l, i, NVMTL_SET_FRAGMENT); }
 - (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {
     __unsafe_unretained NVMTLTexture *nt = (__bridge NVMTLTexture *)(__bridge void *)t;
     if (__builtin_expect(!nt, 0)) { nvlog("setVertexTexture: nil at index %lu", (unsigned long)i); return; }
@@ -4917,7 +4941,7 @@ static NVMTLBuffer *nvmtl_bytes_ring(__unsafe_unretained NVMTLCommandBuffer *cb,
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)baseInstance {
     if (__builtin_expect(!_begun, 0)) { nvlog("encoder: draw with no pipeline set"); return; }
-    if (__builtin_expect(![self nvmtlBindSamplerPipelineForType:type], 0)) return;
+    if (__builtin_expect(!nvmtl_bind_sampler_pipeline_fast(self, nvmtl_topo_class_for_type(type)), 0)) return;
     if (__builtin_expect(nvmtl_trace_on(), 0)) {
         nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
         char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
@@ -5328,40 +5352,44 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
     static int said;
     if (map && !said++) nvlog("render encoder setColorAttachmentMap: a Metal 3 pipeline uses the identity mapping, so the map has no effect, as on Apple GPUs (said once)");
 }
+static inline void nvmtl_draw_indexed_impl(__unsafe_unretained NVMTLRenderCommandEncoder *self,
+                                           MTLPrimitiveType type, NSUInteger count, MTLIndexType it,
+                                           __unsafe_unretained id<MTLBuffer> ib, NSUInteger off,
+                                           NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance) {
+    if (__builtin_expect(!self->_begun, 0)) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
+    __unsafe_unretained NVMTLBuffer *b = (__bridge NVMTLBuffer *)(__bridge void *)ib;
+    if (__builtin_expect(!b, 0)) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
+    if (__builtin_expect(b != self->_lastRetainedIb, 0)) {
+        nvmtl_retain_buffer_ro(self->_cb, b);
+        self->_lastRetainedIb = b;
+    }
+    if (__builtin_expect(nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b), 0)) nvmtl_hz_declare_buffer(&self->_cb->_c, &b->_b, 0, 1);
+    if (__builtin_expect(!nvmtl_bind_sampler_pipeline_fast(self, nvmtl_topo_class_for_type(type)), 0)) return;
+    if (__builtin_expect(nvmtl_trace_on(), 0)) {
+        nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, self->_ps ? self->_ps->_vname.UTF8String : "-", self->_ps ? self->_ps->_fname.UTF8String : "-", self->_ps ? self->_ps->_blend.UTF8String : "-");
+        char bufs_[600]; nvmtl_vk_trace_buffers(&self->_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
+    }
+    if (__builtin_expect(nvmtl_vk_cmd_set_topology(&self->_cb->_c, (unsigned)type) != 0, 0)) return;
+    if (self->_ps && (__builtin_expect(self->_ps->_p.tess != 0, 0) || self->_ps->_p.vin_mask)) {
+        if (__builtin_expect(self->_ps->_p.tess != 0, 0)) { if ([self nvmtlVertexInputs]) return; }
+        else if (__builtin_expect(nvmtl_vk_cmd_vertex_inputs(&self->_cb->_c, &self->_ps->_p, self->_vstride, self->_vstrideSet) != 0, 0)) return;
+    }
+    nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
+    nvmtl_vk_cmd_draw_indexed(&self->_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
+                              (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
+}
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off
                 instanceCount:(NSUInteger)instances baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
-    if (__builtin_expect(!_begun, 0)) { nvlog("drawIndexedPrimitives with no pipeline set"); return; }
-    __unsafe_unretained NVMTLBuffer *b = (__bridge NVMTLBuffer *)(__bridge void *)ib;
-    if (__builtin_expect(!b, 0)) { nvlog("drawIndexedPrimitives with no index buffer"); return; }
-    if (__builtin_expect(b != _lastRetainedIb, 0)) {
-        nvmtl_retain_buffer_ro(_cb, b);
-        _lastRetainedIb = b;
-    }
-    if (__builtin_expect(nvmtl_hz_mode() && !nvmtl_hz_untracked_buf(b), 0)) nvmtl_hz_declare_buffer(&_cb->_c, &b->_b, 0, 1);
-    if (__builtin_expect(![self nvmtlBindSamplerPipelineForType:type], 0)) return;
-    if (__builtin_expect(nvmtl_trace_on(), 0)) {
-        nvtrace("DRAW type %u | vs %s | fs %s | blend %s", (unsigned)type, _ps ? _ps->_vname.UTF8String : "-", _ps ? _ps->_fname.UTF8String : "-", _ps ? _ps->_blend.UTF8String : "-");
-        char bufs_[600]; nvmtl_vk_trace_buffers(&_cb->_c, bufs_, sizeof bufs_); nvtrace("  BUFS%s", bufs_);
-    }
-    if (__builtin_expect(nvmtl_vk_cmd_set_topology(&_cb->_c, (unsigned)type) != 0, 0)) return;
-    if (_ps && (__builtin_expect(_ps->_p.tess != 0, 0) || _ps->_p.vin_mask)) {
-        if (__builtin_expect(_ps->_p.tess != 0, 0)) { if ([self nvmtlVertexInputs]) return; }
-        else if (__builtin_expect(nvmtl_vk_cmd_vertex_inputs(&_cb->_c, &_ps->_p, _vstride, _vstrideSet) != 0, 0)) return;
-    }
-    nvtrace("  indexed count %lu u32 %d off %lu instances %lu baseVertex %ld", (unsigned long)count, it == MTLIndexTypeUInt32, (unsigned long)off, (unsigned long)instances, (long)baseVertex);
-    nvmtl_vk_cmd_draw_indexed(&_cb->_c, &b->_b, off, (uint32_t)count, it == MTLIndexTypeUInt32,
-                              (uint32_t)instances, (int32_t)baseVertex, (uint32_t)baseInstance);
+    nvmtl_draw_indexed_impl(self, type, count, it, ib, off, instances, baseVertex, baseInstance);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off instanceCount:(NSUInteger)i {
-    [self drawIndexedPrimitives:t indexCount:n indexType:it indexBuffer:ib indexBufferOffset:off
-                  instanceCount:i baseVertex:0 baseInstance:0];
+    nvmtl_draw_indexed_impl(self, t, n, it, ib, off, i, 0, 0);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)it
                   indexBuffer:(id<MTLBuffer>)ib indexBufferOffset:(NSUInteger)off {
-    [self drawIndexedPrimitives:t indexCount:n indexType:it indexBuffer:ib indexBufferOffset:off
-                  instanceCount:1 baseVertex:0 baseInstance:0];
+    nvmtl_draw_indexed_impl(self, t, n, it, ib, off, 1, 0, 0);
 }
 
 - (void)setStencilReferenceValue:(uint32_t)ref { nvmtl_vk_cmd_set_stencil_ref(&_cb->_c, ref, ref); _hasRef = YES; }
@@ -5378,10 +5406,19 @@ static NVMTLBuffer *nvmtl_icb_scratch(uint32_t slots) {
 }
 - (void)nvmtlVertexStride:(NSUInteger)st atIndex:(NSUInteger)i {
     if (i >= NVMTL_NVIN) { nvlog("apps-dyn: attributeStride at vertex buffer index %lu is outside [0,%d) — ignored", (unsigned long)i, NVMTL_NVIN); return; }
-    if (st == MTLAttributeStrideStatic) { _vstrideSet &= ~(1u << i); return; }
+    const uint32_t bit = 1u << (uint32_t)i;
+    if (st == MTLAttributeStrideStatic) {
+        if (_vstrideSet & bit) { _vstrideSet &= ~bit; if (_cb) _cb->_c.vb_dirty_mask |= bit; }
+        return;
+    }
     if (st > UINT32_MAX) { nvlog("apps-dyn: attributeStride %lu at vertex buffer index %lu does not fit — the index keeps NO stride", (unsigned long)st, (unsigned long)i);
-        _vstrideSet &= ~(1u << i); return; }
-    _vstride[i] = (uint32_t)st; _vstrideSet |= 1u << i;
+        if (_vstrideSet & bit) { _vstrideSet &= ~bit; if (_cb) _cb->_c.vb_dirty_mask |= bit; }
+        return;
+    }
+    if (!(_vstrideSet & bit) || _vstride[i] != (uint32_t)st) {
+        _vstride[i] = (uint32_t)st; _vstrideSet |= bit;
+        if (_cb) _cb->_c.vb_dirty_mask |= bit;
+    }
     nvtrace("VBSTRIDE[%lu] -> %lu", (unsigned long)i, (unsigned long)st);
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)off attributeStride:(NSUInteger)st atIndex:(NSUInteger)i {
@@ -6462,11 +6499,24 @@ static int nvmtl_enc78_on(int row) {
     }
     return !(off & row);
 }
-static void nvmtl_enc78_count(int k, uint64_t n) { if (k >= 0 && k < E78C_N) __atomic_fetch_add(&g_e78c[k], n, __ATOMIC_RELAXED); }
+static inline int nvmtl_enc78_census_on(void) {
+    int v = __atomic_load_n(&g_e78_census, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("NVMTL_ENC78_CENSUS");
+        v = e ? atoi(e) : 0;
+        __atomic_store_n(&g_e78_census, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+static void nvmtl_enc78_count(int k, uint64_t n) {
+    if (__builtin_expect(nvmtl_enc78_census_on() == 0, 1)) return;
+    if (k >= 0 && k < E78C_N) __atomic_fetch_add(&g_e78c[k], n, __ATOMIC_RELAXED);
+}
 static void nvmtl_enc78_census(void) {
-    if (g_e78_census < 0) { const char *e = getenv("NVMTL_ENC78_CENSUS"); g_e78_census = e ? atoi(e) : 0; }
+    const int on = nvmtl_enc78_census_on();
+    if (__builtin_expect(!on, 1)) return;
     uint64_t n = __atomic_add_fetch(&g_e78c[E78C_ENC], 1, __ATOMIC_RELAXED);
-    if (!g_e78_census || (g_e78_census < 2 && (n & (n - 1)))) return;
+    if (on < 2 && (n & (n - 1))) return;
     uint64_t v[E78C_N]; for (int k = 0; k < E78C_N; k++) v[k] = __atomic_load_n(&g_e78c[k], __ATOMIC_RELAXED);
     fprintf(stderr, "ENC78 enc %llu disp %llu full %llu narrow %llu none %llu endfull %llu setnew %llu setreuse %llu writes %llu "
             "ring %llu ringbytes %llu ringchunk %llu bytesold %llu varhit %llu varmiss %llu conc %llu rowsoff 0x%x\n",
@@ -6502,11 +6552,25 @@ static int nvmtl_g79_on(int row) {
     }
     return !(off & row);
 }
-static void nvmtl_g79_count(int k) { __atomic_fetch_add(&g_g79c[k], 1, __ATOMIC_RELAXED); }
+static int g_g79_census = -1;
+static inline int nvmtl_g79_census_on(void) {
+    int v = __atomic_load_n(&g_g79_census, __ATOMIC_RELAXED);
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("NVMTL_G79_CENSUS");
+        v = e ? atoi(e) : 0;
+        __atomic_store_n(&g_g79_census, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+static void nvmtl_g79_count(int k) {
+    if (__builtin_expect(nvmtl_g79_census_on() == 0, 1)) return;
+    __atomic_fetch_add(&g_g79c[k], 1, __ATOMIC_RELAXED);
+}
 static void nvmtl_g79_census(void) {
-    static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_G79_CENSUS"); on = e ? atoi(e) : 0; }
+    const int on = nvmtl_g79_census_on();
+    if (__builtin_expect(!on, 1)) return;
     uint64_t n = __atomic_add_fetch(&g_g79c[G79C_ENDS], 1, __ATOMIC_RELAXED);
-    if (!on || (on < 2 && (n & (n - 1)))) return;
+    if (on < 2 && (n & (n - 1))) return;
     fprintf(stderr, "G79 ends %llu encnarrow %llu encfull %llu barlazy %llu barfold %llu owedpaid %llu sigride %llu waitself %llu "
             "waitheld %llu waitsplit %llu bytesdup %llu waitfold %llu rowsoff 0x%x\n",
             n, g_g79c[G79C_ENCNARROW], g_g79c[G79C_ENCFULL], g_g79c[G79C_BARLAZY], g_g79c[G79C_BARFOLD], g_g79c[G79C_OWEDPAID],

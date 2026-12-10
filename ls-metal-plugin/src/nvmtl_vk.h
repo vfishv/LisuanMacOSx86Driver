@@ -159,6 +159,15 @@ typedef struct { void *cb; void *fb; void *pool; void *dset[2]; void *depth_view
                  float blend_color[4];
                  uint32_t gf_vk_topo;
                  uint8_t gf_cull_valid, gf_cull_mode;
+                 /* Generic per-CB redundant draw-state cache (NVMTL_DRAW_DEDUP=0 disables) */
+                 uint8_t gf_topo_valid, gf_restart_en, has_parked_samplers;
+                 uint8_t ib_valid, ib_is32;
+                 void   *ib_buf;
+                 size_t  ib_off;
+                 uint32_t vb_valid_mask, vb_dyn_mask, vb_dirty_mask;
+                 void   *vb_buf[32];
+                 size_t  vb_off[32];
+                 uint32_t vb_str[32];
                } nvk_cmdbuf;
 int  nvmtl_vk_init(void);
 int nvmtl_vk_sample_positions_backend(void);

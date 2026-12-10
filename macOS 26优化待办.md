@@ -27,7 +27,7 @@
 | `LsAccel.kext` | `1.1.19` (`534DF508-915D-3D04-8E46-F9EF52C06E83`) / 磁盘最新 `1.1.20`（动态显存探测） | ✅ 加载正常 |
 | `LsGopFB.kext` | `1.2.24` (`E8998EDE-25A2-387B-9B9E-CBBFDA80FE17`) / 磁盘最新 `1.2.25`（动态显存探测） | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
-| `NVMTLDriver.bundle` | `151E1F86-E407-3B81-8236-B0C614F8FF2B` + `libvulkan_lisuan D6CADC4D`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` XMM 清零 + `/etc/os-release` 静默零杂音） | ✅ 加载正常 |
+| `NVMTLDriver.bundle` | `55F99AB0-24B4-3262-9E50-CD47F5809D1B` + `libvulkan_lisuan D6CADC4D`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` XMM 清零 + `/etc/os-release` 静默零杂音 + 两轮高 Draw-Call 通用热路径加速） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
 | Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
@@ -115,6 +115,16 @@
   - **现象**：运行 `LisuanMonitor --once`、`stage2_metal_test`、`system_profiler`、`ls_gpu_stress.sh` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
   - **反汇编精准定位（`libvulkan_gf.so` `loader_check_chip_support_os_for_device @ 0xa67e0..0xa69cf`）**：函数先初始化 `os_name = "ANY"`（`0xa682d`），再 `fopen("/etc/os-release", "r")`（`0xa6842`）；失败时跳 `0xa69bf` 调 `perror("fopen")`（输出杂音）同时保留 `os_name = "ANY"` 并经 `0xa692e`（`strstr(os_name, "ANY")`）放行。**关键避坑**：`chip_os[6]`（`4c54:5006`）仅白名单了 `"Ubuntu"`，若返回 `NAME="macOS"` 会导致设备被拒枚举！
   - **修复与验收**：在 [ls-vk-bridge/lnxlibc.c](ls-vk-bridge/lnxlibc.c) 的 `s_fopen()` 中对缺失的 `"/etc/os-release"` 返回 `fmemopen("NAME=\"ANY\"\n", ...)`，与原 fallback 语义完全一致并覆盖 `4c54:5000..5006` 全系 PCI ID；实测 `test_icd_dlopen`（`count=1`，`LISUAN 7G100`）与 `test_nvmtl_live`（9/9 PASS）**`stderr` 完全为空（0 杂音）**。
+
+- [x] **高 Draw-Call（WebGL / Metal 3D）通用渲染热路径两轮优化（2026-12-10 纯用户态实机 A/B 验通 ✅，`NVMTLDriver 55F99AB0-24B4-3262-9E50-CD47F5809D1B`）**
+  - **依据**：30,000 draw 基准采样分析（`sample`）+ [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c) / [NVMTLObjects.m](ls-metal-plugin/src/NVMTLObjects.m) / `uniform_cbuf.rs` + 反汇编 `libvulkan_gf.so` `gf_bind_descriptor_sets_internal`（`0x91a64`/`0x91d3d`）与 `gf_populate_cmd_state`（`0x9f410`）。
+  - **实现（纯用户态、通用、全路径保留 `NVMTL_DRAW_DEDUP=0` 急停/A-B 开关）**：
+    1. **第 1 轮（`EE2BBED6`）**：将 `nvmtl_enc78_count` / `nvmtl_g79_count` 移入 `NVMTL_ENC78_CENSUS` / `NVMTL_G79_CENSUS` 诊断开关消除热路径 `lock incq`；为每 CB 增加 `vkCmdSetPrimitiveTopology` + `vkCmdSetPrimitiveRestartEnable`、`vkCmdBindVertexBuffers[2]`、`vkCmdBindIndexBuffer` 状态去重（在 `begin_pass`/`end_render`/`bind_pipeline`/`draw_patches`/`icb_slot` 完整复位）；内联 `nvmtl_bind_sampler_pipeline_fast` 与 `nvmtl_draw_indexed_impl` 并为 `gl_uniform_alt == NULL` 增加快分支；
+    2. **第 2 轮（`55F99AB0`）**：① `nvmtl_address_page` 分配时一次性预填充 1024 槽常量自指针区（每 draw 写入减半 `512 B → 256 B`）并用内联 SSE2 `movups` 替代 `_platform_memmove` / `rep movsb`；② 为 `gl_uniform_layout != 0` 增加零拷贝同缓冲偏移快路径（配合 `addr_stale` 标志确保跨 pipeline 切换必定刷新地址表）与 4-offset 增量绑定快路径；③ 新增 `vb_dirty_mask` 让 `nvmtl_vk_cmd_vertex_inputs` 稳态 6 条指令 O(1) 返回；④ 修正 `topo_class != wantClass && !nvmtl_vk_topo_any()` 短路顺序（消除每帧 3 万次 `pthread_once`）、按 `has_parked_samplers` / `graphics_pipeline` / `fetch_draw` 跳过无用调用，合并 `setVertexBytes`/`setFragmentBytes` 双重 `objc_msgSend` 并增加 `nvmtl_vk_bind_buffer` 同缓冲快路径。
+  - **验收（7G100 + macOS 26.7.3）**：
+    - 30,000 次索引绘制（3 VBO + 每 draw `setVertexBytes` 64B，P 核稳态）：CPU 编码耗时由 **`14.28 ms (0.48 μs/draw)` → `11.02–12.98 ms`（第 1 轮）→ `8.19–9.06 ms (0.27–0.30 μs/draw)`（第 2 轮，-40%）**，帧总耗时由 `~18.7 ms (~53 FPS)` 降至 **`11.62–12.61 ms (79.3–86.1 FPS，+50%～60%)`**；同版 `NVMTL_DRAW_DEDUP=0` 对照为 `10.42–12.14 ms / 60.1–68.4 FPS`；
+    - `stage2_metal_test --ws-preflight` **9/9 ALL PASS（`[WS-5] 2277.9 FPS`）**、`test_metal4` **20 PASS / 0 FAIL / 1 SKIP（`[BENCH 2] 9.87 ms, 0.99 μs/draw`）**、`mhb_pf=0 / mhb_cl_ill=0 / faulted=0`；
+    - 采样证实剩余 8.2–9.0 ms 中 **~65% 已落入闭源 `libvulkan_gf.so` 内部**（`vkCmdBindDescriptorSets` 触发的状态比较与 EU drain），`NVMTLDriver` 用户态通用编码层优化已接近无改着色器 ABI 下的理论下限。
 
 - [x] **首跑 GitHub Actions 双系统矩阵构建验收（已完成 ✅）**
   - `.github/workflows/release.yml` 已在 `macos-15` 与 `macos-26` 双 Runner 矩阵跑通，双系统独立构建与打包验通。
