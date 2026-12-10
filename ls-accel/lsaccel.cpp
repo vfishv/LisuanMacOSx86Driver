@@ -492,7 +492,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.19", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.20", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -1056,6 +1056,7 @@ class LsVkAccel : public IOGraphicsAccelerator2 {
     uint32_t                  fFanRpm            = 0;
     uint64_t                  fVramUsed          = 0;
     uint64_t                  fVramTotal         = 0;
+    uint64_t                  fDetectedVramBytes = 12ULL << 30;
 
     /* Per-process IOAccelSubmitter2 table for Activity Monitor (owned solely by fUtilWL) */
     struct ProcStatSlot {
@@ -1653,10 +1654,72 @@ public:
         return IOGraphicsAccelerator2::probe(provider, score);
     }
 
+    /* Read-only hardware VRAM capacity probe (Linux lisuan_device.c:378-440 & lsdrm.cpp:3852-3890).
+     * Reuses PCI "VRAM,totalsize" if already published by LsGopFB/OpenCore; otherwise reads
+     * BAR2 MMIO (VfInfo 0x22f348, MhuDisable 0x0101a8, FbCfg 0x22cc2c) without any register writes. */
+    static uint64_t probeHardwareVramBytes(IOPCIDevice *pci) {
+        static constexpr uint64_t kFallbackVramBytes = 12ULL << 30;
+        if (!pci) return kFallbackVramBytes;
+
+        if (OSObject *prop = pci->getProperty("VRAM,totalsize")) {
+            uint64_t existing = 0ULL;
+            if (OSNumber *num = OSDynamicCast(OSNumber, prop)) {
+                existing = num->unsigned64BitValue();
+            } else if (OSData *data = OSDynamicCast(OSData, prop)) {
+                if (data->getLength() == 8u) {
+                    memcpy(&existing, data->getBytesNoCopy(), 8u);
+                } else if (data->getLength() == 4u) {
+                    uint32_t v32 = 0u;
+                    memcpy(&v32, data->getBytesNoCopy(), 4u);
+                    existing = (uint64_t)v32;
+                }
+            }
+            if (existing >= (256ULL << 20)) return existing;
+        }
+
+        static constexpr uint32_t kRegVfInfo         = 0x22f348u;
+        static constexpr uint32_t kRegFbCfg          = 0x22cc2cu;
+        static constexpr uint32_t kRegMhuDisableMask = 0x0101a8u;
+        static constexpr uint32_t kHw24gLocalValue   = 0x24242424u;
+        static constexpr uint64_t kMinVramProbeLen   = 0x230000ULL;
+
+        uint64_t detected = kFallbackVramBytes;
+        pci->setMemoryEnable(true);
+        if (IOMemoryMap *bar2Map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2, kIOMapInhibitCache)) {
+            if (bar2Map->getLength() >= kMinVramProbeLen) {
+                const volatile uint8_t *mmio = (const volatile uint8_t *)bar2Map->getVirtualAddress();
+                const uint32_t vfReg = *(const volatile uint32_t *)(mmio + kRegVfInfo);
+                const bool isVirtFn = (((vfReg >> 4) & 0x1u) != 0u);
+                uint32_t mhuDisable = 0u;
+                uint64_t maxMhbSize = 2ULL << 30;
+                if (isVirtFn) {
+                    mhuDisable = *(const volatile uint32_t *)(mmio + kRegMhuDisableMask) & 0x3fu;
+                } else {
+                    const uint32_t fbCfg = *(const volatile uint32_t *)(mmio + kRegFbCfg);
+                    maxMhbSize = (fbCfg == kHw24gLocalValue) ? (4ULL << 30) : (2ULL << 30);
+                }
+                uint32_t mhbNum = 0u;
+                for (int i = 0; i < 6; i++) {
+                    if ((mhuDisable & (1u << i)) == 0u) mhbNum++;
+                }
+                if (mhbNum == 0u) mhbNum = 6u;
+                detected = (uint64_t)mhbNum * maxMhbSize;
+            }
+            bar2Map->release();
+        }
+        if (!pci->getProperty("VRAM,totalsize"))
+            pci->setProperty("VRAM,totalsize", detected, 64);
+        if (!pci->getProperty("VRAM,totalMB"))
+            pci->setProperty("VRAM,totalMB", (UInt64)(detected >> 20), 32);
+        return detected;
+    }
+
     bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
         IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
         if (!pci) return false;
         fPCI = pci;
+        fDetectedVramBytes = probeHardwareVramBytes(pci);
+        fVramTotal         = fDetectedVramBytes;
         const bool drmReady = (pci->getProperty("lsdrm-claimed") == kOSBooleanTrue);
         int gopOn = 1;
         fDisplayPipeBootOff = PE_parse_boot_argn("-lsaccelfboff", nullptr, 0) ||
@@ -1747,8 +1810,8 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.19 on 4c54:5006 (headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
-                    gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
+        LSACCEL_LOG("started v1.1.20 on 4c54:5006 (vram=%lluMiB, headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+                    (unsigned long long)(fDetectedVramBytes >> 20), gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
         return true;
     }
 
@@ -1875,7 +1938,7 @@ public:
         *(uint32_t *)(p + 0x08) = 0x30844300u;
         *(uint32_t *)(p + 0x0c) = 15u;
         *(uint32_t *)(p + 0x18) = 8u;
-        *(uint64_t *)(p + 0x20) = 12ULL << 30; /* accel+0xca8 -> accel+0x358 (fVideoMemorySize) = 12 GiB (KDK 0x3a84e/0x3c1d9) */
+        *(uint64_t *)(p + 0x20) = fDetectedVramBytes; /* accel+0xca8 -> accel+0x358 (fVideoMemorySize) dynamic from HW (KDK 0x3a84e/0x3c1d9) */
         *(uint32_t *)(p + 0x28) = kLsMaxFB; /* maxfb: 2 GOP framebuffer slots (nvrm-accel.cpp:304) */
         *(uint32_t *)(p + 0x30) = 0x40004000u;
         *(uint32_t *)(p + 0x34) = 0x00008000u;
@@ -1892,8 +1955,8 @@ public:
     bool configureDevice(IOPCIDevice *) APPLE_KEXT_OVERRIDE { return true; }
     void teardownDevice(IOPCIDevice *) APPLE_KEXT_OVERRIDE  {}
     bool configIsHeadless() APPLE_KEXT_OVERRIDE             { return fDisplayPipeBootOff; }
-    uint64_t tmpTotalVRAM() APPLE_KEXT_OVERRIDE             { return 12ULL << 30; }
-    uint64_t totalTextureMemory() APPLE_KEXT_OVERRIDE       { return 12ULL << 30; }
+    uint64_t tmpTotalVRAM() APPLE_KEXT_OVERRIDE             { return fDetectedVramBytes; }
+    uint64_t totalTextureMemory() APPLE_KEXT_OVERRIDE       { return fDetectedVramBytes; }
 
     OSObject *newDisplayMachine() APPLE_KEXT_OVERRIDE {
         fDM = OSTypeAlloc(LsVkDisplayMachine);

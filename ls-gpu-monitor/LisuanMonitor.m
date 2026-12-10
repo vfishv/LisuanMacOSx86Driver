@@ -72,6 +72,7 @@ typedef struct {
     char     pciPath[64];
     uint32_t pciVendor;
     uint32_t pciDevice;
+    uint64_t pciVramBytes;
 
     /* Dual-GPU & Fault Containment state */
     BOOL     hasOtherGpu;
@@ -203,6 +204,25 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
                 CFStringGetCString(loc, snap->pciPath, sizeof(snap->pciPath), kCFStringEncodingUTF8);
             }
             if (loc) CFRelease(loc);
+            CFTypeRef vr = IORegistryEntryCreateCFProperty(obj, CFSTR("VRAM,totalsize"), kCFAllocatorDefault, 0);
+            if (vr) {
+                if (CFGetTypeID(vr) == CFNumberGetTypeID()) {
+                    int64_t val = 0;
+                    if (CFNumberGetValue((CFNumberRef)vr, kCFNumberSInt64Type, &val) && val > 0) {
+                        snap->pciVramBytes = (uint64_t)val;
+                    }
+                } else if (CFGetTypeID(vr) == CFDataGetTypeID()) {
+                    CFIndex vl = CFDataGetLength((CFDataRef)vr);
+                    if (vl == 8) {
+                        memcpy(&snap->pciVramBytes, CFDataGetBytePtr((CFDataRef)vr), 8);
+                    } else if (vl == 4) {
+                        uint32_t v32 = 0;
+                        memcpy(&v32, CFDataGetBytePtr((CFDataRef)vr), 4);
+                        snap->pciVramBytes = (uint64_t)v32;
+                    }
+                }
+                CFRelease(vr);
+            }
         } else if (v != 0 && v != 0xffff && ((cc >> 16) & 0xffu) == 0x03u) {
             snap->hasOtherGpu = YES;
             if (!snap->otherGpuName[0]) {
@@ -443,7 +463,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         snap.metalCurAllocated  = _mtlDev.currentAllocatedSize;
     } else {
         strlcpy(snap.metalName, "Lisuan LX 7G100", sizeof(snap.metalName));
-        snap.metalMaxWorkingSet = 12ULL << 30;
+        snap.metalMaxWorkingSet = 0;
     }
 
     /* 2. IOKit PCIe & Dual-GPU / Fault state */
@@ -897,7 +917,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
     /* ---- Header ---- */
     [root addSubview:makeLabel(NSMakeRect(20, y + 18, 260, 24), @"Lisuan LX 7G100", 19, NSFontWeightBold, colText(), NSTextAlignmentLeft, NO)];
-    _hdrSub = makeLabel(NSMakeRect(20, y - 2, 420, 18), @"48 CU (3072 FP32) · 12 GiB GDDR6 · 1 MiB L2 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
+    _hdrSub = makeLabel(NSMakeRect(20, y - 2, 420, 18), @"48 CU (3072 FP32) · -- GiB GDDR6 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
     [root addSubview:_hdrSub];
 
     _gpuToggleBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 386, y + 19, 126, 22)];
@@ -971,7 +991,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     CardView *c2 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap), y, cw, ch)];
     [c2 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"显存占用 (VRAM)", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
     _vramVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- GiB", 22, NSFontWeightBold, colPurple(), NSTextAlignmentLeft, YES);
-    _vramSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"总计 12.0 GiB", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _vramSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"总计 -- GiB", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
     _vramBar = [[ThinBarView alloc] initWithFrame:NSMakeRect(10, 52, cw - 20, 5)];
     _vramBar.barColor = colPurple();
     _vramSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 36) color:colPurple() maxValue:12288.0];
@@ -1083,13 +1103,20 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         _bannerBox.hidden = YES;
     }
 
+    /* Total VRAM (dynamic: LsDRM HW sensor -> PCI VRAM,totalsize -> Metal workingSet) */
+    uint64_t totalVramBytes = (snap.hasSensors && snap.s.vram_total_bytes > 0) ? snap.s.vram_total_bytes
+                            : (snap.pciVramBytes > 0) ? snap.pciVramBytes
+                            : snap.metalMaxWorkingSet;
+    double totalGiB = (double)totalVramBytes / (1024.0 * 1024.0 * 1024.0);
+    if (totalGiB < 1.0) totalGiB = 12.0;
+
     /* Header */
     [self updateBoostButtons:&snap];
     NSString *pciStr = snap.hasSensors && snap.s.pci_unique[0]
                      ? [NSString stringWithUTF8String:snap.s.pci_unique]
                      : [NSString stringWithUTF8String:snap.pciPath];
     uint32_t mhb = (snap.hasSensors && snap.s.mhb_num) ? snap.s.mhb_num : 6;
-    _hdrSub.stringValue = [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · 12 GiB GDDR6 · %@", mhb, pciStr];
+    _hdrSub.stringValue = [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · %.0f GiB GDDR6 · %@", mhb, totalGiB, pciStr];
 
     if (snap.gpuFaulted) {
         _hdrBadge.stringValue = @"● 已熔断离线";
@@ -1119,11 +1146,6 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
 
     /* 2. VRAM */
-    double totalGiB = (snap.hasSensors && snap.s.vram_total_bytes > 0)
-                    ? ((double)snap.s.vram_total_bytes / (1024.0 * 1024.0 * 1024.0))
-                    : ((double)snap.metalMaxWorkingSet / (1024.0 * 1024.0 * 1024.0));
-    if (totalGiB < 1.0) totalGiB = 12.0;
-
     double usedBytes = 0;
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
         usedBytes = (double)(snap.s.vram_used_vis_bytes + snap.s.vram_used_invis_bytes);

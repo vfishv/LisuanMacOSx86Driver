@@ -239,7 +239,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.24", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.25", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -2074,6 +2074,42 @@ public:
         return IOFramebuffer::probe(provider, score);
     }
 
+    /* Read-only hardware VRAM capacity probe (Linux lisuan_device.c:378-440 & lsdrm.cpp:3852-3890):
+     *   - BAR2 + 0x22f348 (VfInfo bit 4 = VF mode)
+     *   - BAR2 + 0x0101a8 (MhuDisableMask bits [5:0] on VF)
+     *   - BAR2 + 0x22cc2c (FbCfg: 0x24242424 = 4 GiB/MHB 24G SKU, else 2 GiB/MHB 12G SKU) */
+    static uint64_t probeHardwareVramBytes(const volatile uint8_t *mmio, uint64_t mmioLen,
+                                           uint32_t *fbCfgOut = nullptr, uint32_t *mhbNumOut = nullptr) {
+        static constexpr uint32_t kRegVfInfo         = 0x22f348u;
+        static constexpr uint32_t kRegFbCfg          = 0x22cc2cu;
+        static constexpr uint32_t kRegMhuDisableMask = 0x0101a8u;
+        static constexpr uint32_t kHw24gLocalValue   = 0x24242424u;
+        static constexpr uint64_t kMinVramProbeLen   = 0x230000ULL;
+
+        uint32_t fbCfg = 0u;
+        uint32_t mhbNum = 6u;
+        uint64_t maxMhbSize = 2ULL << 30;
+        if (mmio && mmioLen >= kMinVramProbeLen) {
+            const uint32_t vfReg = *(const volatile uint32_t *)(mmio + kRegVfInfo);
+            const bool isVirtFn = (((vfReg >> 4) & 0x1u) != 0u);
+            uint32_t mhuDisable = 0u;
+            if (isVirtFn) {
+                mhuDisable = *(const volatile uint32_t *)(mmio + kRegMhuDisableMask) & 0x3fu;
+            } else {
+                fbCfg = *(const volatile uint32_t *)(mmio + kRegFbCfg);
+                maxMhbSize = (fbCfg == kHw24gLocalValue) ? (4ULL << 30) : (2ULL << 30);
+            }
+            uint32_t activeMhb = 0u;
+            for (int i = 0; i < 6; i++) {
+                if ((mhuDisable & (1u << i)) == 0u) activeMhb++;
+            }
+            if (activeMhb > 0u) mhbNum = activeMhb;
+        }
+        if (fbCfgOut)  *fbCfgOut  = fbCfg;
+        if (mhbNumOut) *mhbNumOut = mhbNum;
+        return (uint64_t)mhbNum * maxMhbSize;
+    }
+
     bool start(IOService *provider) override {
         if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsFbVerbose = 1;
         ls_ddm_set_verbose(gLsFbVerbose);
@@ -2132,15 +2168,10 @@ public:
 
         pci->setMemoryEnable(true);
 
-        /* Publish PCI display identity & 12 GiB VRAM for System Information / About This Mac */
+        /* Publish PCI display model identity if not already overridden via OpenCore DeviceProperties */
         static const char kModel[] = "Lisuan 7G100";
-        static constexpr uint64_t kVramBytes = 12ULL << 30;
         if (!pci->getProperty("model"))
             pci->setProperty("model", (void *)kModel, (unsigned)sizeof(kModel));
-        if (!pci->getProperty("VRAM,totalsize"))
-            pci->setProperty("VRAM,totalsize", kVramBytes, 64);
-        if (!pci->getProperty("VRAM,totalMB"))
-            pci->setProperty("VRAM,totalMB", (UInt64)(kVramBytes >> 20), 32);
 
         /* Probe whether UEFI GOP console lives on 7G100 BEFORE touching any display registers:
          *   - UEFI GOP on 7G100: zero display_device_hw_init (preserves seamless boot screen).
@@ -2157,14 +2188,17 @@ public:
             return false;
         }
 
-        /* Pre-map BAR2 MMIO first so we know how many heads are active before choosing 64 MiB vs 32 MiB slot */
+        /* Pre-map BAR2 MMIO first so we can probe hardware VRAM capacity (kRegFbCfg / MHB)
+         * and active heads before publishing VRAM properties or choosing 64 MiB vs 32 MiB slots */
         LsDdmProbeResult ddmRes {};
+        uint64_t bar2Len = 0ULL;
         if (IODeviceMemory *bar2 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2)) {
+            bar2Len = bar2->getLength();
             fMmioMap = bar2->map(kIOMapInhibitCache);
             if (fMmioMap) {
                 fMmio = (volatile uint8_t *)fMmioMap->getVirtualAddress();
                 if (!PE_parse_boot_argn("-lsddmoff", nullptr, 0)) {
-                    fDdm = ls_ddm_create(fMmio, (uint32_t)bar2->getLength());
+                    fDdm = ls_ddm_create(fMmio, (uint32_t)bar2Len);
                     if (fDdm) {
                         if (!hasUefiGop) {
                             int hwRc = ls_ddm_resume_hw(fDdm);
@@ -2176,6 +2210,14 @@ public:
                 }
             }
         }
+
+        /* Publish dynamically probed hardware VRAM capacity for System Information / About This Mac */
+        uint32_t hwFbCfg = 0u, hwMhbNum = 6u;
+        const uint64_t hwVramBytes = probeHardwareVramBytes(fMmio, bar2Len, &hwFbCfg, &hwMhbNum);
+        if (!pci->getProperty("VRAM,totalsize"))
+            pci->setProperty("VRAM,totalsize", hwVramBytes, 64);
+        if (!pci->getProperty("VRAM,totalMB"))
+            pci->setProperty("VRAM,totalMB", (UInt64)(hwVramBytes >> 20), 32);
 
         /* 0-2 monitors -> 64 MiB/head (dual 4K double-buffered!); 3-4 monitors -> 32 MiB/head */
         const uint64_t slotSize = (ddmRes.connected_count <= 2u) ? (64ULL << 20) : (32ULL << 20);
@@ -2270,7 +2312,7 @@ public:
                 applyVsyncOnFlip(gLsGopVsyncFlip != 0);
                 updateTimingLocked(fModes[0]);
             }
-            IOLog("LsGopFB: v1.2.24 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
+            IOLog("LsGopFB: v1.2.25 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
                   portChar(fPortIdx), fModes[0].hdisplay, fModes[0].vdisplay, fModes[0].vrefresh, rc);
         }
 
@@ -2339,8 +2381,9 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.24 head 0 (DP_%c) started %ux%u slot=%lluMiB (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.25 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  portChar(fPortIdx), fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
+                 (unsigned long long)(hwVramBytes >> 20), hwFbCfg, hwMhbNum,
                  fFromUefiGop ? 1 : 0, fConnected ? 1 : 0,
                  fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                  gLsGopHwVsync, gLsGopHwHpd,
