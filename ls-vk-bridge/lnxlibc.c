@@ -518,6 +518,20 @@ static FILE *s_fopen(const char *p, const char *m) {
             if (rf) return rf;
         }
     }
+    if (p && strcmp(p, "/etc/os-release") == 0 && m && m[0] == 'r') {
+        FILE *rf = fopen(p, m);
+        if (rf) return rf;
+        /* Grounding: libvulkan_gf.so loader_check_chip_support_os_for_device (0xa67e0..0xa69cf):
+         *   - initializes os_name="ANY" (0xa682d), calls fopen("/etc/os-release","r") (0xa6842);
+         *   - on NULL calls perror("fopen") (0xa69bf -> stderr spam) while keeping os_name="ANY";
+         *   - chip_os[6] for 4c54:5006 only lists "Ubuntu", so NAME="macOS" would REJECT the GPU!
+         *   - returning NAME="ANY"\n satisfies strstr(os_name,"ANY") (0xa692e) for all 4c54:5000..5006
+         *     SKUs with identical behavior to the fallback path and zero stderr noise. */
+        static char s_os_release[] = "NAME=\"ANY\"\n";
+        FILE *mf = fmemopen(s_os_release, sizeof(s_os_release) - 1, "r");
+        LLOG("fopen(%s, %s) -> mem:%s\n", p, m, mf ? "ok" : "fail");
+        if (mf) return mf;
+    }
     FILE *f = fopen(p, m);
     LLOG("fopen(%s, %s) -> %s\n", p, m, f ? "ok" : "fail");
     return f;

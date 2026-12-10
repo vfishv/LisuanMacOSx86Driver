@@ -27,7 +27,7 @@
 | `LsAccel.kext` | `1.1.19` (`534DF508-915D-3D04-8E46-F9EF52C06E83`) / 磁盘最新 `1.1.20`（动态显存探测） | ✅ 加载正常 |
 | `LsGopFB.kext` | `1.2.24` (`E8998EDE-25A2-387B-9B9E-CBBFDA80FE17`) / 磁盘最新 `1.2.25`（动态显存探测） | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
-| `NVMTLDriver.bundle` | `151E1F86-E407-3B81-8236-B0C614F8FF2B` + `libvulkan_lisuan 28C5F6CE`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` XMM 清零） | ✅ 加载正常 |
+| `NVMTLDriver.bundle` | `151E1F86-E407-3B81-8236-B0C614F8FF2B` + `libvulkan_lisuan D6CADC4D`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` XMM 清零 + `/etc/os-release` 静默零杂音） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
 | Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
@@ -111,9 +111,10 @@
   3. **✅ 纯单卡 7G100（拔掉备用 AMD RX 6600）冷启动验收（2026-12-09 已实机验通！）**：
      - **踩坑归因**：OpenCore EFI 若保留 `NootRX.kext` 启用，反汇编实锤其 `0x185d → 0x1ca0` 在扫不到 AMD `0x1002:0x73xx` 显卡时会于内核启动 ~1 秒（进度条 ≈ 0）直接调用 `_panic("NootRX: @ Failed to find a compatible GPU")`；在 `config.plist` 中禁用 `NootRX.kext` 后，**纯单卡 7G100（Metal 4，零 AMD kext）一次冷启动直通 macOS 26.7.3 登录页与双屏扩展桌面**（`DELL U2725QE` 4K 30-bit + `HD270 DP` 2K 24-bit），全系统 100% 进程挂在 `LsVkAccel`，5 秒桌面 `frames_ok=494 (98.8 FPS)`、`hwblits=494/494`、`zc_blits=493/494`、`pageoffs=0`、`hw_vbl_cnt=120.0 Hz`，`--ws-preflight` **9/9 ALL PASS (`[WS-5] 1812.1 FPS`)**，`40 °C / 54 W`，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0`。
 
-- [ ] **排查并静默 CLI / 进程 stderr 中的 `fopen: No such file or directory` 杂音**
-  - **现象**：运行 `LisuanMonitor --once`、`stage2_metal_test`、`system_profiler` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
-  - **已定位根因（2026-12-09）**：`libvulkan_gf.so` 在偏移 `0x3aaeef` 处 `fopen("/etc/os-release", "r")` 读取 `NAME="..."`（用于 Linux 发行版/游戏 Profile 匹配表），macOS 无该文件后在 `0x3aaeff` 调 `perror("fopen")` 输出无害杂音；后续按需在 `ls-vk-bridge/lnxlibc.c` `s_fopen()` 对 `"/etc/os-release"` 返回 `fmemopen("NAME=\"macOS\"\n", ...)` 即可静默。
+- [x] **排查并静默 CLI / 进程 stderr 中的 `fopen: No such file or directory` 杂音（2026-12-10 已修复并实机验证 ✅，`libvulkan_lisuan.dylib` UUID `D6CADC4D-859C-36F2-868A-10B39662EA12`）**
+  - **现象**：运行 `LisuanMonitor --once`、`stage2_metal_test`、`system_profiler`、`ls_gpu_stress.sh` 等加载 7G100 驱动的进程时，stderr 均会打印一行 `fopen: No such file or directory`。
+  - **反汇编精准定位（`libvulkan_gf.so` `loader_check_chip_support_os_for_device @ 0xa67e0..0xa69cf`）**：函数先初始化 `os_name = "ANY"`（`0xa682d`），再 `fopen("/etc/os-release", "r")`（`0xa6842`）；失败时跳 `0xa69bf` 调 `perror("fopen")`（输出杂音）同时保留 `os_name = "ANY"` 并经 `0xa692e`（`strstr(os_name, "ANY")`）放行。**关键避坑**：`chip_os[6]`（`4c54:5006`）仅白名单了 `"Ubuntu"`，若返回 `NAME="macOS"` 会导致设备被拒枚举！
+  - **修复与验收**：在 [ls-vk-bridge/lnxlibc.c](ls-vk-bridge/lnxlibc.c) 的 `s_fopen()` 中对缺失的 `"/etc/os-release"` 返回 `fmemopen("NAME=\"ANY\"\n", ...)`，与原 fallback 语义完全一致并覆盖 `4c54:5000..5006` 全系 PCI ID；实测 `test_icd_dlopen`（`count=1`，`LISUAN 7G100`）与 `test_nvmtl_live`（9/9 PASS）**`stderr` 完全为空（0 杂音）**。
 
 - [x] **首跑 GitHub Actions 双系统矩阵构建验收（已完成 ✅）**
   - `.github/workflows/release.yml` 已在 `macos-15` 与 `macos-26` 双 Runner 矩阵跑通，双系统独立构建与打包验通。
