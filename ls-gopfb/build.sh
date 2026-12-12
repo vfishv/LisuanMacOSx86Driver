@@ -45,7 +45,7 @@ xcrun clang -arch x86_64 -mkernel -nostdinc -O2 -g0 \
 
 # 3. Compile LsGopFB C++ IOFramebuffer
 xcrun clang++ -arch x86_64 -fapple-kext -mkernel -nostdinc -O2 -g0 \
-  -mmacosx-version-min=15.0 -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common \
+  -mmacosx-version-min=15.0 -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common -mno-sse -mno-sse2 \
   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
   -I"$KHDR" -I"$KHDR/bsd" -I"$KHDR/mach" -I"$KHDR/libkern" -I"$SRC" \
   -Wall -Werror -Wno-unused-parameter -Wno-inconsistent-missing-override \

@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.23 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.26 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -94,6 +94,11 @@ static SInt64 gCntVblFallbacks      = 0;  /* RO sysctl debug.lsgopfb_vbl_fallbac
 static int    gLsGopUefiGop         = 0;  /* RO sysctl debug.lsgopfb_uefi_gop (1=adopted UEFI GOP, 0=non-GOP synthetic BAR0) */
 static int    gLsGopDisabled        = 0;  /* RW sysctl debug.lsgopfb_disable (1=soft-disable/detach 7G100 displays in dual-GPU mode) */
 static int    gLsGopConnMask        = 0;  /* RO sysctl debug.lsgopfb_conn_mask (bitmask bit 0..3 of currently connected 7G100 heads) */
+/* 1.2.26 DHI_MMIO_12 (0xba48) hardware display underflow diagnostics (disp_reg.h:31, DHI_register.h:60,780-815, disp_dhi.c:137-180) */
+static SInt64   gCntDhiUnderflow      = 0;
+static uint32_t gDhiUnderflowLatched  = 0u;
+static uint32_t gDhiUnderflowSeenMask = 0u;
+static uint32_t gDhiUnderflowLastRaw  = 0u;
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
@@ -101,6 +106,10 @@ static int lsgopfb_sysctl_hdr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_dp_range SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_verbose SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_disable SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_underflow_raw SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_underflow_cnt SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_underflow_detail SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_underflow_clear SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
@@ -184,6 +193,14 @@ SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_disable, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             nullptr, 0, lsgopfb_sysctl_disable, "I", "Soft-disable and detach all 7G100 displays in dual-GPU mode (0=active, 1=detached)");
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_conn_mask, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopConnMask, 0, "Bitmask (bit 0..3) of currently connected 7G100 LsGopFB heads");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_underflow_raw, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_underflow_raw, "IU", "Live read-only Reg_Dhi_Mmio_12 (0xba48) display underflow/acklag status (0 MMIO writes)");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_underflow_cnt, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_underflow_cnt, "Q", "Cumulative count of observed DHI_MMIO_12 display underflow latch events (0 MMIO writes)");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_underflow_detail, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_underflow_detail, "A", "Decoded read-only DHI_MMIO_12 display underflow and acklag status (0 MMIO writes)");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_underflow_clear, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_underflow_clear, "I", "Write 1 for W1C clear of Reg_Dhi_Mmio_12 hardware latch; write 2 to also zero counters");
 
 #define LS_DRM_REG_DPE_SINK_FN    "LsDRMRegisterDpeSink"
 #define LS_GOPFB_DPE_IRQ_FN       "LsGopFBDpeIrq"
@@ -307,6 +324,7 @@ class LsGopFB : public IOFramebuffer {
     IOMemoryMap      *fSurfMap = nullptr;
     IOMemoryMap      *fMmioMap = nullptr;
     volatile uint8_t *fMmio = nullptr;
+    uint64_t          fMmioLen = 0;
     LsDdmCtx         *fDdm = nullptr;   /* Owned by Head 0, borrowed by Heads 1..3 */
     IOLock           *fStateLock = nullptr;
     IOSimpleLock     *fCursorLock = nullptr;
@@ -440,6 +458,8 @@ class LsGopFB : public IOFramebuffer {
     static constexpr uint32_t kRegPlnsMmioC    = 0x30u; /* Cs_Base_Adr = vram_off >> 5 */
     static constexpr uint32_t kRegPlnsMmioF    = 0x3cu; /* Cs_Sec, Cs_Snoop, Cs_Fb */
     static constexpr uint32_t kRegPlnsMmio2c   = 0xb0u; /* bits 12:0 = Rback_Vcounter, bit 27 = Rback_Vblk */
+    /* Official Linux disp_reg.h:31 (DHI_OFFSET=0xba00) + DHI_register.h:60 (0x12 * 4 = 0x48) */
+    static constexpr uint32_t kRegDhiMmio12    = 0xba48u;
 
     uint8_t mmioR8(uint32_t off) const {
         return *(volatile const uint8_t *)(fMmio + off);
@@ -2197,6 +2217,7 @@ public:
             fMmioMap = bar2->map(kIOMapInhibitCache);
             if (fMmioMap) {
                 fMmio = (volatile uint8_t *)fMmioMap->getVirtualAddress();
+                fMmioLen = bar2Len;
                 if (!PE_parse_boot_argn("-lsddmoff", nullptr, 0)) {
                     fDdm = ls_ddm_create(fMmio, (uint32_t)bar2Len);
                     if (fDdm) {
@@ -2373,6 +2394,10 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_uefi_gop);
             sysctl_register_oid(&sysctl__debug_lsgopfb_disable);
             sysctl_register_oid(&sysctl__debug_lsgopfb_conn_mask);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_raw);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_cnt);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_detail);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_clear);
             fSysctlInstalled = true;
         }
         armVbl();
@@ -2381,7 +2406,7 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.25 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.26 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  portChar(fPortIdx), fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  (unsigned long long)(hwVramBytes >> 20), hwFbCfg, hwMhbNum,
                  fFromUefiGop ? 1 : 0, fConnected ? 1 : 0,
@@ -2499,6 +2524,10 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_uefi_gop);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_disable);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_conn_mask);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_raw);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_cnt);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_detail);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_clear);
             fSysctlInstalled = false;
         }
         if (!fIsSecondary && fPci) {
@@ -2528,6 +2557,7 @@ public:
         fFlipReady = false;
         fCurReady  = false;
         fMmio = nullptr;
+        fMmioLen = 0;
         OSSafeReleaseNULL(fMmioMap);
         OSSafeReleaseNULL(fSurfMap);
         if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
@@ -2813,6 +2843,71 @@ public:
             if (!fb || fb->fFaultOffline || !fb->fDdm || !fb->fConnected || !fb->fPoweredOn || fb->fPortIdx >= LS_DDM_MAX_PORTS) continue;
             ls_ddm_set_dp_range(fb->fDdm, fb->fPortIdx, ceaLimited ? 1 : 0);
         }
+    }
+
+    /* 1.2.26 Pure read-only DHI_MMIO_12 (0xba48) underflow/acklag probe (ZERO MMIO writes).
+     * Grounded in disp_reg.h:31, DHI_register.h:60,780-815, disp_dhi.c:137-180. */
+    bool readDhiUnderflow(uint32_t *rawOut, uint32_t *seenOut, SInt64 *cntOut) {
+        bool hwOk = false;
+        uint32_t raw = 0u;
+        uint32_t seen = 0u;
+        SInt64 cnt = 0;
+        if (fStateLock) IOLockLock(fStateLock);
+        if (!fStopping && !fInS3 && !fFaultOffline && gLsGopDisabled == 0 &&
+            fMmio && fMmioLen >= (uint64_t)(kRegDhiMmio12 + 4u)) {
+            raw = mmioR32(kRegDhiMmio12);
+            gDhiUnderflowLastRaw = raw;
+            uint32_t uf = raw & 0xFFFFu;
+            uint32_t newlySet = uf & ~gDhiUnderflowLatched;
+            if (newlySet != 0u) {
+                gCntDhiUnderflow += (SInt64)__builtin_popcount(newlySet);
+                gDhiUnderflowLatched |= uf;
+                gDhiUnderflowSeenMask |= uf;
+            }
+            hwOk = true;
+        } else {
+            raw = gDhiUnderflowLastRaw;
+        }
+        seen = gDhiUnderflowSeenMask;
+        cnt  = gCntDhiUnderflow;
+        if (fStateLock) IOLockUnlock(fStateLock);
+        if (rawOut)  *rawOut  = raw;
+        if (seenOut) *seenOut = seen;
+        if (cntOut)  *cntOut  = cnt;
+        return hwOk;
+    }
+
+    /* 1.2.26 Explicit admin-only W1C clear of Reg_Dhi_Mmio_12 (disp_dhi.c:144).
+     * mode=1: W1C clear hardware latch only; mode=2: W1C clear latch + reset software counters. */
+    int clearDhiUnderflow(int mode) {
+        if (mode != 1 && mode != 2) return EINVAL;
+        int rc = 0;
+        if (fStateLock) IOLockLock(fStateLock);
+        if (!fStopping && !fInS3 && !fFaultOffline && gLsGopDisabled == 0 &&
+            fMmio && fMmioLen >= (uint64_t)(kRegDhiMmio12 + 4u)) {
+            uint32_t raw = mmioR32(kRegDhiMmio12);
+            if (mode == 1) {
+                uint32_t uf = raw & 0xFFFFu;
+                uint32_t newlySet = uf & ~gDhiUnderflowLatched;
+                if (newlySet != 0u) {
+                    gCntDhiUnderflow += (SInt64)__builtin_popcount(newlySet);
+                    gDhiUnderflowSeenMask |= uf;
+                }
+            }
+            if (raw != 0u) {
+                mmioW32(kRegDhiMmio12, raw);
+            }
+            gDhiUnderflowLastRaw = mmioR32(kRegDhiMmio12);
+            gDhiUnderflowLatched = 0u;
+            if (mode == 2) {
+                gCntDhiUnderflow      = 0;
+                gDhiUnderflowSeenMask = 0u;
+            }
+        } else {
+            rc = ENODEV;
+        }
+        if (fStateLock) IOLockUnlock(fStateLock);
+        return rc;
     }
 
     void setGlobalGammaEnabled(bool on) {
@@ -3356,4 +3451,142 @@ static int lsgopfb_sysctl_disable SYSCTL_HANDLER_ARGS {
     }
     root->requestDisableState(val != 0);
     return 0;
+}
+
+static size_t lsFbStrLen(const char *s) {
+    size_t n = 0;
+    while (s && s[n]) n++;
+    return n;
+}
+
+static void lsFbAppendStr(char *buf, size_t cap, size_t *pos, const char *s) {
+    if (!buf || !pos || !s || cap == 0) return;
+    while (*s && (*pos + 1u) < cap) {
+        buf[(*pos)++] = *s++;
+    }
+    buf[*pos] = '\0';
+}
+
+static void lsFbAppendChar(char *buf, size_t cap, size_t *pos, char ch) {
+    if (!buf || !pos || cap == 0 || (*pos + 1u) >= cap) return;
+    buf[(*pos)++] = ch;
+    buf[*pos] = '\0';
+}
+
+static void lsFbAppendHex(char *buf, size_t cap, size_t *pos, uint32_t v, unsigned digits) {
+    static const char kHex[] = "0123456789abcdef";
+    for (unsigned i = digits; i > 0u; i--) {
+        lsFbAppendChar(buf, cap, pos, kHex[(v >> ((i - 1u) * 4u)) & 0xFu]);
+    }
+}
+
+static void lsFbAppendS64(char *buf, size_t cap, size_t *pos, SInt64 v) {
+    uint64_t uv = 0;
+    if (v < 0) {
+        lsFbAppendChar(buf, cap, pos, '-');
+        uv = (uint64_t)(-(v + 1)) + 1ULL;
+    } else {
+        uv = (uint64_t)v;
+    }
+    char tmp[24];
+    unsigned n = 0;
+    do {
+        tmp[n++] = (char)('0' + (uv % 10ULL));
+        uv /= 10ULL;
+    } while (uv != 0ULL && n < sizeof(tmp));
+    while (n > 0u) {
+        lsFbAppendChar(buf, cap, pos, tmp[--n]);
+    }
+}
+
+/* Decode 16-bit half of Reg_Dhi_Mmio_12 (DHI_register.h:780-815):
+ *   nibble 0..3 -> pipes D, C, B, A; bits 0..3 -> Cs, Epl1, Epl0, Vga (acklag uses bits 0..2). */
+static void formatDhiHalfMask(uint32_t mask16, bool isAcklag, char *buf, size_t cap) {
+    static const char kPipes[4] = { 'D', 'C', 'B', 'A' };
+    static const char *const kFields[4] = { "Cs", "Epl1", "Epl0", "Vga" };
+    const uint32_t maxBit = isAcklag ? 3u : 4u;
+    size_t pos = 0;
+    bool first = true;
+    buf[0] = '\0';
+    for (uint32_t p = 0; p < 4u; p++) {
+        uint32_t nib = (mask16 >> (p * 4u)) & 0xFu;
+        for (uint32_t b = 0; b < maxBit; b++) {
+            if ((nib & (1u << b)) == 0u) continue;
+            if (!first) lsFbAppendChar(buf, cap, &pos, ',');
+            lsFbAppendChar(buf, cap, &pos, kPipes[p]);
+            lsFbAppendChar(buf, cap, &pos, ':');
+            lsFbAppendStr(buf, cap, &pos, kFields[b]);
+            first = false;
+        }
+    }
+    if (first) {
+        strlcpy(buf, "none", cap);
+    }
+}
+
+static int lsgopfb_sysctl_underflow_raw SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    uint32_t raw = gDhiUnderflowLastRaw;
+    LsGopFB *root = gHead0Fb;
+    if (root) {
+        root->readDhiUnderflow(&raw, nullptr, nullptr);
+    }
+    return SYSCTL_OUT(req, &raw, sizeof(raw));
+}
+
+static int lsgopfb_sysctl_underflow_cnt SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    SInt64 cnt = gCntDhiUnderflow;
+    LsGopFB *root = gHead0Fb;
+    if (root) {
+        root->readDhiUnderflow(nullptr, nullptr, &cnt);
+    }
+    return SYSCTL_OUT(req, &cnt, sizeof(cnt));
+}
+
+static int lsgopfb_sysctl_underflow_detail SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    uint32_t raw = gDhiUnderflowLastRaw;
+    uint32_t seen = gDhiUnderflowSeenMask;
+    SInt64 cnt = gCntDhiUnderflow;
+    bool hwOk = false;
+    LsGopFB *root = gHead0Fb;
+    if (root) {
+        hwOk = root->readDhiUnderflow(&raw, &seen, &cnt);
+    }
+    char ufStr[96];
+    char ackStr[96];
+    formatDhiHalfMask(raw & 0xFFFFu, false, ufStr, sizeof(ufStr));
+    formatDhiHalfMask((raw >> 16) & 0xFFFFu, true, ackStr, sizeof(ackStr));
+    char buf[256];
+    size_t pos = 0;
+    buf[0] = '\0';
+    lsFbAppendStr(buf, sizeof(buf), &pos, "raw=0x");
+    lsFbAppendHex(buf, sizeof(buf), &pos, raw, 8u);
+    lsFbAppendStr(buf, sizeof(buf), &pos, " uf=");
+    lsFbAppendStr(buf, sizeof(buf), &pos, ufStr);
+    lsFbAppendStr(buf, sizeof(buf), &pos, " acklag=");
+    lsFbAppendStr(buf, sizeof(buf), &pos, ackStr);
+    lsFbAppendStr(buf, sizeof(buf), &pos, " cnt=");
+    lsFbAppendS64(buf, sizeof(buf), &pos, cnt);
+    lsFbAppendStr(buf, sizeof(buf), &pos, " seen=0x");
+    lsFbAppendHex(buf, sizeof(buf), &pos, seen & 0xFFFFu, 4u);
+    if (!hwOk) {
+        lsFbAppendStr(buf, sizeof(buf), &pos, " state=offline");
+    }
+    return SYSCTL_OUT(req, buf, lsFbStrLen(buf) + 1u);
+}
+
+static int lsgopfb_sysctl_underflow_clear SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = 0;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr || val == 0) return err;
+    if (val != 1 && val != 2) return EINVAL;
+    LsGopFB *root = gHead0Fb;
+    if (!root) return ENODEV;
+    return root->clearDhiUnderflow(val);
 }
