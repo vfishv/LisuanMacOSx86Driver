@@ -1161,7 +1161,6 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     /* 6-channel Thermal Strip */
     NSTextField   *_tCur[6];
     NSTextField   *_tMax[6];
-    ThinBarView   *_tBar[6];
 
     /* Clocks card */
     NSTextField   *_clkVal[7];
@@ -2073,7 +2072,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 }
 
 - (void)buildUI {
-    const CGFloat W = 680.0, H = 890.0;
+    const CGFloat W = 680.0, H = 874.0;
     NSRect frame = NSMakeRect(0, 0, W, H);
     _win = [[NSWindow alloc] initWithContentRect:frame
                                        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
@@ -2194,19 +2193,16 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     [c4 addSubview:_pwrVal]; [c4 addSubview:_pwrSub]; [c4 addSubview:_pwrSpark];
     [root addSubview:c4];
 
-    /* ---- Row 2: 6-Channel Die Thermal Strip (no T0–T5 sub-labels) ---- */
-    y -= 98.0;
-    CardView *thermCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 86)];
-    [thermCard addSubview:makeLabel(NSMakeRect(14, 62, 320, 18), @"片上 6 路温度传感器 (Die Thermal Zones)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    /* ---- Row 2: 6-Channel Die Thermal Strip (clean numeric readout without progress bars) ---- */
+    y -= 82.0;
+    CardView *thermCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 70)];
+    [thermCard addSubview:makeLabel(NSMakeRect(14, 46, 320, 18), @"片上 6 路温度传感器 (Die Thermal Zones)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
     CGFloat tw = (W - 40 - 28 - 5 * 10.0) / 6.0;
     for (int i = 0; i < 6; i++) {
         CGFloat tx = 14.0 + i * (tw + 10.0);
-        _tCur[i] = makeLabel(NSMakeRect(tx, 34, tw, 22), @"--°C", 15, NSFontWeightBold, colGreen(), NSTextAlignmentLeft, YES);
-        _tBar[i] = [[ThinBarView alloc] initWithFrame:NSMakeRect(tx, 25, tw, 5)];
-        _tBar[i].barColor = colGreen();
+        _tCur[i] = makeLabel(NSMakeRect(tx, 22, tw, 22), @"--°C", 15, NSFontWeightBold, colGreen(), NSTextAlignmentLeft, YES);
         _tMax[i] = makeLabel(NSMakeRect(tx, 7, tw, 13), @"Max --°", 9.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
         [thermCard addSubview:_tCur[i]];
-        [thermCard addSubview:_tBar[i]];
         [thermCard addSubview:_tMax[i]];
     }
     [root addSubview:thermCard];
@@ -2513,9 +2509,6 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             NSColor *tc = colorForTemp((double)t);
             _tCur[i].stringValue = [NSString stringWithFormat:@"%u°C", t];
             _tCur[i].textColor = tc;
-            _tBar[i].fraction = (double)t / 100.0;
-            _tBar[i].barColor = tc;
-            [_tBar[i] setNeedsDisplay:YES];
             _tMax[i].stringValue = [NSString stringWithFormat:@"Max %u°", m];
         }
         NSColor *ac = colorForTemp(avgTemp);
@@ -2529,8 +2522,6 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         for (int i = 0; i < 6; i++) {
             _tCur[i].stringValue = @"--°C";
             _tCur[i].textColor = colMuted();
-            _tBar[i].fraction = 0;
-            [_tBar[i] setNeedsDisplay:YES];
             _tMax[i].stringValue = @"Max --°";
         }
     }
