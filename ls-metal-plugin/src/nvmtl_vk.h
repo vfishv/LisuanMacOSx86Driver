@@ -24,6 +24,7 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
                  uint8_t tiled; /* 1 when imported IOSurface VRAM uses 2D Tiled uncompressed layout (LsDRM >= 1.3.33) */
+                 uint8_t newly_created; /* 1 when SURF_OPEN(_V2) freshly allocated High VRAM (LS_SURF_OPEN_OUT_CREATED) */
                  uint64_t bda;  /* cached VkBufferDeviceAddress for non-sparse buffers (0 = unresolved) */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"

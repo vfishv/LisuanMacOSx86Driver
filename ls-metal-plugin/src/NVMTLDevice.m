@@ -1597,7 +1597,8 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
 
 typedef struct { uint32_t magic, seed, gen; } nvmtl_vram_tag;
-#define NVMTL_VRAM_MAGIC 0x564d5634u
+#define NVMTL_VRAM_MAGIC       0x564d5634u
+#define NVMTL_VRAM_STALE_MAGIC 0x564d5354u /* invalidated on LS_SURF_OPEN_OUT_CREATED; preserves monotonic gen */
 static unsigned long long g_surf_vram, g_surf_private, g_surfin_skip, g_surfin_copy;
 /* Static constant keys for planes 0..3 avoid CFStringCreateWithFormat (~515 ns/op,
  * ~88% of total IOSurfaceCopyValue cost) on every SurfaceIn / SurfaceOut / Busy check. */
@@ -1633,7 +1634,24 @@ static uint32_t nvmtl_vram_gen(IOSurfaceRef surf, NSUInteger plane)
     nvmtl_vram_tag t = { 0, 0, 0 };
     if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
     if (v) CFRelease(v);
-    return t.magic == NVMTL_VRAM_MAGIC ? t.gen : 0;
+    return (t.magic == NVMTL_VRAM_MAGIC || t.magic == NVMTL_VRAM_STALE_MAGIC) ? t.gen : 0;
+}
+static void nvmtl_vram_tag_invalidate(IOSurfaceRef surf, NSUInteger plane)
+{
+    BOOL owned = NO;
+    CFStringRef k = nvmtl_vram_tag_key_get(plane, &owned);
+    CFTypeRef v = IOSurfaceCopyValue(surf, k);
+    nvmtl_vram_tag t = { 0, 0, 0 };
+    const int hasTag = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof t;
+    if (hasTag) memcpy(&t, CFDataGetBytePtr((CFDataRef)v), sizeof t);
+    if (v) CFRelease(v);
+    if (hasTag && t.magic == NVMTL_VRAM_MAGIC) {
+        nvmtl_vram_tag stale = { NVMTL_VRAM_STALE_MAGIC, 0u, t.gen + 1u };
+        CFDataRef dd = CFDataCreate(NULL, (const UInt8 *)&stale, sizeof stale);
+        IOSurfaceSetValue(surf, k, dd);
+        CFRelease(dd);
+    }
+    if (__builtin_expect(owned, 0)) CFRelease(k);
 }
 static void nvmtl_vram_tag_write(IOSurfaceRef surf, NSUInteger plane, uint32_t seed, uint32_t gen)
 {
@@ -1801,6 +1819,7 @@ static int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t need, uint32_t flags,
         const int hit = have && nvmtl_ic_acquire(&g_ic, sid, need, have, out, sizeof *out);
         os_unfair_lock_unlock(&g_ic_lock);
         if (hit) {
+            out->newly_created = 0u;
             if (out->tiled == want_tiled) return 0;
             if (!nvmtl_ic_put(out)) nvmtl_vk_buffer_destroy(out);
         }
@@ -1810,8 +1829,10 @@ static int nvmtl_ic_get_ex(IOSurfaceRef surf, size_t need, uint32_t flags,
     const uint64_t cookie = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
     CFNumberRef cn = CFNumberCreate(NULL, kCFNumberSInt64Type, &cookie); IOSurfaceSetValue(surf, nvmtl_ic_key(), cn); CFRelease(cn);
     unsigned char evicted[NVMTL_IC_PAYLOAD]; uintptr_t evicted_id = 0;
+    nvk_buffer cached = *out;
+    cached.newly_created = 0u;
     os_unfair_lock_lock(&g_ic_lock);
-    nvmtl_ic_insert(&g_ic, sid, need, cookie, (uintptr_t)out->buf, out, sizeof *out, evicted, &evicted_id);
+    nvmtl_ic_insert(&g_ic, sid, need, cookie, (uintptr_t)out->buf, &cached, sizeof cached, evicted, &evicted_id);
     os_unfair_lock_unlock(&g_ic_lock);
     if (evicted_id) nvmtl_ic_destroy_all(&evicted, 1);
     return 0;
@@ -1896,7 +1917,8 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                                                        &vb, &t->_i)) {
                     t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                     uint32_t seed = IOSurfaceGetSeed(surf);
-                    int current = nvmtl_vram_tag_current(surf, 0, seed);
+                    if (vb.newly_created) nvmtl_vram_tag_invalidate(surf, 0);
+                    int current = !vb.newly_created && nvmtl_vram_tag_current(surf, 0, seed);
                     if (current) {
                         t->_surfSeed = seed; t->_surfSynced = YES;
                         if (t->_i.layout == 0u) t->_i.layout = 1u; /* VK_IMAGE_LAYOUT_GENERAL */
@@ -1917,7 +1939,8 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                     if (!nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, stex, 1, &vb, 0, row, &t->_i)) {
                         t->_vramBuf = vb; t->_vramOn = YES; g_surf_vram++;
                         uint32_t seed = IOSurfaceGetSeed(surf);
-                        int current = nvmtl_vram_tag_current(surf, 0, seed);
+                        if (vb.newly_created) nvmtl_vram_tag_invalidate(surf, 0);
+                        int current = !vb.newly_created && nvmtl_vram_tag_current(surf, 0, seed);
                         if (current) { t->_surfSeed = seed; t->_surfSynced = YES; }
                         static unsigned n; if (n++ < 8 || n % 2000 == 0)
                             nvlog("item 7: surface %u %ux%u pitch %zu -> linear family VRAM%s (vram %llu, private %llu)",

@@ -814,6 +814,8 @@ static __thread struct {
     int      failed;
 } g_imp_fd_size = { -1, 0, 0 };
 
+static __thread uint32_t g_last_imp_out_flags = 0u;
+
 static int b_drmCommandWriteRead(int fd, unsigned long cmd_idx, void *data, unsigned long size) {
     if (fd == MOCK_DRM_FD) return mock_handle_gf_ioctl((unsigned)cmd_idx, data);
     unsigned long dreq = IOC_INOUT | ((size & IOCPARM_MASK) << 16) | ((unsigned long)LS_DRM_IOCTL_BASE << 8) | (LS_DRM_COMMAND_BASE + cmd_idx);
@@ -1035,6 +1037,7 @@ void ls_nvk_stage_import(const void *rec_ptr) {
     g_imp_fd_size.size   = 0;
     g_imp_fd_size.failed = 0;
     if (!rec_ptr) return;
+    g_last_imp_out_flags = 0u;
     const ls_vram_stage_rec *r = (const ls_vram_stage_rec *)rec_ptr;
     g_staged_imp.valid   = (r->version >= 1u && r->surfaceID != 0u && r->size_B > 0u) ? 1 : 0;
     g_staged_imp.version = r->version;
@@ -1050,6 +1053,11 @@ void ls_nvk_stage_import(const void *rec_ptr) {
         g_staged_imp.bpp         = r4->bpp;
         g_staged_imp.pru_gce_fmt = r4->pru_gce_fmt;
     }
+}
+
+__attribute__((visibility("default")))
+uint32_t ls_nvk_last_import_flags(void) {
+    return g_last_imp_out_flags;
 }
 
 __attribute__((visibility("default")))
@@ -1147,6 +1155,7 @@ static int b_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
             g_imp_fd_size.fd     = prime_fd;
             g_imp_fd_size.size   = req2.actual_size;
             g_imp_fd_size.failed = 0;
+            g_last_imp_out_flags = req2.flags;
             DLOG("PrimeFDToHandle(v2) surf=%u plane=%u sz=%llu in_fl=0x%x %ux%u row=%u bpp=%u fmt=0x%x -> handle=%u actual=%llu out_fl=0x%x\n",
                  st_sid, st_plane, (unsigned long long)st_size, st_flags,
                  st_w, st_h, st_row, st_bpp, st_gce_fmt,
@@ -1186,6 +1195,7 @@ static int b_drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
     g_imp_fd_size.fd     = prime_fd;
     g_imp_fd_size.size   = req.actual_size;
     g_imp_fd_size.failed = 0;
+    g_last_imp_out_flags = req.flags & LS_SURF_OPEN_OUT_CREATED;
     DLOG("PrimeFDToHandle surf=%u plane=%u sz=%llu -> handle=%u actual=%llu created=%u\n",
          req.surface_id, req.plane, (unsigned long long)req.size,
          req.handle, (unsigned long long)req.actual_size, req.flags & 1u);

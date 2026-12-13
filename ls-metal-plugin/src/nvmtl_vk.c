@@ -975,6 +975,7 @@ typedef struct {
     uint32_t pru_gce_fmt, reserved;
 } nvmtl_vram_rec_v4;
 static void (*pnvk_stage_import)(const nvmtl_vram_rec *);
+static uint32_t (*pnvk_last_import_flags)(void);
 static uint32_t (*pnvk_surface_dirty)(VkDevice, uint32_t, uint32_t);
 static uint32_t (*pnvk_surfshare_caps)(void);
 static int (*pnvk_sparse)(void);
@@ -1323,6 +1324,7 @@ static int nvmtl_vk_initialize(void)
               if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
             pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");
             if (!pnvk_stage_import) pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "ls_nvk_stage_import");
+            pnvk_last_import_flags = (uint32_t (*)(void))dlsym(g_lib, "ls_nvk_last_import_flags");
             pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "nvmtl_nvk_surface_dirty");
             if (!pnvk_surface_dirty) pnvk_surface_dirty = (uint32_t (*)(VkDevice, uint32_t, uint32_t))dlsym(g_lib, "ls_nvk_surface_dirty");
             pnvk_surfshare_caps = (uint32_t (*)(void))dlsym(g_lib, "ls_nvk_surfshare_caps");
@@ -3540,6 +3542,7 @@ int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, ui
         pnvk_stage_import(&r);
     }
     VkResult vr = pvkAllocateMemory(g_dev, &mai, NULL, &m);
+    const uint32_t imp_out_flags = (vr == VK_SUCCESS && pnvk_last_import_flags) ? pnvk_last_import_flags() : 0u;
     pnvk_stage_import(NULL);
     if (vr != VK_SUCCESS) {
         close(imp.fd);
@@ -3561,6 +3564,7 @@ int nvmtl_vk_surface_vram_ex(uint32_t surfaceID, uint32_t plane, size_t need, ui
     }
     out->buf = b; out->mem = m; out->size = need; out->alloc = 0; out->imported = 1; out->mtype1 = mt + 1;
     out->tiled = (flags & NVMTL_SURF_OPEN_IN_TILED) ? 1u : 0u;
+    out->newly_created = (imp_out_flags & 1u) ? 1u : 0u;
     g_buf_made++;
     return 0;
 }

@@ -543,6 +543,116 @@ static int run_transient_release_case(const char *selfPath, int expectShared) {
     return ok ? 0 : 1;
 }
 
+/*
+ * Case 7 (Stage 0 stale NVMTLVramAt guard):
+ * Simulate an IOSurface whose previous kernel-pinned shared VRAM was reclaimed by LsDRM,
+ * leaving a stale NVMTLVramAt:p0 { magic=0x564d5634, seed=S, gen=42 } on the IOSurface while
+ * valid pixels live in SysMem at seed S.
+ * When opened as a Metal texture, SURF_OPEN_V2 allocates fresh VRAM (LS_SURF_OPEN_OUT_CREATED);
+ * NVMTLDriver MUST NOT false-hit the stale NVMTLVramAt tag and MUST upload SysMem bit-exact,
+ * while monotonically bumping gen (42 -> 43) and keeping subsequent re-opens zero-upload.
+ */
+static int run_stale_tag_recreate_case(int expectShared) {
+    const uint32_t w = 512, h = 512, row = 2048;
+    const uint32_t frame = 77;
+    printf("\n=== [Stage0 孤立回收重开防假命中回归 (stale NVMTLVramAt:p0)] %ux%u (expectShared=%d) ===\n",
+           w, h, expectShared);
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { fprintf(stderr, "no Metal device\n"); return 1; }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:kShaderSrc options:nil error:&err];
+    id<MTLComputePipelineState> cps = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"cs_sample"] error:&err];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> sampleBuf = [dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
+
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth:           @(w),
+        (id)kIOSurfaceHeight:          @(h),
+        (id)kIOSurfaceBytesPerElement: @(4),
+        (id)kIOSurfaceBytesPerRow:     @(row),
+        (id)kIOSurfaceAllocSize:       @((size_t)row * h),
+        (id)kIOSurfacePixelFormat:     @(0x42475241), /* 'BGRA' */
+    };
+    IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (!surf) { fprintf(stderr, "IOSurfaceCreate failed\n"); return 1; }
+
+    /* 1. Write known non-zero pattern into SysMem via CPU IOSurfaceLock */
+    uint32_t seed = 0;
+    IOSurfaceLock(surf, 0, NULL);
+    uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+    size_t actualRow = IOSurfaceGetBytesPerRow(surf);
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t *rp = (uint32_t *)(base + y * actualRow);
+        for (uint32_t x = 0; x < w; x++) {
+            rp[x] = expected_bgra(x, y, frame);
+        }
+    }
+    IOSurfaceUnlock(surf, 0, &seed);
+
+    /* 2. Inject a stale NVMTLVramAt:p0 tag matching current seed (simulating post-unpin state) */
+    struct { uint32_t magic, seed, gen; } staleTag = { 0x564d5634u, seed, 42u };
+    CFDataRef tagData = CFDataCreate(NULL, (const UInt8 *)&staleTag, sizeof staleTag);
+    IOSurfaceSetValue(surf, CFSTR("NVMTLVramAt:p0"), tagData);
+    CFRelease(tagData);
+
+    /* 3. Open as MTLTexture (SURF_OPEN_V2 freshly allocates High VRAM -> LS_SURF_OPEN_OUT_CREATED)
+     *    and sample all 64x64 points on GPU. Pass 0 = newly created; Pass 1 = existing cache/VRAM hit. */
+    int badPass[2] = { 0, 0 };
+    uint32_t postGen = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        @autoreleasepool {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:w height:h mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+            if (!tex) { fprintf(stderr, "stale-tag pass %d newTextureWithDescriptor failed\n", pass); CFRelease(surf); return 1; }
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:cps];
+            [ce setTexture:tex atIndex:0];
+            [ce setBuffer:sampleBuf offset:0 atIndex:0];
+            FrameUniform u = { w, h, frame, 0 };
+            [ce setBytes:&u length:sizeof u atIndex:1];
+            [ce dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [ce endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const uint32_t *gotGpu = (const uint32_t *)sampleBuf.contents;
+            for (uint32_t gy = 0; gy < 64; gy++) {
+                for (uint32_t gx = 0; gx < 64; gx++) {
+                    uint32_t sx = (gx * (w - 1u)) / 63u;
+                    uint32_t sy = (gy * (h - 1u)) / 63u;
+                    uint32_t exp = expected_bgra(sx, sy, frame);
+                    uint32_t got = gotGpu[gy * 64 + gx];
+                    if (got != exp) {
+                        if (badPass[pass] < 4)
+                            printf("  STALE-TAG PASS%d MISMATCH (%u,%u): got=0x%08x exp=0x%08x\n", pass, sx, sy, got, exp);
+                        badPass[pass]++;
+                    }
+                }
+            }
+            if (pass == 0) {
+                CFTypeRef v = IOSurfaceCopyValue(surf, CFSTR("NVMTLVramAt:p0"));
+                if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof staleTag) {
+                    struct { uint32_t magic, seed, gen; } cur = { 0, 0, 0 };
+                    memcpy(&cur, CFDataGetBytePtr((CFDataRef)v), sizeof cur);
+                    postGen = cur.gen;
+                }
+                if (v) CFRelease(v);
+            }
+            tex = nil;
+        }
+    }
+    CFRelease(surf);
+
+    int genOk = (!expectShared || postGen >= 43u);
+    printf("  [首次新分配强制同步] %s (4096/4096, bad=%d | NVMTLVramAt gen: 42 -> %u %s)\n",
+           badPass[0] == 0 ? "PASS" : "FAIL", badPass[0], postGen, genOk ? "monotonic" : "STALE!");
+    printf("  [二次重开复用采样]   %s (4096/4096, bad=%d)\n",
+           badPass[1] == 0 ? "PASS" : "FAIL", badPass[1]);
+    return (badPass[0] == 0 && badPass[1] == 0 && genOk) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 5 && !strcmp(argv[1], "--producer")) {
         uint32_t is_f16 = (argc >= 6) ? (uint32_t)strtoul(argv[5], NULL, 10) : 0u;
@@ -575,11 +685,12 @@ int main(int argc, char **argv) {
         int rc4h = run_case(argv[0], "非32B对齐自动回退 (row=4016, mod32=16)",    1004,  512,  4016, 0, 0,            0,           0);
         int rc5  = run_case(argv[0], "小尺寸门控回退(<256KiB)",                    128,  128,   512, 0, 0,            0,           0);
         int rc6  = run_transient_release_case(argv[0], expectShared);
+        int rc7  = run_stale_tag_recreate_case(expectShared);
 
         int all_ok = (rc1 == 0 && rc2 == 0 && rc3 == 0 &&
                       rc4a == 0 && rc4b == 0 && rc4c == 0 && rc4d == 0 &&
                       rc4e == 0 && rc4f == 0 && rc4g == 0 && rc4h == 0 &&
-                      rc5 == 0 && rc6 == 0);
+                      rc5 == 0 && rc6 == 0 && rc7 == 0);
         printf("\n=== 总结：%s ===\n", all_ok ? "ALL PASS" : "FAILED");
         return all_ok ? 0 : 1;
     }
