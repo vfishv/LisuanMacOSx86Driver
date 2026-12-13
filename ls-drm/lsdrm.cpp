@@ -3670,17 +3670,22 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
             return kIOReturnBadArgument;
         if (fSlot < 0 || fSlot >= kMaxDevices || !gLock)
             return kIOReturnNotReady;
+        const bool orphanOnly = (req->flags & LS_DRM_UNPIN_FLAG_ORPHAN_ONLY) != 0u;
+        if (orphanOnly && (gGpuFaulted || gUserDisabled))
+            return kIOReturnBusy;
+        const uint32_t coreFlags = orphanOnly ? LS_SURF_UNPIN_ORPHAN_ONLY : 0u;
         int rc = -ENOENT;
         IOLockLock(gLock);
         {
             LsDRMSlot &sl = gSlots[fSlot];
             if (sl.used && !sl.gone && sl.rdev) {
-                rc = ls_render_surf_unpin(sl.rdev, req->surface_id, req->plane);
+                rc = ls_render_surf_unpin_ex(sl.rdev, req->surface_id, req->plane, coreFlags);
                 if (rc == 0) gSurfUnpins++;
             }
         }
         IOLockUnlock(gLock);
-        return (rc == 0) ? kIOReturnSuccess : kIOReturnNotFound;
+        if (rc == 0) return kIOReturnSuccess;
+        return (rc == -EBUSY) ? kIOReturnBusy : kIOReturnNotFound;
     }
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
@@ -5579,6 +5584,10 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
                 case 31: val = dg.evict_restore_cnt; break;
                 case 32: val = (uint32_t)(dg.evict_active_bytes >> 20); break;
                 case 33: val = dg.evict_fails; break;
+                case 34: val = (uint32_t)(dg.shared_surf_bytes >> 20); break;
+                case 35: val = dg.shared_surf_orphan_cnt; break;
+                case 36: val = (uint32_t)(dg.shared_surf_orphan_bytes >> 20); break;
+                case 37: val = dg.shared_surf_orphan_unpins; break;
                 default: break;
                 }
             }
@@ -6545,7 +6554,11 @@ static int lsdrm_sysctl_pci_diag SYSCTL_HANDLER_ARGS {
 }
 
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_submits,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 9,  lsdrm_sysctl_stat, "IU", "LsDRM total Ring0 submits");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 10, lsdrm_sysctl_stat, "IU", "LsDRM active cross-process shared VRAM IOSurfaces");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surfs,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 10, lsdrm_sysctl_stat, "IU", "LsDRM active cross-process shared VRAM IOSurfaces");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surf_mb,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 34, lsdrm_sysctl_stat, "IU", "LsDRM active shared VRAM IOSurfaces total MiB");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_orphan_cnt, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 35, lsdrm_sysctl_stat, "IU", "LsDRM kernel-pinned shared IOSurfaces with zero VM BO refs (refcount==1)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_orphan_mb,  CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 36, lsdrm_sysctl_stat, "IU", "LsDRM kernel-pinned orphan shared IOSurfaces total MiB (refcount==1)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_orphan_unpins,     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 37, lsdrm_sysctl_stat, "IU", "LsDRM non-blocking orphan shared IOSurface VRAM reclaims");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ring_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 11, lsdrm_sysctl_stat, "IU", "LsDRM Ring0 head space backpressure waits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_kcmd_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 12, lsdrm_sysctl_stat, "IU", "LsDRM kcmd slot retirement waits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_procid_waits, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 13, lsdrm_sysctl_stat, "IU", "LsDRM hw procid eviction fence waits");
@@ -6804,6 +6817,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_ring_busy);
         sysctl_register_oid(&sysctl__debug_lsdrm_submits);
         sysctl_register_oid(&sysctl__debug_lsdrm_shared_surfs);
+        sysctl_register_oid(&sysctl__debug_lsdrm_shared_surf_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_shared_orphan_cnt);
+        sysctl_register_oid(&sysctl__debug_lsdrm_shared_orphan_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_orphan_unpins);
         sysctl_register_oid(&sysctl__debug_lsdrm_ring_waits);
         sysctl_register_oid(&sysctl__debug_lsdrm_kcmd_waits);
         sysctl_register_oid(&sysctl__debug_lsdrm_procid_waits);
@@ -6922,7 +6939,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.56 DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.57 OrphanSharedSurf-Stats+NonBlockingReclaim + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -6944,6 +6961,10 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ring_busy);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_submits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_surfs);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_surf_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_orphan_cnt);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_orphan_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_orphan_unpins);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ring_waits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_kcmd_waits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_procid_waits);
@@ -7072,4 +7093,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.56", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.57", lsdrm_kmod_start, lsdrm_kmod_stop) }

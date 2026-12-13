@@ -272,6 +272,11 @@ static SInt64   gCntCopyPageoffLockMiss = 0;
 static SInt64   gCntCopyPageoffNotFound = 0;
 static SInt64   gCntSurfPins     = 0;
 static SInt64   gCntSurfUnpins   = 0;
+static int      gLsAccelOrphanUnpin        = 0; /* 1.1.21 RW sysctl debug.lsaccel_orphan_unpin (default 0=OFF; -lsnoorphanunpin locks OFF) */
+static int      gLsAccelOrphanUnpinBootOff = 0;
+static SInt64   gCntVmDeallocs             = 0;
+static SInt64   gCntOrphanUnpinOk          = 0;
+static SInt64   gCntOrphanUnpinBusy        = 0;
 static int      gLsAccelGpuUtil  = 0;
 static int      gLsAccelProcSubmitters = 0;
 static IOService *volatile gLsSurfRoot = nullptr;
@@ -432,6 +437,7 @@ static inline void lsSetDictU64(OSDictionary *d, const char *key, uint64_t val) 
 
 static int lsaccelfb_sysctl SYSCTL_HANDLER_ARGS;
 static int lssurfgpu_sysctl SYSCTL_HANDLER_ARGS;
+static int lsorphanunpin_sysctl SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_headless, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelHeadless, 0, "1 = Headless Metal 3 for apps only (Stage 2)");
@@ -470,7 +476,15 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_copy_pageoff_notfound, CTLFLAG_RD | CTLFLA
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_pins, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gCntSurfPins, "Cross-process IOSurface kernel-pinned VRAM registrations");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_surf_unpins, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
-            &gCntSurfUnpins, "Cross-process IOSurface kernel-pinned VRAM unpins on resource free");
+            &gCntSurfUnpins, "Cross-process IOSurface kernel-pinned VRAM unpins (free + orphan reclaim)");
+SYSCTL_PROC(_debug, OID_AUTO, lsaccel_orphan_unpin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAccelOrphanUnpin, 0, lsorphanunpin_sysctl, "I", "1 = Reclaim orphan shared IOSurface VRAM on deallocPhysical (default 0=OFF; -lsnoorphanunpin locks OFF)");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_vm_deallocs, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntVmDeallocs, "Non-scanout shared-IOSurface LsVkVidMemory::deallocPhysical callbacks observed");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_orphan_unpin_ok, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntOrphanUnpinOk, "Orphan shared IOSurface VRAM reclaims succeeded on deallocPhysical");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaccel_orphan_unpin_busy, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntOrphanUnpinBusy, "Orphan shared IOSurface VRAM reclaims safely skipped (active BO/fence)");
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_gpu_util, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAccelGpuUtil, 0, "Real-time 7G100 GPU utilization percent (0-100)");
 SYSCTL_INT(_debug, OID_AUTO, lsaccel_proc_submitters, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -492,7 +506,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.20", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.21", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -597,6 +611,7 @@ public:
     uint64_t fBytes   = 0;
     bool     fScanout = false;
     bool     fWired   = false;
+    uint32_t fSharedSurfId = 0;
 
     bool allocPhysical() APPLE_KEXT_OVERRIDE {
         if (fScanout && fPhys && fBytes) {
@@ -620,7 +635,7 @@ public:
         }
         return false;
     }
-    void deallocPhysical() APPLE_KEXT_OVERRIDE { fWired = false; }
+    void deallocPhysical() APPLE_KEXT_OVERRIDE;
     uint64_t getPhysicalSegment(unsigned long long off, unsigned long long *a1) APPLE_KEXT_OVERRIDE {
         if (!fScanout || !fPhys || off >= fBytes) {
             if (a1) *a1 = 0;
@@ -1473,7 +1488,7 @@ public:
         return r;
     }
 
-    void unpinSharedSurf(uint32_t surfID, uint32_t plane) {
+    void unpinSharedSurfEx(uint32_t surfID, uint32_t plane, uint32_t flags) {
         if (!surfID) return;
         IOService *drm = nullptr;
         if (fLock) IOLockLock(fLock);
@@ -1488,12 +1503,22 @@ public:
                 req.abi_version = LS_DRM_UNPIN_ABI_VERSION;
                 req.surface_id  = surfID;
                 req.plane       = plane;
+                req.flags       = flags;
                 IOReturn r = drm->callPlatformFunction(sym, false, &req, nullptr, nullptr, nullptr);
                 if (sym != fSymUnpin) sym->release();
-                if (r == kIOReturnSuccess) OSAddAtomic64(1, &gCntSurfUnpins);
+                if (r == kIOReturnSuccess) {
+                    OSAddAtomic64(1, &gCntSurfUnpins);
+                    if (flags & LS_DRM_UNPIN_FLAG_ORPHAN_ONLY) OSAddAtomic64(1, &gCntOrphanUnpinOk);
+                } else if ((flags & LS_DRM_UNPIN_FLAG_ORPHAN_ONLY) && r == kIOReturnBusy) {
+                    OSAddAtomic64(1, &gCntOrphanUnpinBusy);
+                }
             }
         }
         drm->release();
+    }
+
+    void unpinSharedSurf(uint32_t surfID, uint32_t plane) {
+        unpinSharedSurfEx(surfID, plane, 0u);
     }
 
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction,
@@ -1756,6 +1781,10 @@ public:
         if (PE_parse_boot_argn("-lshwblitoff", nullptr, 0)) gLsAccelHwBlit = 0;
         if (PE_parse_boot_argn("-lscopypageoffoff", nullptr, 0)) gLsAccelCopyPageoff = 0;
         if (PE_parse_boot_argn("-lssurfgpuoff", nullptr, 0)) gSurfGpuOn = 0;
+        if (PE_parse_boot_argn("-lsnoorphanunpin", nullptr, 0)) {
+            gLsAccelOrphanUnpinBootOff = 1;
+            gLsAccelOrphanUnpin = 0;
+        }
         if (gSurfGpuOn) setProperty("NVAccelSurfaceWait", 1ULL, 32);
 
         gLsAccel = this;
@@ -1779,6 +1808,10 @@ public:
             sysctl_register_oid(&sysctl__debug_lsaccel_copy_pageoff_notfound);
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_pins);
             sysctl_register_oid(&sysctl__debug_lsaccel_surf_unpins);
+            sysctl_register_oid(&sysctl__debug_lsaccel_orphan_unpin);
+            sysctl_register_oid(&sysctl__debug_lsaccel_vm_deallocs);
+            sysctl_register_oid(&sysctl__debug_lsaccel_orphan_unpin_ok);
+            sysctl_register_oid(&sysctl__debug_lsaccel_orphan_unpin_busy);
             sysctl_register_oid(&sysctl__debug_lsaccel_gpu_util);
             sysctl_register_oid(&sysctl__debug_lsaccel_proc_submitters);
             sysctl_register_oid(&sysctl__debug_lsaccel_log_dropped);
@@ -1810,8 +1843,8 @@ public:
         fProcStatsEnabled = !PE_parse_boot_argn("-lsprocstatsoff", nullptr, 0);
         if (utilOn) startTelemetry();
         registerService();
-        LSACCEL_LOG("started v1.1.20 on 4c54:5006 (vram=%lluMiB, headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
-                    (unsigned long long)(fDetectedVramBytes >> 20), gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
+        LSACCEL_LOG("started v1.1.21 on 4c54:5006 (vram=%lluMiB, headless=%d, lsaccelfb=%d, lsaccelflip=%d, hwblit=%d, copypageoff=%d, agdc=%d, maxfb=%u, live-k5=1, lsdrm-claimed=%d, drm-proxy=0x%x, util=%d, procstats=%d, surfshare=1-pinned, orphan_unpin=%d(-lsnoorphanunpin=%d), surfgpu=%d, vsync-wait=1, zc-seed=1, symcache=1, verbose=%d)",
+                    (unsigned long long)(fDetectedVramBytes >> 20), gLsAccelHeadless, gLsAccelFb, gLsAccelFlip, gLsAccelHwBlit, gLsAccelCopyPageoff, fAgdc ? 1 : 0, kLsMaxFB, drmReady ? 1 : 0, (unsigned)LS_DRM_ACCEL_CLIENT_TYPE, utilOn ? 1 : 0, fProcStatsEnabled ? 1 : 0, gLsAccelOrphanUnpin, gLsAccelOrphanUnpinBootOff, gSurfGpuOn, lsAccelVerbose() ? 1 : 0);
         return true;
     }
 
@@ -1843,6 +1876,10 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsaccel_copy_pageoff_notfound);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_pins);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_surf_unpins);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_orphan_unpin);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_vm_deallocs);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_orphan_unpin_ok);
+            sysctl_unregister_oid(&sysctl__debug_lsaccel_orphan_unpin_busy);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_gpu_util);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_proc_submitters);
             sysctl_unregister_oid(&sysctl__debug_lsaccel_log_dropped);
@@ -2166,6 +2203,7 @@ IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool wait
             unsigned int fl = *(volatile unsigned int *)(r + kNvResFlags);
             volatile unsigned short *valid = *(unsigned short *volatile *)(r + kNvResValid);
             if (type == 0xc0u && !(fl & 0x8000u) && valid) {
+                if (vm->fSharedSurfId == 0u) vm->fSharedSurfId = req->surface_id;
                 if (res->fSharedSurfId == 0u) {
                     res->fSharedSurfId = req->surface_id;
                     req->newly_pinned  = 1u;
@@ -2187,6 +2225,16 @@ IOReturn LsVkAccel::callPlatformFunction(const OSSymbol *functionName, bool wait
         return kIOReturnSuccess;
     }
     return IOGraphicsAccelerator2::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+void LsVkVidMemory::deallocPhysical() {
+    fWired = false;
+    if (!fScanout && fSharedSurfId) {
+        OSAddAtomic64(1, &gCntVmDeallocs);
+        if (gLsAccelOrphanUnpin && !gLsAccelOrphanUnpinBootOff && gLsAccel) {
+            gLsAccel->unpinSharedSurfEx(fSharedSurfId, 0u, LS_DRM_UNPIN_FLAG_ORPHAN_ONLY);
+        }
+    }
 }
 
 void LsVkResource::free() {
@@ -2541,5 +2589,17 @@ static int lssurfgpu_sysctl SYSCTL_HANDLER_ARGS {
         IOLockWakeup(gSurfPendLock, &gSurfPend, false);
         IOLockUnlock(gSurfPendLock);
     }
+    return 0;
+}
+
+static int lsorphanunpin_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gLsAccelOrphanUnpin;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (gLsAccelOrphanUnpinBootOff) {
+        gLsAccelOrphanUnpin = 0;
+        return 0;
+    }
+    gLsAccelOrphanUnpin = v ? 1 : 0;
     return 0;
 }

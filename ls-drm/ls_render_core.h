@@ -313,6 +313,8 @@ int ls_render_surf_open_ex(ls_render_dev *dev, uint32_t surface_id, uint32_t pla
                            uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *out_flags_out);
 int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
                         uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
+#define LS_SURF_UNPIN_ORPHAN_ONLY (1u << 0) /* non-blocking: unpin ONLY if kernel_pinned==1 && refcount==1 && fences retired */
+int ls_render_surf_unpin_ex(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint32_t flags);
 int ls_render_surf_unpin(ls_render_dev *dev, uint32_t surface_id, uint32_t plane);
 void ls_render_surf_note_dirty(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t owner_id);
 int ls_render_lookup_shared_surf_ex(const ls_render_dev *dev, uint32_t surface_id, uint32_t plane,
@@ -347,6 +349,8 @@ typedef struct ls_render_diag {
     uint32_t surfshare_tiled_enabled, pageoffs_tiled;
     uint32_t evict_enabled, evict_reserve_mb, evict_cnt, evict_restore_cnt, evict_fails, evict_pad;
     uint64_t evict_bytes, evict_restore_bytes, evict_active_bytes;
+    uint32_t shared_surf_orphan_cnt, shared_surf_orphan_unpins;
+    uint64_t shared_surf_bytes, shared_surf_orphan_bytes;
 } ls_render_diag;
 
 /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */

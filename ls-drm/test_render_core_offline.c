@@ -3468,6 +3468,131 @@ int main(void) {
         if (!okac) fails++;
     }
 
+    /* CHECK AD: 1.3.57 Orphan shared IOSurface stats + non-blocking ORPHAN_ONLY reclaim */
+    {
+        int okad = 1;
+        ls_render_env envAD = env;
+        envAD.vram_reserve_low  = 32ULL << 20;
+        envAD.visual_vram_size  = 256ULL << 20;
+        envAD.total_vram_size   = 512ULL << 20;
+        envAD.now_ns_fn         = sim_ab_now_ns;
+        envAD.udelay_fn         = NULL;
+        envAD.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAD.sysmem_free_fn    = sim_ab_sys_free;
+        envAD.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAD = ls_render_create(&envAD);
+        uint32_t orphan_unpins_final = 0u;
+        if (!rAD || ls_render_hw_init(rAD) != 0) {
+            okad = 0;
+        } else {
+            const uint64_t owA = 0xAD135701ULL;
+            const uint32_t sid = 0xAD57u;
+            const uint64_t sz4 = 4ULL << 20;
+            ls_render_set_owner_proc(rAD, owA, 2057, "SourcetreeSim");
+
+            /* Tiny DMA buffer so owA can submit a Ring0 CS */
+            uint64_t dmaVa = 0;
+            {
+                ls_gem_create_uapi gd = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi md = { 0 };
+                if (ls_render_gf_ioctl(rAD, LS_GF_GEM_CREATE, &gd) != 0) okad = 0;
+                md.buffer = gd.buffer;
+                if (ls_render_gf_ioctl(rAD, LS_GF_GEM_MAP_VA, &md) != 0) okad = 0;
+                dmaVa = md.gpu_va;
+            }
+            ls_dma_info_uapi dmAD = { .dma_gpu_va = dmaVa, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi csAD;
+            memset(&csAD, 0, sizeof csAD);
+            csAD.context = 1; csAD.dma_count = 1; csAD.dma_info = (uint64_t)(uintptr_t)&dmAD;
+            volatile uint64_t *r0_f = (volatile uint64_t *)(g_vram_base + ls_render_get_fence_vram_off(rAD));
+
+            /* 1. Open shared surface (kernel_pin=1 -> refcount=2): NOT orphan, ORPHAN_ONLY must return -EBUSY */
+            uint32_t h1 = 0, outFl1 = 0;
+            uint64_t act1 = 0, origOff = 0, origSz = 0;
+            ls_surf_open_meta meta = { 0 };
+            if (ls_render_surf_open_ex(rAD, sid, 0u, sz4, 1u, &meta, &h1, &act1, &outFl1) != 0 ||
+                (outFl1 & LS_SURF_OPEN_OUT_CREATED) == 0u || act1 != sz4) okad = 0;
+            if (ls_render_lookup_shared_surf(rAD, sid, 0u, &origOff, &origSz) != 0 || origSz != sz4) okad = 0;
+
+            ls_render_diag da;
+            ls_render_get_diag(rAD, &da);
+            if (da.shared_surf_count != 1u || da.shared_surf_bytes != sz4 ||
+                da.shared_surf_orphan_cnt != 0u || da.shared_surf_orphan_bytes != 0ULL) {
+                printf("    [AD step1] cnt=%u bytes=%llu orph_cnt=%u orph_bytes=%llu\n",
+                       da.shared_surf_count, (unsigned long long)da.shared_surf_bytes,
+                       da.shared_surf_orphan_cnt, (unsigned long long)da.shared_surf_orphan_bytes);
+                okad = 0;
+            }
+            if (ls_render_surf_unpin_ex(rAD, sid, 0u, LS_SURF_UNPIN_ORPHAN_ONLY) != -EBUSY) {
+                printf("    [AD step1] ORPHAN_ONLY with active BO did not return -EBUSY!\n");
+                okad = 0;
+            }
+
+            /* 2. Submit Ring0 CS (keep fence IN-FLIGHT), mark dirty, close BO (refcount=1 -> orphan) */
+            if (ls_render_gf_ioctl(rAD, LS_GF_CS, &csAD) != 0) okad = 0;
+            ls_render_surf_note_dirty(rAD, sid, 0u, owA);
+            ls_render_gem_close(rAD, h1);
+            ls_render_get_diag(rAD, &da);
+            if (da.shared_surf_count != 1u || da.shared_surf_orphan_cnt != 1u ||
+                da.shared_surf_orphan_bytes != sz4 || da.shared_surf_bytes != sz4) {
+                printf("    [AD step2] cnt=%u orph_cnt=%u orph_bytes=%llu\n",
+                       da.shared_surf_count, da.shared_surf_orphan_cnt, (unsigned long long)da.shared_surf_orphan_bytes);
+                okad = 0;
+            }
+            /* While writer fence is in-flight, ORPHAN_ONLY MUST skip (-EBUSY) without stalling! */
+            if (ls_render_surf_unpin_ex(rAD, sid, 0u, LS_SURF_UNPIN_ORPHAN_ONLY) != -EBUSY) {
+                printf("    [AD step2] ORPHAN_ONLY with in-flight writer fence did not return -EBUSY!\n");
+                okad = 0;
+            }
+
+            /* 3. Retire Ring0 fence -> ORPHAN_ONLY MUST succeed and free High VRAM immediately! */
+            *r0_f = da.last_fence;
+            memcpy(g_mmio_base + 0x10004, &da.ring0_tail_bytes, 4);
+            if (ls_render_surf_unpin_ex(rAD, sid, 0u, LS_SURF_UNPIN_ORPHAN_ONLY) != 0) {
+                printf("    [AD step3] ORPHAN_ONLY after fence retire failed!\n");
+                okad = 0;
+            }
+            ls_render_get_diag(rAD, &da);
+            orphan_unpins_final = da.shared_surf_orphan_unpins;
+            if (da.shared_surf_count != 0u || da.shared_surf_bytes != 0ULL ||
+                da.shared_surf_orphan_cnt != 0u || da.shared_surf_orphan_bytes != 0ULL ||
+                da.shared_surf_orphan_unpins != 1u || da.invis_vram_used_bytes != 0ULL) {
+                printf("    [AD step3] post-reclaim cnt=%u bytes=%llu orph_unpins=%u invis=%llu\n",
+                       da.shared_surf_count, (unsigned long long)da.shared_surf_bytes,
+                       da.shared_surf_orphan_unpins, (unsigned long long)da.invis_vram_used_bytes);
+                okad = 0;
+            }
+
+            /* 4. Subsequent LsVkResource::free() forced unpin must return -ENOENT (no double-free) */
+            if (ls_render_surf_unpin(rAD, sid, 0u) != -ENOENT) {
+                printf("    [AD step4] duplicate forced unpin did not return -ENOENT!\n");
+                okad = 0;
+            }
+
+            /* 5. Re-open same surface_id after reclaim -> MUST set LS_SURF_OPEN_OUT_CREATED! */
+            uint32_t h2 = 0, outFl2 = 0;
+            uint64_t act2 = 0;
+            if (ls_render_surf_open_ex(rAD, sid, 0u, sz4, 1u, &meta, &h2, &act2, &outFl2) != 0 ||
+                (outFl2 & LS_SURF_OPEN_OUT_CREATED) == 0u || act2 != sz4) {
+                printf("    [AD step5] reopen after orphan reclaim did not set CREATED (fl=0x%x)\n", outFl2);
+                okad = 0;
+            }
+
+            /* 6. Clean forced unpin teardown */
+            ls_render_gem_close(rAD, h2);
+            if (ls_render_surf_unpin(rAD, sid, 0u) != 0) okad = 0;
+            ls_render_get_diag(rAD, &da);
+            if (da.shared_surf_count != 0u || da.invis_vram_used_bytes != 0ULL) okad = 0;
+
+            ls_render_release_owner(rAD, owA);
+            ls_render_destroy(rAD);
+        }
+        printf("  [CHECK AD] 1.3.57 orphan shared_surf stats + non-blocking ORPHAN_ONLY reclaim (orphan_unpins=%u): %s\n",
+               orphan_unpins_final, okad ? "PASS" : "FAIL");
+        if (!okad) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

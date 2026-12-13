@@ -383,6 +383,7 @@ struct ls_render_dev {
     int16_t        *shared_surf_buckets;
     int16_t         shared_surf_free_head;
     uint32_t        shared_surf_count;
+    uint32_t        shared_surf_orphan_unpins;
     uint64_t        pageoff_last_fence;
     uint64_t        pageoff_gce_last_fence;
     int             surfshare_tiled_enabled;
@@ -4266,6 +4267,26 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->evict_bytes             = d->evict_bytes;
     out->evict_restore_bytes     = d->evict_restore_bytes;
     out->evict_active_bytes      = d->evict_active_bytes;
+    {
+        uint32_t orphan_cnt   = 0u;
+        uint64_t ss_bytes     = 0ULL;
+        uint64_t orphan_bytes = 0ULL;
+        if (d->shared_surfs && d->shared_surf_count > 0u) {
+            for (uint32_t i = 0u; i < LS_MAX_SHARED_SURFS; i++) {
+                const ls_shared_surf *ss = &d->shared_surfs[i];
+                if (!ss->used) continue;
+                ss_bytes += ss->size;
+                if (ss->kernel_pinned && ss->refcount == 1u) {
+                    orphan_cnt++;
+                    orphan_bytes += ss->size;
+                }
+            }
+        }
+        out->shared_surf_orphan_cnt    = orphan_cnt;
+        out->shared_surf_orphan_unpins = d->shared_surf_orphan_unpins;
+        out->shared_surf_bytes         = ss_bytes;
+        out->shared_surf_orphan_bytes  = orphan_bytes;
+    }
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
@@ -5089,17 +5110,45 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     return rc;
 }
 
-int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) {
+int ls_render_surf_unpin_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint32_t flags) {
     int i = shared_surf_find_slot(d, surface_id, plane);
     if (i < 0) return -ENOENT;
-    if (!d->shared_surfs[i].kernel_pinned) return 0;
-    d->shared_surfs[i].kernel_pinned = 0;
-    shared_surf_release_ref(d, &d->shared_surfs[i]);
-    if (d->shared_surfs[i].used) {
+    ls_shared_surf *ss = &d->shared_surfs[i];
+    if (!ss->kernel_pinned) return 0;
+    if (flags & LS_SURF_UNPIN_ORPHAN_ONLY) {
+        /* 1.3.57 non-blocking orphan-only reclaim:
+         * 1. Zero VMs may hold a BO / GPUVA mapping to this VRAM (refcount == 1).
+         * 2. All GPU fences that could touch this VRAM must already be retired (no wait under lsFamLock). */
+        if (ss->refcount != 1u) return -EBUSY;
+        if (d->hw_inited) {
+            uint64_t hw_f = ls_hw_fence_now(d);
+            if (ss->last_writer_fence > hw_f) return -EBUSY;
+            if (d->pageoff_last_fence > hw_f) return -EBUSY;
+            uint32_t vkey = ss->surface_id | 0x80000000u;
+            for (int k = 0; k < LS_BLIT_SLOTS; k++) {
+                if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey &&
+                    d->blit_slots[k].last_fence > hw_f) {
+                    return -EBUSY;
+                }
+            }
+        }
+        if (d->gce_inited) {
+            uint64_t hw_f1 = ls_gce_fence_now(d);
+            if (d->pageoff_gce_last_fence > hw_f1) return -EBUSY;
+            if (d->gce_last_fence > hw_f1) return -EBUSY;
+        }
+    }
+    ss->kernel_pinned = 0;
+    shared_surf_release_ref(d, ss);
+    if (flags & LS_SURF_UNPIN_ORPHAN_ONLY) {
+        d->shared_surf_orphan_unpins++;
+        return 0;
+    }
+    if (ss->used) {
         /* Kernel IOSurface died while a dying GEM BO still holds a ref:
          * flush cached scanout blit slot (Ring0 & Ring1) and detach from hash + clear surface_id so a recycled ID cannot collide. */
         if (d->gce_inited && d->gce_last_fence > 0u) wait_ring1_fence(d, d->gce_last_fence);
-        uint32_t vkey = d->shared_surfs[i].surface_id | 0x80000000u;
+        uint32_t vkey = ss->surface_id | 0x80000000u;
         for (int k = 0; k < LS_BLIT_SLOTS; k++) {
             if (d->blit_slots[k].used && d->blit_slots[k].surf_id == vkey) {
                 wait_ring0_fence(d, d->blit_slots[k].last_fence);
@@ -5107,9 +5156,13 @@ int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) 
             }
         }
         shared_surf_hash_remove(d, (int16_t)i);
-        d->shared_surfs[i].surface_id = 0;
+        ss->surface_id = 0;
     }
     return 0;
+}
+
+int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) {
+    return ls_render_surf_unpin_ex(d, surface_id, plane, 0u);
 }
 
 void ls_render_surf_note_dirty(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint64_t owner_id) {

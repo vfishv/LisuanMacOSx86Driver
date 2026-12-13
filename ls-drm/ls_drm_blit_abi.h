@@ -20,6 +20,7 @@
 #define LS_DRM_PAGEOFF_FN_NAME       "LsDRMPageoffSurface"
 #define LS_DRM_UNPIN_ABI_VERSION     1u
 #define LS_DRM_UNPIN_FN_NAME         "LsDRMUnpinSurface"
+#define LS_DRM_UNPIN_FLAG_ORPHAN_ONLY (1u << 0) /* 1.3.57: unpin ONLY if kernel_pinned==1 && refcount==1 && all fences retired */
 #define LS_ACCEL_SURF_DIRTY_ABI_VER  1u
 #define LS_ACCEL_SURF_DIRTY_FN_NAME  "LsAccelSurfDirty"
 #define LS_ACCEL_SURF_PIN_ABI_VER    1u
@@ -62,7 +63,7 @@ typedef struct LsDRMUnpinReq {
     uint32_t abi_version;   /* LS_DRM_UNPIN_ABI_VERSION */
     uint32_t surface_id;
     uint32_t plane;
-    uint32_t reserved;
+    uint32_t flags;         /* 0 = forced unpin (resource free), LS_DRM_UNPIN_FLAG_ORPHAN_ONLY = non-blocking orphan reclaim */
 } LsDRMUnpinReq;
 
 typedef struct LsAccelSurfDirtyReq {
