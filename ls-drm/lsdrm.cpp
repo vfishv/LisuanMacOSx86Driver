@@ -304,6 +304,8 @@ static int       gSurfShareTiledEnabled = 1; /* RW sysctl debug.lsdrm_surfshare_
 static int       gSurfShareBootOff = 0; /* set by boot-arg -lssurfshareoff */
 static uint32_t  gPageoffBlits     = 0; /* RO sysctl debug.lsdrm_pageoffs */
 static uint32_t  gSurfUnpins       = 0; /* RO sysctl debug.lsdrm_unpins */
+static uint32_t  gOrphanReclaimHiMb = 4096u; /* RW sysctl debug.lsdrm_orphan_reclaim_hi_mb (1.3.58: High-VRAM MiB threshold for watermarked orphan reclaim; 0=always) */
+static uint32_t  gOrphanHiSkips     = 0;     /* RO sysctl debug.lsdrm_orphan_hi_skips (orphans kept warm below watermark) */
 static int       gFastWaitEnabled    = 1; /* RW sysctl debug.lsdrm_fastwait (1=adaptive 200us+sub-ms, 0=legacy 100us+IOSleep(1)) */
 static uint32_t  gWaitSpinHits       = 0; /* RO sysctl debug.lsdrm_wait_spin */
 static uint32_t  gWaitUsHits         = 0; /* RO sysctl debug.lsdrm_wait_us */
@@ -3674,18 +3676,35 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         if (orphanOnly && (gGpuFaulted || gUserDisabled))
             return kIOReturnBusy;
         const uint32_t coreFlags = orphanOnly ? LS_SURF_UNPIN_ORPHAN_ONLY : 0u;
+        const uint64_t minInvisBytes =
+            (orphanOnly && (req->flags & LS_DRM_UNPIN_FLAG_CHECK_WATERMARK) != 0u)
+                ? ((uint64_t)gOrphanReclaimHiMb << 20)
+                : 0ULL;
         int rc = -ENOENT;
         IOLockLock(gLock);
         {
             LsDRMSlot &sl = gSlots[fSlot];
             if (sl.used && !sl.gone && sl.rdev) {
-                rc = ls_render_surf_unpin_ex(sl.rdev, req->surface_id, req->plane, coreFlags);
-                if (rc == 0) gSurfUnpins++;
+                bool isScanoutSurf = false;
+                if (orphanOnly) {
+                    isScanoutSurf = lsdrm_is_scanout_surf_locked(sl, req->surface_id);
+                    for (int k = 0; !isScanoutSurf && k < kMaxScanoutSurfs; k++) {
+                        if (sl.vramSurfs[k].used && sl.vramSurfs[k].surfaceId == req->surface_id)
+                            isScanoutSurf = true;
+                    }
+                }
+                if (isScanoutSurf) {
+                    rc = -EBUSY;
+                } else {
+                    rc = ls_render_surf_unpin_opt(sl.rdev, req->surface_id, req->plane, coreFlags, minInvisBytes);
+                    if (rc == 0) gSurfUnpins++;
+                    else if (rc == -EAGAIN) gOrphanHiSkips++;
+                }
             }
         }
         IOLockUnlock(gLock);
         if (rc == 0) return kIOReturnSuccess;
-        return (rc == -EBUSY) ? kIOReturnBusy : kIOReturnNotFound;
+        return (rc == -EBUSY || rc == -EAGAIN) ? kIOReturnBusy : kIOReturnNotFound;
     }
     return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
@@ -6037,6 +6056,18 @@ static int lsdrm_sysctl_evict_reserve_mb SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_orphan_hi_mb SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (int)gOrphanReclaimHiMb;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0) val = 0;
+    if (val > 16384) val = 16384;
+    gOrphanReclaimHiMb = (uint32_t)val;
+    LSDRM_LOG("debug.lsdrm_orphan_reclaim_hi_mb set to %u", gOrphanReclaimHiMb);
+    return 0;
+}
+
 static int lsdrm_sysctl_cg SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     int val = (gCgBootOff != 0) ? 0 : gCgEnabled;
@@ -6559,6 +6590,8 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_surf_mb,    CTLTYPE_INT | CTLFLAG_RD 
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_orphan_cnt, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 35, lsdrm_sysctl_stat, "IU", "LsDRM kernel-pinned shared IOSurfaces with zero VM BO refs (refcount==1)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_shared_orphan_mb,  CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 36, lsdrm_sysctl_stat, "IU", "LsDRM kernel-pinned orphan shared IOSurfaces total MiB (refcount==1)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_orphan_unpins,     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 37, lsdrm_sysctl_stat, "IU", "LsDRM non-blocking orphan shared IOSurface VRAM reclaims");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_orphan_reclaim_hi_mb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_orphan_hi_mb, "I", "High-VRAM MiB watermark for watermarked orphan shared IOSurface reclaim (0=always, default 4096)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_orphan_hi_skips,   CTLFLAG_RD | CTLFLAG_LOCKED, &gOrphanHiSkips, 0, "LsDRM orphan shared IOSurfaces kept warm because High VRAM was below watermark");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ring_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 11, lsdrm_sysctl_stat, "IU", "LsDRM Ring0 head space backpressure waits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_kcmd_waits,   CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 12, lsdrm_sysctl_stat, "IU", "LsDRM kcmd slot retirement waits");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_procid_waits, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 13, lsdrm_sysctl_stat, "IU", "LsDRM hw procid eviction fence waits");
@@ -6821,6 +6854,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_shared_orphan_cnt);
         sysctl_register_oid(&sysctl__debug_lsdrm_shared_orphan_mb);
         sysctl_register_oid(&sysctl__debug_lsdrm_orphan_unpins);
+        sysctl_register_oid(&sysctl__debug_lsdrm_orphan_reclaim_hi_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_orphan_hi_skips);
         sysctl_register_oid(&sysctl__debug_lsdrm_ring_waits);
         sysctl_register_oid(&sysctl__debug_lsdrm_kcmd_waits);
         sysctl_register_oid(&sysctl__debug_lsdrm_procid_waits);
@@ -6939,8 +6974,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.57 OrphanSharedSurf-Stats+NonBlockingReclaim + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.58 OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -6965,6 +7000,8 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_orphan_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_shared_orphan_mb);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_orphan_unpins);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_orphan_reclaim_hi_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_orphan_hi_skips);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ring_waits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_kcmd_waits);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_procid_waits);
@@ -7093,4 +7130,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.57", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.58", lsdrm_kmod_start, lsdrm_kmod_stop) }

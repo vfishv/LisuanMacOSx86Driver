@@ -20,7 +20,8 @@
 #define LS_DRM_PAGEOFF_FN_NAME       "LsDRMPageoffSurface"
 #define LS_DRM_UNPIN_ABI_VERSION     1u
 #define LS_DRM_UNPIN_FN_NAME         "LsDRMUnpinSurface"
-#define LS_DRM_UNPIN_FLAG_ORPHAN_ONLY (1u << 0) /* 1.3.57: unpin ONLY if kernel_pinned==1 && refcount==1 && all fences retired */
+#define LS_DRM_UNPIN_FLAG_ORPHAN_ONLY     (1u << 0) /* 1.3.57: unpin ONLY if kernel_pinned==1 && refcount==1 && all fences retired */
+#define LS_DRM_UNPIN_FLAG_CHECK_WATERMARK (1u << 1) /* 1.3.58: with ORPHAN_ONLY, skip (-EAGAIN->kIOReturnBusy) while High VRAM < watermark */
 #define LS_ACCEL_SURF_DIRTY_ABI_VER  1u
 #define LS_ACCEL_SURF_DIRTY_FN_NAME  "LsAccelSurfDirty"
 #define LS_ACCEL_SURF_PIN_ABI_VER    1u

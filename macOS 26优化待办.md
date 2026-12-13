@@ -1,8 +1,8 @@
 # Lisuan LX 7G100 — macOS 26 (Tahoe) 优化与待办清单
 
-> **创建日期**：2026-12-08（最近更新：2026-12-10）  
+> **创建日期**：2026-12-08（最近更新：2026-12-13）  
 > **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
-> **基准提交**：`cb2af60`（`main`）  
+> **基准提交**：`f26fc67`（`main`）  
 > **关联文档**：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -23,11 +23,11 @@
 | 组件 / 验收项 | 版本 / UUID / 实测数据 | 状态 |
 |---|---|---|
 | 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
-| `LsDRM.kext` | `1.3.56` (`B800FCE4-ACBB-32B7-BEC9-5D48A5664FAD`)（含 64 MiB 页表池 + 双卡软停用 + 内核故障熔断） | ✅ 加载正常 |
-| `LsAccel.kext` | `1.1.19` (`534DF508-915D-3D04-8E46-F9EF52C06E83`) / 磁盘最新 `1.1.20`（动态显存探测） | ✅ 加载正常 |
-| `LsGopFB.kext` | `1.2.24` (`E8998EDE-25A2-387B-9B9E-CBBFDA80FE17`) / 磁盘最新 `1.2.25`（动态显存探测） | ✅ 加载正常 |
+| `LsDRM.kext` | `1.3.58` (`64AF958A-EB56-36C7-ACD7-4812B2DEAE68`)（含 64 MiB 页表池 + 双卡软停用 + 内核故障熔断 + 共享 `IOSurface` 孤立显存遥测、非阻塞 `ORPHAN_ONLY` 回收通道、4 GiB 水位门控与 scanout 双重保护） | ✅ 加载正常 |
+| `LsAccel.kext` | `1.1.22` (`3BE5A5A0-9FF3-322F-99AE-0C386E2EDA6E`)（动态显存探测 + 孤立显存回收位掩码 `deallocPhysical(1) / pageoff(2) / setPurgeable(4)`，冷启默认 `0`，实机 `=7` 全通） | ✅ 加载正常 |
+| `LsGopFB.kext` | `1.2.26` (`152BB826-30CB-3DF9-9E6C-2C8CFD28ABA6`)（动态显存探测 + 硬件光标保护） | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
-| `NVMTLDriver.bundle` | `55F99AB0-24B4-3262-9E50-CD47F5809D1B` + `libvulkan_lisuan D6CADC4D`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` XMM 清零 + `/etc/os-release` 静默零杂音 + 两轮高 Draw-Call 通用热路径加速） | ✅ 加载正常 |
+| `NVMTLDriver.bundle` | `BAD7A694-176B-3F2B-B8D3-99D9877BB745` + `libvulkan_lisuan 81568325`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` + ELF 加载加速 + 两轮高 Draw-Call 热路径优化 + 阶段 0 `SURF_OPEN newly_created` 防旧 `NVMTLVramAt` 假命中护栏） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
 | DP 原生硬件音频 | `DELL U2725QE`（`Lisuan Tech` · 48 kHz · DisplayPort）自动上线 | ✅ 通过 |
 | Metal / WS 预检 | `26.7.3` 下 `stage2_metal_test --ws-preflight` 连续 3 轮 **9/9 ALL PASS (`failures=0`)**，`[WS-5]` 峰值 **`2823.8 FPS`**（`Boost=OFF`）；5s 桌面合成 `zc_blits_tiled = 307/307 (100%)`、`pageoffs=0` | ✅ 通过 |
@@ -258,6 +258,19 @@
     - `ProcB` 高速显存命中由换出前 `9/20`（11 块掉到 `0.89 GB/s` SysMem）提升至 **`19/19`（`9.23..33.33 GB/s`，均速 `23.50 GB/s`，约 26× 提升）**；
     - 两进程两轮唤醒校验全部 **`bufErrs=0`（2×1,245,184 页）+ `texErrs=0`（2×67,108,864 像素）**，换回后显存带宽 **`49.79–78.42 GB/s`**；
     - 全程 **`mhb_pf=0`、`mhb_cl_ill=0`、`reset_count=0`、`banned_vms=0`、`syncobj_timeouts=0`**，退出后无显存/SysMem 泄漏，压测后 `--ws-preflight` **9/9 ALL PASS**、`test_metal4` **20/20 PASS**。
+- [x] **共享 `IOSurface` 孤立 High-VRAM 自动回收 — 阶段 0 / 1 / 2 全部实机验通（2026-12-13 `LsDRM 1.3.58` + `LsAccel 1.1.22` ✅）**
+  - **背景与实机归因（2026-12-13）**：实机排查 7G100 高显存占用（峰值 `10.56 GiB / 12 GiB`）证实并非僵尸进程泄漏（51/51 PID 均存活），而是后台 App 持有的内核 `kernel_pinned` 共享 `IOSurface` 长期不释放 High VRAM（例：Sourcetree 独占 `1,088` 张 / `4.0 GiB`，其中 `3.2 GiB` 在 macOS RAM 已标 `EMPTY`；DockHelper 占 `84` 张 / `1.8 GiB`）。常规空载开机即测得 `224–273` 张（`1,733–2,761 MiB`）共享 surface，其中 **`44–56` 张（`575–1,070 MiB`，占 ~25–37%）**已处于无任何进程映射 BO 的孤立态（`refcount == 1 && kernel_pinned == 1`）；实机 `vmmap` 进一步捕获 `Sourcetree`（`25` 张 `37.1 MiB`）与 `WebKit.GPU`（`50` 张 `68.6 MiB`）的 `WebKit LayerBacking` 均处于 `PURGE=V (resident=0K)`。
+  - **分阶段实现（每步均有反汇编/实测依据，零新增外部缺失符号）**：
+    1. **阶段 0（`a42c54b`，纯用户态）**：`libvulkan_lisuan.dylib`（`81568325`）+ `NVMTLDriver.bundle`（`BAD7A694`）透传 `SURF_OPEN_V2` 的 `LS_SURF_OPEN_OUT_CREATED`，新分配共享显存时自动使残留 `NVMTLVramAt:p0` 失效并保持 `gen` 单调递增，杜绝回收重开后跳过 SysMem 同步（`test_surfshare_2proc` Case 7 由 `4096/4096 FAIL → PASS`，14/14 全通）；
+    2. **阶段 1（`f26fc67`，`LsDRM 1.3.57` + `LsAccel 1.1.21`）**：实现严格非阻塞的 `LS_DRM_UNPIN_FLAG_ORPHAN_ONLY` 回收通道（仅当 `kernel_pinned == 1 && refcount == 1` 且 Ring0/Ring1/writer/blit fence 全退休时释放，否则不睡眠直返 `-EBUSY`）与 8 项遥测/开关 sysctl；
+    3. **阶段 2（`LsDRM 1.3.58` `64AF958A` + `LsAccel 1.1.22` `3BE5A5A0`）**：离线反汇编 `macOS 26.7.3` `BootKernelExtensions.kc` / `SystemKernelExtensions.kc` 实锤 `IOSurface::setPurgeable(Empty)` 在独显 `testb $0x4, 0xc(vidmem)` 分支跳过 `vidmem->setPurgeable(4)`，而 **`IOSurface::setPurgeable(Volatile)`（`state=1→3`）**直通虚函数 `LsVkVidMemory::setPurgeable(3, &old)`（`0x14b8af35`，校验 `%eax == 0`），且 `__ZTV16IOAccelVidMemory + 0x170` 逐字节指向 `IOAccelVidMemory::setPurgeable`（`0x14bbafc6`）。据此落地：① `LsDRM 1.3.58` 增加 `LS_DRM_UNPIN_FLAG_CHECK_WATERMARK` 水位门控（`debug.lsdrm_orphan_reclaim_hi_mb` 默认 `4096` MiB，低水位返回 `-EAGAIN` 保留缓存零重绘，`debug.lsdrm_orphan_hi_skips` 计数）与 `lsdrm_is_scanout_surf_locked()` / `sl.vramSurfs` 双重 scanout 豁免；② `LsAccel 1.1.22` 将 `debug.lsaccel_orphan_unpin` 升级为位掩码（默认 `0`、`-lsnoorphanunpin` 启动锁死 `0`：`1`=deallocPhysical、`2`=`LsVkResource::pageoff()` 成功后回收并清 `valid[6] &= ~1u`、`4`=`LsVkVidMemory::setPurgeable(3)` 回收并升格 `3→4 EMPTY` 尾调基类 `unwire()` 返回 `%eax=0`）。
+  - **实机验收（macOS 26.7.3，离线 `CHECK A..AE` 0 failures + `otool -tvV` ABI 尾调验证 + 冷启动分项全通 ✅）**：
+    - `CASE WM`（水位保护 `hi_mb=6336 > invis=4288`）：`hi_skips=+1`、`purge_ok=+0`、`old2=1 (Volatile)`、`badRead=0`（419 万像素全精确）；
+    - `CASE A`（`pageoff` 回收 `orphan_unpin=2, hi_mb=0`）：`po_unpin_ok=+1`、`orphan_unpins=+1`、**`orph_mb 1094→1078 (-16 MiB)`**、`badCpu=0`、阶段 0 重开 `badReopen=0`；
+    - `CASE B1`（GPU 脏孤立 `Volatile→Empty`，`orphan_unpin=4, hi_mb=0`）：`purge_ok=+1`、`orphan_unpins=+1`、**`orph_mb 1094→1078 (-16 MiB)`**、`NonVolatile` 精确返回 **`old2=2 (EMPTY)`**、重绑重画 `badRedraw=0`；
+    - `CASE B2`（SysMem 有效孤立 `Volatile`）：`purge_ok=+1`、`old2=1 (Volatile)`、阶段 0 重开 `badFirst=0 / badReload=0`；
+    - `CASE B3`（活跃 `MTLTexture` 保护）：`purge_busy=+1`、`purge_ok=+0`、`old2=1`、`badRead=0`；
+    - 生产态（`orphan_unpin=7, hi_mb=4096`）：`test_surfshare_2proc` **14/14 ALL PASS**、`stage2_metal_test --ws-preflight` **9/9 ALL PASS**，实机桌面 10 秒即观测到真实应用触发 `purge_unpin_busy: 9→35` 且零闪烁/零花屏，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0 / faulted=0 / pageoff_fail=0`。（后续低优观察项：长跑观察 Sourcetree / 浏览器后台清理触发的 `purge_unpin_ok` 累积效果，再决定是否将冷启默认开关由 `0` 改为 `7` 或评估 `g_ic` 2 秒过期后的联动回收。）
 - [ ] **MMU 稀疏显存（`LS_GF_UPDATE_GPUVA`）**
   - 补实 `ls_render_core.c` 中空桩的 `LS_GF_UPDATE_GPUVA` 动态 L2 PTE 绑定/解绑，同步解锁 Metal 3 `MTLSparseTexture`、Metal 4 队列级 `updateTextureMappings` / `updateBufferMappings`（`NVMTLMetal4.m:631-634`）以及 macOS 26.4 Placement Sparse。
 - [ ] **VPU ↔ GPU 零拷贝直通、VPU 真 MSI 中断唤醒与第 3 条硬件环 VEM（`RB_INDEX_VEM = 2`）**
@@ -299,6 +312,8 @@ system_profiler SPAudioDataType | grep -E 'Lisuan|DELL|HD270|SampleRate|Transpor
 /Applications/LisuanMonitor.app/Contents/MacOS/LisuanMonitor --once
 sysctl debug.lsaccel_frames_ok debug.lsaccel_hwblits debug.lsaccel_flips \
        debug.lsdrm_gce_blits debug.lsdrm_zc_blits debug.lsdrm_surfshare debug.lsdrm_pageoffs_tiled \
+       debug.lsdrm_shared_surfs debug.lsdrm_shared_surf_mb debug.lsdrm_shared_orphan_cnt debug.lsdrm_shared_orphan_mb debug.lsdrm_orphan_unpins debug.lsdrm_orphan_reclaim_hi_mb debug.lsdrm_orphan_hi_skips \
+       debug.lsaccel_orphan_unpin debug.lsaccel_vm_deallocs debug.lsaccel_orphan_unpin_ok debug.lsaccel_orphan_unpin_busy debug.lsaccel_pageoff_unpin_ok debug.lsaccel_pageoff_unpin_busy debug.lsaccel_purge_unpin_ok debug.lsaccel_purge_unpin_busy \
        debug.lsdrm_pub_cache_hits debug.lsdrm_pub_cache_misses \
        debug.lsdrm_msi_vecs debug.lsdrm_vpu_dec_jobs debug.lsdrm_vpu_enc_jobs \
        debug.lsdrm_vpu_err_resets debug.lsdrm_mhb_pf debug.lsdrm_mhb_cl_ill debug.lsdrm_reset_count

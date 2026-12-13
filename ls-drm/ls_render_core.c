@@ -5110,16 +5110,19 @@ int ls_render_surf_open(ls_render_dev *d, uint32_t surface_id, uint32_t plane, u
     return rc;
 }
 
-int ls_render_surf_unpin_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint32_t flags) {
+int ls_render_surf_unpin_opt(ls_render_dev *d, uint32_t surface_id, uint32_t plane,
+                             uint32_t flags, uint64_t min_invis_bytes) {
     int i = shared_surf_find_slot(d, surface_id, plane);
     if (i < 0) return -ENOENT;
     ls_shared_surf *ss = &d->shared_surfs[i];
     if (!ss->kernel_pinned) return 0;
     if (flags & LS_SURF_UNPIN_ORPHAN_ONLY) {
-        /* 1.3.57 non-blocking orphan-only reclaim:
+        /* 1.3.57/1.3.58 non-blocking orphan-only reclaim:
          * 1. Zero VMs may hold a BO / GPUVA mapping to this VRAM (refcount == 1).
-         * 2. All GPU fences that could touch this VRAM must already be retired (no wait under lsFamLock). */
+         * 2. Optional High-VRAM watermark: keep warm below threshold (-EAGAIN) to avoid needless repaints.
+         * 3. All GPU fences that could touch this VRAM must already be retired (no wait under lsFamLock). */
         if (ss->refcount != 1u) return -EBUSY;
+        if (min_invis_bytes > 0ULL && d->invis_vram_used < min_invis_bytes) return -EAGAIN;
         if (d->hw_inited) {
             uint64_t hw_f = ls_hw_fence_now(d);
             if (ss->last_writer_fence > hw_f) return -EBUSY;
@@ -5161,8 +5164,12 @@ int ls_render_surf_unpin_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plan
     return 0;
 }
 
+int ls_render_surf_unpin_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint32_t flags) {
+    return ls_render_surf_unpin_opt(d, surface_id, plane, flags, 0ULL);
+}
+
 int ls_render_surf_unpin(ls_render_dev *d, uint32_t surface_id, uint32_t plane) {
-    return ls_render_surf_unpin_ex(d, surface_id, plane, 0u);
+    return ls_render_surf_unpin_opt(d, surface_id, plane, 0u, 0ULL);
 }
 
 void ls_render_surf_note_dirty(ls_render_dev *d, uint32_t surface_id, uint32_t plane, uint64_t owner_id) {

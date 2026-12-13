@@ -314,6 +314,7 @@ int ls_render_surf_open_ex(ls_render_dev *dev, uint32_t surface_id, uint32_t pla
 int ls_render_surf_open(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t req_size,
                         uint32_t kernel_pin, uint32_t *handle_out, uint64_t *actual_size_out, uint32_t *created_out);
 #define LS_SURF_UNPIN_ORPHAN_ONLY (1u << 0) /* non-blocking: unpin ONLY if kernel_pinned==1 && refcount==1 && fences retired */
+int ls_render_surf_unpin_opt(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint32_t flags, uint64_t min_invis_bytes);
 int ls_render_surf_unpin_ex(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint32_t flags);
 int ls_render_surf_unpin(ls_render_dev *dev, uint32_t surface_id, uint32_t plane);
 void ls_render_surf_note_dirty(ls_render_dev *dev, uint32_t surface_id, uint32_t plane, uint64_t owner_id);

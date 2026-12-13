@@ -3593,6 +3593,85 @@ int main(void) {
         if (!okad) fails++;
     }
 
+    /* CHECK AE: 1.3.58 Watermarked orphan reclaim (-EAGAIN below hi_mb, frees at/above hi_mb or min=0) */
+    {
+        int okae = 1;
+        ls_render_env envAE = env;
+        envAE.vram_reserve_low  = 32ULL << 20;
+        envAE.visual_vram_size  = 256ULL << 20;
+        envAE.total_vram_size   = 512ULL << 20;
+        envAE.now_ns_fn         = sim_ab_now_ns;
+        envAE.udelay_fn         = NULL;
+        envAE.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAE.sysmem_free_fn    = sim_ab_sys_free;
+        envAE.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAE = ls_render_create(&envAE);
+        uint32_t unpins_ae = 0u;
+        if (!rAE || ls_render_hw_init(rAE) != 0) {
+            okae = 0;
+        } else {
+            const uint64_t ow = 0xAE135801ULL;
+            const uint32_t sid1 = 0xAE01u, sid2 = 0xAE02u;
+            const uint64_t sz4 = 4ULL << 20;
+            ls_surf_open_meta meta = { 0 };
+            ls_render_set_owner_proc(rAE, ow, 2058, "WatermarkSim");
+
+            /* 1. Open sid1 (4 MiB), keep BO active -> even below 8 MiB watermark, active BO MUST return -EBUSY (not -EAGAIN) */
+            uint32_t h1 = 0, fl1 = 0; uint64_t act1 = 0;
+            if (ls_render_surf_open_ex(rAE, sid1, 0u, sz4, 1u, &meta, &h1, &act1, &fl1) != 0) okae = 0;
+            if (ls_render_surf_unpin_opt(rAE, sid1, 0u, LS_SURF_UNPIN_ORPHAN_ONLY, 8ULL << 20) != -EBUSY) {
+                printf("    [AE step1] active BO did not return -EBUSY!\n");
+                okae = 0;
+            }
+
+            /* 2. Close BO -> sid1 becomes 4 MiB orphan. Watermark 8 MiB -> MUST return -EAGAIN and keep VRAM intact */
+            ls_render_gem_close(rAE, h1);
+            if (ls_render_surf_unpin_opt(rAE, sid1, 0u, LS_SURF_UNPIN_ORPHAN_ONLY, 8ULL << 20) != -EAGAIN) {
+                printf("    [AE step2] orphan below 8MiB watermark did not return -EAGAIN!\n");
+                okae = 0;
+            }
+            ls_render_diag dae;
+            ls_render_get_diag(rAE, &dae);
+            if (dae.shared_surf_count != 1u || dae.shared_surf_orphan_cnt != 1u ||
+                dae.invis_vram_used_bytes != sz4 || dae.shared_surf_orphan_unpins != 0u) {
+                printf("    [AE step2] VRAM changed under watermark! cnt=%u invis=%llu unpins=%u\n",
+                       dae.shared_surf_count, (unsigned long long)dae.invis_vram_used_bytes, dae.shared_surf_orphan_unpins);
+                okae = 0;
+            }
+
+            /* 3. Open sid2 (4 MiB) -> total High VRAM reaches 8 MiB (>= 8 MiB watermark).
+             *    Now sid1 orphan reclaim with 8 MiB watermark MUST succeed and free 4 MiB! */
+            uint32_t h2 = 0, fl2 = 0; uint64_t act2 = 0;
+            if (ls_render_surf_open_ex(rAE, sid2, 0u, sz4, 1u, &meta, &h2, &act2, &fl2) != 0) okae = 0;
+            if (ls_render_surf_unpin_opt(rAE, sid1, 0u, LS_SURF_UNPIN_ORPHAN_ONLY, 8ULL << 20) != 0) {
+                printf("    [AE step3] orphan at 8MiB watermark did not reclaim!\n");
+                okae = 0;
+            }
+            ls_render_get_diag(rAE, &dae);
+            if (dae.shared_surf_count != 1u || dae.invis_vram_used_bytes != sz4 ||
+                dae.shared_surf_orphan_unpins != 1u) {
+                printf("    [AE step3] post-reclaim state wrong: cnt=%u invis=%llu unpins=%u\n",
+                       dae.shared_surf_count, (unsigned long long)dae.invis_vram_used_bytes, dae.shared_surf_orphan_unpins);
+                okae = 0;
+            }
+
+            /* 4. Close sid2 BO (now 4 MiB orphan < 8 MiB) -> 8 MiB returns -EAGAIN, min=0 immediately reclaims to 0! */
+            ls_render_gem_close(rAE, h2);
+            if (ls_render_surf_unpin_opt(rAE, sid2, 0u, LS_SURF_UNPIN_ORPHAN_ONLY, 8ULL << 20) != -EAGAIN) okae = 0;
+            if (ls_render_surf_unpin_opt(rAE, sid2, 0u, LS_SURF_UNPIN_ORPHAN_ONLY, 0ULL) != 0) okae = 0;
+            ls_render_get_diag(rAE, &dae);
+            unpins_ae = dae.shared_surf_orphan_unpins;
+            if (dae.shared_surf_count != 0u || dae.invis_vram_used_bytes != 0ULL || unpins_ae != 2u) okae = 0;
+
+            ls_render_release_owner(rAE, ow);
+            ls_render_destroy(rAE);
+        }
+        printf("  [CHECK AE] 1.3.58 watermarked orphan reclaim (below=-EAGAIN, at/above=0, unpins=%u): %s\n",
+               unpins_ae, okae ? "PASS" : "FAIL");
+        if (!okae) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),
