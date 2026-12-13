@@ -54,9 +54,42 @@ struct elfhost_module {
     uint8_t *base; size_t span;
     const Phdr *phdr; uint16_t phnum;
     const Sym *dynsym; size_t nsym; const char *dynstr;
+    uint32_t *exp_idx; size_t exp_mask;
     const uint8_t *tls_init; size_t tls_filesz, tls_memsz, tls_align; size_t id; pthread_key_t tls_key;
     int unresolved;
 };
+
+static uint32_t fnv1a_str(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void *g_rt_cxx;
+static void *g_rt_gcc;
+static void *g_rt_sys;
+static void *g_rt_abi;
+static void *g_rt_lcx;
+static void *g_rt_expat;
+static void *g_rt_z;
+
+void elfhost_set_rt_handles(void *h_cxx, void *h_gcc, void *h_sys, void *h_expat) {
+    if (h_cxx)   g_rt_cxx   = h_cxx;
+    if (h_gcc)   g_rt_gcc   = h_gcc;
+    if (h_sys)   g_rt_sys   = h_sys;
+    if (h_expat) g_rt_expat = h_expat;
+}
+
+static void refresh_rt_handles(void) {
+    if (!g_rt_sys)   g_rt_sys   = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_NOLOAD);
+    if (!g_rt_abi)   g_rt_abi   = dlopen("/usr/lib/libc++abi.dylib",   RTLD_LAZY | RTLD_NOLOAD);
+    if (!g_rt_lcx)   g_rt_lcx   = dlopen("/usr/lib/libc++.1.dylib",    RTLD_LAZY | RTLD_NOLOAD);
+    if (!g_rt_expat) g_rt_expat = dlopen("/usr/lib/libexpat.1.dylib",  RTLD_LAZY | RTLD_NOLOAD);
+    if (!g_rt_z)     g_rt_z     = dlopen("/usr/lib/libz.1.dylib",      RTLD_LAZY | RTLD_NOLOAD);
+}
 
 #define MAXMOD 32
 static elfhost_module *g_mods[MAXMOD]; static size_t g_nmod;
@@ -134,7 +167,45 @@ static elfhost_module *find_loaded(const char *file) {
     return NULL;
 }
 static int is_module(const void *h) { for (size_t i = 0; i < g_nmod; i++) if (g_mods[i] == h) return 1; return 0; }
+static void build_module_exports(elfhost_module *m) {
+    size_t nexp = 0;
+    for (size_t i = 1; i < m->nsym; i++) {
+        const Sym *s = &m->dynsym[i];
+        if (s->shndx && (s->info >> 4) != 0) nexp++;
+    }
+    if (nexp == 0) return;
+    size_t cap = 64;
+    while (cap < nexp * 2) cap <<= 1;
+    uint32_t *ht = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!ht) return;
+    size_t mask = cap - 1;
+    for (size_t i = 1; i < m->nsym; i++) {
+        const Sym *s = &m->dynsym[i];
+        if (!s->shndx || (s->info >> 4) == 0) continue;
+        const char *nm = m->dynstr + s->name;
+        size_t slot = fnv1a_str(nm) & mask;
+        while (ht[slot]) {
+            const Sym *cur = &m->dynsym[ht[slot]];
+            if (!strcmp(m->dynstr + cur->name, nm)) goto dup;
+            slot = (slot + 1) & mask;
+        }
+        ht[slot] = (uint32_t)i;
+    dup:;
+    }
+    m->exp_idx  = ht;
+    m->exp_mask = mask;
+}
 static void *module_export(elfhost_module *m, const char *name) {
+    if (m->exp_idx) {
+        size_t slot = fnv1a_str(name) & m->exp_mask;
+        for (;;) {
+            uint32_t idx = m->exp_idx[slot];
+            if (!idx) return NULL;
+            const Sym *s = &m->dynsym[idx];
+            if (!strcmp(m->dynstr + s->name, name)) return m->base + s->value;
+            slot = (slot + 1) & m->exp_mask;
+        }
+    }
     for (size_t i = 1; i < m->nsym; i++) {
         const Sym *s = &m->dynsym[i];
         if (s->shndx && (s->info >> 4) != 0 && !strcmp(m->dynstr + s->name, name)) return m->base + s->value;
@@ -323,13 +394,75 @@ static const binding g_bind[] = {
 };
 static const char *const g_weak_null[] = { "__gmon_start__", "_ITM_deregisterTMCloneTable", "_ITM_registerTMCloneTable" };
 
-static void *resolve_name(const char *name) {
+#define BIND_HT_SIZE 128u
+#define BIND_HT_MASK (BIND_HT_SIZE - 1u)
+static uint16_t g_bind_ht[BIND_HT_SIZE];
+static pthread_once_t g_bind_ht_once = PTHREAD_ONCE_INIT;
+static void bind_ht_init(void) {
+    _Static_assert(sizeof g_bind / sizeof g_bind[0] < BIND_HT_SIZE, "BIND_HT_SIZE too small");
+    for (size_t i = 0; i < sizeof g_bind / sizeof g_bind[0]; i++) {
+        size_t slot = fnv1a_str(g_bind[i].name) & BIND_HT_MASK;
+        while (g_bind_ht[slot]) slot = (slot + 1) & BIND_HT_MASK;
+        g_bind_ht[slot] = (uint16_t)(i + 1);
+    }
+}
+
+static void *bind_lookup(const char *name) {
+    pthread_once(&g_bind_ht_once, bind_ht_init);
+    size_t slot = fnv1a_str(name) & BIND_HT_MASK;
+    for (;;) {
+        uint16_t idx = g_bind_ht[slot];
+        if (!idx) return NULL;
+        if (!strcmp(g_bind[idx - 1].name, name)) return g_bind[idx - 1].addr;
+        slot = (slot + 1) & BIND_HT_MASK;
+    }
+}
+
+static void *resolve_host_dlsym(const char *name) {
+    void *p = NULL;
+    if (name[0] == '_' && name[1] == 'Z') {
+        if (!p && g_rt_abi) p = dlsym(g_rt_abi, name);
+        if (!p && g_rt_lcx) p = dlsym(g_rt_lcx, name);
+        if (!p && g_rt_cxx) p = dlsym(g_rt_cxx, name);
+    } else if (name[0] == '_' && name[1] == '_') {
+        if (!p && g_rt_sys) p = dlsym(g_rt_sys, name);
+        if (!p && g_rt_abi) p = dlsym(g_rt_abi, name);
+        if (!p && g_rt_cxx) p = dlsym(g_rt_cxx, name);
+        if (!p && g_rt_gcc) p = dlsym(g_rt_gcc, name);
+    } else if (name[0] == '_' && !strncmp(name, "_Unwind_", 8)) {
+        if (!p && g_rt_sys) p = dlsym(g_rt_sys, name);
+        if (!p && g_rt_gcc) p = dlsym(g_rt_gcc, name);
+    } else if (name[0] == 'X' && !strncmp(name, "XML_", 4)) {
+        if (!p && g_rt_expat) p = dlsym(g_rt_expat, name);
+        if (!p && g_rt_sys)   p = dlsym(g_rt_sys, name);
+    } else {
+        if (!p && g_rt_sys)   p = dlsym(g_rt_sys, name);
+        if (!p && g_rt_gcc)   p = dlsym(g_rt_gcc, name);
+        if (!p && g_rt_cxx)   p = dlsym(g_rt_cxx, name);
+        if (!p && g_rt_expat) p = dlsym(g_rt_expat, name);
+        if (!p && g_rt_z)     p = dlsym(g_rt_z, name);
+    }
+    return p ? p : dlsym(RTLD_DEFAULT, name);
+}
+
+static void *resolve_name_impl(const char *name, int is_weak) {
     if (g_extra && g_extra->resolve) { void *p = g_extra->resolve(g_extra_ctx, name); if (p) return p; }
     { void *l = lnx_bind(name); if (l) return l; }
-    for (size_t i = 0; i < sizeof g_bind / sizeof g_bind[0]; i++)
-        if (!strcmp(g_bind[i].name, name)) return g_bind[i].addr;
+    { void *b = bind_lookup(name); if (b) return b; }
     for (size_t i = 0; i < g_nmod; i++) { void *p = module_export(g_mods[i], name); if (p) return p; }
-    return dlsym(RTLD_DEFAULT, name);
+    /* Mesa Vulkan dispatch tables emit ~1,091 weak undefined wsi_/vk_/gf_ placeholders that
+     * evaluate to NULL when unimplemented; skip scanning 350+ macOS frameworks via RTLD_DEFAULT. */
+    if (is_weak &&
+        ((name[0] == 'w' && name[1] == 's' && name[2] == 'i' && name[3] == '_') ||
+         (name[0] == 'v' && name[1] == 'k' && name[2] == '_') ||
+         (name[0] == 'g' && name[1] == 'f' && name[2] == '_'))) {
+        return NULL;
+    }
+    return resolve_host_dlsym(name);
+}
+
+static void *resolve_name(const char *name) {
+    return resolve_name_impl(name, 0);
 }
 
 #define NTRAP 64
@@ -353,10 +486,11 @@ static void (*const g_traps[NTRAP])(void) = {
 static void *bind_import(elfhost_module *m, const Sym *sym, const char *name) {
     for (size_t i = 0; i < sizeof g_weak_null / sizeof g_weak_null[0]; i++)
         if (!strcmp(g_weak_null[i], name)) return NULL;
-    void *p = resolve_name(name);
+    int is_weak = ((sym->info >> 4) == 2);
+    void *p = resolve_name_impl(name, is_weak);
     if (p) return p;
     /* Standard ELF: unresolved STB_WEAK symbols evaluate to 0 (NULL). */
-    if ((sym->info >> 4) == 2) return NULL;
+    if (is_weak) return NULL;
     fprintf(stderr, "[elfhost] UNRESOLVED import (%s): %s\n", m->base_name, name);
     int n = m->unresolved++;
     if (n < NTRAP) { g_trap_name[n] = name; return (void *)g_traps[n]; }
@@ -370,8 +504,11 @@ static void rewrite_fs_segment(elfhost_module *m) {
         if (m->phdr[i].type != PT_LOAD || !(m->phdr[i].flags & PF_X)) continue;
         uint8_t *p = m->base + m->phdr[i].vaddr;
         size_t len = (size_t)m->phdr[i].filesz;
-        for (size_t off = 0; off + 3 <= len; off++) {
-            if (p[off] != 0x64) continue;
+        size_t off = 0;
+        while (off + 3 <= len) {
+            const uint8_t *hit = (const uint8_t *)memchr(p + off, 0x64, (len - 2) - off);
+            if (!hit) break;
+            off = (size_t)(hit - p);
             /* 1) Stack canary: 64 (48|4c) (8b|2b) (modrm: (b&0xc7)==0x04) 25 28 00 00 00 */
             if (off + 9 <= len &&
                 (p[off+1] == 0x48 || p[off+1] == 0x4c) &&
@@ -382,7 +519,7 @@ static void rewrite_fs_segment(elfhost_module *m) {
                 p[off]   = 0x65; /* %gs */
                 p[off+5] = 0x00; /* %gs:0x00 = pthread_self() */
                 n_canary++;
-                off += 8;
+                off += 9;
                 continue;
             }
             /* 2) TLSDESC addq %fs:0x0, %rax -> 9x NOP */
@@ -391,7 +528,7 @@ static void rewrite_fs_segment(elfhost_module *m) {
                 p[off+5] == 0x00 && p[off+6] == 0x00 && p[off+7] == 0x00 && p[off+8] == 0x00) {
                 memset(p + off, 0x90, 9);
                 n_tls_add++;
-                off += 8;
+                off += 9;
                 continue;
             }
             /* 3) TLSDESC movq %fs:0x0, %rcx -> xorq %rcx, %rcx + 6x NOP */
@@ -401,7 +538,7 @@ static void rewrite_fs_segment(elfhost_module *m) {
                 p[off+0] = 0x48; p[off+1] = 0x31; p[off+2] = 0xc9;
                 memset(p + off + 3, 0x90, 6);
                 n_tls_movrcx++;
-                off += 8;
+                off += 9;
                 continue;
             }
             /* 4) TLSDESC movl %fs:(%rax), %eax preceded closely by callq *(%rax) (ff 10) */
@@ -413,10 +550,11 @@ static void rewrite_fs_segment(elfhost_module *m) {
                 if (near_call) {
                     p[off] = 0x90; /* nop; movl (%rax), %eax */
                     n_tls_movl++;
-                    off += 2;
+                    off += 3;
                     continue;
                 }
             }
+            off++;
         }
     }
     LOG("%s: %s rewrite: canary=%zu tls_add=%zu tls_movrcx=%zu tls_movl=%zu\n",
@@ -479,6 +617,8 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
     }
     munmap(file, (size_t)st.st_size);
     if (!m->dynsym || !m->dynstr || !m->nsym) { fail(err, errn, "no dynamic symbol table"); return NULL; }
+    refresh_rt_handles();
+    build_module_exports(m);
     pthread_mutex_lock(&g_load_lock);
     g_mods[g_nmod] = m; m->id = ++g_nmod; pthread_key_create(&m->tls_key, free);
     pthread_mutex_unlock(&g_load_lock);
@@ -486,6 +626,8 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
     /* Patch %fs: instructions before applying final W^X protections */
     rewrite_fs_segment(m);
 
+    void **scache = (void **)calloc(m->nsym, sizeof(void *));
+    uint8_t *sdone = (uint8_t *)calloc(m->nsym, 1);
     int counts[64] = {0};
     for (int pass = 0; pass < 2; pass++) {
         const Rela *r = (const Rela *)(m->base + (pass ? jmprel : rela));
@@ -493,13 +635,26 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
         for (size_t i = 0; i < n; i++) {
             uint64_t *P = (uint64_t *)(m->base + r[i].offset);
             uint32_t type = (uint32_t)r[i].info, si = (uint32_t)(r[i].info >> 32);
+            if (type == R_RELATIVE) {
+                *P = (uint64_t)m->base + (uint64_t)r[i].addend;
+                counts[R_RELATIVE]++;
+                continue;
+            }
             const Sym *s = &m->dynsym[si];
             const char *name = m->dynstr + s->name;
             void *S = NULL;
-            if ((type == R_64 || type == R_GLOB_DAT || type == R_JUMP_SLOT) && si)
-                S = s->shndx ? (void *)(m->base + s->value) : bind_import(m, s, name);
+            if ((type == R_64 || type == R_GLOB_DAT || type == R_JUMP_SLOT) && si) {
+                if (si < m->nsym && sdone && scache) {
+                    if (!sdone[si]) {
+                        scache[si] = s->shndx ? (void *)(m->base + s->value) : bind_import(m, s, name);
+                        sdone[si] = 1;
+                    }
+                    S = scache[si];
+                } else {
+                    S = s->shndx ? (void *)(m->base + s->value) : bind_import(m, s, name);
+                }
+            }
             switch (type) {
-            case R_RELATIVE: *P = (uint64_t)m->base + (uint64_t)r[i].addend; break;
             case R_64: *P = (uint64_t)S + (uint64_t)r[i].addend; break;
             case R_GLOB_DAT: case R_JUMP_SLOT: *P = (uint64_t)S; break;
             case R_DTPMOD64:
@@ -523,11 +678,18 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
                 P[1] = (uint64_t)ti;
                 break;
             }
-            default: { char b[64]; snprintf(b, sizeof b, "unsupported relocation type %u", type); fail(err, errn, b); return NULL; }
+            default: {
+                free(scache); free(sdone);
+                char b[64]; snprintf(b, sizeof b, "unsupported relocation type %u", type);
+                fail(err, errn, b);
+                return NULL;
+            }
             }
             if (type < 64) counts[type]++;
         }
     }
+    free(scache);
+    free(sdone);
     LOG("%s relocations: RELATIVE %d, 64 %d, GLOB_DAT %d, JUMP_SLOT %d, DTPMOD %d, DTPOFF %d, TLSDESC %d; unresolved %d\n",
         m->base_name, counts[R_RELATIVE], counts[R_64], counts[R_GLOB_DAT], counts[R_JUMP_SLOT], counts[R_DTPMOD64],
         counts[R_DTPOFF64], counts[R_TLSDESC], m->unresolved);
@@ -558,22 +720,41 @@ void *elfhost_sym(elfhost_module *m, const char *name) {
 void *elfhost_sym_any(elfhost_module *m, const char *name) {
     return module_export(m, name);
 }
-void *elfhost_symtab_sym(const elfhost_module *m, const char *name, size_t *size_out) {
-    if (!m || !name || !m->path[0]) return NULL;
+void elfhost_symtab_syms(const elfhost_module *m, const char *const *names,
+                         void **addrs_out, size_t *sizes_out, size_t count) {
+    if (!addrs_out || count == 0) return;
+    for (size_t k = 0; k < count; k++) {
+        addrs_out[k] = NULL;
+        if (sizes_out) sizes_out[k] = 0;
+    }
+    if (!m || !names || !m->path[0]) return;
+
+    uint64_t fmask[4] = {0, 0, 0, 0};
+    size_t want = 0;
+    for (size_t k = 0; k < count; k++) {
+        if (names[k] && names[k][0]) {
+            unsigned char c = (unsigned char)names[k][0];
+            fmask[c >> 6] |= (1ULL << (c & 63u));
+            want++;
+        }
+    }
+    if (want == 0) return;
+
     int fd = open(m->path, O_RDONLY);
-    if (fd < 0) return NULL;
+    if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Ehdr)) { close(fd); return NULL; }
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(Ehdr)) { close(fd); return; }
     size_t fsz = (size_t)st.st_size;
     uint8_t *buf = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (buf == MAP_FAILED) return NULL;
-    void *found = NULL;
+    if (buf == MAP_FAILED) return;
+
+    size_t found_cnt = 0;
     const Ehdr *eh = (const Ehdr *)buf;
     if (eh->shoff && eh->shnum && eh->shentsize == sizeof(Shdr) &&
         eh->shoff + (uint64_t)eh->shnum * sizeof(Shdr) <= fsz) {
         const Shdr *sh = (const Shdr *)(buf + eh->shoff);
-        for (uint16_t i = 0; i < eh->shnum && !found; i++) {
+        for (uint16_t i = 0; i < eh->shnum && found_cnt < want; i++) {
             if (sh[i].type != SHT_SYMTAB || sh[i].entsize != sizeof(Sym) || sh[i].link >= eh->shnum) continue;
             const Shdr *str_sh = &sh[sh[i].link];
             if (str_sh->type != SHT_STRTAB) continue;
@@ -582,20 +763,34 @@ void *elfhost_symtab_sym(const elfhost_module *m, const char *name, size_t *size
             size_t n = (size_t)(sh[i].size / sizeof(Sym));
             const char *strtab = (const char *)(buf + str_sh->offset);
             size_t strsz = (size_t)str_sh->size;
-            for (size_t j = 1; j < n; j++) {
+            for (size_t j = 1; j < n && found_cnt < want; j++) {
                 if (!syms[j].shndx || syms[j].name >= strsz) continue;
-                if (!strcmp(strtab + syms[j].name, name)) {
-                    if (syms[j].value < m->span) {
-                        found = m->base + syms[j].value;
-                        if (size_out) *size_out = (size_t)syms[j].size;
+                const char *sn = strtab + syms[j].name;
+                unsigned char c0 = (unsigned char)sn[0];
+                if (!(fmask[c0 >> 6] & (1ULL << (c0 & 63u)))) continue;
+                for (size_t k = 0; k < count; k++) {
+                    if (addrs_out[k] || !names[k] || (unsigned char)names[k][0] != c0) continue;
+                    if (!strcmp(sn, names[k])) {
+                        if (syms[j].value < m->span) {
+                            addrs_out[k] = m->base + syms[j].value;
+                            if (sizes_out) sizes_out[k] = (size_t)syms[j].size;
+                        }
+                        found_cnt++;
+                        break;
                     }
-                    break;
                 }
             }
         }
     }
     munmap(buf, fsz);
-    return found;
+}
+
+void *elfhost_symtab_sym(const elfhost_module *m, const char *name, size_t *size_out) {
+    void *addr = NULL;
+    size_t sz = 0;
+    elfhost_symtab_syms(m, &name, &addr, size_out ? &sz : NULL, 1);
+    if (size_out && addr) *size_out = sz;
+    return addr;
 }
 int elfhost_unresolved(const elfhost_module *m) { return m->unresolved; }
 const char *elfhost_find_addr(const void *addr, size_t *off_out) {

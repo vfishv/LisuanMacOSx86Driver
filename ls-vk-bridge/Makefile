@@ -1,5 +1,5 @@
 CC := xcrun clang
-CFLAGS := -arch x86_64 -O1 -g -Wall -Wextra -Wno-unused-parameter -I/usr/local/include
+CFLAGS := -arch x86_64 -O2 -g -Wall -Wextra -Wno-unused-parameter -I/usr/local/include
 DYLIB_CFLAGS := $(CFLAGS) -fPIC -fvisibility=hidden
 LDFLAGS := -arch x86_64 -liconv -lpthread -lm -framework IOKit -framework CoreFoundation
 

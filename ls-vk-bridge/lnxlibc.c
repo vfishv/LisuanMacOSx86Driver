@@ -293,7 +293,30 @@ static lmallinfo s_mallinfo(void) { lmallinfo z; memset(&z, 0, sizeof z); return
  * call, where all %xmm0..15 are caller-saved under the System V AMD64 ABI;
  * MXCSR is saved and restored around the touch.
  */
-#define LNX_PREFAULT_MAX_BYTES (4u << 20)
+/*
+ * Pre-faulting every 4 KiB page spanned by small/medium Linux guest allocations
+ * (<= 64 KiB by default, covering 99.8% of allocations including 0x830-byte
+ * dxil_instr structs and Mesa ralloc slabs) BEFORE returning from malloc/calloc/
+ * realloc/posix_memalign forces demand-zero #PFs inside the allocator call,
+ * where %xmm0..15 are caller-saved under the SysV AMD64 ABI, while preserving
+ * MXCSR. Large scratch arenas (> 64 KiB, e.g. libSC.so's ~3.5 MiB compiler
+ * slabs) only touch page 0 so untouched arena pages do not trigger gigabytes
+ * of spurious demand-zero faults + madvise teardown. Override via
+ * LS_VK_PREFAULT_MAX (bytes; 0 = page 0 only).
+ */
+#define LNX_PREFAULT_DEFAULT_BYTES (64u << 10)
+static size_t g_prefault_max = LNX_PREFAULT_DEFAULT_BYTES;
+
+__attribute__((constructor))
+static void lnx_prefault_init(void) {
+    const char *e = getenv("LS_VK_PREFAULT_MAX");
+    if (e && e[0]) {
+        char *end = NULL;
+        unsigned long long v = strtoull(e, &end, 0);
+        if (end != e) g_prefault_max = (size_t)v;
+    }
+}
+
 static inline void lnx_prefault_pages(void *p, size_t sz, int zero_write) {
     if (!p || sz == 0) return;
     uint32_t mx0 = 0, mx1 = 0;
@@ -304,20 +327,16 @@ static inline void lnx_prefault_pages(void *p, size_t sz, int zero_write) {
     uintptr_t off0 = (uintptr_t)p & 4095u;
     if (zero_write) {
         b[0] = 0;
-        if (off0 + sz > 4096u) {
-            if (sz <= LNX_PREFAULT_MAX_BYTES) {
-                for (size_t off = 4096u - off0; off < sz; off += 4096u)
-                    b[off] = 0;
-            }
+        if (__builtin_expect(off0 + sz > 4096u, 0) && sz <= g_prefault_max) {
+            for (size_t off = 4096u - off0; off < sz; off += 4096u)
+                b[off] = 0;
             b[sz - 1] = 0;
         }
     } else {
         b[0] = b[0];
-        if (off0 + sz > 4096u) {
-            if (sz <= LNX_PREFAULT_MAX_BYTES) {
-                for (size_t off = 4096u - off0; off < sz; off += 4096u)
-                    b[off] = b[off];
-            }
+        if (__builtin_expect(off0 + sz > 4096u, 0) && sz <= g_prefault_max) {
+            for (size_t off = 4096u - off0; off < sz; off += 4096u)
+                b[off] = b[off];
             b[sz - 1] = b[sz - 1];
         }
     }
@@ -609,22 +628,55 @@ static const struct { const char *name; void *addr; } g_lnx[] = {
     {"clock_gettime", (void *)lnx_clock_gettime},
 };
 
+#define LNX_HT_SIZE 512u
+#define LNX_HT_MASK (LNX_HT_SIZE - 1u)
+static uint16_t g_lnx_ht[LNX_HT_SIZE];
+static pthread_once_t g_lnx_ht_once = PTHREAD_ONCE_INIT;
+
+static uint32_t lnx_fnv1a(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void lnx_ht_init(void) {
+    _Static_assert(sizeof g_lnx / sizeof g_lnx[0] < LNX_HT_SIZE, "LNX_HT_SIZE too small");
+    for (size_t i = 0; i < sizeof g_lnx / sizeof g_lnx[0]; i++) {
+        size_t slot = lnx_fnv1a(g_lnx[i].name) & LNX_HT_MASK;
+        while (g_lnx_ht[slot]) slot = (slot + 1) & LNX_HT_MASK;
+        g_lnx_ht[slot] = (uint16_t)(i + 1);
+    }
+}
+
 void *lnx_bind(const char *name) {
-    if (!strcmp(name, "__environ") || !strcmp(name, "_environ")) return _NSGetEnviron();
-    if (!strcmp(name, "_ZNSt14basic_ifstreamIcSt11char_traitsIcEEC1EPKcSt13_Ios_Openmode")) return (void *)s_ifstream_ctor;
-    if (!strcmp(name, "_ZNSt14basic_ifstreamIcSt11char_traitsIcEED1Ev")) return (void *)s_ifstream_dtor;
-    if (!strcmp(name, "_ZNSt14basic_ofstreamIcSt11char_traitsIcEEC1EPKcSt13_Ios_Openmode")) return (void *)s_ofstream_ctor;
-    if (!strcmp(name, "_ZNSt14basic_ofstreamIcSt11char_traitsIcEED1Ev")) return (void *)s_ofstream_dtor;
-    if (!strcmp(name, "_ZNKSt12__basic_fileIcE7is_openEv")) return (void *)s_basic_file_is_open;
-    if (!strcmp(name, "_ZNSi4swapERSi")) return (void *)s_istream_swap;
-    if (!strcmp(name, "_ZNSt13basic_filebufIcSt11char_traitsIcEEaSEOS2_")) return (void *)s_filebuf_move;
-    if (!strcmp(name, "_ZSt7getlineIcSt11char_traitsIcESaIcEERSt13basic_istreamIT_T0_ES7_RNSt7__cxx1112basic_stringIS4_S5_T1_EE")) return (void *)s_getline_shim;
-    if (!strcmp(name, "_ZNSi5seekgElSt12_Ios_Seekdir")) return dlsym(RTLD_DEFAULT, "_ZNSi5seekgExSt12_Ios_Seekdir");
-    if (!strcmp(name, "_ZSt11__once_call")) return (void *)&g_once_call;
-    if (!strcmp(name, "_ZSt15__once_callable")) return (void *)&g_once_callable;
-    for (size_t i = 0; i < sizeof g_lnx / sizeof g_lnx[0]; i++)
-        if (!strcmp(g_lnx[i].name, name)) return g_lnx[i].addr;
-    return NULL;
+    if (name[0] == '_') {
+        if (name[1] == 'Z') {
+            if (!strcmp(name, "_ZNSt14basic_ifstreamIcSt11char_traitsIcEEC1EPKcSt13_Ios_Openmode")) return (void *)s_ifstream_ctor;
+            if (!strcmp(name, "_ZNSt14basic_ifstreamIcSt11char_traitsIcEED1Ev")) return (void *)s_ifstream_dtor;
+            if (!strcmp(name, "_ZNSt14basic_ofstreamIcSt11char_traitsIcEEC1EPKcSt13_Ios_Openmode")) return (void *)s_ofstream_ctor;
+            if (!strcmp(name, "_ZNSt14basic_ofstreamIcSt11char_traitsIcEED1Ev")) return (void *)s_ofstream_dtor;
+            if (!strcmp(name, "_ZNKSt12__basic_fileIcE7is_openEv")) return (void *)s_basic_file_is_open;
+            if (!strcmp(name, "_ZNSi4swapERSi")) return (void *)s_istream_swap;
+            if (!strcmp(name, "_ZNSt13basic_filebufIcSt11char_traitsIcEEaSEOS2_")) return (void *)s_filebuf_move;
+            if (!strcmp(name, "_ZSt7getlineIcSt11char_traitsIcESaIcEERSt13basic_istreamIT_T0_ES7_RNSt7__cxx1112basic_stringIS4_S5_T1_EE")) return (void *)s_getline_shim;
+            if (!strcmp(name, "_ZNSi5seekgElSt12_Ios_Seekdir")) return dlsym(RTLD_DEFAULT, "_ZNSi5seekgExSt12_Ios_Seekdir");
+            if (!strcmp(name, "_ZSt11__once_call")) return (void *)&g_once_call;
+            if (!strcmp(name, "_ZSt15__once_callable")) return (void *)&g_once_callable;
+            return NULL;
+        }
+        if (!strcmp(name, "__environ") || !strcmp(name, "_environ")) return _NSGetEnviron();
+    }
+    pthread_once(&g_lnx_ht_once, lnx_ht_init);
+    size_t slot = lnx_fnv1a(name) & LNX_HT_MASK;
+    for (;;) {
+        uint16_t idx = g_lnx_ht[slot];
+        if (!idx) return NULL;
+        if (!strcmp(g_lnx[idx - 1].name, name)) return g_lnx[idx - 1].addr;
+        slot = (slot + 1) & LNX_HT_MASK;
+    }
 }
 
 long lnx_clock_gettime(long id, struct timespec *ts) {

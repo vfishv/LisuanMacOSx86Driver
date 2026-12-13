@@ -436,10 +436,7 @@ static uint8_t g100_is_type_desirable_for_op(const void *tli, uint32_t op,
     return g_orig_is_type_desirable(tli, op, vt_lo, vt_hi);
 }
 
-static void patch_libsc_i8_desirable(elfhost_module *sc) {
-    size_t vt_sz = 0;
-    void *vt = elfhost_symtab_sym(sc, "_ZTVN4llvm18G100TargetLoweringE", &vt_sz);
-    void *orig = elfhost_symtab_sym(sc, "_ZNK4llvm14TargetLowering20isTypeDesirableForOpEjNS_3EVTE", NULL);
+static void patch_libsc_i8_desirable(void *vt, size_t vt_sz, void *orig) {
     if (!vt || !orig || vt_sz < 24 || (vt_sz & 7u) != 0) return;
 
     uint64_t *slots = (uint64_t *)vt;
@@ -547,15 +544,9 @@ static uint8_t g100_prera_run_hook(void *pass, void *mf) {
     return (uint8_t)(orig_changed | pre_changed);
 }
 
-static void patch_libsc_h2f_subreg(elfhost_module *sc) {
-    size_t vt_sz = 0, h2f_sz = 0, run_sz = 0;
-    void *vt     = elfhost_symtab_sym(sc, "_ZTV17G100PreRATrivials", &vt_sz);
-    void *orig   = elfhost_symtab_sym(sc, "_ZN17G100PreRATrivials20runOnMachineFunctionERN4llvm15MachineFunctionE", &run_sz);
-    void *opth2f = elfhost_symtab_sym(sc, "_ZN17G100PreRATrivials11optH2FInstsEv", &h2f_sz);
-    void *getdef = elfhost_symtab_sym(sc, "_ZNK4llvm19MachineRegisterInfo10getVRegDefENS_8RegisterE", NULL);
-    void *usebeg = elfhost_symtab_sym(sc, "_ZNK4llvm19MachineRegisterInfo9use_beginENS_8RegisterE", NULL);
-    void *setreg = elfhost_symtab_sym(sc, "_ZN4llvm14MachineOperand6setRegENS_8RegisterE", NULL);
-    void *erase  = elfhost_symtab_sym(sc, "_ZN4llvm12MachineInstr15eraseFromParentEv", NULL);
+static void patch_libsc_h2f_subreg(void *vt, size_t vt_sz, void *orig, size_t run_sz,
+                                   void *opth2f, size_t h2f_sz, void *getdef,
+                                   void *usebeg, void *setreg, void *erase) {
     if (!vt || !orig || !opth2f || !getdef || !usebeg || !setreg || !erase ||
         vt_sz < 24 || (vt_sz & 7u) != 0 || h2f_sz < 0x80 || run_sz < 0x120) {
         return;
@@ -600,6 +591,26 @@ static void patch_libsc_h2f_subreg(elfhost_module *sc) {
     if (getenv("LS_VK_TRACE")) {
         fprintf(stderr, "[ls-vk-icd] hooked G100PreRATrivials::runOnMachineFunction (vtable slot %zu)\n", match_idx);
     }
+}
+
+static void patch_libsc_all(elfhost_module *sc) {
+    static const char *const kNames[9] = {
+        "_ZTVN4llvm18G100TargetLoweringE",
+        "_ZNK4llvm14TargetLowering20isTypeDesirableForOpEjNS_3EVTE",
+        "_ZTV17G100PreRATrivials",
+        "_ZN17G100PreRATrivials20runOnMachineFunctionERN4llvm15MachineFunctionE",
+        "_ZN17G100PreRATrivials11optH2FInstsEv",
+        "_ZNK4llvm19MachineRegisterInfo10getVRegDefENS_8RegisterE",
+        "_ZNK4llvm19MachineRegisterInfo9use_beginENS_8RegisterE",
+        "_ZN4llvm14MachineOperand6setRegENS_8RegisterE",
+        "_ZN4llvm12MachineInstr15eraseFromParentEv",
+    };
+    void *addrs[9];
+    size_t sizes[9];
+    elfhost_symtab_syms(sc, kNames, addrs, sizes, 9);
+    patch_libsc_i8_desirable(addrs[0], sizes[0], addrs[1]);
+    patch_libsc_h2f_subreg(addrs[2], sizes[2], addrs[3], sizes[3],
+                           addrs[4], sizes[4], addrs[5], addrs[6], addrs[7], addrs[8]);
 }
 
 /*
@@ -735,11 +746,8 @@ static int g100_os_wait_from_cpu_hook(void *dev, const ls_pil_signal_wait_arg *a
     return g100_os_wait_from_cpu_impl(dev, arg, drm_backend_gf_sync_wait);
 }
 
-static void patch_libvulkan_os_wait_from_cpu(elfhost_module *vk) {
+static void patch_libvulkan_os_wait_from_cpu(void *vt, size_t vt_sz, void *orig) {
     if (getenv("LS_NO_SYNC_WAIT_HOOK")) return;
-    size_t vt_sz = 0;
-    void *vt   = elfhost_symtab_sym(vk, "_ZTVN3pil17device_icdlinux_cE", &vt_sz);
-    void *orig = elfhost_symtab_sym(vk, "_ZN3pil17device_icdlinux_c16os_wait_from_cpuEPNS_17signal_wait_arg_sE", NULL);
     if (!vt || !orig || vt_sz < 24 || (vt_sz & 7u) != 0) return;
 
     uint64_t *slots = (uint64_t *)vt;
@@ -767,19 +775,16 @@ static void patch_libvulkan_os_wait_from_cpu(elfhost_module *vk) {
  * transient allocation/sync/OOM failures from calling __assert_fail -> abort() (SIGABRT) inside
  * WindowServer or user apps; instead PIL returns VkResult errors cleanly.
  * Set LS_ENABLE_PIL_ASSERT=1 to restore upstream debug abort() behavior for diagnostics. */
-static void disable_libvulkan_runtime_asserts(elfhost_module *vk) {
+static void disable_libvulkan_runtime_asserts(void *f0, size_t sz0, void *f1, size_t sz1) {
     const char *env = getenv("LS_ENABLE_PIL_ASSERT");
     if (env && strcmp(env, "1") == 0) return;
 
-    static const char *const kSyms[2] = {
-        "g_pil_runtime_assert_enabled",
-        "g_driver_runtime_assert_enabled",
-    };
+    void *flags[2] = { f0, f1 };
+    size_t sizes[2] = { sz0, sz1 };
     int cleared = 0;
     for (size_t i = 0; i < 2; i++) {
-        size_t sz = 0;
-        uint8_t *flag = (uint8_t *)elfhost_symtab_sym(vk, kSyms[i], &sz);
-        if (flag && sz == 1u) {
+        uint8_t *flag = (uint8_t *)flags[i];
+        if (flag && sizes[i] == 1u) {
             __atomic_store_n(flag, (uint8_t)0u, __ATOMIC_RELEASE);
             cleared++;
         }
@@ -787,6 +792,20 @@ static void disable_libvulkan_runtime_asserts(elfhost_module *vk) {
     if (getenv("LS_VK_TRACE")) {
         fprintf(stderr, "[ls-vk-icd] disabled libvulkan_gf runtime assert traps (%d/2 flags cleared)\n", cleared);
     }
+}
+
+static void patch_libvulkan_all(elfhost_module *vk) {
+    static const char *const kNames[4] = {
+        "_ZTVN3pil17device_icdlinux_cE",
+        "_ZN3pil17device_icdlinux_c16os_wait_from_cpuEPNS_17signal_wait_arg_sE",
+        "g_pil_runtime_assert_enabled",
+        "g_driver_runtime_assert_enabled",
+    };
+    void *addrs[4];
+    size_t sizes[4];
+    elfhost_symtab_syms(vk, kNames, addrs, sizes, 4);
+    patch_libvulkan_os_wait_from_cpu(addrs[0], sizes[0], addrs[1]);
+    disable_libvulkan_runtime_asserts(addrs[2], sizes[2], addrs[3], sizes[3]);
 }
 
 static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
@@ -799,10 +818,7 @@ static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
         snprintf(path, sizeof path, "%s/libSC.so", g_libdir);
         elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
         if (!sc) fprintf(stderr, "[ls-vk-icd] FAILED loading %s: %s\n", path, err);
-        else {
-            patch_libsc_i8_desirable(sc);
-            patch_libsc_h2f_subreg(sc);
-        }
+        else patch_libsc_all(sc);
         return sc;
     }
     return NULL;
@@ -822,7 +838,7 @@ static void preload_runtime(void) {
         }
     }
     /* Otherwise preload macOS GNU libstdc++.6.dylib + libgcc_s + libexpat (at most ONE copy of each!) */
-    int got_gcc = 0, got_cxx = 0, got_expat = 0;
+    void *h_gcc = NULL, *h_cxx = NULL, *h_expat = NULL;
     char sib_dir[PATH_MAX] = {0};
     Dl_info di;
     if (dladdr((const void *)preload_runtime, &di) && di.dli_fname) {
@@ -840,19 +856,20 @@ static void preload_runtime(void) {
     for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
         if (!dirs[i]) continue;
         char p[PATH_MAX];
-        if (!got_gcc) {
+        if (!h_gcc) {
             snprintf(p, sizeof p, "%s/libgcc_s.1.1.dylib", dirs[i]);
-            if (file_readable(p) && dlopen(p, RTLD_NOW | RTLD_GLOBAL)) got_gcc = 1;
+            if (file_readable(p)) h_gcc = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
         }
-        if (!got_cxx) {
+        if (!h_cxx) {
             snprintf(p, sizeof p, "%s/libstdc++.6.dylib", dirs[i]);
-            if (file_readable(p) && dlopen(p, RTLD_NOW | RTLD_GLOBAL)) got_cxx = 1;
+            if (file_readable(p)) h_cxx = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
         }
-        if (!got_expat) {
+        if (!h_expat) {
             snprintf(p, sizeof p, "%s/libexpat.1.dylib", dirs[i]);
-            if (file_readable(p) && dlopen(p, RTLD_NOW | RTLD_GLOBAL)) got_expat = 1;
+            if (file_readable(p)) h_expat = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
         }
     }
+    elfhost_set_rt_handles(h_cxx, h_gcc, NULL, h_expat);
 }
 
 static void icd_init_once(void) {
@@ -871,8 +888,7 @@ static void icd_init_once(void) {
         fprintf(stderr, "[ls-vk-icd] elfhost_load(%s) failed: %s\n", vkpath, err);
         return;
     }
-    patch_libvulkan_os_wait_from_cpu(g_vk_mod);
-    disable_libvulkan_runtime_asserts(g_vk_mod);
+    patch_libvulkan_all(g_vk_mod);
     p_gipa = (PFN_vkGetInstanceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetInstanceProcAddr");
     p_gpda = (PFN_vk_icdGetPhysicalDeviceProcAddr)elfhost_sym(g_vk_mod, "vk_icdGetPhysicalDeviceProcAddr");
     p_neg  = (PFN_vk_icdNegotiateLoaderICDInterfaceVersion)elfhost_sym(g_vk_mod, "vk_icdNegotiateLoaderICDInterfaceVersion");

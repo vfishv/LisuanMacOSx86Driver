@@ -1419,15 +1419,56 @@ static const struct { const char *name; void *addr; } g_syms[] = {
     {"drmAuthMagic", (void *)b_drmSyncobjZero},
 };
 
+#define DRM_HT_SIZE 128u
+#define DRM_HT_MASK (DRM_HT_SIZE - 1u)
+static uint16_t g_drm_ht[DRM_HT_SIZE];
+static pthread_once_t g_drm_ht_once = PTHREAD_ONCE_INIT;
+
+static uint32_t drm_fnv1a(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void drm_ht_init(void) {
+    _Static_assert(sizeof g_syms / sizeof g_syms[0] < DRM_HT_SIZE, "DRM_HT_SIZE too small");
+    for (size_t i = 0; i < sizeof g_syms / sizeof g_syms[0]; i++) {
+        size_t slot = drm_fnv1a(g_syms[i].name) & DRM_HT_MASK;
+        while (g_drm_ht[slot]) slot = (slot + 1) & DRM_HT_MASK;
+        g_drm_ht[slot] = (uint16_t)(i + 1);
+    }
+}
+
 void *drm_backend_resolve(void *ctx, const char *name) {
     (void)ctx;
-    for (size_t i = 0; i < sizeof g_syms / sizeof g_syms[0]; i++)
-        if (!strcmp(g_syms[i].name, name)) return g_syms[i].addr;
-    if (!strncmp(name, "xcb_", 4) || !strncmp(name, "wl_", 3) ||
-        !strncmp(name, "XGet", 4) || !strncmp(name, "xshmfence_", 10) ||
-        !strncmp(name, "drmMode", 7) || !strncmp(name, "drmCrtc", 7) ||
-        !strcmp(name, "drmHandleEvent")) {
-        return (void *)wsi_stub;
+    if (name[0] == '_' && name[1] == 'Z') return NULL;
+    pthread_once(&g_drm_ht_once, drm_ht_init);
+    size_t slot = drm_fnv1a(name) & DRM_HT_MASK;
+    for (;;) {
+        uint16_t idx = g_drm_ht[slot];
+        if (!idx) break;
+        if (!strcmp(g_syms[idx - 1].name, name)) return g_syms[idx - 1].addr;
+        slot = (slot + 1) & DRM_HT_MASK;
+    }
+    switch (name[0]) {
+    case 'x':
+        if (!strncmp(name, "xcb_", 4) || !strncmp(name, "xshmfence_", 10)) return (void *)wsi_stub;
+        break;
+    case 'w':
+        if (!strncmp(name, "wl_", 3)) return (void *)wsi_stub;
+        break;
+    case 'X':
+        if (!strncmp(name, "XGet", 4)) return (void *)wsi_stub;
+        break;
+    case 'd':
+        if (!strncmp(name, "drmMode", 7) || !strncmp(name, "drmCrtc", 7) || !strcmp(name, "drmHandleEvent"))
+            return (void *)wsi_stub;
+        break;
+    default:
+        break;
     }
     return NULL;
 }
