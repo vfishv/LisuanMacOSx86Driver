@@ -3749,7 +3749,7 @@ typedef struct { nvmtl_slot s[2][NVMTL_NBIND];
                  uint64_t emb_key[2][NVMTL_EMB_KEYMAX];
                  uint32_t lastdyn[2]; void *lasttab[2];
                  uint64_t lasttb[2][4];   /* the texel-buffer mask the last set was written with */
-                 uint32_t lastgl[2]; uint8_t lasttier[2]; uint8_t addr_stale[2]; const void *last_p[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2]; uint32_t lastudyn[2];
+                 uint32_t lastgl[2]; uint8_t lasttier[2]; uint8_t addr_stale[2]; uint16_t last_tex_lim[2]; const void *last_p[2]; VkBuffer lastubuf[2]; VkDeviceSize lasturange[2]; uint32_t lastudyn[2];
                  uint32_t tex_used_hi[2]; /* high-water mark of bound texture slots + 1 per stage (nvmtl_address_snapshot) */
                  uint64_t buf_addr[2][NVMTL_NBUF]; /* Wave 4: L1-resident contiguous shadow of buffer BDA+off for 256B memcpy snapshot */
                  /* samplers a shader brought itself, parked in sampler slots it leaves free, and what each displaced */
@@ -5363,6 +5363,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
                     : (wt == NVMTL_DESC_TIER_TEX16 || wt == NVMTL_DESC_TIER_TEX16_GL) ? 16u : NVMTL_NTEX;
                 if (!nvmtl_address_snapshot_ex(c, which, tex_lim, &ai)) {
                     t->lastdyn[which] = (uint32_t)ai.offset;
+                    t->last_tex_lim[which] = (uint16_t)tex_lim;
                     t->dirty[which] = 0; t->chg[which][0] = 0;
                     t->addr_stale[which] = 0;
                     c->dyn_out[which] = t->lastdyn[which]; c->tab_out[which] = t->lasttab[which];
@@ -5419,9 +5420,12 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         && t->lastgl[which] == p->gl_uniform_layout
         && t->lasttier[which] == want_tier
         && (!uniform || (t->lastubuf[which] == uniform->buffer && t->lasturange[which] == uniform->range));
-    int live = sametb && t->last[which] && !t->dirty[which] && !t->addr_stale[which] && t->last_idx[which] < c->nsets
+    const uint32_t want_tex_lim = p->uses_heap[which] ? NVMTL_NTEX
+        : (want_tier == NVMTL_DESC_TIER_UBO || want_tier == NVMTL_DESC_TIER_UBO_GL) ? 0u
+        : (want_tier == NVMTL_DESC_TIER_TEX16 || want_tier == NVMTL_DESC_TIER_TEX16_GL) ? 16u : NVMTL_NTEX;
+    const int live = sametb && t->last[which] && !t->dirty[which] && !t->addr_stale[which] && t->last_idx[which] < c->nsets
                && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
-    if (live && hi <= t->last_hi[which]) {
+    if (live && hi <= t->last_hi[which] && t->last_tex_lim[which] >= want_tex_lim) {
         int covered = 1;
         for (int k = 0; k < 4; k++) if (pm[k] & ~t->lastw[which][k]) covered = 0;
         if (covered) {
@@ -5431,10 +5435,13 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
             nvmtl_enc78_count(E78C_SETREUSE, 1); return t->last[which];
         }
     }
-    // Only buffer slots changed (Apple's GL rebinds its uniform bytes for every draw). A pipeline that reaches every
-    // buffer through the address table (no buffer binding in its mask) still has all its descriptors in the last set;
-    // what changed is the table. On the same table page that is a new dynamic offset, not a new set.
-    const int was = sametb && t->last[which] && (t->dirty[which] || t->addr_stale[which]) && t->last_idx[which] < c->nsets
+    // Only buffer slots changed (Apple's GL rebinds its uniform bytes for every draw), or a wider texture-heap
+    // tail is required on the address table. A pipeline that reaches every buffer through the address table (no
+    // buffer binding in its mask) still has all its descriptors in the last set; what changed is the table. On
+    // the same table page that is a new dynamic offset, not a new set.
+    const int was = sametb && t->last[which]
+                    && (t->dirty[which] || t->addr_stale[which] || t->last_tex_lim[which] < want_tex_lim)
+                    && t->last_idx[which] < c->nsets
                     && (VkDescriptorSet)c->sets[t->last_idx[which]].set == t->last[which];
     if (was && nvmtl_table_ubo() && hi <= t->last_hi[which] && !(pm[0] & 0xffffffffull)
         && !(t->chg[which][0] >> 32) && !t->chg[which][1] && !t->chg[which][2] && !t->chg[which][3]) {
@@ -5445,11 +5452,8 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
         const int samePage = !table || (t->lasttab[which] && page && (c->address_count & (NVMTL_TABLES_PER_PAGE - 1u)) != 0
                                         && (void *)page->buffer.buf == t->lasttab[which]);
         VkDescriptorBufferInfo ai;
-        const uint32_t tex_lim = p->uses_heap[which] ? NVMTL_NTEX
-            : (want_tier == NVMTL_DESC_TIER_UBO || want_tier == NVMTL_DESC_TIER_UBO_GL) ? 0u
-            : (want_tier == NVMTL_DESC_TIER_TEX16 || want_tier == NVMTL_DESC_TIER_TEX16_GL) ? 16u : NVMTL_NTEX;
-        if (covered && samePage && !c->icb_slot && (!table || !nvmtl_address_snapshot_ex(c, which, tex_lim, &ai))) {
-            if (table) { t->lastdyn[which] = (uint32_t)ai.offset; t->addr_stale[which] = 0; }
+        if (covered && samePage && !c->icb_slot && (!table || !nvmtl_address_snapshot_ex(c, which, want_tex_lim, &ai))) {
+            if (table) { t->lastdyn[which] = (uint32_t)ai.offset; t->last_tex_lim[which] = (uint16_t)want_tex_lim; t->addr_stale[which] = 0; }
             t->last_p[which] = (const void *)p;
             t->lastudyn[which] = c->gl_uniform_dyn[which];
             t->dirty[which] = 0; memset(t->chg[which], 0, sizeof t->chg[which]);
@@ -5482,6 +5486,7 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     t->lasturange[which] = uniform ? uniform->range : 0;
     t->lastudyn[which] = c->gl_uniform_dyn[which];
     t->addr_stale[which] = 0;
+    t->last_tex_lim[which] = NVMTL_E78_HAS(m, NVMTL_ADDRESS_BINDING) ? NVMTL_NTEX : 0u;
     t->lastdyn[which] = c->dyn_out[which]; t->lasttab[which] = c->tab_out[which];
     memset(t->chg[which], 0, sizeof t->chg[which]);
     memcpy(t->lastw[which], m, sizeof m);
@@ -6446,8 +6451,10 @@ static VkResult nvmtl_make_render_pass(const nvk_pipeline *p, uint32_t load, VkR
     VkSubpassDescription sp = { 0, VK_PIPELINE_BIND_POINT_GRAPHICS, fetch ? ncol : 0, fetch ? iref : NULL, ncol, ncol ? cref : NULL, anyres ? rref : NULL,
         p->has_depth ? &dref : NULL, 0, NULL };
     const VkSubpassDependency deps[3] = {
-        { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
+        { VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+          VK_ACCESS_MEMORY_WRITE_BIT,
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, 0 },
         { 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0 },
         { 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -8953,8 +8960,10 @@ static VkResult nvmtl_make_render_pass_shape(const nvk_pipeline *p, uint32_t loa
     VkSubpassDescription2 sp = { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2, drref.attachment != VK_ATTACHMENT_UNUSED ? (const void *)&dsr : NULL, 0,
         VK_PIPELINE_BIND_POINT_GRAPHICS, p->view_mask, fetch ? ncol : 0, fetch ? iref2 : NULL, ncol, ncol ? cref : NULL, anyres ? rref : NULL, p->has_depth ? &dref : NULL, 0, NULL };
     const VkSubpassDependency2 deps2[3] = {
-        { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-          VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
+        { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+          VK_ACCESS_MEMORY_WRITE_BIT,
+          VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT, 0, 0 },
         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
           VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0, 0 },
         { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2, NULL, 0, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -9833,8 +9842,13 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     if (pre->begun) {
         VkResult pr = VK_SUCCESS;
         if (pre->n) {
-            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
-            pvkCmdPipelineBarrier(pre->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+                VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT };
+            pvkCmdPipelineBarrier(pre->cb.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                0, 1, &mb, 0, NULL, 0, NULL);
             pr = pvkEndCommandBuffer(pre->cb.cb);
         }
         if (pre->n && pr == VK_SUCCESS) cbs[ncb++] = pre->cb.cb;
@@ -12161,7 +12175,7 @@ int nvmtl_vk_copy_image_to_buffer_layer(nvk_queue *q, nvk_image *img, uint32_t x
 }
 
 void nvmtl_vk_cmd_draw_indirect(nvk_cmdbuf *c, nvk_buffer *b, size_t off)
-{ if (c->nobind) return; NVMTL_SEMU_DRAW(c, pvkCmdDrawIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0)); }
+{ if (c->nobind) return; NVMTL_SEMU_DRAW(c, pvkCmdDrawIndirect(c->cb, (VkBuffer)b->buf, off, 1, sizeof(VkDrawIndirectCommand))); }
 int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac, uint32_t istride, float scale, uint64_t cpx, uint64_t pix,
                               uint32_t start, uint32_t count, uint32_t instances, uint32_t baseInstance, nvk_buffer *ind, size_t indoff)
 {
@@ -12190,7 +12204,7 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
         pvkCmdSetBlendConstants(c->cb, c->blend_color);
         pvkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, c->st_ref[0]);
     }
-    if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
+    if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, sizeof(VkDrawIndirectCommand));
     else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }
     return 0;
@@ -12208,7 +12222,7 @@ void nvmtl_vk_cmd_draw_indexed_indirect(nvk_cmdbuf *c, nvk_buffer *idx, size_t i
         c->ib_is32 = u32;
     }
     if (c->nobind) return;
-    NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, 0));
+    NVMTL_SEMU_DRAW(c, pvkCmdDrawIndexedIndirect(c->cb, (VkBuffer)b->buf, off, 1, sizeof(VkDrawIndexedIndirectCommand)));
 }
 void nvmtl_vk_cmd_dispatch_indirect(nvk_cmdbuf *c, nvk_pipeline *p, nvk_buffer *b, size_t off)
 {
@@ -12224,8 +12238,14 @@ void nvmtl_vk_cmd_barrier(nvk_cmdbuf *c)
 {
     atomic_fetch_add(&g_bars[t_bar_site], 1); t_bar_site = NVMTL_BARS_LAYER;
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
-        VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
-    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_ACCESS_MEMORY_WRITE_BIT,
+        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT |
+        VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+        VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT |
+                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                          VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
                           0, 1, &mb, 0, NULL, 0, NULL);
     nvmtl_hz_full_barrier(c);
 }
