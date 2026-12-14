@@ -116,55 +116,37 @@ flowchart LR
 
 ---
 
-## 五、什么是 7G100 ISA？一段代码如何变成显卡机器码？
+## 五、一段着色器代码如何变成显卡可执行程序？
 
-在驱动日志或压测输出里，经常能看到 **`Metal AIR → SPIR-V → G100 ISA`** 这几个字。其中的 **ISA（Instruction Set Architecture，指令集架构）** 就是芯片唯一能直接听懂的“底层母语”：
+在驱动日志或压测输出里，经常能看到 **`Metal AIR → SPIR-V → 显卡原生着色器`** 这几个阶段。不同架构的 GPU 各自拥有底层的专用指令集，开发者无需直接针对硬件编写底层汇编。
 
-- **CPU 有 CPU 的母语**：Intel / AMD 桌面 CPU 说 **x86-64**，Apple M 系列与手机芯片说 **ARM64**；
-- **GPU 也有 GPU 的母语，而且各家互不相通**：NVIDIA 是 **SASS**，AMD 是 **RDNA ISA**，苹果自研 GPU 是 **AGX ISA**，而砺算 7G100 执行的是砺算自研的 **G100 ISA（7G100 原生指令集）**——芯片上 48 个计算单元（CU / EU）实际执行的二进制机器码就是它。
+### 1. 为什么开发者不用手写底层汇编？——四级编译翻译链
 
-### 1. 为什么开发者不用手写 7G100 ISA？——四级编译翻译链
-
-游戏、浏览器（WebGL）或 macOS 桌面（Metal）开发者不可能为每张显卡单独写汇编。现代显卡靠 **“中间字节码 + 驱动内置编译器实时翻译”** 抹平硬件差异。在本机 macOS 上，一段着色器要经过 **4 级接力** 才变成 7G100 芯片真正执行的机器码：
+游戏、浏览器（WebGL）或 macOS 桌面（Metal）开发者不可能为每张显卡单独写底层代码。现代显卡靠 **“中间字节码 + 驱动内置编译器实时翻译”** 抹平硬件差异。在本机 macOS 上，一段着色器要经过 **4 级接力** 才交由 7G100 的 48 个计算单元（CU）并行执行：
 
 ```mermaid
 flowchart LR
     APP["App / 游戏 / WebGL<br/>(Metal / GLSL 着色器)"] -->|"Apple 编译"| AIR["① Metal AIR<br/>macOS 通用字节码"]
     AIR -->|"libnvmtl_translate.dylib"| SPV["② SPIR-V<br/>Vulkan 标准中间码"]
-    SPV -->|"libvulkan_gf.so<br/>(NIR → DXIL)"| IR["③ LLVM IR<br/>通用优化中间表示"]
-    IR -->|"libSC.so (G100 LLVM 后端)<br/>指令选择 + 寄存器分配"| ISA["④ 7G100 原生 ISA 机器码<br/>写入显存供 48 CU 并行执行"]
+    SPV -->|"用户态 Vulkan 驱动<br/>前端转换"| IR["③ 通用中间表示<br/>优化与降级"]
+    IR -->|"官方着色器编译器后端<br/>代码生成与寄存器分配"| BIN["④ GPU 可执行着色器<br/>写入显存供 48 CU 并行执行"]
 ```
 
-- **核心角色 `libSC.so`**：砺算官方基于 LLVM 构建的专用着色器编译器后端（包含 `G100TargetLowering`、`G100PreRATrivials` 等专属优化与寄存器分配阶段），负责把通用中间表示翻译成 7G100 芯片最高效的原生 ISA 机器码；
-- **着色器磁盘缓存（`aircache` / `spvcache`）**：编译出原生 ISA 需要毫秒到数秒，因此驱动会把翻译结果缓存到磁盘；下次再打开同一款 App 或网页时直接命中缓存，避免卡顿与掉帧。
+- **着色器磁盘缓存（`aircache` / `spvcache`）**：首次编译着色器通常需要毫秒到数秒，因此驱动会把翻译结果缓存到磁盘；下次再打开同一款 App 或网页时直接命中缓存，避免卡顿与掉帧。
 
-### 2. 7G100 ISA 和 CPU 的 x86-64 有什么本质不同？
+### 2. GPU 并行执行和 CPU 有什么本质不同？
 
-1. **SIMT 宽并行执行**：x86-64 普通一条指令只算 1 个标量（AVX2 最多 8 个 FP32），而 7G100 ISA 每条固定 **128-bit（16 字节）定长指令** 同时驱动一整束 **32 线程（`subgroupSize = 32`）** 并行执行，并用硬件谓词寄存器（`@p0..@p7`）处理分支掩码；
-2. **原生内置图形/纹理硬件指令**：除了高速 FP32 `FMA`/`MAD`（融合乘加），7G100 ISA 直接内置纹理采样（`SMP`，自动完成双线性过滤、Mipmap、2D Tiled 解码与 DCC 解包）、32 KiB 片上共享内存读写（`SMRD`/`SMWR`，32-bit DWORD 寻址）、同步屏障（`SYNC`）以及超越函数流水线（`RCP`/`RSQ`/`SQRT`）；
-3. **零开销线程束切换抗延迟**：7G100 每个硬件调度分区配备 **256 个向量寄存器（CRF，`r0..r255`）**，最多驻留 **8 个 warp**（实证公式：`min(8, 256 / align4(CRFs))`）。使用 ≤ 32 个 CRF 可享 100% 满占用率（8 warp）；若用满 85–128 个 CRF（如 8×8 大寄存器分块矩阵乘），占用率降至 2 warp（25%）；
-4. **指令取指压缩（`.rpN`）与无需背负历史包袱**：7G100 ISA 支持用 `.rp3` 把 4 条连续寄存器运算压进 1 条 128-bit 指令（例如 `FMA.crf3.rp3 r60, r60, r98, r111.rp0`），成倍节省指令缓存带宽；同时因为应用只分发中间码（AIR / SPIR-V / DXIL），GPU 厂商每代架构都能独立演进底层机器码。
+1. **SIMT 宽并行执行**：传统 CPU 单条标量指令处理少量数据，而 GPU 以线程束（在 7G100 Vulkan 中实测 `subgroupSize = 32`）为单位同步驱动 32 条线程并行执行同一段程序，并用掩码处理条件分支；
+2. **专用图形与内存通路**：除了高速 FP32 融合乘加（FMA），GPU 硬件直接集成纹理采样过滤（双线性、Mipmap、2D Tiled 解码与压缩解包）、片上高速共享内存（7G100 为 `32 KiB`）与线程块同步屏障；
+3. **靠多波次驻留隐藏显存延迟**：GPU 每个计算单元配备大量向量寄存器，通过同时驻留多个线程束并在等待显存返回时零开销切换来掩盖延迟；如果单个着色器占用寄存器过多，就会降低驻留波次甚至触发寄存器溢写（spill），拖慢吞吐。
 
-### 3. 实战透视：我们用离线反汇编工具（`tools/g100-disasm.sh`）看到的真实 7G100 机器码
+### 3. 标准 Vulkan 实测总结的 7G100 四项计算特性
 
-利用 `LS_DRM_MOCK=1` + `VK_KHR_pipeline_executable_properties` 与原生反汇编宿主（[g100-disasm.sh](file:///Users/q/WorkBuddy/2026-11-05-06-55-24/tools/g100-disasm.sh)），我们无需任何真机提交就能把任意 Vulkan 着色器反汇编成 7G100 官方原生指令。一段最简单的 `c[i] = a[i] * 2.0 + b[i]` 编译后仅 **8 条 128-bit 指令（128 字节）**：
-
-```asm
-  0x0000  ILD_SGV.e           r0.x, gid.x              ; 取全局线程号 gl_GlobalInvocationID.x
-  0x0001  IADDI.s             r0, 0, r0 << 2           ; 乘 4 变成字节偏移
-  0x0002  LD.llc              r1.x, [r0.x.nlk], u[33]  ; 从显存 SSBO[0] 读 a[i]
-  0x0003  LD.llc              r2.x, [r0.x.nlk], u[34]  ; 从显存 SSBO[1] 读 b[i]
-  0x0004  FMULI               r1, 0x40000000, r1       ; a[i] * 2.0f
-  0x0005  FADD.crf2.cdly.dly1 r1, r2, r1               ; + b[i]（.cdly/.dly1 为显式流水线相关性标记）
-  0x0006  ST.llc              [r0.x], r1.x, u[35]      ; 写回显存 SSBO[2] c[i]
-  0x0007  JUMP                0                        ; 结束线程束
-```
-
-借助这套工具透视真实基准算子并普查 `libSC.so` + `asmlang.dll` 全部 64 条硬件 ALU opcode，我们一次性解开了 7G100 实测里的四个性能悬案：
-- **为什么 FP16 (`f16vec2`) 实测只有 1× FP32 算力（`10.7 TF`）**：虽然 `asmlang.dll` 中存在 `.hp`（`FMA.hp`）与 `0x0e DP2A.rne` 定义，但反汇编 `libSC.so` `G100TargetLowering`（`0x545c9e`）证实 7G100 并无打包 2×FP16 寄存器类（`v2f16` 绑定到两个 32-bit `F32` CRF，`.hp` 只是单标量 16-bit 精度），且 `mapDot2AddHalfInsts`（`0x57fcba`）显式把 4 个 `half` 转 `float` 发 FP32 FMA、全库 0 处生成 `DP2A`——彻底确认 7G100 的 FP16 仅省显存与带宽，无 2× ALU；
-- **为什么 Vulkan INT8 `DP4A` 原厂仅 `3.2 TOPS`、且 `Q4_K` 最初慢 8 倍（现已生产级全量解锁）**：① `libvulkan_gf.so` 的 Mesa 前端原本把 `dotPacked4x8EXT` 软件展开成 14 条标量指令且未声明 `VK_KHR_shader_integer_dot_product`；在纯用户态 `libvulkan_lisuan.dylib` 透明接通原生 `DP4A.s1.s0.x1`/`DP4A.x1` 并修复 `libSC.so` `G100HpCvt` 的 `shl i16` 误编译（解锁 `Q6_K`）后，常规 **1836 MHz** 标准 `dotPacked4x8EXT` 飙升至 **`38.68 TOPS`（`12.1×`，`bad=0`）**；② 进一步按真实 `warptile` 反汇编 `llama.cpp` 发现，因 `Q4_K`/`Q4_0` 共享内存块较小，恰好跨过 32 KB 门槛启用了 `128×128` 大瓦片 `L`，撞上 `libSC.so` `MaxCrf = 190 (0xbe)` 硬上限导致 **329–539 次显存溢写（`LDPI/STPI`）**！用 15 行 `0x4c54` 专属补丁（[llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)）强制改走 0 溢写的 `64×64` `M` 瓦片后，`Auto Boost 1998 MHz` 同频 A/B 下 `n=512` Prefill 暴涨至 `q4_K` **`0.57 → 4.29–4.59 TFLOPS`（再提 `7.5×–8.0×`，较原厂 `164–176×`）**、`q4_0` **`1.71 → 4.74–4.95 TFLOPS`（再提 `2.8×–2.9×`）**、`q8_0` **`5.21 TFLOPS`**、`q5_K` **`4.25 TFLOPS`**、`iq4_nl` **`4.09 TFLOPS`**、`q6_K` **`3.66 TFLOPS`**（全量 **`1,505/1,505`** 精度回归通过，`LS_VK_DISABLE_HW_DP4A=1` 可一键回退）；
-- **为什么 `rmsnorm` 落后 RX 6600 2.5 倍、`llama.cpp` `subgroup` 版归约反而变慢**：反汇编 `test_subgroup.spv` 与 `rms_norm_f32_subgroup.spv`（膨胀至 6,820 条指令、640 条 `MOVLN`）证实 7G100 **无硬件并行 Warp Shuffle**，只有标量读单通道指令 `MOVLN`；在 `libSC.so` 默认配置（`EnableUseSMMapWave=0`）下，每次 `subgroupAdd` 展开为 ~180 条串行指令、每次 `subgroupShuffle` 变成 32 轮瀑布循环。上述 `llama.cpp` 补丁为 `0x4c54` 改走共享内存归约并设 2 行/warp 后，同频 `Auto Boost 1998 MHz` 下 `n=1` Decode 全面提速（`q4_K` `266.7 → 401.5–419.4 GF` **`+51%–61%`**、`q4_0` `386.4 → 531.4 GF` **`+37.5%`**、`q5_K` **`+37.6%`**、`q8_0` **`398.3 GF` / `212 GB/s`**）；（另离线发现 `libSC.so` `tryMapDp4aX2Rpt3Pattern + 0x5abf99` 在 `>64` 条 `DP4A` 直喂 `bufferStore` 时存在 `UseList == NULL` 空指针缺陷，已归档备查）；
-- **为什么手写双缓冲 `SGEMM` 存在优化空间**：反汇编发现 64 个累加器并无寄存器溢出，主要受限于 `As` 跨步标量 `SMRD` + 20 条移位算址指令与 2-way bank 冲突；按 ISA 规律改用 **Warp-Tiled 零 Bank 冲突布局 + `As` 连续 `vec4` 向量读 + `FMA.crf3.rp3`** 后，热循环指令从 **99 条骤降至 33 条**，在 **常规 1836 MHz**（未开 Auto Boost）下就把 `SGEMM 2048³` 从 `4.01 → 4.40 TFLOPS`（平均 `3.73 → 4.23 TFLOPS`，`+13.4%`，`err = 0.0`）。
+通过标准 Vulkan 1.3 计算基准与 `llama.cpp` 实机 A/B 对比，我们总结出 7G100 上最影响实际吞吐的四项微架构表现：
+- **FP16 (`f16vec2`) 在标准 Vulkan 实测为 1× FP32 算力（`10.7 TF`）**：FP16 在当前标准 Vulkan 路径下主要价值是**减半显存占用与带宽压力**，不提供 2× FP32 的双倍算力；
+- **INT8 整数点积（`VK_KHR_shader_integer_dot_product`）与 `llama.cpp` 量化提速**：开启标准 `dotPacked4x8EXT` 路径并在 `llama.cpp` 中改用中小寄存器压力瓦片（[llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)）后，常规 `1836 MHz` 标准 `dotPacked4x8EXT` 达 **`38.68 TOPS`（`12.1×`）**，`Auto Boost 1998 MHz` 下 `n=512` 量化预填充达 `q4_K` **`4.29–4.59 TFLOPS`**、`q4_0` **`4.74–4.95 TFLOPS`**、`q8_0` **`5.21 TFLOPS`**、`q6_K` **`3.66 TFLOPS`**；
+- **归约算子优先走 Shared Memory**：实测 7G100 上基于 `subgroup` 洗牌/归约的算子延迟显著高于片上 Shared Memory 归约；在 `llama.cpp` 补丁中对 `0x4c54` 切换 Shared Memory 归约、精调短向量与 FlashAttention 参数并修复上游跨卡 `op_offload` 调度器 Bug 后，`Qwen4:35b-a3b` 实测达 `pp512 90.53 / tg64 24.38 t/s`，`qwen3-coder:30b` 达 `pp512 132.22 / tg64 29.24–32.74 t/s`；
+- **矩阵乘共享内存布局优化**：在手写双缓冲 `SGEMM 2048³` 中改用 Warp-Tiled 零 Bank 冲突布局与 `vec4` 向量读后，常规 `1836 MHz` 即达 **`4.40 TFLOPS`**（均值 `+13.4%`，`err = 0.0`）。
 
 ---
 
@@ -203,7 +185,7 @@ flowchart LR
 
 下次打开 `LisuanMonitor` 看显卡实时状态时，这些看似硬核的缩写就全变成大白话了：
 
-- **7G100 ISA / `libSC.so`**：7G100 计算单元直接执行的原生机器指令集，以及将通用着色器实时翻译成该指令集的官方 LLVM 编译器后端；
+- **着色器缓存（`aircache` / `spvcache`）**：缓存 Metal AIR 到 SPIR-V 及 GPU 驱动着色器的编译结果，减少重复打开 App 时的编译卡顿；
 - **FW 版本号（如 `v2.7.2_80a8b7`）**：板载 SPI Flash 中运行在片上 MCU 里的固件版本，负责供电、温控、风扇与 Boost；
 - **GPC / GL2 / MHB 频率**：分别是计算核心、二级缓存、显存控制器的工作时钟（如 `1998 / 864 / 904 MHz`）；
 - **Vis / Hi 显存占用**：`Vis` 是 **BAR0 CPU 可见池（64 MiB）** 实时用量，`Hi` 是 **High GPU 主显存池（11.31 GiB）** 实时用量；

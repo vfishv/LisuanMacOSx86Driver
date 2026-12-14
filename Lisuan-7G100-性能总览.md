@@ -26,7 +26,7 @@
 | 核心频率 / GL2 缓存频率 | 常规 **`1836 MHz / 738 MHz`** · Auto Boost **`1998 MHz / 864 MHz`** | `LsDRM` 滞回自动调频（`Ring0 >= 50%` 持续 `>= 200 ms` 升频，官方 Windows 唯一开放提频档位）；连续烤 48 CU 满载 FMA 超过 5–6 秒会触发固件 `GPC ÷ 2`（`999 / 904 MHz`）功率/电流保护（桌面/带宽/LLM Decode 不触发）；MCU 温功传感器约 10–15 s 低频批量刷新 |
 | PCIe 链路 | **PCIe Gen4 ×16**（`lnksta=1104`） | 物理链路满宽；单次 64 MB `cudaMemcpy` H2D `7.7 GB/s` / D2H `3.7 GB/s` |
 | 显存堆结构（3 个 Heap） | **Heap 0**：`128 MiB` BAR1（`DEVICE_LOCAL \| HOST_VISIBLE`）<br>**Heap 1**：`11,579 MiB` 独占 GDDR6（纯 `DEVICE_LOCAL`）<br>**Heap 2**：`32,768 MiB` SysMem | **关键坑点**：分配 GPU 缓冲必须避开 128 MiB BAR1，优先纯 `DEVICE_LOCAL`，否则溢出到 SysMem 带宽暴跌至 `15 GB/s` |
-| Subgroup / Shared Memory | **`subgroupSize = 32`**，`ops = 0xff`（`arith`/`shuffle`/`ballot`/`quad` 全支持）；`maxSharedMem = 32,768 B` | 与 NVIDIA warp=32 同宽，但 **ISA 实证无硬件并行跨通道洗牌指令**（仅标量 `MOVLN`）：`subgroupAdd` 展开为 ~180 条串行指令、`subgroupShuffle` 退化为 32 轮瀑布循环，归约算子优先走 Shared Memory（[llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch) 令 `n=1` Decode 提速 `+15%–61%`） |
+| Subgroup / Shared Memory | **`subgroupSize = 32`**，`ops = 0xff`（`arith`/`shuffle`/`ballot`/`quad` 全支持）；`maxSharedMem = 32,768 B` | 与 NVIDIA warp=32 同宽，实测 subgroup 跨通道洗牌/归约开销明显高于片上 Shared Memory，归约算子优先走 Shared Memory（[llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch) 令 `n=1` Decode 提速 `+15%–61%`） |
 | Vulkan 1.2 / 1.3 计算扩展 | ✅ `shaderFloat16`、`shaderInt8`、`storageBuffer8BitAccess`、`storageBuffer16BitAccess`、`shaderIntegerDotProduct`、`bufferDeviceAddress`、`push_descriptor`<br>❌ 无 `VK_KHR_cooperative_matrix` | 确认无硬件矩阵核心扩展；支持原生 8-bit/16-bit 显存加载与 64-bit GPU 地址 |
 | 队列族 | `QF 0`（图形+计算×8）、`QF 1`（DMA×8）、`QF 2`（异步计算×8） | 当前 macOS `LsDRM` 用户态提交统一走 **Ring0（`QF 0`）**，内核内部拷贝走 **Ring1 GCE** |
 
@@ -39,16 +39,16 @@
 | 基准项 | **Lisuan 7G100 (`1998 MHz`)** | **同机 AMD RX 6600 (MoltenVK)** | 说明 |
 |---|---:|---:|---|
 | **FP32 峰值 FMA ALU** (`17.18 GF`) | **`11.22–11.28 TFLOPS`** | `4.46 TFLOPS`\* | 双倍工作量线性验通，硬件自动融合 FMA |
-| **FP16 峰值 `f16vec2` ALU** (`17–34 GF`) | **`10.14–10.66 TFLOPS`** | — | **实测 1× FP32 速率**（ISA 铁证：`G100TargetLowering` 把 `v2f16` 绑定到 2 个 32-bit `F32` CRF、`FMA.hp` 仅单标量 16-bit 精度、`mapDot2AddHalfInsts` 显式转 FP32 FMA 且 `libSC.so` 0 处生成 `0x0e DP2A`；仅省显存/带宽，无 2× FP16 ALU） |
-| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) & `llama.cpp` MMQ | **`3.20 TOPS`**（原厂软件展开）<br>**`38.68 TOPS`**（**原生 `DP4A`** @ `1836 MHz`）<br>**`4.59–5.21 TFLOPS`**（`llama.cpp` `n=512` @ `Auto Boost 1998 MHz`） | — | **`libvulkan_lisuan.dylib` 生产级透明接通 + [llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)（`0x4c54` 全套专属调优）**：① 常规 `1836 MHz` 标准 `dotPacked4x8EXT` 实测 **`38.68 TOPS` (`12.1×`, `bad=0`)**，并修复 `libSC.so` `shl i16` 误编译（解锁 `Q6_K`）与 `tryMapDp4aX2Rpt3Pattern` 空指针崩溃；② 禁掉撞 `MaxCrf=190` 墙致 329–539 次溢写的 `128×128` `L` 瓦片后，`Auto Boost 1998 MHz` 同频 A/B 下 `n=512` Prefill 达 `q4_K` **`0.57 → 4.29–4.59 TF` (`+7.5×–8.0×`, 较原厂 `164–176×`)**、`q4_0` **`1.71 → 4.74–4.95 TF` (`+2.8×–2.9×`)**、`q8_0` **`5.21 TF`**、`q5_K` **`4.25 TF`**、`iq4_nl` **`4.09 TF`**、`q6_K` **`3.66 TF`**；③ `mul_mat_vec` / `FlashAttention` / `add_rms` 规避串行 `MOVLN` + 限制大 Head Size (`>128`/`>256`) `Br` 防溢出超时 + 修复 `op_offload` 抢夺 CPU 逐元素 `MUL` 调度器 Bug + 调优短向量 `DMMV_WG_SIZE_LARGE` / `MMVQ` 阈值，单算子提速 `+41%–2.43×`，端到端 MoE `tg64` 再提 **`+52%–98%`**（`LS_VK_DISABLE_HW_DP4A=1` 一键回退） |
+| **FP16 峰值 `f16vec2` ALU** (`17–34 GF`) | **`10.14–10.66 TFLOPS`** | — | **标准 Vulkan 实测为 1× FP32 速率**（主要价值为减半显存占用与带宽压力，无 2× FP16 ALU 加速） |
+| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) & `llama.cpp` MMQ | **`3.20 TOPS`**（软件展开基线）<br>**`38.68 TOPS`**（**硬件整数点积** @ `1836 MHz`）<br>**`4.59–5.21 TFLOPS`**（`llama.cpp` `n=512` @ `Auto Boost 1998 MHz`） | — | **`libvulkan_lisuan.dylib` + [llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)（`0x4c54` 专属调优）**：① 常规 `1836 MHz` 标准 `dotPacked4x8EXT` 实测 **`38.68 TOPS` (`12.1×`, `bad=0`)**；② 在 `llama.cpp` 中禁掉寄存器溢写严重的 `128×128` `L` 瓦片改走 `64×64` `M` 瓦片后，`Auto Boost 1998 MHz` 同频 A/B 下 `n=512` Prefill 达 `q4_K` **`0.57 → 4.29–4.59 TF` (`+7.5×–8.0×`, 较基线 `164–176×`)**、`q4_0` **`1.71 → 4.74–4.95 TF` (`+2.8×–2.9×`)**、`q8_0` **`5.21 TF`**、`q5_K` **`4.25 TF`**、`iq4_nl` **`4.09 TF`**、`q6_K` **`3.66 TF`**；③ `mul_mat_vec` / `FlashAttention` / `add_rms` 切换共享内存归约 + 限制大 Head Size (`>128`/`>256`) `Br` 防溢写超时 + 修复 `op_offload` 抢夺 CPU 逐元素 `MUL` 调度器 Bug + 调优短向量 `DMMV_WG_SIZE_LARGE` / `MMVQ` 阈值，单算子提速 `+41%–2.43×`，端到端 MoE `tg64` 再提 **`+52%–98%`**（`LS_VK_DISABLE_HW_DP4A=1` 一键回退） |
 | **GDDR6 显存复制** (`float4 Copy`, 128 MB RW) | **`244.4 GB/s`** (`0.549 ms`) | `195.2 GB/s` (`0.688 ms`) | **7G100 快 +25%** |
 | **GDDR6 STREAM Triad** (`float1`, 192 MB RW) | **`231.9–232.9 GB/s`** | `198.0 GB/s` | **7G100 快 +18%** |
 | **LLM FP32 GEMV** (`4096×4096`, `KUstream`) | **`259.9 GB/s`** (`0.258 ms/op`) | `195.5 GB/s` (`0.343 ms/op`) | **7G100 快 +33%** |
 | **纯 CUDA `Q8_0×Q8_1` Packed** (`4096²`, `subgroupAdd`) | **`237.0–266.4 GB/s`** (`0.071 ms/op`) | `321.3 GB/s` (`0.059 ms/op`) | 误差 `3.1e-5` |
 | **VK 1.3 原生 `DP4A` `Q8_0×Q8_1`** (`4096²`) | **`290.1 GB/s`** (`0.065 ms/op`) | — | 误差 `3.1e-5`，触及 GDDR6 + GL2 缓存上限 |
 | **纯 CUDA 原生 144B GGUF `Q4_K`** (`4096²`) | **`106.0–107.9 GB/s`** (`0.088 ms/op`) | `121.6–125.2 GB/s` (`0.076 ms/op`) | 误差 `1.2e-4`，零改动 GGUF 磁盘格式 |
-| **实战矩阵乘 `SGEMM 2048³`** (`db16 swz`, 32 KB SMEM) | **`4.18–4.41 TFLOPS`** (`3.89 ms`) | `3.84–4.22 TFLOPS` (`4.07 ms`) | 误差 `5.0e-9`，**反超同代码 RX 6600**；按 ISA 改写为 **Warp-Tiled 零 Bank 冲突 + `As` 向量读** 后，仅在常规 `1836 MHz` 即达 **`4.40 TFLOPS`**（较基线 `4.01 TF` **+9.7%** 峰值 / **+13.4%** 均值，`err=0.0`） |
-| **`rmsnorm 64×4096`** (`×50 KUstream`) | **`30.8–36.6 µs/op`** (`58–69 GB/s`) | `12.2–13.6 µs/op` (`155–174 GB/s`) | ISA 实证根因：kernel 用 `__shfl_down_sync`，7G100 无硬件并行洗牌，编译为 5 轮×32 迭代串行 `MOVLN` 瀑布循环（换 Shared Memory 归约即可消除） |
+| **实战矩阵乘 `SGEMM 2048³`** (`db16 swz`, 32 KB SMEM) | **`4.18–4.41 TFLOPS`** (`3.89 ms`) | `3.84–4.22 TFLOPS` (`4.07 ms`) | 误差 `5.0e-9`，**反超同代码 RX 6600**；改写为 **Warp-Tiled 零 Bank 冲突 + `As` 向量读** 后，仅在常规 `1836 MHz` 即达 **`4.40 TFLOPS`**（较基线 `4.01 TF` **+9.7%** 峰值 / **+13.4%** 均值，`err=0.0`） |
+| **`rmsnorm 64×4096`** (`×50 KUstream`) | **`30.8–36.6 µs/op`** (`58–69 GB/s`) | `12.2–13.6 µs/op` (`155–174 GB/s`) | kernel 使用 `__shfl_down_sync` subgroup 洗牌，在 7G100 上开销高于片上 Shared Memory 归约（改用 Shared Memory 归约即可明显提速） |
 | **PCIe `cudaMemcpy` H2D / D2H** (`64 MB`) | **`7.13–7.70 / 3.69 GB/s`** | `6.21 / 5.91 GB/s` | 7G100 走单次 64 MB 大 DMA；RX 6600 走 8 MB 乒乓流水 |
 | **Kernel 发射延迟**（批提交 / 同步往返） | **`5.2 µs` / `76–90 µs`** | `1.8 µs` / `118.7 µs` | 同步往返 7G100 低于 MoltenVK |
 
@@ -79,7 +79,7 @@
 | 测试项 | 配置 | 实测性能 | 备注 |
 |---|---|---:|---|
 | **`ggml-vulkan` 算子正确性回归** (`Vulkan0`) | `MUL_MAT` / `MUL_MAT_ID` / `RMS_NORM` / `FLASH_ATTN_EXT (hsk=192..576)` | **`633/633` · `274/274` · `121/121` · `1,338/1,338` PASS** | 全程 `lsdrm_reset_count +0`、`mhb_pf=0`（覆盖 DeepSeek MLA 576/512、Mistral4 MLA 320/256、`kv=65536`、`Q8_0`/`BF16`/sinks/sparse） |
-| **`ggml-vulkan` 量化单算子（`Auto Boost 1998 MHz`）** | `q4_K` `n=512` / `n=1` (`m=2048,k=4096`) / Router `f32` (`m=128,k=2048`) | **`4.59 TF` · `869 GF (19.3 µs)` · `75.2 µs (2.43×)`** | 禁 `L` 瓦片 + 规避串行 `MOVLN` + 调优 `DMMV_WG_SIZE_LARGE` 与 `MMVQ` 阈值 |
+| **`ggml-vulkan` 量化单算子（`Auto Boost 1998 MHz`）** | `q4_K` `n=512` / `n=1` (`m=2048,k=4096`) / Router `f32` (`m=128,k=2048`) | **`4.59 TF` · `869 GF (19.3 µs)` · `75.2 µs (2.43×)`** | 禁 `L` 瓦片 + 切换 Shared Memory 归约 + 调优 `DMMV_WG_SIZE_LARGE` 与 `MMVQ` 阈值 |
 | **Ollama `Qwen2.5-0.5B-Q4_K_M`** | 7G100 `100% GPU` (483 MB) | **Prefill `510.5 tok/s` · Decode `39.0–47.6 tok/s`** | 对比 12900K 24 线程 CPU：`430.9` / `26.4–28.5 tok/s` |
 | **`Qwen4:35b-a3b`（`33.59 GiB`, `qwen4exp`, Q4_K_M）** | 7G100 `Vulkan0` `-ngl 1 / 8 -fa 1` (`-lm none -t 16`) | **`pp512 86.35 / 90.53 t/s` · `tg64 24.38 / 20.53 t/s`** | 修复 `op_offload` 调度器 Bug + FA/Decode 调优后 `tg64` 提速 **`+52%–76%`**，**`-ngl 1` 与 `-ngl 8` 在 `pp512` 与 `tg64` 上双双反超同机 RX 6600 Metal 3（`66.77–69.67 / 20.80–21.64 t/s`）**；双卡 `MTL0/Vulkan0 -ngl 20 -ts 14/6 -fa 0` 达 `pp512 52.45 / tg64 20.04 t/s`（`+20.7%`） |
 | **`qwen3-coder:30b`（`17.28 GiB`, `qwen3moe`, Q4_K_M）** | 7G100 `Vulkan0` `-ngl 1 / 8 -fa 1` (`-lm none -t 16`) | **`pp512 132.22 / 129.04 t/s` · `tg64 29.24–32.74 / 26.80 t/s`** | `-ngl 8` `tg64` 由 `13.55 → 26.80 t/s`（**`+97.8%` 近翻倍**）；双卡 `MTL0/Vulkan0 -ngl 30 -ts 20/10 -fa 0` `tg64` 由 `17.62 → 26.25 t/s`（**`+49.0%`**） |
@@ -115,7 +115,7 @@
 - 驱动全栈说明与图形/VPU 总览：[README.md](README.md)
 - macOS 26 优化台账与后续可扩展研究路线：[macOS 26优化待办.md](macOS%2026优化待办.md)
 - CUDA 算子编译、微架构摸底与优化详情：[Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md)
-- 显卡硬件、显存物理布局与 ISA 原理科普：[Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md)
+- 显卡硬件、显存物理布局与渲染管线科普：[Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md)
 - Ollama / `llama.cpp` Vulkan 适配与补丁：[lisuan_ai.md](lisuan_ai.md)
 - Qwen4-35B-A3B 一键启动与双卡指南：`/Users/q/llama.cpp/LOCAL-GUIDE-Qwen4-RX6600.md`
 - 历史全版本优化台账（macOS 15）：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md)
