@@ -319,28 +319,19 @@ static inline void nvmtl_resref(id o, int d) {
                  nvmtl_res2_note_use(t); }
     else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
 }
-// RESSET-GUARD-BEGIN (NullMoth 3.2): guard -[NVMTLResSet addObject:] against freed/junk pointers on MRU miss.
-static os_unfair_lock gClsLk = OS_UNFAIR_LOCK_INIT;
-static uintptr_t *gClsList; static unsigned gClsN;
-static int nvmtl_cls_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
-static BOOL nvmtl_cls_find(uintptr_t cp) {
-    os_unfair_lock_lock(&gClsLk);
-    BOOL f = gClsList && bsearch(&cp, gClsList, gClsN, sizeof(uintptr_t), nvmtl_cls_cmp) != NULL;
-    os_unfair_lock_unlock(&gClsLk); return f;
+// RESSET-GUARD-BEGIN (NullMoth 3.4 #708): guard -[NVMTLResSet addObject:] against freed/junk pointers on MRU miss.
+// Never call objc_getClassList (which realizes every class in the process and crashes Swift apps like Messages/StickerKit);
+// instead safely probe cp and its masked metaclass isa via vm_read_overwrite without direct dereference.
+static BOOL nvmtl_cls_known(uintptr_t cp) {
+    if (!cp || (cp & 7)) return NO;
+    uintptr_t isa = 0; vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)cp, sizeof isa, (vm_address_t)&isa, &got) != KERN_SUCCESS || got != sizeof isa) return NO;
+    isa &= 0x00007ffffffffff8ULL;
+    if (!isa) return NO;
+    uintptr_t meta = 0;
+    if (vm_read_overwrite(mach_task_self(), (vm_address_t)isa, sizeof meta, (vm_address_t)&meta, &got) != KERN_SUCCESS || got != sizeof meta) return NO;
+    return YES;
 }
-static void nvmtl_cls_rebuild(void) {
-    int n = objc_getClassList(NULL, 0); if (n <= 0) return;
-    int cap = n + 256;
-    uintptr_t *raw = malloc(sizeof(uintptr_t) * cap), *all = malloc(sizeof(uintptr_t) * cap * 2);
-    if (!raw || !all) { free(raw); free(all); return; }
-    n = objc_getClassList((__unsafe_unretained Class *)(void *)raw, cap); if (n > cap) n = cap;
-    unsigned m = 0;
-    for (int i = 0; i < n; i++) { all[m++] = raw[i]; all[m++] = (uintptr_t)(__bridge void *)object_getClass((__bridge id)(void *)raw[i]); }
-    qsort(all, m, sizeof(uintptr_t), nvmtl_cls_cmp);
-    os_unfair_lock_lock(&gClsLk); uintptr_t *old = gClsList; gClsList = all; gClsN = m; os_unfair_lock_unlock(&gClsLk);
-    free(old); free(raw);
-}
-static BOOL nvmtl_cls_known(uintptr_t cp) { if (nvmtl_cls_find(cp)) return YES; nvmtl_cls_rebuild(); return nvmtl_cls_find(cp); }
 static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
     const uintptr_t p = (uintptr_t)op;
     const char *why = NULL; uintptr_t cp = 0;
@@ -1666,12 +1657,13 @@ static BOOL nvmtl_plane_seed_on(void)
 // A value kept in the surface itself, so a surface id that is reused after the surface is freed never matches a record.
 static uint64_t nvmtl_plane_cookie(IOSurfaceRef s, BOOL create)
 {
-    static CFStringRef key; static dispatch_once_t once; static _Atomic uint64_t next = 1;
+    static CFStringRef key; static dispatch_once_t once;
     dispatch_once(&once, ^{ key = CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLPlaneSeed.%d"), (int)getpid()); });
     uint64_t v = 0; CFTypeRef c = IOSurfaceCopyValue(s, key);
     if (c && CFGetTypeID(c) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)c, kCFNumberSInt64Type, &v);
     if (c) CFRelease(c);
-    if (!v && create) { v = ((uint64_t)getpid() << 32) | (atomic_fetch_add(&next, 1) & 0xffffffffu);
+    // random, not pid<<32 | a counter: any process holding the surface can set this value (see nvmtl_ic_get)
+    if (!v && create) { while (!v) arc4random_buf(&v, sizeof v);
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberSInt64Type, &v); IOSurfaceSetValue(s, key, n); CFRelease(n); }
     return v;
 }
