@@ -597,8 +597,136 @@ static void patch_libsc_h2f_subreg(void *vt, size_t vt_sz, void *orig, size_t ru
     }
 }
 
+/*
+ * libSC.so G100MapDxilIntrinsics::tryMapDp4aX2Rpt3Pattern() crash & miscompile fix:
+ *   When a shader contains enough signed DP4A calls (dx.op.dot4AddI8Packed, opcode 0xa3) to
+ *   trigger tryMapDp4aX2Rpt3Pattern (0x5abe50), its 4-step chain matcher has two bugs:
+ *     1. At +0x1b6 (0x5ac006), after verifying the next user CallInst starts with "dx.op.",
+ *        it checks `getOperand(0) == 0xa3` on the chain head `0x20(%rsp)` instead of the next
+ *        user `%r12` (`mov 0x20(%rsp),%rdi` instead of `mov %r12,%rdi`). Any `dx.op.*` user
+ *        (e.g. `dx.op.bufferStore` or `dx.op.dot4AddU8Packed`) is falsely accepted into the chain:
+ *        - for void `dx.op.bufferStore`, the next iteration reads `r12->UseList == NULL` and
+ *          dereferences `0x18(%rax)` at +0x149 (0x5abf99) -> SIGSEGV at addr 0x18;
+ *        - for non-void `dx.op.*` intrinsics, it risks silently miscompiling into DP4A_X2_RPT3.
+ *     2. At +0x144 (0x5abf94), `r12->UseList` (`0x8(%r12)`) is dereferenced unconditionally
+ *        without checking `use_empty()`, so any dead DP4A CallInst also SIGSEGVs at 0x18(%rax).
+ *   We verify exact ABI fingerprints at +0x144, +0x1b6, and `_fini`, then:
+ *     - patch +0x1b6 to `mov %r12,%rdi; nop; nop` so the opcode 0xa3 check inspects `%r12`;
+ *     - detour +0x144..+0x14c through a 27-byte RX guard stub in the verified all-zero tail cave
+ *       after `_fini` (`_fini + 0x14`, page offset 0xe40) that checks `UseList != NULL` and
+ *       bails identically to `dyn_cast == NULL` (`xor %r12d,%r12d; jmp +0x15a`) when empty.
+ *   Instant rollback via `LS_VK_DISABLE_DP4A_X2_GUARD=1`.
+ */
+static void patch_libsc_dp4a_x2_nullcheck(void *fn_addr, size_t fn_size, void *fini_addr) {
+    const char *dis = getenv("LS_VK_DISABLE_DP4A_X2_GUARD");
+    if (dis && strcmp(dis, "1") == 0) return;
+    if (!fn_addr || !fini_addr || fn_size < 0x200u) return;
+
+    uint8_t *fn    = (uint8_t *)fn_addr;
+    uint8_t *site  = fn + 0x144u; /* 0x5abf94: mov 0x8(%r12),%rax; mov 0x18(%rax),%rdi; call dyn_cast */
+    uint8_t *site2 = fn + 0x1b6u; /* 0x5ac006: mov 0x20(%rsp),%rdi; xor %esi,%esi; call getOperand */
+    uint8_t *fini  = (uint8_t *)fini_addr;
+
+    static const uint8_t k_site_head[10] = {
+        0x49, 0x8b, 0x44, 0x24, 0x08, /* mov 0x8(%r12), %rax  */
+        0x48, 0x8b, 0x78, 0x18,       /* mov 0x18(%rax), %rdi */
+        0xe8                          /* call dyn_cast        */
+    };
+    static const uint8_t k_site_tail[12] = {
+        0x49, 0x89, 0xc4,             /* mov %rax, %r12       */
+        0x48, 0x85, 0xc0,             /* test %rax, %rax      */
+        0x75, 0x04,                   /* jne +4               */
+        0x31, 0xdb,                   /* xor %ebx, %ebx       */
+        0xeb, 0x7d                    /* jmp 0x5ac02b         */
+    };
+    static const uint8_t k_site2[8] = {
+        0x48, 0x8b, 0x7c, 0x24, 0x20, /* mov 0x20(%rsp), %rdi */
+        0x31, 0xf6,                   /* xor %esi, %esi       */
+        0xe8                          /* call getOperand      */
+    };
+    static const uint8_t k_fini[13] = {
+        0xf3, 0x0f, 0x1e, 0xfa,       /* endbr64              */
+        0x48, 0x83, 0xec, 0x08,       /* sub $8, %rsp         */
+        0x48, 0x83, 0xc4, 0x08,       /* add $8, %rsp         */
+        0xc3                          /* ret                  */
+    };
+    if (memcmp(site,      k_site_head, sizeof k_site_head) != 0 ||
+        memcmp(site + 14, k_site_tail, sizeof k_site_tail) != 0 ||
+        memcmp(site2,     k_site2,     sizeof k_site2)     != 0 ||
+        memcmp(fini,      k_fini,      sizeof k_fini)      != 0) {
+        return;
+    }
+
+    uint8_t *cave = fini + 0x14u; /* VA 0xd40e40 (page offset 0xe40), 7 bytes past .fini end */
+    if (((uintptr_t)cave & 0xfffu) != 0xe40u) return;
+    for (size_t i = 0; i < 32; i++) {
+        if (cave[i] != 0u) return;
+    }
+
+    int64_t rel_to_cave = (int64_t)(cave - (site + 5));
+    int64_t rel_ok      = (int64_t)((site + 9)  - (cave + 19));
+    int64_t rel_bail    = (int64_t)((site + 22) - (cave + 27));
+    if (rel_to_cave < INT32_MIN || rel_to_cave > INT32_MAX ||
+        rel_ok      < INT32_MIN || rel_ok      > INT32_MAX ||
+        rel_bail    < INT32_MIN || rel_bail    > INT32_MAX) {
+        return;
+    }
+
+    uintptr_t fn_pg0   = (uintptr_t)site & ~(uintptr_t)0xfffu;
+    uintptr_t fn_pg1   = ((uintptr_t)(site2 + 4)) & ~(uintptr_t)0xfffu;
+    size_t    fn_plen  = (fn_pg1 - fn_pg0) + 0x1000u;
+    uintptr_t cave_pg  = (uintptr_t)cave & ~(uintptr_t)0xfffu;
+    int       same_pg  = (cave_pg >= fn_pg0 && cave_pg < fn_pg0 + fn_plen);
+
+    if (mprotect((void *)fn_pg0, fn_plen, PROT_READ | PROT_WRITE) != 0) return;
+    if (!same_pg && mprotect((void *)cave_pg, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
+        mprotect((void *)fn_pg0, fn_plen, PROT_READ | PROT_EXEC);
+        return;
+    }
+
+    /* 27-byte UseList NULL guard stub in .fini RX tail cave:
+     *   +0:  mov 0x8(%r12), %rax
+     *   +5:  test %rax, %rax
+     *   +8:  je +9 (.bail at +19)
+     *   +10: mov 0x18(%rax), %rdi
+     *   +14: jmp site+9 (call dyn_cast)
+     *   +19: xor %r12d, %r12d
+     *   +22: jmp site+22 (xor %ebx,%ebx; jmp 0x5ac02b) */
+    uint8_t stub[27] = {
+        0x49, 0x8b, 0x44, 0x24, 0x08,
+        0x48, 0x85, 0xc0,
+        0x74, 0x09,
+        0x48, 0x8b, 0x78, 0x18,
+        0xe9, 0x00, 0x00, 0x00, 0x00,
+        0x45, 0x31, 0xe4,
+        0xe9, 0x00, 0x00, 0x00, 0x00
+    };
+    int32_t r_ok   = (int32_t)rel_ok;
+    int32_t r_bail = (int32_t)rel_bail;
+    int32_t r_cave = (int32_t)rel_to_cave;
+    memcpy(stub + 15, &r_ok,   4);
+    memcpy(stub + 23, &r_bail, 4);
+    memcpy(cave, stub, sizeof stub);
+
+    /* Detour site (+0x144, 9 bytes): jmp cave; nop*4 */
+    uint8_t detour[9] = { 0xe9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90 };
+    memcpy(detour + 1, &r_cave, 4);
+    memcpy(site, detour, sizeof detour);
+
+    /* Fix wrong operand check at site2 (+0x1b6, 5 bytes): mov %r12,%rdi; nop; nop */
+    static const uint8_t k_fix_site2[5] = { 0x4c, 0x89, 0xe7, 0x90, 0x90 };
+    memcpy(site2, k_fix_site2, sizeof k_fix_site2);
+
+    if (!same_pg) mprotect((void *)cave_pg, 0x1000u, PROT_READ | PROT_EXEC);
+    mprotect((void *)fn_pg0, fn_plen, PROT_READ | PROT_EXEC);
+
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] patched libSC tryMapDp4aX2Rpt3Pattern (+0x144 UseList NULL guard via _fini+0x14, +0x1b6 next-CallInst opcode check)\n");
+    }
+}
+
 static void patch_libsc_all(elfhost_module *sc) {
-    static const char *const kNames[9] = {
+    static const char *const kNames[11] = {
         "_ZTVN4llvm18G100TargetLoweringE",
         "_ZNK4llvm14TargetLowering20isTypeDesirableForOpEjNS_3EVTE",
         "_ZTV17G100PreRATrivials",
@@ -608,13 +736,16 @@ static void patch_libsc_all(elfhost_module *sc) {
         "_ZNK4llvm19MachineRegisterInfo9use_beginENS_8RegisterE",
         "_ZN4llvm14MachineOperand6setRegENS_8RegisterE",
         "_ZN4llvm12MachineInstr15eraseFromParentEv",
+        "_ZN21G100MapDxilIntrinsics23tryMapDp4aX2Rpt3PatternERN4llvm8DenseMapIPNS0_8CallInstEbNS0_12DenseMapInfoIS3_vEENS0_6detail12DenseMapPairIS3_bEEEE",
+        "_fini",
     };
-    void *addrs[9];
-    size_t sizes[9];
-    elfhost_symtab_syms(sc, kNames, addrs, sizes, 9);
+    void *addrs[11];
+    size_t sizes[11];
+    elfhost_symtab_syms(sc, kNames, addrs, sizes, 11);
     patch_libsc_i8_desirable(addrs[0], sizes[0], addrs[1]);
     patch_libsc_h2f_subreg(addrs[2], sizes[2], addrs[3], sizes[3],
                            addrs[4], sizes[4], addrs[5], addrs[6], addrs[7], addrs[8]);
+    patch_libsc_dp4a_x2_nullcheck(addrs[9], sizes[9], addrs[10]);
 }
 
 /*
@@ -1096,6 +1227,55 @@ static void patch_libvulkan_hw_dp4a(void *const *addrs, const size_t *sizes) {
     }
 }
 
+/*
+ * Force nir_to_dxil's call to dxil_nir_lower_upcast_phis(nir, min_bit_size) to use
+ * min_bit_size = 32 instead of 16 while keeping Disable16BitHP=0 (native 16-bit ALU/storage).
+ *
+ * Why: SPIR-V shaders with Function-scope 8/16-bit variables (e.g. Blender EEVEE
+ * `_eevee_shadow_tilemap_bounds_comp`) contain no explicit 8/16-bit OpPhi in SPIR-V,
+ * so the SPIR-V sanitizer cannot see them; Mesa's nir_lower_vars_to_ssa later synthesizes
+ * 8/16-bit NIR phis which dxil_nir_lower_upcast_phis(nir, 16) promotes to DXIL `phi i16`,
+ * triggering an LLVM verifier abort in libSC.so (`PHINode should have one entry ... %N = phi i16`).
+ * Passing min_bit_size=32 upcasts every 8- and 16-bit NIR phi (scalar or vector, explicit or
+ * synthesized) to `phi i32` right before DXIL emission, with instant rollback via
+ * LS_VK_DISABLE_PHI32_UPCAST=1.
+ */
+static void patch_libvulkan_upcast_phis32(void *nir_to_dxil_addr, size_t nir_to_dxil_size,
+                                          void *upcast_fn_addr) {
+    const char *dis = getenv("LS_VK_DISABLE_PHI32_UPCAST");
+    if (dis && strcmp(dis, "1") == 0) return;
+    if (!nir_to_dxil_addr || !upcast_fn_addr || nir_to_dxil_size < 0x3c8u) return;
+
+    uint8_t *site = (uint8_t *)nir_to_dxil_addr + 0x3b1u;
+    static const uint8_t k_upcast_seq[14] = {
+        0x41, 0x80, 0x7d, 0x01, 0x01, /* cmpb $0x1, 0x1(%r13)  */
+        0x19, 0xf6,                   /* sbb  %esi, %esi       */
+        0x83, 0xe6, 0xf0,             /* and  $0xfffffff0,%esi */
+        0x83, 0xc6, 0x20,             /* add  $0x20, %esi      */
+        0xe8                          /* call rel32            */
+    };
+    if (memcmp(site, k_upcast_seq, sizeof k_upcast_seq) != 0) return;
+    int32_t rel = 0;
+    memcpy(&rel, site + 14, 4);
+    if ((site + 18) + (ptrdiff_t)rel != (uint8_t *)upcast_fn_addr) return;
+
+    uintptr_t pg0 = (uintptr_t)site & ~(uintptr_t)0xfffu;
+    uintptr_t pg1 = ((uintptr_t)(site + 12)) & ~(uintptr_t)0xfffu;
+    size_t plen = (pg1 - pg0) + 0x1000u;
+    if (mprotect((void *)pg0, plen, PROT_READ | PROT_WRITE) != 0) return;
+
+    static const uint8_t k_force_32[13] = {
+        0xbe, 0x20, 0x00, 0x00, 0x00, /* mov  $0x20, %esi */
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+    };
+    memcpy(site, k_force_32, sizeof k_force_32);
+    mprotect((void *)pg0, plen, PROT_READ | PROT_EXEC);
+
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] patched nir_to_dxil+0x3b1 -> dxil_nir_lower_upcast_phis(nir, 32)\n");
+    }
+}
+
 static void icd_patch_dp4a_props(VkPhysicalDeviceProperties2 *pProperties) {
     if (!pProperties || !__atomic_load_n(&g_hw_dp4a_active, __ATOMIC_ACQUIRE)) return;
     for (VkBaseOutStructure *s = (VkBaseOutStructure *)pProperties->pNext; s; s = s->pNext) {
@@ -1137,7 +1317,7 @@ static void VKAPI_CALL icd_GetPhysicalDeviceProperties2KHR(VkPhysicalDevice phys
 }
 
 static void patch_libvulkan_all(elfhost_module *vk) {
-    static const char *const kNames[21] = {
+    static const char *const kNames[23] = {
         "_ZTVN3pil17device_icdlinux_cE",
         "_ZN3pil17device_icdlinux_c16os_wait_from_cpuEPNS_17signal_wait_arg_sE",
         "g_pil_runtime_assert_enabled",
@@ -1159,13 +1339,16 @@ static void patch_libvulkan_all(elfhost_module *vk) {
         "gf_device_extensions_supported",
         "dxil_emit_cast",
         "dxil_module_get_int_type",
+        "nir_to_dxil",
+        "dxil_nir_lower_upcast_phis",
     };
-    void *addrs[21];
-    size_t sizes[21];
-    elfhost_symtab_syms(vk, kNames, addrs, sizes, 21);
+    void *addrs[23];
+    size_t sizes[23];
+    elfhost_symtab_syms(vk, kNames, addrs, sizes, 23);
     patch_libvulkan_os_wait_from_cpu(addrs[0], sizes[0], addrs[1]);
     disable_libvulkan_runtime_asserts(addrs[2], sizes[2], addrs[3], sizes[3]);
     patch_libvulkan_hw_dp4a(&addrs[4], &sizes[4]);
+    patch_libvulkan_upcast_phis32(addrs[21], sizes[21], addrs[22]);
 }
 
 static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
