@@ -26,9 +26,9 @@
 > 以下为精简能力总览；完整技术细节、寄存器/实机压测数据与排障记录见 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) 与 [macOS 26优化待办.md](macOS%2026优化待办.md)。
 
 ### 显示输出
-- ✅ **单卡 / 双卡混刷双屏 & 热插拔 / DPMS**（`LsGopFB 1.2.25` / `LsAccel 1.1.20`）：支持纯单卡独立冷启，也支持双卡下由其他显卡（如 AMD）主屏冷启后将显示器改插回 7G100 自动 DPE 冷启热插拔点亮（`-lsnogopoff`）；支持 **4K@120Hz（HBR3 + DSC）+ 2K@60Hz** 混刷扩展、空闲 Head 0/1 热插拔、息屏 HPD 唤醒与 DPMS 休眠恢复。
+- ✅ **单卡 / 双卡混刷双屏 & 热插拔 / 无闪 DPMS**（`LsGopFB 1.2.27` / `LsAccel 1.1.22`）：支持纯单卡独立冷启，也支持双卡下由其他显卡（如 AMD）主屏冷启后将显示器改插回 7G100 自动 DPE 冷启热插拔点亮（`-lsnogopoff`）；支持 **4K@120Hz（HBR3 + DSC）+ 2K@60Hz** 混刷扩展、空闲 Head 0/1 热插拔、息屏 HPD 唤醒，以及 `1.2.27` 普通息屏 DPMS 与系统 S3 分离（`34 ms` 双屏无闪纯 DPMS 亮屏，零误触 S3 冷复位与 Underflow）。
 - ✅ **DP VRR、HDR10 与 VESA Full Range 色彩**（`LsGopFB 1.2.16+`）：支持 **DP Adaptive-Sync / FreeSync VRR**（48–120 Hz 孪生模式，`-lsvrroff`）、**DP HDR10 静态元数据**（系统设置原生 HDR 开关，`-lshdroff`）、10-bit 硬件扫描（`X2R10G10B10`）、**DP VESA Full Range**（根治画面发白，`debug.lsgopfb_dp_range=0/1`）及 256×30-bit 硬件 Gamma LUT（恒等/HDR 自动无损旁路）。
-- ✅ **原生硬件光标、DPE 真中断与无撕裂翻页**（`LsGopFB 1.2.25` / `LsDRM 1.3.40+`）：原生硬件光标平面（`DISP_CURSOR_PLANE`）、100% 硬件 DMA Blit + VSync 边沿原子硬 Flip（`1.2.22` 修复光标更新清零翻页触发位并串行化翻页/光标寄存器），开机默认启用 **Vector 1 DPE 真硬件 VSync / HPD 中断**（`-lsnodpeirq`）。
+- ✅ **原生硬件光标、DPE 真中断与无撕裂翻页**（`LsGopFB 1.2.27` / `LsDRM 1.3.40+`）：原生硬件光标平面（`DISP_CURSOR_PLANE`）、100% 硬件 DMA Blit + VSync 边沿原子硬 Flip（`1.2.22` 修复光标更新清零翻页触发位并串行化翻页/光标寄存器），开机默认启用 **Vector 1 DPE 真硬件 VSync / HPD 中断**（`-lsnodpeirq`，`1.2.27` 改为边沿触发 `IRQ_HPD` 根治唤醒后每 5 秒 `CP irq unhandles` 轮询刷屏）。
 
 ### 渲染与性能优化
 - ✅ **Metal 3 / Metal 4 / Vulkan 1.3 / OpenCL & MetalFX**（`NVMTLDriver` + `libnvmtl_translate v3.2` + `libvulkan_lisuan`）：全栈硬件加速，**Geekbench 7 Metal `12010`** / OpenCL 全通；支持 **Metal 4** 热路径优化（Compute 推表 `3.8–4.1×`、Render 推表 `14.5–16.1×`、`Suspending/Resuming`、`test_metal4` 20/20 PASS）与 Apple 原生 **MetalFX**（`MTLFXSpatialScaler` / `MTLFXTemporalScaler` / `MTL4FXSpatialScaler`）；白名单零排除（`nvmtl-allow.txt` 仅 `*`，支持只读共享着色器缓存预热）。

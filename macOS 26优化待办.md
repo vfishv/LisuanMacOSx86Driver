@@ -2,7 +2,7 @@
 
 > **创建日期**：2026-12-08（最近更新：2026-12-14）  
 > **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
-> **基准提交**：`eb61a37`（`main`）  
+> **基准提交**：`390b872`（`main`）  
 > **关联文档**：[Lisuan-7G100-性能总览.md](Lisuan-7G100-性能总览.md) · [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md) · [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
@@ -25,7 +25,7 @@
 | 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
 | `LsDRM.kext` | `1.3.60` (`A76210D6-A5EE-3C84-8242-5050C4482ACA`)（含 64 MiB 页表池 + 双卡软停用 + 内核故障熔断 + 共享 `IOSurface` 孤立显存回收 + O(1) 无扫描统计快路径 + 硬件 Boost 能力只读探针 `debug.lsdrm_boost_cap=1`） | ✅ 加载正常 |
 | `LsAccel.kext` | `1.1.22` (`3BE5A5A0-9FF3-322F-99AE-0C386E2EDA6E`)（动态显存探测 + 孤立显存回收位掩码 `deallocPhysical(1) / pageoff(2) / setPurgeable(4)`，冷启默认 `0`，实机 `=7` 全通） | ✅ 加载正常 |
-| `LsGopFB.kext` | `1.2.27` (`7514BE20-3295-314F-B553-B1E34226961C`)（动态显存探测 + 硬件光标保护 + DHI Underflow 探针 + 息屏 DPMS 与系统 S3 分离及 IRQ_HPD 边沿门控） | ✅ 加载正常 |
+| `LsGopFB.kext` | `1.2.27` (`7514BE20-3295-314F-B553-B1E34226961C`)（动态显存探测 + 硬件光标保护 + DHI Underflow 探针 + 息屏 DPMS 与系统 S3 分离及 IRQ_HPD 边沿门控，双路径实机验通） | ✅ 实机通过 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
 | `NVMTLDriver.bundle` | `BAD7A694-176B-3F2B-B8D3-99D9877BB745` + `libvulkan_lisuan 81568325`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` + ELF 加载加速 + 两轮高 Draw-Call 热路径优化 + 阶段 0 `SURF_OPEN newly_created` 防旧 `NVMTLVramAt` 假命中护栏） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
@@ -91,6 +91,14 @@
   - **依据**：Linux 官方驱动 `PLNS_register.h:736-750`、`disp_crtc.c:557-566`、`disp_pipe.c:383-385`、`disp_reg.h:47-53` + 实机零重启 A/B（`sudo sysctl -w debug.lsgopfb_hwcursor=0` 锯齿立刻消失）。
   - **根因与实现**（[lsgopfb.cpp](ls-gopfb/lsgopfb.cpp)、[Info.plist](ls-gopfb/Info.plist)）：`hwCursorDisableLocked()` 与 `hwCursorProgramLocked()` 写 `Reg_Plns_Mmio_1`（`fPlnsOff + 0x04`）时采用 `(r1 & 0xFFFF0000u) | (1u << 18) | (1u << 2)`，在鼠标拖动窗口时主动清零低 16 位 RW 触发位（含 bit 0 `Epl0_Sw_Flip_Trig`），导致 `waitFlipReady()` 在 VSync 前提前放行并覆写正在扫描的前端帧缓冲。改为 `r1 | (1u << 18) | (1u << 2)` 保留全部待触发低 16 位，并在 `applyVsyncOnFlip()` / `flipToOffset()` 下复用现有叶自旋锁 `fCursorLock`（`IOSimpleLockLockDisableInterrupt`）串行化共享 `SR_2F` + `Reg_Plns_Mmio_1` RMW。
   - **验收**：`-Wall -Werror -mno-sse -mno-sse2` 0 告警、0 条 xmm/ymm 指令、`NEW_EXT_SYMS=0`、`38/38` sysctl 对称、`kmutil libraries` 0 缺失符号；macOS `26.7.3 (25G342)` 7G100 主屏（`DELL U2725QE` 4K 30-bit）开启 `debug.lsgopfb_hwcursor=1` 实机运行 `50,951` 次光标移动 + `14,771` 帧 flip + `3,844` 次 `flip_waits`，**`flip_wait_timeouts=0`、`vbl_fallbacks=0`**。
+
+- [x] **根治普通息屏唤醒闪烁、`Cs/Epl_Underflow` 误报与每 5 秒 `CP irq unhandles` 死循环（`LsGopFB 1.2.27`，UUID `7514BE20-3295-314F-B553-B1E34226961C`，2026-12-14 冷启双路径实机验通 ✅）**
+  - **依据**：实机唤醒内核日志时间线 + NVRMFB `nvrm-fb.cpp:5551-5642` + Linux 官方驱动 `disp_crtc.c:184-202`、`disp_dp_encoder.c:1732-1804`、`disp_dp_connector.c:1608-1644`、`gf_irq.c:139-174`。
+  - **根因**：① `setPowerState(0)` 未区分普通息屏（Display Sleep，PCI 保持 D0、`fWillSleepOff==0`）与真正 S3，无条件置 `fInS3/fS3Slept=true` 并取消 HPD/VBL 定时器，唤醒时误跑全套 `display_device_hw_init()` + 双路 `S3 modeset` + `bzero()`，并叠加 `applyPowerState(true)` 反向判定触发 `Cs/Epl_Underflow`、`501.5 ms` 显示管线卡顿与 HPD 中断丢失；② `hpdPollFire()` 轮询到锁存态 `DPT_REG29.Hpd_Sts_O == 2` 时无边沿门控反复调用 `ls_ddm_irq_hpd()`，触发 `DDM__KEY: CP irq unhandles` 每 5 秒无限刷屏与阻塞 AUX 读取。
+  - **实现**（[lsgopfb.cpp](ls-gopfb/lsgopfb.cpp)、[Info.plist](ls-gopfb/Info.plist)，`eb61a37`）：① 通过 `sleepTap(kIOFBNotifyWillSleep)` + 每路独立 `fLastS3WakeGen`（查询 `LsDRM` `LsDRMS3WaitReady` `wakeGen`）双保险区分真正 S3 与普通息屏，覆盖“先息屏再进 S3”与睡眠中途取消，且 `fS3ResumedGen` 保证跨多头每次真 S3 仅跑一次 `ls_ddm_resume_hw()`；② 修正 `applyPowerState(true)` 优先走轻量 `ls_ddm_dpms(1)`（仅真 S3 / PLNS 关闭 / 首次 UEFI-GOP / DPMS 失败回退 full modeset），延后解除 `fVblPaused` 并通过 `restoreHwCursorAfterDpms()` 轻量恢复硬件光标；③ `handleDpeIrq()` 原子置位 `fPendingHpdIrqMask` 结合 `fLastHpdState[]` 状态跃迁，实现边沿触发 `ls_ddm_irq_hpd()`。
+  - **实机验收（macOS `26.7.3`，双屏 DP_A 2K@60 + DP_D 4K@120）**：
+    - **路径 1（先息屏 → 32 秒后转入真 S3 → 唤醒）**：普通息屏仅发 `dp[0/3] dpms off`（零误进 S3）；转入 S3 时 `sleepTap [WillSleep]` 精准暂停定时器，`LsDRM` 完整保存/恢复 `4,865 MiB` 不可见显存（`1,412 ms`，`wake_count=1`）；`LsGopFB` **43 ms** 完成单次 `display_device_hw_init` + 双路重训（`LT Result PASS`）并唤醒 `WindowServer`，唤醒后 **`CP irq unhandles = 0`、`DDM_ERRO: Underflow = 0`**；
+    - **路径 2（纯息屏 → 10 秒后立即唤醒）**：**34 ms 纯 DPMS 亮屏**（DP_A `7 ms` + DP_D `26 ms`），**0 次 `S3 hw_init` / `modeset` / `bzero`**，肉眼完全无闪烁，**`CP irq unhandles = 0`**、`underflow_cnt/seen` 零新增、`vbl_fallbacks` 零新增、硬件 HPD **4/4 完整送达**（`hw_hpd_cnt=4` 对齐 `hpd=2/0/0/2`）、`wake_count` 未误增，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0 / faulted=0`。
 
 - [x] **根治 P1-3 下 `WindowServer` `nvmtl_buffer_sync_out` 回写已释放/只读主机页导致的 `SIGSEGV` 注销崩溃（`NVMTLDriver A44F5001-67EA-3A99-87C8-E6981E1092C9`，2026-12-09 双 SDK 零告警编译并实机 A/B 验通 ✅）**
   - **依据**：崩溃日志 `WindowServer-2026-12-09-154850.ips`（Thread 6 `nvmtl.execution`，`NVMTLDriver D0165D86 +0xa4a0f`，`EXC_BAD_ACCESS / SIGSEGV` `trap 14, err 6`，内联 `nvmtl_buffer_sync_out` `memcpy` 回写已 `munmap` 的 16 KiB host 页）+ [NVMTLObjects.h](ls-metal-plugin/src/NVMTLObjects.h)、[NVMTLObjects.m](ls-metal-plugin/src/NVMTLObjects.m)、[NVMTLEventSync.m](ls-metal-plugin/src/NVMTLEventSync.m)。
@@ -247,7 +255,8 @@
 > 以下项目继承自 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md#L249-L269)，在 macOS 26.5.2（Metal 4 + Tahoe）下收益更大，按价值排序推进：
 
 - [ ] **用户态 Ring1 GCE 独立硬件拷贝环（`QF[1]`，`VK_QUEUE_TRANSFER_BIT`）**
-  - 内核 `LsDRM` 在 `LS_GF_CS` 尊重用户态 `ctx->rb_index == RB_INDEX_GCE (1)` 并跨 Ring0/Ring1 维护 syncobj fence；`NVMTLDriver` 启用独立 `QF[1]` 承接大纹理异步上传与 Metal 3/4 Blit，实现 3D 渲染与数据搬运真正硬件并行。
+  - 内核 `LsDRM` 在 `LS_GF_CS` 尊重用户态 `ctx->rb_index == RB_INDEX_GCE (1)` 并跨 Ring0/Ring1 维护 syncobj fence；
+  - **2026-12-14 源码安全与收益评估**：桌面/WebGL/常规 Metal 收益仅 `0%–2%` 且 `NVMTLDriver` 全套 28+ 资源与 `nvmtl_hazard.h` 均基于单队列 `EXCLUSIVE` 构造（切 `CONCURRENT` 恐损 DCC，做 QFOT 风险极高），**不建议改 `NVMTLDriver`**；若未来用于原生 Vulkan / `kudacc-vk` / 混合内存大模型双流 PCIe 预取（`+15%–45%`），可单做纯内核 Phase A（须补齐 `wait_objects`、双环 syncobj、per-ring TLB 脏位、`last_ring1_fence`/Hang 归因与 Ring1 给 `WindowServer` 120Hz 扫出让行 5 项硬前置，配 `debug.lsdrm_user_gce=0/1` 热开关）。
 - [x] **显存满载跨进程自动换出与按需换入（Ring1 GCE Eviction，2026-12-09 `LsDRM 1.3.54` 冷启动实机验通 ✅）**
   - **依据**：Linux 官方驱动 `lisuan_gem.c:532,656,1313,1973-2180` + `gf_trans.c:93-159` + 实机 `debug.lsdrm_cf_probe`（`9,502/9,502` 高端显存分配全带 `compressFormat=0xFF, cf_has_node=1`）。
   - **实现**（[`ls-drm/ls_render_core.c`](ls-drm/ls_render_core.c)、[`ls-drm/ls_render_core.h`](ls-drm/ls_render_core.h)、[`ls-drm/lsdrm.cpp`](ls-drm/lsdrm.cpp)，`LsDRM.kext 1.3.54` `UUID=9044D47E-BC24-3A41-ADA0-7150C4B32716`，macOS 26 & `MacOSX15.4.sdk` 零警告、`test_render_core_offline` `CHECK A..AB` **28/28 PASS**）：
