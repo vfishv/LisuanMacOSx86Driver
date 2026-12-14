@@ -373,6 +373,49 @@ void ls_render_note_banned_reject(ls_render_dev *dev);
 void ls_render_get_last_guilty(const ls_render_dev *dev, ls_guilty_info *out);
 
 void ls_render_get_diag(const ls_render_dev *dev, ls_render_diag *out);
+/* 1.3.59 O(1) per-stat fast reader for lsdrm_sysctl_stat (avoids 29,312-slot full scan under gLock) */
+enum {
+    LS_STAT_BO_COUNT           = 0,
+    LS_STAT_ACTIVE_VMS         = 1,
+    LS_STAT_PT_L2_COUNT        = 2,
+    LS_STAT_PT_FREE_PAGES      = 3,
+    LS_STAT_VRAM_USED_MB       = 4,
+    LS_STAT_INVIS_USED_MB      = 5,
+    LS_STAT_INVIS_NSPANS       = 6,
+    /* 7 = slot umapCount (handled directly in lsdrm.cpp) */
+    LS_STAT_RING_BUSY          = 8,
+    LS_STAT_SUBMITS            = 9,
+    LS_STAT_SHARED_SURFS       = 10,
+    LS_STAT_RING_WAITS         = 11,
+    LS_STAT_KCMD_WAITS         = 12,
+    LS_STAT_PROCID_WAITS       = 13,
+    LS_STAT_SYNCOBJS           = 14,
+    LS_STAT_SCHED_THROTTLES    = 15,
+    LS_STAT_SCHED_WS_YIELDS    = 16,
+    LS_STAT_GCE_SUBMITS        = 17,
+    LS_STAT_CF_ALLOCS          = 18,
+    LS_STAT_CF_ACTIVE          = 19,
+    LS_STAT_CF_CELLS_USED      = 20,
+    LS_STAT_CF_CLEARS          = 21,
+    LS_STAT_CF_FAILS           = 22,
+    LS_STAT_PT_L2_64K          = 23,
+    LS_STAT_HUGE_BOS           = 24,
+    LS_STAT_HUGE_ACTIVE        = 25,
+    LS_STAT_BANNED_VMS         = 26,
+    LS_STAT_BANNED_REJECTS     = 27,
+    LS_STAT_PAGEOFFS_TILED     = 28,
+    LS_STAT_EVICT_CNT          = 29,
+    LS_STAT_EVICT_MB           = 30,
+    LS_STAT_EVICT_RESTORE_CNT  = 31,
+    LS_STAT_EVICT_ACTIVE_MB    = 32,
+    LS_STAT_EVICT_FAILS        = 33,
+    LS_STAT_SHARED_SURF_MB     = 34,
+    LS_STAT_SHARED_ORPHAN_CNT  = 35,
+    LS_STAT_SHARED_ORPHAN_MB   = 36,
+    LS_STAT_ORPHAN_UNPINS      = 37,
+    LS_STAT_MAX                = 38
+};
+uint32_t ls_render_read_stat(const ls_render_dev *dev, int stat_id);
 uint32_t ls_render_is_busy(const ls_render_dev *dev);
 void ls_render_drain_idle(ls_render_dev *dev, uint32_t max_ms);
 int  ls_render_recover_gpu_ex(ls_render_dev *dev, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out);

@@ -5567,48 +5567,7 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
             if (arg2 == 7) {
                 val = (uint32_t)gSlots[i].umapCount;
             } else if (gSlots[i].rdev) {
-                ls_render_diag dg {};
-                ls_render_get_diag(gSlots[i].rdev, &dg);
-                switch (arg2) {
-                case 0: val = dg.bo_count; break;
-                case 1: val = dg.active_vms; break;
-                case 2: val = dg.pt_l2_count; break;
-                case 3: val = dg.pt_free_pages; break;
-                case 4: val = (uint32_t)(dg.vram_used_bytes >> 20); break;
-                case 5: val = (uint32_t)(dg.invis_vram_used_bytes >> 20); break;
-                case 6: val = dg.invis_nspans; break;
-                case 8: val = ls_render_is_busy(gSlots[i].rdev); break;
-                case 9:  val = (uint32_t)dg.submits; break;
-                case 10: val = dg.shared_surf_count; break;
-                case 11: val = dg.ring_wait_hits; break;
-                case 12: val = dg.kcmd_wait_hits; break;
-                case 13: val = dg.procid_wait_hits; break;
-                case 14: val = dg.syncobj_count; break;
-                case 15: val = dg.sched_throttles; break;
-                case 16: val = dg.sched_ws_yields; break;
-                case 17: val = (uint32_t)dg.gce_submits; break;
-                case 18: val = dg.cf_allocs; break;
-                case 19: val = dg.cf_active; break;
-                case 20: val = (uint32_t)dg.cf_cells_used; break;
-                case 21: val = dg.cf_clears; break;
-                case 22: val = dg.cf_fails; break;
-                case 23: val = dg.pt_l2_64k_count; break;
-                case 24: val = dg.huge_bos; break;
-                case 25: val = dg.huge_active; break;
-                case 26: val = dg.banned_vms_total; break;
-                case 27: val = dg.banned_cs_rejects; break;
-                case 28: val = dg.pageoffs_tiled; break;
-                case 29: val = dg.evict_cnt; break;
-                case 30: val = (uint32_t)(dg.evict_bytes >> 20); break;
-                case 31: val = dg.evict_restore_cnt; break;
-                case 32: val = (uint32_t)(dg.evict_active_bytes >> 20); break;
-                case 33: val = dg.evict_fails; break;
-                case 34: val = (uint32_t)(dg.shared_surf_bytes >> 20); break;
-                case 35: val = dg.shared_surf_orphan_cnt; break;
-                case 36: val = (uint32_t)(dg.shared_surf_orphan_bytes >> 20); break;
-                case 37: val = dg.shared_surf_orphan_unpins; break;
-                default: break;
-                }
+                val = ls_render_read_stat(gSlots[i].rdev, arg2);
             }
             break;
         }
@@ -6974,7 +6933,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.58 OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.59 StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
@@ -7130,4 +7089,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.58", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.59", lsdrm_kmod_start, lsdrm_kmod_stop) }

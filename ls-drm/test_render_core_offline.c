@@ -3672,6 +3672,134 @@ int main(void) {
         if (!okae) fails++;
     }
 
+    /* CHECK AF: 1.3.59 O(1) ls_render_read_stat 37/37 exact parity with ls_render_get_diag */
+    {
+        int okaf = 1;
+        int matched = 0;
+        if (ls_render_read_stat(NULL, LS_STAT_RING_BUSY) != 0u) okaf = 0;
+
+        ls_render_env envAF = env;
+        envAF.vram_reserve_low  = 32ULL << 20;
+        envAF.visual_vram_size  = 256ULL << 20;
+        envAF.total_vram_size   = 512ULL << 20;
+        envAF.now_ns_fn         = sim_ab_now_ns;
+        envAF.udelay_fn         = NULL;
+        envAF.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAF.sysmem_free_fn    = sim_ab_sys_free;
+        envAF.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAF = ls_render_create(&envAF);
+        if (!rAF || ls_render_hw_init(rAF) != 0) {
+            okaf = 0;
+        } else {
+            const uint64_t ow1 = 0xAF135901ULL, ow2 = 0xAF135902ULL;
+            ls_render_set_owner_proc(rAF, ow1, 2059, "StatFastA");
+
+            /* Allocate BAR0 BO (dom=1) on ow1 + High 64K huge BO (dom=2) on ow2 + map VA to populate VMs/BOs/L2/64K */
+            {
+                ls_gem_create_uapi gBar = { .sizeInByte = 2ULL << 20, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi mBar = { 0 };
+                if (ls_render_gf_ioctl(rAF, LS_GF_GEM_CREATE, &gBar) != 0) okaf = 0;
+                mBar.buffer = gBar.buffer;
+                if (ls_render_gf_ioctl(rAF, LS_GF_GEM_MAP_VA, &mBar) != 0) okaf = 0;
+
+                ls_render_set_owner_proc(rAF, ow2, 2060, "StatFastB");
+                ls_gem_create_uapi gHi = { .sizeInByte = 2ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi mHi = { 0 };
+                if (ls_render_gf_ioctl(rAF, LS_GF_GEM_CREATE, &gHi) != 0) okaf = 0;
+                mHi.buffer = gHi.buffer;
+                if (ls_render_gf_ioctl(rAF, LS_GF_GEM_MAP_VA, &mHi) != 0) okaf = 0;
+                ls_render_set_owner_proc(rAF, ow1, 2059, "StatFastA");
+            }
+
+            /* Open 3 shared surfaces: sid1 active, sid2 orphan, sid3 reclaimed orphan */
+            ls_surf_open_meta meta = { 0 };
+            uint32_t hs1 = 0, hs2 = 0, hs3 = 0, fl = 0;
+            uint64_t as1 = 0, as2 = 0, as3 = 0;
+            const uint64_t sz4 = 4ULL << 20;
+            if (ls_render_surf_open_ex(rAF, 0xAF01u, 0u, sz4, 1u, &meta, &hs1, &as1, &fl) != 0) okaf = 0;
+            if (ls_render_surf_open_ex(rAF, 0xAF02u, 0u, sz4, 1u, &meta, &hs2, &as2, &fl) != 0) okaf = 0;
+            if (ls_render_surf_open_ex(rAF, 0xAF03u, 0u, sz4, 1u, &meta, &hs3, &as3, &fl) != 0) okaf = 0;
+            ls_render_gem_close(rAF, hs2);
+            ls_render_gem_close(rAF, hs3);
+            if (ls_render_surf_unpin_opt(rAF, 0xAF03u, 0u, LS_SURF_UNPIN_ORPHAN_ONLY, 0ULL) != 0) okaf = 0;
+
+            uint32_t so = 0;
+            if (ls_render_syncobj_create(rAF, 0u, &so) != 0) okaf = 0;
+
+            ls_render_diag daf;
+            ls_render_get_diag(rAF, &daf);
+            const uint32_t expected[LS_STAT_MAX] = {
+                [LS_STAT_BO_COUNT]          = daf.bo_count,
+                [LS_STAT_ACTIVE_VMS]        = daf.active_vms,
+                [LS_STAT_PT_L2_COUNT]       = daf.pt_l2_count,
+                [LS_STAT_PT_FREE_PAGES]     = daf.pt_free_pages,
+                [LS_STAT_VRAM_USED_MB]      = (uint32_t)(daf.vram_used_bytes >> 20),
+                [LS_STAT_INVIS_USED_MB]     = (uint32_t)(daf.invis_vram_used_bytes >> 20),
+                [LS_STAT_INVIS_NSPANS]      = daf.invis_nspans,
+                [7]                         = 0u,
+                [LS_STAT_RING_BUSY]         = ls_render_is_busy(rAF),
+                [LS_STAT_SUBMITS]           = (uint32_t)daf.submits,
+                [LS_STAT_SHARED_SURFS]      = daf.shared_surf_count,
+                [LS_STAT_RING_WAITS]        = daf.ring_wait_hits,
+                [LS_STAT_KCMD_WAITS]        = daf.kcmd_wait_hits,
+                [LS_STAT_PROCID_WAITS]      = daf.procid_wait_hits,
+                [LS_STAT_SYNCOBJS]          = daf.syncobj_count,
+                [LS_STAT_SCHED_THROTTLES]   = daf.sched_throttles,
+                [LS_STAT_SCHED_WS_YIELDS]   = daf.sched_ws_yields,
+                [LS_STAT_GCE_SUBMITS]       = (uint32_t)daf.gce_submits,
+                [LS_STAT_CF_ALLOCS]         = daf.cf_allocs,
+                [LS_STAT_CF_ACTIVE]         = daf.cf_active,
+                [LS_STAT_CF_CELLS_USED]     = (uint32_t)daf.cf_cells_used,
+                [LS_STAT_CF_CLEARS]         = daf.cf_clears,
+                [LS_STAT_CF_FAILS]          = daf.cf_fails,
+                [LS_STAT_PT_L2_64K]         = daf.pt_l2_64k_count,
+                [LS_STAT_HUGE_BOS]          = daf.huge_bos,
+                [LS_STAT_HUGE_ACTIVE]       = daf.huge_active,
+                [LS_STAT_BANNED_VMS]        = daf.banned_vms_total,
+                [LS_STAT_BANNED_REJECTS]    = daf.banned_cs_rejects,
+                [LS_STAT_PAGEOFFS_TILED]    = daf.pageoffs_tiled,
+                [LS_STAT_EVICT_CNT]         = daf.evict_cnt,
+                [LS_STAT_EVICT_MB]          = (uint32_t)(daf.evict_bytes >> 20),
+                [LS_STAT_EVICT_RESTORE_CNT] = daf.evict_restore_cnt,
+                [LS_STAT_EVICT_ACTIVE_MB]   = (uint32_t)(daf.evict_active_bytes >> 20),
+                [LS_STAT_EVICT_FAILS]       = daf.evict_fails,
+                [LS_STAT_SHARED_SURF_MB]    = (uint32_t)(daf.shared_surf_bytes >> 20),
+                [LS_STAT_SHARED_ORPHAN_CNT] = daf.shared_surf_orphan_cnt,
+                [LS_STAT_SHARED_ORPHAN_MB]  = (uint32_t)(daf.shared_surf_orphan_bytes >> 20),
+                [LS_STAT_ORPHAN_UNPINS]     = daf.shared_surf_orphan_unpins,
+            };
+
+            /* Sanity: ensure key non-zero fields actually exercised */
+            if (daf.active_vms < 2u || daf.bo_count < 2u || daf.pt_l2_count == 0u ||
+                daf.shared_surf_count != 2u || daf.shared_surf_orphan_cnt != 1u ||
+                daf.shared_surf_orphan_unpins != 1u || daf.syncobj_count < 1u) {
+                printf("    [AF sanity] state too sparse: vms=%u bos=%u l2=%u ss=%u orph=%u unp=%u so=%u\n",
+                       daf.active_vms, daf.bo_count, daf.pt_l2_count, daf.shared_surf_count,
+                       daf.shared_surf_orphan_cnt, daf.shared_surf_orphan_unpins, daf.syncobj_count);
+                okaf = 0;
+            }
+            for (int sid = 0; sid < LS_STAT_MAX; sid++) {
+                if (sid == 7) continue;
+                uint32_t got = ls_render_read_stat(rAF, sid);
+                if (got != expected[sid]) {
+                    printf("    [AF mismatch] stat_id=%d got=%u expected=%u\n", sid, got, expected[sid]);
+                    okaf = 0;
+                } else {
+                    matched++;
+                }
+            }
+            if (ls_render_read_stat(rAF, 99) != 0u) okaf = 0;
+
+            ls_render_release_owner(rAF, ow1);
+            ls_render_release_owner(rAF, ow2);
+            ls_render_destroy(rAF);
+        }
+        printf("  [CHECK AF] 1.3.59 O(1) ls_render_read_stat parity (%d/37 exact match vs get_diag): %s\n",
+               matched, okaf ? "PASS" : "FAIL");
+        if (!okaf) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

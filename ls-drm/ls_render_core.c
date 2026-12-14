@@ -4302,6 +4302,100 @@ uint32_t ls_render_is_busy(const ls_render_dev *d) {
     return 0u;
 }
 
+uint32_t ls_render_read_stat(const ls_render_dev *d, int stat_id) {
+    if (!d) return 0u;
+    switch (stat_id) {
+    case LS_STAT_BO_COUNT: {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < LS_MAX_VMS; i++) {
+            if (d->vms[i].used) cnt += d->vms[i].bo_count;
+        }
+        return cnt;
+    }
+    case LS_STAT_ACTIVE_VMS: {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < LS_MAX_VMS; i++) {
+            if (d->vms[i].used) cnt++;
+        }
+        return cnt;
+    }
+    case LS_STAT_PT_L2_COUNT: {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < LS_MAX_PT_L2; i++) {
+            if (d->pt_l2[i].used) cnt++;
+        }
+        return cnt;
+    }
+    case LS_STAT_PT_FREE_PAGES:     return d->pt_free_count;
+    case LS_STAT_VRAM_USED_MB:      return (uint32_t)(d->vram_used >> 20);
+    case LS_STAT_INVIS_USED_MB:     return (uint32_t)(d->invis_vram_used >> 20);
+    case LS_STAT_INVIS_NSPANS:      return d->invis_nspans;
+    case LS_STAT_RING_BUSY:         return ls_render_is_busy(d);
+    case LS_STAT_SUBMITS:           return (uint32_t)d->submits;
+    case LS_STAT_SHARED_SURFS:      return d->shared_surf_count;
+    case LS_STAT_RING_WAITS:        return d->ring_wait_hits;
+    case LS_STAT_KCMD_WAITS:        return d->kcmd_wait_hits;
+    case LS_STAT_PROCID_WAITS:      return d->procid_wait_hits;
+    case LS_STAT_SYNCOBJS:          return d->syncobj_count;
+    case LS_STAT_SCHED_THROTTLES:   return d->sched_throttles;
+    case LS_STAT_SCHED_WS_YIELDS:   return d->sched_ws_yields;
+    case LS_STAT_GCE_SUBMITS:       return (uint32_t)d->gce_submits;
+    case LS_STAT_CF_ALLOCS:         return d->cf_allocs;
+    case LS_STAT_CF_ACTIVE:         return d->cf_active;
+    case LS_STAT_CF_CELLS_USED:     return (uint32_t)d->cf_cells_used;
+    case LS_STAT_CF_CLEARS:         return d->cf_clears;
+    case LS_STAT_CF_FAILS:          return d->cf_fails;
+    case LS_STAT_PT_L2_64K: {
+        uint32_t cnt = 0u;
+        for (uint32_t i = 0u; i < LS_MAX_PT_L2; i++) {
+            if (d->pt_l2[i].used && d->pt_l2[i].is_64k) cnt++;
+        }
+        return cnt;
+    }
+    case LS_STAT_HUGE_BOS:          return d->huge_bos;
+    case LS_STAT_HUGE_ACTIVE:       return d->huge_active;
+    case LS_STAT_BANNED_VMS:        return d->banned_vms_total;
+    case LS_STAT_BANNED_REJECTS:    return d->banned_cs_rejects;
+    case LS_STAT_PAGEOFFS_TILED:    return d->pageoffs_tiled;
+    case LS_STAT_EVICT_CNT:         return d->evict_cnt;
+    case LS_STAT_EVICT_MB:          return (uint32_t)(d->evict_bytes >> 20);
+    case LS_STAT_EVICT_RESTORE_CNT: return d->evict_restore_cnt;
+    case LS_STAT_EVICT_ACTIVE_MB:   return (uint32_t)(d->evict_active_bytes >> 20);
+    case LS_STAT_EVICT_FAILS:       return d->evict_fails;
+    case LS_STAT_SHARED_SURF_MB: {
+        uint64_t bytes = 0ULL;
+        if (d->shared_surfs && d->shared_surf_count > 0u) {
+            for (uint32_t i = 0u; i < LS_MAX_SHARED_SURFS; i++) {
+                if (d->shared_surfs[i].used) bytes += d->shared_surfs[i].size;
+            }
+        }
+        return (uint32_t)(bytes >> 20);
+    }
+    case LS_STAT_SHARED_ORPHAN_CNT: {
+        uint32_t cnt = 0u;
+        if (d->shared_surfs && d->shared_surf_count > 0u) {
+            for (uint32_t i = 0u; i < LS_MAX_SHARED_SURFS; i++) {
+                const ls_shared_surf *ss = &d->shared_surfs[i];
+                if (ss->used && ss->kernel_pinned && ss->refcount == 1u) cnt++;
+            }
+        }
+        return cnt;
+    }
+    case LS_STAT_SHARED_ORPHAN_MB: {
+        uint64_t bytes = 0ULL;
+        if (d->shared_surfs && d->shared_surf_count > 0u) {
+            for (uint32_t i = 0u; i < LS_MAX_SHARED_SURFS; i++) {
+                const ls_shared_surf *ss = &d->shared_surfs[i];
+                if (ss->used && ss->kernel_pinned && ss->refcount == 1u) bytes += ss->size;
+            }
+        }
+        return (uint32_t)(bytes >> 20);
+    }
+    case LS_STAT_ORPHAN_UNPINS:     return d->shared_surf_orphan_unpins;
+    default:                        return 0u;
+    }
+}
+
 void ls_render_drain_idle(ls_render_dev *d, uint32_t max_ms) {
     if (!d || !d->hw_inited || !d->env.vram_cpu_base) return;
     volatile uint64_t *fp = (volatile uint64_t *)(d->env.vram_cpu_base + d->fence_vram_off);
