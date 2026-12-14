@@ -57,3 +57,13 @@ ls-gpu-monitor/build/
 tools/build/
 tools/stress-reports/
 dist/
+
+# ---- kudacc-vk-demo 构建产物与本地软链 ----
+kudacc-vk-demo/ewokos.projects
+kudacc-vk-demo/test_kuda_vk
+kudacc-vk-demo/test_m0_vk
+kudacc-vk-demo/probe_hw_caps
+kudacc-vk-demo/demos/hello_cuda
+kudacc-vk-demo/demos/bench_cuda
+kudacc-vk-demo/*.kfatbin
+kudacc-vk-demo/m0_vector_add_kfatbin.h

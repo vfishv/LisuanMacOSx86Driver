@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""
+kudacc-cc - M2 host + device CUDA compiler driver over kudacc --target lisuan + libkuda-vk.
+
+Compiles a standard single-file CUDA .cu program (containing __global__/__device__
+kernels AND host main() with cudaMalloc/cudaMemcpy/kernel<<<grid,block>>>(...))
+directly into a native macOS/Linux executable running on Lisuan 7G100, AMD RX 6600,
+or any Vulkan 1.1 compute GPU — with zero NVIDIA toolchain dependency.
+
+Usage:
+    kudacc-cc [options] input.cu -o output
+Options:
+    -o <path>     Output executable path (default: a.out)
+    -I <dir>      Extra include directory (forwarded to both device & host)
+    -D <def>      Preprocessor define (forwarded to both device & host)
+    -keep         Keep generated device .cu, .kfatbin, and lowered host .cpp
+    -v            Verbose build trace
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def _find_ewokos_dir():
+    env = os.environ.get("EWOKOS_DIR")
+    if env:
+        return os.path.abspath(env)
+    for cand in (
+        os.path.join(ROOT, "ewokos.projects"),
+        os.path.join(os.path.dirname(ROOT), "ewokos.projects"),
+    ):
+        if os.path.isdir(cand):
+            return cand
+    return os.path.join(ROOT, "ewokos.projects")
+
+
+EWOKOS = _find_ewokos_dir()
+KUDACC = os.path.join(EWOKOS, "kudacc", "bin", "kudacc")
+KUDA_VK_C = os.path.join(ROOT, "kuda_vk.c")
+KFATBIN_C = os.path.join(EWOKOS, "kuda", "libs", "kuda", "src", "kfatbin.c")
+INC_SHIM = os.path.join(ROOT, "include")
+INC_KUDACC = os.path.join(EWOKOS, "kudacc", "src")
+INC_KUDA = os.path.join(EWOKOS, "kuda", "libs", "kuda", "src")
+
+
+def find_matching(text, pos, open_ch, close_ch):
+    depth = 0
+    i = pos
+    n = len(text)
+    in_str = None
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def split_top_level_args(s):
+    args = []
+    cur = []
+    depth = 0
+    in_str = None
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_str:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < len(s):
+                i += 1
+                cur.append(s[i])
+            elif ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            cur.append(ch)
+        elif ch in "([{":
+            depth += 1
+            cur.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def mask_comments_and_strings(text):
+    """Return same-length string with comments & string literals blanked (preserving newlines)."""
+    out = list(text)
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                out[i] = " "
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out[i] = " "; out[i + 1] = " "; i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    out[i] = " "; out[i + 1] = " "; i += 2
+                    break
+                if text[i] != "\n":
+                    out[i] = " "
+                i += 1
+        elif ch in ('"', "'"):
+            q = ch
+            out[i] = " "; i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    out[i] = " "; out[i + 1] = " "; i += 2
+                    continue
+                c = text[i]
+                if c != "\n":
+                    out[i] = " "
+                i += 1
+                if c == q:
+                    break
+        else:
+            i += 1
+    return "".join(out)
+
+
+def extract_device_blocks(src):
+    """Find spans of __global__ / __device__ function definitions in src."""
+    masked = mask_comments_and_strings(src)
+    spans = []
+    pattern = re.compile(r"\b(?:__global__|__device__)\b")
+    pos = 0
+    while True:
+        m = pattern.search(masked, pos)
+        if not m:
+            break
+        start = m.start()
+        line_start = masked.rfind("\n", 0, start) + 1
+        prefix = masked[line_start:start].strip()
+        if prefix in ("", "static", "inline", "static inline", "__forceinline__",
+                      "__device__", "__host__", 'extern "C"'):
+            start = line_start
+        p = m.end()
+        brace = -1
+        semi = -1
+        while p < len(masked):
+            if masked[p] == "{":
+                brace = p
+                break
+            if masked[p] == ";":
+                semi = p
+                break
+            p += 1
+        if semi != -1:
+            spans.append((start, semi + 1))
+            pos = semi + 1
+        elif brace != -1:
+            end = find_matching(src, brace, "{", "}")
+            if end < 0:
+                raise RuntimeError("Unmatched '{' in device function")
+            spans.append((start, end + 1))
+            pos = end + 1
+        else:
+            break
+    merged = []
+    for s, e in spans:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def build_device_tu(src, dev_spans):
+    """Build a freestanding CUDA device TU suitable for kudacc."""
+    header_lines = [
+        "#include <stdint.h>",
+        "#include <math.h>",
+        '#ifdef __cplusplus\nextern "C" {\n#endif',
+    ]
+    # Keep #define macros from the source (skip #include of host headers)
+    for ln in src.splitlines():
+        st = ln.strip()
+        if st.startswith("#define ") or st.startswith("#undef "):
+            header_lines.append(ln)
+    body = []
+    for s, e in dev_spans:
+        chunk = src[s:e]
+        chunk = re.sub(r'\bextern\s+"C"\s*', "", chunk)
+        body.append(chunk)
+    footer = ['#ifdef __cplusplus\n}\n#endif']
+    return "\n".join(header_lines) + "\n\n" + "\n\n".join(body) + "\n\n" + "\n".join(footer) + "\n"
+
+
+def lower_host_launches(host_src):
+    """Rewrite kernel<<<grid, block[, smem[, stream]]>>>(args...) to __kuda_rt_launch."""
+    masked = mask_comments_and_strings(host_src)
+    out = []
+    i = 0
+    n = len(host_src)
+    launch_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*<<<")
+    while i < n:
+        m = launch_re.search(masked, i)
+        if not m:
+            out.append(host_src[i:])
+            break
+        kname = m.group(1)
+        out.append(host_src[i:m.start()])
+        cfg_start = m.end()
+        cfg_end = masked.find(">>>", cfg_start)
+        if cfg_end < 0:
+            raise RuntimeError(f"Unclosed <<< in launch of '{kname}'")
+        cfg_str = host_src[cfg_start:cfg_end]
+        p = cfg_end + 3
+        while p < n and masked[p].isspace():
+            p += 1
+        if p >= n or masked[p] != "(":
+            raise RuntimeError(f"Expected '(' after >>> in launch of '{kname}'")
+        args_end = find_matching(host_src, p, "(", ")")
+        if args_end < 0:
+            raise RuntimeError(f"Unclosed '(' in launch of '{kname}'")
+        args_str = host_src[p + 1:args_end]
+
+        cfg_parts = split_top_level_args(cfg_str)
+        if len(cfg_parts) < 2 or len(cfg_parts) > 4:
+            raise RuntimeError(f"Invalid launch config <<<{cfg_str}>>> for '{kname}'")
+        grid_e = cfg_parts[0]
+        block_e = cfg_parts[1]
+        smem_e = cfg_parts[2] if len(cfg_parts) >= 3 else "0"
+        stream_e = cfg_parts[3] if len(cfg_parts) >= 4 else "nullptr"
+
+        kargs = split_top_level_args(args_str)
+        decls = []
+        ptrs = []
+        for idx, expr in enumerate(kargs):
+            # Cast bare NULL/nullptr to uint64_t 0 so sizeof == 8
+            if expr in ("NULL", "nullptr"):
+                decls.append(f"uint64_t __ka{idx} = 0;")
+            else:
+                decls.append(f"auto __ka{idx} = ({expr});")
+            ptrs.append(f"(void*)&__ka{idx}")
+        arr = ", ".join(ptrs) if ptrs else "nullptr"
+        lowered = (
+            "([&]() { "
+            + " ".join(decls)
+            + f" void *__kargs[] = {{ {arr} }};"
+            + f' __kuda_rt_launch("{kname}", dim3({grid_e}), dim3({block_e}), '
+            + f"(size_t)({smem_e}), ({stream_e}), __kargs); }})()"
+        )
+        out.append(lowered)
+        i = args_end + 1
+    return "".join(out)
+
+
+def strip_device_blocks(src, dev_spans):
+    parts = []
+    cur = 0
+    for s, e in dev_spans:
+        parts.append(src[cur:s])
+        parts.append(f"/* [kudacc-cc: device code moved to embedded kfatbin] */\n")
+        cur = e
+    parts.append(src[cur:])
+    return "".join(parts)
+
+
+def bytes_to_c_array(data, sym):
+    lines = [f"static const unsigned char {sym}[] = {{"]
+    for i in range(0, len(data), 16):
+        chunk = ", ".join(f"0x{b:02x}" for b in data[i:i + 16])
+        lines.append(f"    {chunk},")
+    lines.append("};")
+    return "\n".join(lines)
+
+
+def main():
+    inp = None
+    outp = "a.out"
+    extra_flags = []
+    keep = False
+    verbose = False
+
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "-o" and i + 1 < len(argv):
+            outp = argv[i + 1]; i += 2
+        elif a == "-keep":
+            keep = True; i += 1
+        elif a == "-v":
+            verbose = True; i += 1
+        elif a.startswith(("-I", "-D", "-U")):
+            if len(a) == 2 and i + 1 < len(argv):
+                extra_flags.extend([a, argv[i + 1]]); i += 2
+            else:
+                extra_flags.append(a); i += 1
+        elif a in ("-h", "--help"):
+            print(__doc__); return 0
+        elif a.startswith("-"):
+            extra_flags.append(a); i += 1
+        else:
+            inp = a; i += 1
+
+    if not inp:
+        print("kudacc-cc: error: no input .cu file", file=sys.stderr)
+        return 1
+
+    with open(inp, "r", encoding="utf-8") as f:
+        src = f.read()
+
+    dev_spans = extract_device_blocks(src)
+    if not dev_spans:
+        print(f"kudacc-cc: error: no __global__/__device__ functions found in {inp}", file=sys.stderr)
+        return 1
+
+    work = os.getcwd() if keep else tempfile.mkdtemp(prefix="kudacc-cc.")
+    base = os.path.splitext(os.path.basename(inp))[0]
+    dev_cu = os.path.join(work, f"{base}.device.cu")
+    kfat = os.path.join(work, f"{base}.kfatbin")
+    host_cpp = os.path.join(work, f"{base}.host.cpp")
+
+    try:
+        # 1. Compile device kernels via kudacc --target lisuan
+        dev_src = build_device_tu(src, dev_spans)
+        with open(dev_cu, "w", encoding="utf-8") as f:
+            f.write(dev_src)
+
+        cmd_dev = [KUDACC, "--target", "lisuan"] + extra_flags + ["-o", kfat, dev_cu]
+        if verbose:
+            print("#$ " + " ".join(cmd_dev), file=sys.stderr)
+        r = subprocess.run(cmd_dev)
+        if r.returncode != 0:
+            return r.returncode
+
+        with open(kfat, "rb") as f:
+            kfat_bytes = f.read()
+
+        # 2. Lower host code + embed kfatbin
+        host_body = strip_device_blocks(src, dev_spans)
+        host_body = lower_host_launches(host_body)
+        embed = (
+            '#include "cuda_runtime.h"\n'
+            + bytes_to_c_array(kfat_bytes, "__kuda_embedded_kfatbin")
+            + "\n__attribute__((constructor)) static void __kuda_auto_reg(void) {\n"
+            + "    __kuda_rt_register_image(__kuda_embedded_kfatbin, sizeof(__kuda_embedded_kfatbin));\n"
+            + "}\n\n"
+        )
+        with open(host_cpp, "w", encoding="utf-8") as f:
+            f.write(embed + host_body)
+
+        # 3. Compile & link host C++ with libkuda-vk + libvulkan
+        try:
+            vk_cflags = subprocess.check_output(
+                ["pkg-config", "--cflags", "vulkan"], text=True, stderr=subprocess.DEVNULL
+            ).split()
+            vk_libs = subprocess.check_output(
+                ["pkg-config", "--libs", "vulkan"], text=True, stderr=subprocess.DEVNULL
+            ).split()
+        except (OSError, subprocess.CalledProcessError):
+            vk_cflags, vk_libs = [], ["-lvulkan"]
+
+        cc_bin = os.environ.get("CC") or shutil.which("cc") or shutil.which("gcc") or "cc"
+        cxx_bin = (
+            os.environ.get("CXX")
+            or shutil.which("c++")
+            or shutil.which("g++")
+            or shutil.which("clang++")
+            or "c++"
+        )
+
+        # Compile C runtime objects separately to avoid C/C++ warnings
+        kuda_o = os.path.join(work, "kuda_vk.o")
+        kfat_o = os.path.join(work, "kfatbin.o")
+        c_inc = [f"-I{INC_SHIM}", f"-I{INC_KUDACC}", f"-I{INC_KUDA}"] + vk_cflags
+        for src_c, obj_o in ((KUDA_VK_C, kuda_o), (KFATBIN_C, kfat_o)):
+            cc_cmd = [
+                cc_bin, "-std=c99", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE",
+                "-O2", "-c", src_c, "-o", obj_o
+            ] + c_inc
+            if verbose:
+                print("#$ " + " ".join(cc_cmd), file=sys.stderr)
+            subprocess.check_call(cc_cmd)
+
+        cxx_cmd = (
+            [cxx_bin, "-std=c++17", "-O2", host_cpp, kuda_o, kfat_o, "-o", outp]
+            + [f"-I{ROOT}"] + c_inc + extra_flags + vk_libs + ["-lm"]
+        )
+        if verbose:
+            print("#$ " + " ".join(cxx_cmd), file=sys.stderr)
+        r2 = subprocess.run(cxx_cmd)
+        return r2.returncode
+    finally:
+        if not keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

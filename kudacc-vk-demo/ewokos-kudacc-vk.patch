@@ -1,0 +1,723 @@
+diff --git a/kuda/libs/kuda/src/kfatbin.h b/kuda/libs/kuda/src/kfatbin.h
+index 0c4dd1ad..aa00f22a 100644
+--- a/kuda/libs/kuda/src/kfatbin.h
++++ b/kuda/libs/kuda/src/kfatbin.h
+@@ -28,6 +28,8 @@
+ 
+ #define KFATBIN_KIND_CUBIN 1u /* NVIDIA cubin (KUDA ELF), arch = SM */
+ #define KFATBIN_KIND_Q8B   2u /* q8b_kuda image, arch = Q8B_KUDA_ARCH */
++#define KFATBIN_KIND_VK    3u /* Vulkan SPIR-V kvk image, arch = KFATBIN_ARCH_VK */
++#define KFATBIN_ARCH_VK    1000u
+ 
+ #define KFATBIN_OK            0
+ #define KFATBIN_ERR_IMAGE     (-1) /* malformed container / truncated entry */
+diff --git a/kudacc/Makefile b/kudacc/Makefile
+index afb71ab7..24b7829c 100644
+--- a/kudacc/Makefile
++++ b/kudacc/Makefile
+@@ -66,6 +66,10 @@ bin/kudacc: src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC) \
+ 	mkdir -p bin
+ 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ src/driver.c $(KFE_SRC) $(GEN_SRC) $(PACK_SRC)
+ 
++bin/kudacc-vk: backends/vk/main.c src/kmeta.h src/vk_kuda_image.h
++	mkdir -p bin
++	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ backends/vk/main.c
++
+ bin/kudacc-nv: backends/nv/main.c src/kmeta.h \
+                $(NVCOMP)/nv_backend.c $(NVCOMP)/nv_sass.c \
+                $(NVCOMP)/nv_cubin.c $(NVCOMP)/nv_tex.c
+diff --git a/kudacc/backends/vk/main.c b/kudacc/backends/vk/main.c
+new file mode 100644
+index 00000000..d68b1874
+--- /dev/null
++++ b/kudacc/backends/vk/main.c
+@@ -0,0 +1,490 @@
++/*
++ * backends/vk/main.c - kudacc-vk: Vulkan 1.1 SPIR-V backend for kudacc.
++ *
++ * Consumes the kmeta sidecar emitted by kudacc (GLSL ES 3.10 + parameter/shape
++ * metadata), rewrites each compute shader to Vulkan 1.1 GLSL 450 (with
++ * specialization-constant local_size and a single layout(push_constant) block),
++ * compiles via glslc to SPIR-V, and packs a portable KVK1 image (.kvk) that
++ * runs on Lisuan 7G100 (macOS ls-vk-bridge / Linux libvulkan_gf.so), AMD RX
++ * 6600 (MoltenVK), or any Vulkan 1.1 compute device.
++ *
++ * Usage: kudacc-vk <input.kmeta> -o <output.kvk>
++ */
++#define _DARWIN_C_SOURCE
++#define _POSIX_C_SOURCE 200809L
++#include <ctype.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include "kmeta.h"
++#include "vk_kuda_image.h"
++
++struct strbuf {
++    char  *data;
++    size_t len;
++    size_t cap;
++};
++
++static void sb_append(struct strbuf *sb, const char *s, size_t n)
++{
++    if (sb->len + n + 1 > sb->cap) {
++        size_t ncap = sb->cap ? sb->cap * 2 : 4096;
++        while (ncap < sb->len + n + 1) ncap *= 2;
++        char *p = (char *)realloc(sb->data, ncap);
++        if (!p) { fprintf(stderr, "kudacc-vk: out of memory\n"); exit(1); }
++        sb->data = p;
++        sb->cap = ncap;
++    }
++    memcpy(sb->data + sb->len, s, n);
++    sb->len += n;
++    sb->data[sb->len] = '\0';
++}
++
++static void sb_puts(struct strbuf *sb, const char *s)
++{
++    sb_append(sb, s, strlen(s));
++}
++
++static uint8_t *read_file(const char *path, size_t *out_n)
++{
++    FILE *f = fopen(path, "rb");
++    if (!f) { fprintf(stderr, "kudacc-vk: cannot read %s: %s\n", path, strerror(errno)); exit(1); }
++    fseek(f, 0, SEEK_END);
++    long n = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if (n < 0) { fprintf(stderr, "kudacc-vk: cannot size %s\n", path); exit(1); }
++    uint8_t *buf = (uint8_t *)malloc((size_t)n + 1);
++    if (!buf) { fprintf(stderr, "kudacc-vk: out of memory\n"); exit(1); }
++    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) {
++        fprintf(stderr, "kudacc-vk: short read %s\n", path);
++        exit(1);
++    }
++    buf[n] = 0;
++    fclose(f);
++    *out_n = (size_t)n;
++    return buf;
++}
++
++static void write_file(const char *path, const void *buf, size_t n)
++{
++    FILE *f = fopen(path, "wb");
++    if (!f) { fprintf(stderr, "kudacc-vk: cannot write %s: %s\n", path, strerror(errno)); exit(1); }
++    if (n > 0 && fwrite(buf, 1, n, f) != n) {
++        fprintf(stderr, "kudacc-vk: short write %s\n", path);
++        exit(1);
++    }
++    fclose(f);
++}
++
++static int parse_uniform_decl(const char *line, char *type_out, size_t tsz,
++                              char *name_out, size_t nsz)
++{
++    const char *p = line;
++    while (*p == ' ' || *p == '\t') p++;
++    if (strncmp(p, "uniform", 7) != 0 || !isspace((unsigned char)p[7]))
++        return 0;
++    p += 7;
++    while (isspace((unsigned char)*p)) p++;
++    const char *ts = p;
++    while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
++    size_t tl = (size_t)(p - ts);
++    if (tl == 0 || tl >= tsz) return 0;
++    memcpy(type_out, ts, tl);
++    type_out[tl] = '\0';
++
++    while (isspace((unsigned char)*p)) p++;
++    const char *ns = p;
++    while (*p && (isalnum((unsigned char)*p) || *p == '_')) p++;
++    size_t nl = (size_t)(p - ns);
++    if (nl == 0 || nl >= nsz) return 0;
++    memcpy(name_out, ns, nl);
++    name_out[nl] = '\0';
++
++    while (isspace((unsigned char)*p)) p++;
++    return *p == ';';
++}
++
++static int classify_pc_field(const char *name, uint16_t *kind_out, uint16_t *ord_out)
++{
++    *ord_out = 0;
++    if (!strcmp(name, "u_gdimx"))     { *kind_out = VK_KUDA_PC_GDIM_X; return 1; }
++    if (!strcmp(name, "u_gdimy"))     { *kind_out = VK_KUDA_PC_GDIM_Y; return 1; }
++    if (!strcmp(name, "u_gdimz"))     { *kind_out = VK_KUDA_PC_GDIM_Z; return 1; }
++    if (!strcmp(name, "u_bdimx"))     { *kind_out = VK_KUDA_PC_BDIM_X; return 1; }
++    if (!strcmp(name, "u_bdimy"))     { *kind_out = VK_KUDA_PC_BDIM_Y; return 1; }
++    if (!strcmp(name, "u_bdimz"))     { *kind_out = VK_KUDA_PC_BDIM_Z; return 1; }
++    if (!strcmp(name, "u_null_mask")) { *kind_out = VK_KUDA_PC_NULL_MASK; return 1; }
++    if (name[0] == 'p' && isdigit((unsigned char)name[1])) {
++        char *end = NULL;
++        unsigned long v = strtoul(name + 1, &end, 10);
++        if (end && *end == '\0' && v < KMETA_MAX_PARAMS) {
++            *kind_out = VK_KUDA_PC_SCALAR;
++            *ord_out = (uint16_t)v;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/*
++ * Rewrite standard 5-step warp-32 sum reduction loops:
++ *     for (int sX = 16; (sX != 0); (sX >>= 1))   [or (sX > 0)]
++ *     {
++ *         sY += subgroupShuffleDown(sY, uint(sX));
++ *     }
++ * into a single hardware `sY = subgroupAdd(sY);` instruction.
++ */
++static int match_shfl_for_hdr(const char *t, char iv[32])
++{
++    if (strncmp(t, "for (int ", 9) != 0) return 0;
++    const char *p = t + 9;
++    size_t n = 0;
++    while (*p && *p != ' ' && n + 1 < 32) iv[n++] = *p++;
++    if (n == 0) return 0;
++    iv[n] = '\0';
++    char pat1[128], pat2[128];
++    snprintf(pat1, sizeof pat1, "for (int %s = 16; (%s != 0); (%s >>= 1))", iv, iv, iv);
++    snprintf(pat2, sizeof pat2, "for (int %s = 16; (%s > 0); (%s >>= 1))", iv, iv, iv);
++    return (strcmp(t, pat1) == 0 || strcmp(t, pat2) == 0);
++}
++
++static int match_shfl_add_stmt(const char *t, const char *iv, char acc[64])
++{
++    const char *peq = strstr(t, " += subgroupShuffleDown(");
++    if (!peq) return 0;
++    size_t an = (size_t)(peq - t);
++    if (an == 0 || an >= 64) return 0;
++    memcpy(acc, t, an);
++    acc[an] = '\0';
++    char pat[192];
++    snprintf(pat, sizeof pat, "%s += subgroupShuffleDown(%s, uint(%s));", acc, acc, iv);
++    return strcmp(t, pat) == 0;
++}
++
++static char *rewrite_subgroup_add(const char *body, int *out_used)
++{
++    *out_used = 0;
++    if (getenv("KUDACC_VK_NO_SUBGROUP_ADD") || !body) {
++        char *cp = (char *)malloc((body ? strlen(body) : 0) + 1);
++        if (cp) strcpy(cp, body ? body : "");
++        return cp;
++    }
++
++    size_t cap = 256, nlines = 0;
++    char **lines = (char **)malloc(cap * sizeof(*lines));
++    const char *p = body;
++    while (*p) {
++        const char *nl = strchr(p, '\n');
++        size_t len = nl ? (size_t)(nl - p) : strlen(p);
++        if (nlines == cap) { cap *= 2; lines = (char **)realloc(lines, cap * sizeof(*lines)); }
++        lines[nlines] = (char *)malloc(len + 1);
++        memcpy(lines[nlines], p, len);
++        lines[nlines][len] = '\0';
++        nlines++;
++        p = nl ? nl + 1 : p + len;
++    }
++
++    struct strbuf sb = {0};
++    for (size_t i = 0; i < nlines; i++) {
++        const char *t0 = lines[i];
++        while (*t0 == ' ' || *t0 == '\t') t0++;
++        char iv[32], acc[64];
++        if (i + 3 < nlines && match_shfl_for_hdr(t0, iv)) {
++            const char *t1 = lines[i + 1]; while (*t1 == ' ' || *t1 == '\t') t1++;
++            const char *t2 = lines[i + 2]; while (*t2 == ' ' || *t2 == '\t') t2++;
++            const char *t3 = lines[i + 3]; while (*t3 == ' ' || *t3 == '\t') t3++;
++            if (strcmp(t1, "{") == 0 && strcmp(t3, "}") == 0 &&
++                match_shfl_add_stmt(t2, iv, acc)) {
++                size_t ind = (size_t)(t0 - lines[i]);
++                sb_append(&sb, lines[i], ind);
++                sb_puts(&sb, acc);
++                sb_puts(&sb, " = subgroupAdd(");
++                sb_puts(&sb, acc);
++                sb_puts(&sb, ");\n");
++                *out_used = 1;
++                i += 3;
++                continue;
++            }
++        }
++        sb_puts(&sb, lines[i]);
++        sb_puts(&sb, "\n");
++    }
++
++    for (size_t i = 0; i < nlines; i++) free(lines[i]);
++    free(lines);
++    return sb.data;
++}
++
++/* Transform GLSL ES 3.10 compute shader from kudacc -> Vulkan 1.1 GLSL 450 */
++static char *transform_glsl_to_vulkan(const char *glsl, size_t glsl_len,
++                                      struct vk_kuda_kernel *rec)
++{
++    struct strbuf head = {0}, pc = {0}, body = {0};
++    const char *p = glsl;
++    const char *end = glsl + glsl_len;
++    int in_body = 0;
++
++    rec->pc_count = 0;
++    rec->pc_bytes = 0;
++
++    while (p < end) {
++        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
++        size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
++        char *line = (char *)malloc(llen + 1);
++        if (!line) exit(1);
++        memcpy(line, p, llen);
++        line[llen] = '\0';
++        p = nl ? nl + 1 : end;
++
++        const char *trim = line;
++        while (*trim == ' ' || *trim == '\t') trim++;
++
++        if (!in_body) {
++            char utype[64], uname[64];
++            if (!strcmp(trim, "#version 310 es")) {
++                sb_puts(&head, "#version 450\n");
++                free(line);
++                continue;
++            }
++            if (!strncmp(trim, "precision ", 10)) {
++                free(line);
++                continue;
++            }
++            if (!strncmp(trim, "layout(local_size_x", 19)) {
++                sb_puts(&head,
++                        "layout(local_size_x_id = 0, local_size_y_id = 1, "
++                        "local_size_z_id = 2) in;\n");
++                free(line);
++                continue;
++            }
++            if (!strncmp(trim, "layout(std430, binding =", 24)) {
++                sb_puts(&head, "layout(set = 0, std430, binding =");
++                sb_puts(&head, trim + 24);
++                sb_puts(&head, "\n");
++                free(line);
++                continue;
++            }
++            if (parse_uniform_decl(trim, utype, sizeof utype, uname, sizeof uname)) {
++                uint16_t kind = 0, ord = 0;
++                if (!classify_pc_field(uname, &kind, &ord)) {
++                    fprintf(stderr, "kudacc-vk: %s: unknown uniform '%s'\n", rec->name, uname);
++                    exit(1);
++                }
++                if (rec->pc_count >= VK_KUDA_MAX_PC) {
++                    fprintf(stderr, "kudacc-vk: %s: too many push-constant fields (>%u)\n",
++                            rec->name, VK_KUDA_MAX_PC);
++                    exit(1);
++                }
++                struct vk_kuda_pc_field *f = &rec->pc_fields[rec->pc_count++];
++                f->kind = kind;
++                f->param_ordinal = ord;
++                f->offset = (uint16_t)rec->pc_bytes;
++                f->size = 4;
++                rec->pc_bytes += 4;
++                sb_puts(&pc, "    ");
++                sb_puts(&pc, utype);
++                sb_puts(&pc, " ");
++                sb_puts(&pc, uname);
++                sb_puts(&pc, ";\n");
++                free(line);
++                continue;
++            }
++            if (trim[0] == '#' || trim[0] == '\0' || !strncmp(trim, "layout(", 7)) {
++                sb_append(&head, line, llen);
++                sb_puts(&head, "\n");
++                free(line);
++                continue;
++            }
++            in_body = 1;
++        }
++
++        sb_append(&body, line, llen);
++        sb_puts(&body, "\n");
++        free(line);
++    }
++
++    int used_arith = 0;
++    char *opt_body = rewrite_subgroup_add(body.data, &used_arith);
++
++    struct strbuf out = {0};
++    if (head.len) {
++        if (used_arith && !strncmp(head.data, "#version 450\n", 13)) {
++            sb_puts(&out, "#version 450\n#extension GL_KHR_shader_subgroup_arithmetic : require\n");
++            sb_append(&out, head.data + 13, head.len - 13);
++        } else {
++            sb_append(&out, head.data, head.len);
++        }
++    }
++    if (pc.len) {
++        sb_puts(&out, "layout(push_constant) uniform KudaPC {\n");
++        sb_append(&out, pc.data, pc.len);
++        sb_puts(&out, "};\n\n");
++    }
++    if (opt_body) sb_puts(&out, opt_body);
++
++    free(opt_body);
++    free(head.data);
++    free(pc.data);
++    free(body.data);
++    return out.data;
++}
++
++static int compile_glsl_to_spv(const char *glslc_bin, const char *comp_path,
++                               const char *spv_path)
++{
++    pid_t pid = fork();
++    if (pid < 0) return -1;
++    if (pid == 0) {
++        char *const av[] = {
++            (char *)glslc_bin,
++            "--target-env=vulkan1.1",
++            "-O",
++            (char *)comp_path,
++            "-o",
++            (char *)spv_path,
++            NULL
++        };
++        execvp(av[0], av);
++        perror("kudacc-vk: exec glslc");
++        _exit(127);
++    }
++    int st = 0;
++    if (waitpid(pid, &st, 0) < 0) return -1;
++    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
++}
++
++int main(int argc, char **argv)
++{
++    const char *in_path = NULL;
++    const char *out_path = NULL;
++    const char *glslc_bin = getenv("KUDACC_GLSLC");
++    if (!glslc_bin || !glslc_bin[0]) glslc_bin = "glslc";
++
++    for (int i = 1; i < argc; i++) {
++        if (!strcmp(argv[i], "-o") && i + 1 < argc) {
++            out_path = argv[++i];
++        } else if (!in_path) {
++            in_path = argv[i];
++        } else {
++            fprintf(stderr, "Usage: kudacc-vk <input.kmeta> -o <output.kvk>\n");
++            return 1;
++        }
++    }
++    if (!in_path || !out_path) {
++        fprintf(stderr, "Usage: kudacc-vk <input.kmeta> -o <output.kvk>\n");
++        return 1;
++    }
++
++    size_t sc_n = 0;
++    uint8_t *sc = read_file(in_path, &sc_n);
++    if (sc_n < sizeof(struct kmeta_header)) {
++        fprintf(stderr, "kudacc-vk: truncated sidecar\n");
++        return 1;
++    }
++    struct kmeta_header kh;
++    memcpy(&kh, sc, sizeof kh);
++    if (kh.magic != KMETA_MAGIC || kh.version != KMETA_VERSION) {
++        fprintf(stderr, "kudacc-vk: invalid kmeta header\n");
++        return 1;
++    }
++    const size_t recs_end = sizeof(kh) + (size_t)kh.kernel_count * sizeof(struct kmeta_kernel);
++    if (recs_end > sc_n) {
++        fprintf(stderr, "kudacc-vk: sidecar records truncated\n");
++        return 1;
++    }
++    const char *glsl_base = (const char *)sc + recs_end;
++
++    char tmpdir[] = "/tmp/kudacc-vk.XXXXXX";
++    if (!mkdtemp(tmpdir)) {
++        fprintf(stderr, "kudacc-vk: mkdtemp failed: %s\n", strerror(errno));
++        return 1;
++    }
++
++    struct vk_kuda_kernel *out_recs = (struct vk_kuda_kernel *)calloc(
++        kh.kernel_count ? kh.kernel_count : 1, sizeof(*out_recs));
++    uint8_t **spvs = (uint8_t **)calloc(kh.kernel_count ? kh.kernel_count : 1, sizeof(uint8_t *));
++    size_t *spv_lens = (size_t *)calloc(kh.kernel_count ? kh.kernel_count : 1, sizeof(size_t));
++    if (!out_recs || !spvs || !spv_lens) return 1;
++
++    size_t payload_total = 0;
++    for (uint32_t i = 0; i < kh.kernel_count; i++) {
++        struct kmeta_kernel kr;
++        memcpy(&kr, sc + sizeof(kh) + (size_t)i * sizeof(kr), sizeof(kr));
++        if (recs_end + kr.glsl_offset + kr.glsl_bytes > sc_n) {
++            fprintf(stderr, "kudacc-vk: %s: glsl payload out of range\n", kr.name);
++            return 1;
++        }
++
++        struct vk_kuda_kernel *vr = &out_recs[i];
++        memcpy(vr->name, kr.name, sizeof vr->name);
++        memcpy(vr->local_size, kr.local_size, sizeof vr->local_size);
++        vr->shared_size   = kr.shared_size;
++        vr->nparams       = kr.nparams;
++        vr->pointer_count = kr.pointer_count;
++        vr->scalar_count  = kr.scalar_count;
++        vr->uses_shuffle  = kr.uses_shuffle;
++        memcpy(vr->pointer_ordinals, kr.pointer_ordinals, sizeof vr->pointer_ordinals);
++        memcpy(vr->params, kr.params, sizeof vr->params);
++
++        char *vk_glsl = transform_glsl_to_vulkan(glsl_base + kr.glsl_offset, kr.glsl_bytes, vr);
++
++        char comp_path[PATH_MAX], spv_path[PATH_MAX];
++        snprintf(comp_path, sizeof comp_path, "%s/%u_%s.comp", tmpdir, i, kr.name);
++        snprintf(spv_path, sizeof spv_path, "%s/%u_%s.spv", tmpdir, i, kr.name);
++        write_file(comp_path, vk_glsl, strlen(vk_glsl));
++        free(vk_glsl);
++
++        if (compile_glsl_to_spv(glslc_bin, comp_path, spv_path) != 0) {
++            fprintf(stderr, "kudacc-vk: glslc failed for kernel '%s' (saved at %s)\n",
++                    kr.name, comp_path);
++            return 1;
++        }
++        spvs[i] = read_file(spv_path, &spv_lens[i]);
++        unlink(comp_path);
++        unlink(spv_path);
++
++        if ((spv_lens[i] & 3u) != 0 || spv_lens[i] == 0) {
++            fprintf(stderr, "kudacc-vk: invalid SPIR-V size %zu for '%s'\n", spv_lens[i], kr.name);
++            return 1;
++        }
++        vr->spv_offset = (uint32_t)payload_total;
++        vr->spv_bytes  = (uint32_t)spv_lens[i];
++        payload_total += spv_lens[i];
++    }
++    rmdir(tmpdir);
++
++    size_t hdr_and_recs = sizeof(struct vk_kuda_header) +
++                          (size_t)kh.kernel_count * sizeof(struct vk_kuda_kernel);
++    size_t total = hdr_and_recs + payload_total;
++    uint8_t *img = (uint8_t *)calloc(1, total);
++    if (!img) return 1;
++
++    struct vk_kuda_header vh;
++    memset(&vh, 0, sizeof vh);
++    vh.magic        = VK_KUDA_MAGIC;
++    vh.version      = VK_KUDA_VERSION;
++    vh.header_bytes = (uint32_t)sizeof(vh);
++    vh.kernel_count = kh.kernel_count;
++    vh.total_bytes  = (uint32_t)total;
++
++    memcpy(img, &vh, sizeof vh);
++    memcpy(img + sizeof(vh), out_recs, (size_t)kh.kernel_count * sizeof(struct vk_kuda_kernel));
++    for (uint32_t i = 0; i < kh.kernel_count; i++) {
++        memcpy(img + hdr_and_recs + out_recs[i].spv_offset, spvs[i], spv_lens[i]);
++        free(spvs[i]);
++    }
++    write_file(out_path, img, total);
++
++    free(img);
++    free(spvs);
++    free(spv_lens);
++    free(out_recs);
++    free(sc);
++    return 0;
++}
+diff --git a/kudacc/src/driver.c b/kudacc/src/driver.c
+index 92e57002..dd7bc136 100644
+--- a/kudacc/src/driver.c
++++ b/kudacc/src/driver.c
+@@ -32,6 +32,7 @@
+ #define KUDACC_VERSION "0.1.0"
+ #define ARCH_NV 87
+ #define ARCH_QC 690
++#define ARCH_VK KFATBIN_ARCH_VK
+ 
+ enum mode { MODE_KFATBIN, MODE_CUBIN, MODE_FATBIN, MODE_E };
+ 
+@@ -41,7 +42,7 @@ struct opts {
+     const char *input;
+     const char *output;
+     int mode;
+-    int want_nv, want_qc, target_set;
++    int want_nv, want_qc, want_vk, target_set;
+     int keep, verbose, dryrun;
+     const char *std;
+     const char *extra[MAX_EXTRA];   /* forwarded to cpp: -I/-D/-U/-Xcompiler */
+@@ -252,10 +253,13 @@ static void parse_gencode(const char *v)
+ static void parse_target(struct opts *o, const char *v)
+ {
+     o->target_set = 1;
+-    if (!strcmp(v, "orin.nano"))      { o->want_nv = 1; o->want_qc = 0; }
+-    else if (!strcmp(v, "qcom8gen3")) { o->want_nv = 0; o->want_qc = 1; }
+-    else if (!strcmp(v, "all"))       { o->want_nv = 1; o->want_qc = 1; }
+-    else die("unknown --target '%s' (qcom8gen3 | orin.nano | all)", v);
++    if (!strcmp(v, "orin.nano"))      { o->want_nv = 1; o->want_qc = 0; o->want_vk = 0; }
++    else if (!strcmp(v, "qcom8gen3")) { o->want_nv = 0; o->want_qc = 1; o->want_vk = 0; }
++    else if (!strcmp(v, "vulkan") || !strcmp(v, "lisuan")) {
++        o->want_nv = 0; o->want_qc = 0; o->want_vk = 1;
++    }
++    else if (!strcmp(v, "all"))       { o->want_nv = 1; o->want_qc = 1; o->want_vk = 0; }
++    else die("unknown --target '%s' (qcom8gen3 | orin.nano | vulkan | lisuan | all)", v);
+ }
+ 
+ static void parse_args(int argc, char **argv, struct opts *o)
+@@ -390,12 +394,12 @@ int main(int argc, char **argv)
+ {
+     struct opts o;
+     const char *dir;
+-    char incdir[PATH_MAX], nvpath[PATH_MAX], qcpath[PATH_MAX];
++    char incdir[PATH_MAX], nvpath[PATH_MAX], qcpath[PATH_MAX], vkpath[PATH_MAX];
+     char work[PATH_MAX], base[128];
+-    char pp[PATH_MAX], kmeta[PATH_MAX], cubin[PATH_MAX], q8b[PATH_MAX];
++    char pp[PATH_MAX], kmeta[PATH_MAX], cubin[PATH_MAX], q8b[PATH_MAX], kvk[PATH_MAX];
+     char defout[256];
+-    uint8_t *src, *sc, *nv_img = NULL, *qc_img = NULL;
+-    size_t src_n = 0, sc_n = 0, nv_n = 0, qc_n = 0;
++    uint8_t *src, *sc, *nv_img = NULL, *qc_img = NULL, *vk_img = NULL;
++    size_t src_n = 0, sc_n = 0, nv_n = 0, qc_n = 0, vk_n = 0;
+     kfe_program *prog;
+     char err[512];
+     int st;
+@@ -407,6 +411,7 @@ int main(int argc, char **argv)
+     snprintf(incdir, sizeof incdir, "%s/../include", dir);
+     snprintf(nvpath, sizeof nvpath, "%s/kudacc-nv", dir);
+     snprintf(qcpath, sizeof qcpath, "%s/kudacc-qc", dir);
++    snprintf(vkpath, sizeof vkpath, "%s/kudacc-vk", dir);
+ 
+     base_name(o.input, base, sizeof base);
+     if (o.keep) snprintf(work, sizeof work, ".");
+@@ -418,6 +423,7 @@ int main(int argc, char **argv)
+     snprintf(kmeta, sizeof kmeta, "%s/%s.kmeta", work, base);
+     snprintf(cubin, sizeof cubin, "%s/%s.cubin", work, base);
+     snprintf(q8b, sizeof q8b, "%s/%s.q8b", work, base);
++    snprintf(kvk, sizeof kvk, "%s/%s.kvk", work, base);
+ 
+     /* phase 1: preprocess with the freestanding stub headers.  KUDA_SIM is
+      * deliberately NOT defined: kudacc always compiles the GPU branch. */
+@@ -506,6 +512,15 @@ int main(int argc, char **argv)
+         if (st != 0) die("kudacc-qc failed (status %d)", st);
+         if (!o.dryrun) qc_img = read_file(q8b, &qc_n);
+     }
++    if (o.want_vk) {
++        const char *av[5];
++        if (!o.dryrun && access(vkpath, X_OK) != 0)
++            die("backend %s not found (build it: make bin/kudacc-vk)", vkpath);
++        av[0] = vkpath; av[1] = kmeta; av[2] = "-o"; av[3] = kvk; av[4] = NULL;
++        st = run_cmd((char *const *)av, &o);
++        if (st != 0) die("kudacc-vk failed (status %d)", st);
++        if (!o.dryrun) vk_img = read_file(kvk, &vk_n);
++    }
+ 
+     /* phase 5: container + output */
+     if (!o.output) {
+@@ -524,7 +539,7 @@ int main(int argc, char **argv)
+             write_file(o.output, w, wn);
+             free(w);
+         } else {
+-            struct kudacc_image images[2];
++            struct kudacc_image images[3];
+             size_t pn = 0;
+             uint8_t *packed;
+             int ni = 0;
+@@ -542,6 +557,13 @@ int main(int argc, char **argv)
+                 images[ni].size = qc_n;
+                 ni++;
+             }
++            if (vk_img) {
++                images[ni].arch = ARCH_VK;
++                images[ni].kind = KFATBIN_KIND_VK;
++                images[ni].data = vk_img;
++                images[ni].size = vk_n;
++                ni++;
++            }
+             packed = kudacc_kfatbin_pack(images, ni, &pn);
+             if (!packed) die("kfatbin pack failed");
+             write_file(o.output, packed, pn);
+@@ -557,6 +579,7 @@ int main(int argc, char **argv)
+         unlink(kmeta);
+         if (nv_img) unlink(cubin);
+         if (qc_img) unlink(q8b);
++        if (vk_img) unlink(kvk);
+         rmdir(work);
+     } else if (o.keep && !o.dryrun && o.verbose) {
+         fprintf(stderr, "# intermediates kept in %s\n", work);
+@@ -565,6 +588,7 @@ int main(int argc, char **argv)
+     free(sc);
+     free(nv_img);
+     free(qc_img);
++    free(vk_img);
+     kfe_program_free(prog);
+     return 0;
+ }
+\ No newline at end of file
+diff --git a/kudacc/src/vk_kuda_image.h b/kudacc/src/vk_kuda_image.h
+new file mode 100644
+index 00000000..654ea9b0
+--- /dev/null
++++ b/kudacc/src/vk_kuda_image.h
+@@ -0,0 +1,65 @@
++/*
++ * vk_kuda_image.h - Portable Vulkan SPIR-V kernel container ("KVK1") emitted
++ * by kudacc-vk and consumed by libkuda-vk (runs on Lisuan 7G100, AMD RX 6600,
++ * or any Vulkan 1.1 compute GPU).
++ *
++ * Layout (little-endian, SPIR-V payloads 4-byte aligned):
++ *   struct vk_kuda_header
++ *   struct vk_kuda_kernel[kernel_count]
++ *   SPIR-V payload bytes (spv_offset relative to payload base)
++ */
++#ifndef KUDACC_VK_KUDA_IMAGE_H
++#define KUDACC_VK_KUDA_IMAGE_H
++
++#include <stdint.h>
++#include "kmeta.h"
++
++#define VK_KUDA_MAGIC       0x314B564Bu /* "KVK1" little-endian */
++#define VK_KUDA_VERSION     1u
++#define VK_KUDA_MAX_PC      32u         /* max 4-byte push-constant slots (128B) */
++
++/* Push-constant slot kinds */
++#define VK_KUDA_PC_SCALAR    0u /* scalar CUDA param at param_ordinal */
++#define VK_KUDA_PC_GDIM_X    1u
++#define VK_KUDA_PC_GDIM_Y    2u
++#define VK_KUDA_PC_GDIM_Z    3u
++#define VK_KUDA_PC_BDIM_X    4u
++#define VK_KUDA_PC_BDIM_Y    5u
++#define VK_KUDA_PC_BDIM_Z    6u
++#define VK_KUDA_PC_NULL_MASK 7u
++
++struct vk_kuda_pc_field {
++    uint16_t kind;          /* VK_KUDA_PC_* */
++    uint16_t param_ordinal; /* valid when kind == VK_KUDA_PC_SCALAR */
++    uint16_t offset;        /* byte offset in push-constant block */
++    uint16_t size;          /* byte size (always 4) */
++};
++
++struct vk_kuda_kernel {
++    char     name[KMETA_NAME_MAX];
++    uint32_t local_size[3];
++    uint32_t shared_size;
++    uint32_t spv_offset;    /* byte offset from payload start */
++    uint32_t spv_bytes;     /* SPIR-V byte length (multiple of 4) */
++    uint16_t nparams;
++    uint16_t pointer_count;
++    uint16_t scalar_count;
++    uint16_t pc_count;      /* number of active pc_fields */
++    uint32_t pc_bytes;      /* push-constant block size in bytes */
++    uint16_t uses_shuffle;
++    uint16_t reserved;
++    uint16_t pointer_ordinals[KMETA_MAX_SSBO];
++    struct kmeta_param      params[KMETA_MAX_PARAMS];
++    struct vk_kuda_pc_field pc_fields[VK_KUDA_MAX_PC];
++};
++
++struct vk_kuda_header {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t header_bytes;
++    uint32_t kernel_count;
++    uint32_t total_bytes;
++    uint32_t reserved[3];
++};
++
++#endif /* KUDACC_VK_KUDA_IMAGE_H */
