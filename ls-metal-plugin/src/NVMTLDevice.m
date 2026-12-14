@@ -1196,6 +1196,14 @@ static id nvmtl_refuse_before_init(id obj)
         if ([full hasSuffix:@" Graphics"]) {
             full = [full substringToIndex:full.length - 9];
         }
+        /* Blender's supports_barycentric_whitelist() hardcodes AMD/Apple/Intel substring matching on -[MTLDevice name]
+         * when supportsShaderBarycentricCoordinates is NO, even when supportsFamily:Mac2 is YES.
+         * Prefix only for that whitelist caller so UI/logs/other apps still see "Lisuan 7G100 Series". */
+        Dl_info ci = {0};
+        if (dladdr(__builtin_return_address(0), &ci) && ci.dli_sname &&
+            strstr(ci.dli_sname, "supports_barycentric_whitelist")) {
+            return [@"AMD " stringByAppendingString:full];
+        }
         return full;
     }
     NSRange cut = [full rangeOfString:@" (NVK "];
