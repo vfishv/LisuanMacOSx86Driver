@@ -15,7 +15,7 @@
 | **FP32 通用算力 + 显存带宽** | **`11.28 TFLOPS` FP32 + `244–260 GB/s` 带宽**（量化最高 `290 GB/s`） | 算力对标 **GTX 1080 Ti / RTX 2080 Super**；有效带宽对标 **RTX 4060 ~ 85% RTX 3060 12GB**，**领先同机 RX 6600 约 +25%–33%** |
 | **实战 FP32 矩阵乘（手写双缓冲）** | **`4.18–4.41 TFLOPS`**（`SGEMM 2048³`） | **GTX 1660 Super / 接近 RTX 2060 非 Tensor FP32**，**已追平/反超同代码 RX 6600 (`3.84–4.22 TF`)** |
 | **3D 图形 / 桌面 / 视频硬编解** | **Geekbench 7 Metal `12010`** · 4K@120Hz+2K@60Hz · 4K10 HEVC/AV1 硬解 & 4K10 HEVC 硬编 | 日常 macOS 桌面与 4K 视频剪辑/硬编解流畅可用（不支持 VP8/VP9 硬解与 AV1 硬编） |
-| **AI 训练 / 生图 / 长文 Prefill** | **无 Tensor Core** · FP16 实测 **1× FP32 速 (`10.7 TF`)** · INT8 DP4A 仅 **`~3 TOPS`** | 等同于 **无 Tensor Core 的 GTX 1070–1080 / GTX 1660 Ti**，明显弱于带 Tensor Core 的 RTX 系列 |
+| **AI 推理 / 量化 Prefill** | **无 Tensor Core** · FP16 实测 **1× FP32 速 (`10.7 TF`)** · **INT8 `DP4A` 已原生解锁 (`38.68 TOPS` @ 1836 MHz)** | 量化 LLM Prefill 实测 `q8_0` **`4.64 TF` (`168×`)** / `q5_K` **`3.34 TF` (`128×`)** / `q6_K` **`3.03 TF`** / `q4_0` **`1.58 TF` (`58×`)**，大幅缩小与中端 RTX 卡的 Prefill 差距 |
 
 ---
 
@@ -40,7 +40,7 @@
 |---|---:|---:|---|
 | **FP32 峰值 FMA ALU** (`17.18 GF`) | **`11.22–11.28 TFLOPS`** | `4.46 TFLOPS`\* | 双倍工作量线性验通，硬件自动融合 FMA |
 | **FP16 峰值 `f16vec2` ALU** (`17–34 GF`) | **`10.14–10.66 TFLOPS`** | — | **实测 1× FP32 速率**（ISA 实证：`libSC.so` 无 `f16` 寄存器类，软提升至 32-bit `MAD`；省显存/带宽，不翻倍 ALU） |
-| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) | **`2.16–3.57 TOPS`**（驱动软件展开）<br>**`37.50–38.08 TOPS`**（真机原生 `DP4A` @ `1836 MHz`） | — | ISA 实证：`libvulkan_gf.so` 的 NIR→DXIL 前端把 `dotPacked4x8EXT` 软件展开成 14 条标量整数指令；实验直通 `dx.op.dot4AddPacked(163)` 触发 `libSC.so` 发射原生 `DP4A.s1.s0.x1` 后，常规 `1836 MHz` 真机即测得 **`38.08 TOPS`**（**提速 11.8×**，32-bit 比特一致 `bad=0`，`1998 MHz` 折合 **`~41.4 TOPS`**） |
+| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) | **`3.20 TOPS`**（原厂软件展开）<br>**`38.68 TOPS`**（**已上线原生 `DP4A`** @ `1836 MHz`） | — | **`libvulkan_lisuan.dylib` 已生产级透明接通**：开启 `has_sdot_4x8`/`has_udot_4x8` + `emit_alu` 映射 `dx.op.tertiary.i32(163/164)` + `VK_KHR_shader_integer_dot_product` 声明（`llama.cpp` `int dot: 1`），并修复 `libSC.so` `shl i16` 误编译（解锁 `Q6_K`）；常规 `1836 MHz` 实测 **`38.68 TOPS`**（**`12.1×`**，`bad=0`），`llama.cpp` `n=512` Prefill 达 `q8_0` **`4.64 TF` (`168×`)**、`q5_K` **`3.34 TF` (`128×`)**、`iq4_nl` **`3.32 TF`**、`q6_K` **`3.03 TF`**、`q4_0` **`1.58 TF` (`58×`)**、`q4_K` **`0.61 TF` (`23.5×`)**；`LS_VK_DISABLE_HW_DP4A=1` 一键回退 |
 | **GDDR6 显存复制** (`float4 Copy`, 128 MB RW) | **`244.4 GB/s`** (`0.549 ms`) | `195.2 GB/s` (`0.688 ms`) | **7G100 快 +25%** |
 | **GDDR6 STREAM Triad** (`float1`, 192 MB RW) | **`231.9–232.9 GB/s`** | `198.0 GB/s` | **7G100 快 +18%** |
 | **LLM FP32 GEMV** (`4096×4096`, `KUstream`) | **`259.9 GB/s`** (`0.258 ms/op`) | `195.5 GB/s` (`0.343 ms/op`) | **7G100 快 +33%** |

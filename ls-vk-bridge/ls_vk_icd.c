@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,6 +41,9 @@ static PFN_vk_icdGetPhysicalDeviceProcAddr         p_gpda = NULL;
 static PFN_vk_icdNegotiateLoaderICDInterfaceVersion p_neg  = NULL;
 static PFN_vkGetDeviceProcAddr                     p_gdpa = NULL;
 static PFN_vkCreateShaderModule                    p_csm  = NULL;
+static PFN_vkGetPhysicalDeviceProperties2          p_gpdp2 = NULL;
+static PFN_vkGetPhysicalDeviceProperties2KHR       p_gpdp2_khr = NULL;
+static int                                         g_hw_dp4a_active = 0;
 
 /*
  * SPIR-V 1.3.246 compatibility sanitizer for libvulkan_gf.so + libSC.so:
@@ -794,18 +798,374 @@ static void disable_libvulkan_runtime_asserts(void *f0, size_t sz0, void *f1, si
     }
 }
 
+/*
+ * Native Lisuan 7G100 hardware DP4A lowering in libvulkan_gf.so (Mesa 22.0.4 NIR -> DXIL):
+ *   libvulkan_gf.so's vtn_handle_integer_dot (0x25bdb0) already lowers SPIR-V OpSDot / OpUDot
+ *   (both PackedVectorFormat4x8Bit and 4x i8/u8 vectors via pack_32_4x8) to nir_op_sdot_4x8_iadd
+ *   (0x14d) / nir_op_udot_4x8_uadd (0x168) and OpSDotAccSat / OpUDotAccSat to 0x14e / 0x169.
+ *   Because nir_options.22 (0x6e3de0, size 0xa0) has has_sdot_4x8 (+0x6f) = 0 and has_udot_4x8
+ *   (+0x70) = 0, nir_opt_algebraic (0x2835a0, cond_idx 10/11) expands them into ~14 scalar
+ *   extract+imul+iadd instructions (~3.2 TOPS), while emit_alu (0x38d500) falls through to default.
+ *   Meanwhile, libSC.so's G100MapDxilIntrinsics::runOnFunction (0x5b3828..0x5b3936) already maps
+ *   any dx.op.* call with opcode 163 (Dot4AddI8Packed) or 164 (Dot4AddU8Packed) and signature
+ *   (opcode, acc, a, b) directly to llvm.g100.dp4a.i8/u8 -> hardware DP4A.s1.s0.x1 / DP4A.u1.u0.x1
+ *   (~38.1 TOPS @ 1836 MHz, 11.8x faster).
+ *
+ *   Patch strategy (100% ABI-fingerprinted, strict W^X, zero collision with bitfieldExtract,
+ *   instant rollback via LS_VK_DISABLE_HW_DP4A=1):
+ *     1. Resolve internal NIR/DXIL helpers from libvulkan_gf.so .symtab.
+ *     2. Verify exact ABI fingerprint bytes at emit_cf_list.isra.0 + 0x7f0 (sole call site of
+ *        emit_alu), emit_alu prologue, nir_options.22 flags, and zero tail padding at the end
+ *        of the .text PT_LOAD page (+0x1cae0 from emit_alu, page offset 0xfe0).
+ *     3. Install a 12-byte trampoline in that RX tail padding and redirect emit_cf_list's single
+ *        `call emit_alu` to g100_emit_alu_hook, then immediately restore PROT_READ|PROT_EXEC.
+ *     4. Enable nir_options.22 has_sdot_4x8 (+0x6f = 1) and has_udot_4x8 (+0x70 = 1) so Mesa's
+ *        nir_opt_algebraic preserves sdot_4x8_iadd / udot_4x8_uadd and fuses `acc += dot4(...)`.
+ *     5. Report integerDotProduct4x8BitPacked{Signed,Unsigned}Accelerated = VK_TRUE (and
+ *        integerDotProduct8Bit{Signed,Unsigned}Accelerated = VK_TRUE; MixedSignedness = VK_FALSE)
+ *        in vkGetPhysicalDeviceProperties2 / KHR so apps like llama.cpp unlock MMQ DP4A paths.
+ */
+typedef uint8_t (*pfn_emit_alu_t)(void *ctx, void *alu);
+typedef uint8_t (*pfn_emit_tertiary_t)(void *ctx, void *alu, uint32_t intr,
+                                       const void *op0, const void *op1, const void *op2);
+typedef const void *(*pfn_get_src_t)(void *ctx, const void *src, uint32_t chan, uint32_t alu_type);
+typedef void (*pfn_store_dest_t)(void *ctx, const void *dest, uint32_t chan,
+                                 const void *val, uint32_t alu_type);
+typedef const void *(*pfn_dxil_get_fn_t)(void *mod, const char *name, uint32_t overload);
+typedef const void *(*pfn_dxil_i32_const_t)(void *mod, int32_t val);
+typedef const void *(*pfn_dxil_emit_call_t)(void *mod, const void *fn, const void **args, size_t nargs);
+typedef const void *(*pfn_dxil_emit_binop_t)(void *mod, uint32_t opcode,
+                                             const void *op0, const void *op1, uint32_t flags);
+typedef const void *(*pfn_dxil_emit_cmp_t)(void *mod, uint32_t pred,
+                                           const void *op0, const void *op1);
+typedef const void *(*pfn_dxil_emit_select_t)(void *mod, const void *sel,
+                                              const void *val0, const void *val1);
+typedef const void *(*pfn_dxil_emit_cast_t)(void *mod, uint32_t opcode,
+                                            const void *dst_type, const void *val);
+typedef const void *(*pfn_dxil_int_type_t)(void *mod, uint32_t bit_size);
+
+static pfn_emit_alu_t         g_orig_emit_alu         = NULL;
+static pfn_emit_tertiary_t    g_emit_tertiary_intin   = NULL;
+static pfn_get_src_t          g_ntd_get_src           = NULL;
+static pfn_store_dest_t       g_ntd_store_dest        = NULL;
+static pfn_dxil_get_fn_t      g_dxil_get_function     = NULL;
+static pfn_dxil_i32_const_t   g_dxil_i32_const        = NULL;
+static pfn_dxil_emit_call_t   g_dxil_emit_call        = NULL;
+static pfn_dxil_emit_binop_t  g_dxil_emit_binop       = NULL;
+static pfn_dxil_emit_cmp_t    g_dxil_emit_cmp         = NULL;
+static pfn_dxil_emit_select_t g_dxil_emit_select      = NULL;
+static pfn_dxil_emit_cast_t   g_dxil_emit_cast        = NULL;
+static pfn_dxil_int_type_t    g_dxil_int_type         = NULL;
+static const uint8_t         *g_nir_op_infos          = NULL;
+
+static uint8_t g100_emit_dp4a_sat(void *ctx, void *alu, uint32_t intr,
+                                  const void *a, const void *b, const void *acc, int is_signed) {
+    void *mod = (uint8_t *)ctx + 0x18;
+    const void *fn = g_dxil_get_function(mod, "dx.op.tertiary", 3u /* DXIL_I32 */);
+    const void *c_op = g_dxil_i32_const(mod, (int32_t)intr);
+    const void *c_zero = g_dxil_i32_const(mod, 0);
+    if (!fn || !c_op || !c_zero) return 0;
+
+    /* 4x8-bit dot fits in 32 bits without overflow: [-65024, +65536] signed, [0, 260100] unsigned */
+    const void *args[4] = { c_op, c_zero, a, b };
+    const void *dot = g_dxil_emit_call(mod, fn, args, 4u);
+    if (!dot) return 0;
+
+    const void *sum = g_dxil_emit_binop(mod, 0u /* DXIL_BINOP_ADD */, dot, acc, 0u);
+    if (!sum) return 0;
+
+    const void *res = NULL;
+    if (is_signed) {
+        const void *c_31   = g_dxil_i32_const(mod, 31);
+        const void *c_imax = g_dxil_i32_const(mod, 0x7fffffff);
+        if (!c_31 || !c_imax) return 0;
+        const void *x1  = g_dxil_emit_binop(mod, 0xcu /* XOR  */, sum, dot, 0u);
+        const void *x2  = g_dxil_emit_binop(mod, 0xcu /* XOR  */, sum, acc, 0u);
+        const void *ovm = (x1 && x2) ? g_dxil_emit_binop(mod, 0xau /* AND  */, x1, x2, 0u) : NULL;
+        const void *ovf = ovm ? g_dxil_emit_cmp(mod, 0x28u /* ICMP_SLT */, ovm, c_zero) : NULL;
+        const void *sgn = g_dxil_emit_binop(mod, 0x9u /* ASHR */, dot, c_31, 0u);
+        const void *sat = sgn ? g_dxil_emit_binop(mod, 0xcu /* XOR  */, sgn, c_imax, 0u) : NULL;
+        res = (ovf && sat) ? g_dxil_emit_select(mod, ovf, sat, sum) : NULL;
+    } else {
+        const void *c_umax = g_dxil_i32_const(mod, -1 /* 0xffffffff */);
+        if (!c_umax) return 0;
+        const void *ovf = g_dxil_emit_cmp(mod, 0x24u /* ICMP_ULT */, sum, dot);
+        res = ovf ? g_dxil_emit_select(mod, ovf, c_umax, sum) : NULL;
+    }
+    if (!res) return 0;
+
+    g_ntd_store_dest(ctx, (const uint8_t *)alu + 0x38, 0u, res, is_signed ? 0x22u : 0x24u);
+    return 1;
+}
+
+/*
+ * libSC.so G100HpCvt i16 shl miscompilation fix (G100HpCvt::doHpCvtOnFunc @ 0x57001c):
+ *   G100HpCvt promotes `shl i16 %x, %amt` to `shl i32 (sext i16 %x), %amt` and records the
+ *   resulting i32 in its (Value*, SEXT) cache WITHOUT truncating/re-sign-extending from bit 15.
+ *   When a consumer executes `ashr i16 %shl, 8` (e.g. Mesa dxil_nir_lower_8bit_conv lowering
+ *   `i2f32(unpack8(u16).x)` in llama.cpp Q6_K MMQ), G100HpCvt reuses that dirty i32 directly,
+ *   turning `ashr(shl(i16, 8), 8)` into `ashr(shl(sext_i16, 8), 8) == sext_i16` (BFEI 0,16
+ *   instead of BFEI 0,8 -> scales.x off by 256x!).
+ *   Emitting `ishl i16` via `trunc i32 (shl i32 (zext i16), (zext amt)) to i16` keeps the
+ *   result as a DXIL `trunc` (not in G100HpCvt's SEXT cache), so downstream `ashr`/`sext`/`sitofp`
+ *   emits an authentic 16-bit sign-extension (`BFEI.s.ogl 0, 8`).
+ */
+static uint32_t nir_src_bit_size(const uint8_t *src) {
+    const uint8_t *p = *(const uint8_t *const *)(src + 0x18);
+    if (!p) return 0u;
+    return src[0x30] ? (uint32_t)p[0x2d] : (uint32_t)p[0x18];
+}
+
+static uint32_t nir_dest_bit_size(const uint8_t *alu) {
+    if (alu[0x68]) return (uint32_t)alu[0x65];
+    const uint8_t *reg = *(const uint8_t *const *)(alu + 0x50);
+    return reg ? (uint32_t)reg[0x18] : 0u;
+}
+
+static uint8_t g100_emit_ishl_i16(void *ctx, void *alu) {
+    const uint8_t *a8 = (const uint8_t *)alu;
+    const uint8_t *s0 = a8 + 0x78u;
+    const uint8_t *s1 = a8 + 0xc8u;
+    const void *v0 = g_ntd_get_src(ctx, s0, s0[0x3a], 0x02u /* nir_type_int */);
+    const void *v1 = g_ntd_get_src(ctx, s1, s1[0x3a], 0x24u /* nir_type_uint32 */);
+    if (!v0 || !v1) return 0;
+
+    void *mod = (uint8_t *)ctx + 0x18;
+    const void *i32_ty = g_dxil_int_type(mod, 32u);
+    const void *i16_ty = g_dxil_int_type(mod, 16u);
+    if (!i32_ty || !i16_ty) return 0;
+
+    const void *x32 = g_dxil_emit_cast(mod, 1u /* ZEXT */, i32_ty, v0);
+    uint32_t amt_bits = nir_src_bit_size(s1);
+    const void *amt32 = (amt_bits == 32u) ? v1
+                      : g_dxil_emit_cast(mod, amt_bits < 32u ? 1u /* ZEXT */ : 0u /* TRUNC */, i32_ty, v1);
+    if (!x32 || !amt32) return 0;
+
+    const void *shl32 = g_dxil_emit_binop(mod, 7u /* DXIL_BINOP_SHL */, x32, amt32, 0u);
+    if (!shl32) return 0;
+    const void *res16 = g_dxil_emit_cast(mod, 0u /* TRUNC */, i16_ty, shl32);
+    if (!res16) return 0;
+
+    g_ntd_store_dest(ctx, a8 + 0x38, 0u, res16, 0x02u /* nir_type_int */);
+    return 1;
+}
+
+static uint8_t g100_emit_alu_hook(void *ctx, void *alu) {
+    if (alu) {
+        const uint8_t *a8 = (const uint8_t *)alu;
+        uint32_t op = *(const uint32_t *)(a8 + 0x30);
+        if (op == 0x132u && nir_dest_bit_size(a8) == 16u && nir_src_bit_size(a8 + 0x78u) == 16u) {
+            return g100_emit_ishl_i16(ctx, alu);
+        }
+        if (op == 0x14du || op == 0x168u || op == 0x14eu || op == 0x169u) {
+            const uint8_t *info = g_nir_op_infos + (size_t)op * 0x38u;
+            const void *srcs[3];
+            for (uint32_t i = 0; i < 3; i++) {
+                const uint8_t *s = a8 + 0x78u + (size_t)i * 0x50u;
+                uint32_t swiz = s[0x3a];
+                uint32_t ty = info[0x1bu + i];
+                srcs[i] = g_ntd_get_src(ctx, s, swiz, ty);
+                if (!srcs[i]) return 0;
+            }
+            /* NIR operand order: (a=src0, b=src1, acc=src2)
+             * DXIL Dot4Add{I,U}8Packed (163/164) order in libSC mapDotAddPackInst: (acc, a, b) */
+            if (op == 0x14du) { /* nir_op_sdot_4x8_iadd */
+                return g_emit_tertiary_intin(ctx, alu, 163u, srcs[2], srcs[0], srcs[1]);
+            }
+            if (op == 0x168u) { /* nir_op_udot_4x8_uadd */
+                return g_emit_tertiary_intin(ctx, alu, 164u, srcs[2], srcs[0], srcs[1]);
+            }
+            if (op == 0x14eu) { /* nir_op_sdot_4x8_iadd_sat */
+                return g100_emit_dp4a_sat(ctx, alu, 163u, srcs[0], srcs[1], srcs[2], 1);
+            }
+            if (op == 0x169u) { /* nir_op_udot_4x8_uadd_sat */
+                return g100_emit_dp4a_sat(ctx, alu, 164u, srcs[0], srcs[1], srcs[2], 0);
+            }
+        }
+    }
+    return g_orig_emit_alu(ctx, alu);
+}
+
+static void patch_libvulkan_hw_dp4a(void *const *addrs, const size_t *sizes) {
+    const char *dis = getenv("LS_VK_DISABLE_HW_DP4A");
+    if (dis && strcmp(dis, "1") == 0) return;
+
+    /* addrs[0..16]: emit_cf_list.isra.0, emit_alu, emit_tertiary_intin, get_src, store_dest,
+     *               dxil_get_function, dxil_module_get_int32_const, dxil_emit_call,
+     *               dxil_emit_binop, dxil_emit_cmp, dxil_emit_select, nir_op_infos, nir_options.22,
+     *               vk_device_extensions, gf_device_extensions_supported,
+     *               dxil_emit_cast, dxil_module_get_int_type */
+    for (size_t i = 0; i < 17; i++) {
+        if (!addrs[i]) return;
+    }
+    if (sizes[0] < 0x800u || sizes[1] < 0x20u || sizes[11] < (size_t)0x170u * 0x38u || sizes[12] != 0xa0u ||
+        sizes[14] == 0u || sizes[13] < sizes[14] * sizeof(VkExtensionProperties)) {
+        return;
+    }
+
+    uint8_t *cf_fn    = (uint8_t *)addrs[0];
+    uint8_t *alu_fn   = (uint8_t *)addrs[1];
+    uint8_t *nir_opts = (uint8_t *)addrs[12];
+
+    /* Verify exact ABI fingerprint bytes before touching any code or options:
+     *   - emit_cf_list + 0x7f0: mov %rbp,%rsi; mov %r12,%rdi; call emit_alu; jmp ...
+     *   - emit_alu prologue: push %r15..%rbx
+     *   - nir_options.22: has_sdot_4x8 (+0x6f) == 0, has_udot_4x8 (+0x70) == 0,
+     *                     has_sudot_4x8 (+0x71) == 0, has_dot_2x16 (+0x72) == 0, +0x73 == 1 */
+    static const uint8_t k_cf_call[7] = { 0x48, 0x89, 0xee, 0x4c, 0x89, 0xe7, 0xe8 };
+    static const uint8_t k_alu_pro[16] = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x49, 0x89, 0xfc, 0x55, 0x48, 0x89, 0xf5, 0x53
+    };
+    uint8_t *call_site = cf_fn + 0x7f0u;
+    if (memcmp(call_site, k_cf_call, sizeof k_cf_call) != 0) return;
+    int32_t orig_rel = 0;
+    memcpy(&orig_rel, call_site + 7, 4);
+    if ((call_site + 11) + (ptrdiff_t)orig_rel != alu_fn) return;
+    if (memcmp(alu_fn, k_alu_pro, sizeof k_alu_pro) != 0) return;
+    if (nir_opts[0x6f] != 0u || nir_opts[0x70] != 0u ||
+        nir_opts[0x71] != 0u || nir_opts[0x72] != 0u || nir_opts[0x73] != 1u) {
+        return;
+    }
+
+    /* Place 12-byte absolute jump trampoline in the zero-filled tail padding of the same
+     * RX PT_LOAD page (VA 0x3a9fe0 = emit_alu + 0x1cae0, page offset 0xfe0). */
+    uint8_t *stub = alu_fn + (0x3a9fe0u - 0x38d500u);
+    if (((uintptr_t)stub & 0xfffu) != 0xfe0u) return;
+    for (size_t i = 0; i < 32; i++) {
+        if (stub[i] != 0u) return;
+    }
+    int64_t new_rel64 = (int64_t)(stub - (call_site + 11));
+    if (new_rel64 < INT32_MIN || new_rel64 > INT32_MAX) return;
+    int32_t new_rel = (int32_t)new_rel64;
+
+    __atomic_store_n(&g_orig_emit_alu,       (pfn_emit_alu_t)addrs[1],          __ATOMIC_RELEASE);
+    __atomic_store_n(&g_emit_tertiary_intin, (pfn_emit_tertiary_t)addrs[2],     __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ntd_get_src,         (pfn_get_src_t)addrs[3],           __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ntd_store_dest,      (pfn_store_dest_t)addrs[4],        __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_get_function,   (pfn_dxil_get_fn_t)addrs[5],       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_i32_const,      (pfn_dxil_i32_const_t)addrs[6],    __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_emit_call,      (pfn_dxil_emit_call_t)addrs[7],    __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_emit_binop,     (pfn_dxil_emit_binop_t)addrs[8],   __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_emit_cmp,       (pfn_dxil_emit_cmp_t)addrs[9],     __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_emit_select,    (pfn_dxil_emit_select_t)addrs[10], __ATOMIC_RELEASE);
+    __atomic_store_n(&g_nir_op_infos,        (const uint8_t *)addrs[11],        __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_emit_cast,      (pfn_dxil_emit_cast_t)addrs[15],   __ATOMIC_RELEASE);
+    __atomic_store_n(&g_dxil_int_type,       (pfn_dxil_int_type_t)addrs[16],    __ATOMIC_RELEASE);
+
+    void *stub_pg = (void *)((uintptr_t)stub & ~(uintptr_t)0xfffu);
+    void *call_pg = (void *)((uintptr_t)(call_site + 6) & ~(uintptr_t)0xfffu);
+    if (mprotect(stub_pg, 0x1000u, PROT_READ | PROT_WRITE) != 0) return;
+    if (call_pg != stub_pg && mprotect(call_pg, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
+        mprotect(stub_pg, 0x1000u, PROT_READ | PROT_EXEC);
+        return;
+    }
+
+    /* movabs $g100_emit_alu_hook, %rax; jmp *%rax */
+    uint64_t dst = (uint64_t)(uintptr_t)g100_emit_alu_hook;
+    stub[0] = 0x48u;
+    stub[1] = 0xb8u;
+    memcpy(stub + 2, &dst, 8);
+    stub[10] = 0xffu;
+    stub[11] = 0xe0u;
+
+    /* Redirect `call emit_alu` (at call_site + 6) -> `call stub` */
+    memcpy(call_site + 7, &new_rel, 4);
+
+    if (call_pg != stub_pg) mprotect(call_pg, 0x1000u, PROT_READ | PROT_EXEC);
+    mprotect(stub_pg, 0x1000u, PROT_READ | PROT_EXEC);
+
+    /* Enable Mesa NIR integer dot preservation & dot+add fusion */
+    __atomic_store_n(&nir_opts[0x6f], (uint8_t)1u, __ATOMIC_RELEASE); /* has_sdot_4x8 */
+    __atomic_store_n(&nir_opts[0x70], (uint8_t)1u, __ATOMIC_RELEASE); /* has_udot_4x8 */
+
+    /* Expose VK_KHR_shader_integer_dot_product in gf_device_extensions_supported so apps
+     * checking the KHR extension name (e.g. llama.cpp) enable MMQ hardware DP4A paths. */
+    const VkExtensionProperties *exts = (const VkExtensionProperties *)addrs[13];
+    uint8_t *ext_sup = (uint8_t *)addrs[14];
+    for (size_t i = 0; i < sizes[14]; i++) {
+        if (strcmp(exts[i].extensionName, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME) == 0) {
+            __atomic_store_n(&ext_sup[i], (uint8_t)1u, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+
+    __atomic_store_n(&g_hw_dp4a_active, 1, __ATOMIC_RELEASE);
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] enabled native 7G100 hardware DP4A (has_sdot_4x8=1, has_udot_4x8=1, VK_KHR_shader_integer_dot_product=1)\n");
+    }
+}
+
+static void icd_patch_dp4a_props(VkPhysicalDeviceProperties2 *pProperties) {
+    if (!pProperties || !__atomic_load_n(&g_hw_dp4a_active, __ATOMIC_ACQUIRE)) return;
+    for (VkBaseOutStructure *s = (VkBaseOutStructure *)pProperties->pNext; s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES) {
+            VkPhysicalDeviceShaderIntegerDotProductProperties *dp =
+                (VkPhysicalDeviceShaderIntegerDotProductProperties *)s;
+            dp->integerDotProduct8BitUnsignedAccelerated               = VK_TRUE;
+            dp->integerDotProduct8BitSignedAccelerated                 = VK_TRUE;
+            dp->integerDotProduct8BitMixedSignednessAccelerated        = VK_FALSE;
+            dp->integerDotProduct4x8BitPackedUnsignedAccelerated       = VK_TRUE;
+            dp->integerDotProduct4x8BitPackedSignedAccelerated         = VK_TRUE;
+            dp->integerDotProduct4x8BitPackedMixedSignednessAccelerated = VK_FALSE;
+        } else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES) {
+            VkPhysicalDeviceVulkan13Properties *p13 = (VkPhysicalDeviceVulkan13Properties *)s;
+            p13->integerDotProduct8BitUnsignedAccelerated               = VK_TRUE;
+            p13->integerDotProduct8BitSignedAccelerated                 = VK_TRUE;
+            p13->integerDotProduct8BitMixedSignednessAccelerated        = VK_FALSE;
+            p13->integerDotProduct4x8BitPackedUnsignedAccelerated       = VK_TRUE;
+            p13->integerDotProduct4x8BitPackedSignedAccelerated         = VK_TRUE;
+            p13->integerDotProduct4x8BitPackedMixedSignednessAccelerated = VK_FALSE;
+        }
+    }
+}
+
+static void VKAPI_CALL icd_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
+                                                        VkPhysicalDeviceProperties2 *pProperties) {
+    PFN_vkGetPhysicalDeviceProperties2 fn = __atomic_load_n(&p_gpdp2, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    fn(physicalDevice, pProperties);
+    icd_patch_dp4a_props(pProperties);
+}
+
+static void VKAPI_CALL icd_GetPhysicalDeviceProperties2KHR(VkPhysicalDevice physicalDevice,
+                                                           VkPhysicalDeviceProperties2 *pProperties) {
+    PFN_vkGetPhysicalDeviceProperties2KHR fn = __atomic_load_n(&p_gpdp2_khr, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    fn(physicalDevice, pProperties);
+    icd_patch_dp4a_props(pProperties);
+}
+
 static void patch_libvulkan_all(elfhost_module *vk) {
-    static const char *const kNames[4] = {
+    static const char *const kNames[21] = {
         "_ZTVN3pil17device_icdlinux_cE",
         "_ZN3pil17device_icdlinux_c16os_wait_from_cpuEPNS_17signal_wait_arg_sE",
         "g_pil_runtime_assert_enabled",
         "g_driver_runtime_assert_enabled",
+        "emit_cf_list.isra.0",
+        "emit_alu",
+        "emit_tertiary_intin",
+        "get_src",
+        "store_dest",
+        "dxil_get_function",
+        "dxil_module_get_int32_const",
+        "dxil_emit_call",
+        "dxil_emit_binop",
+        "dxil_emit_cmp",
+        "dxil_emit_select",
+        "nir_op_infos",
+        "nir_options.22",
+        "vk_device_extensions",
+        "gf_device_extensions_supported",
+        "dxil_emit_cast",
+        "dxil_module_get_int_type",
     };
-    void *addrs[4];
-    size_t sizes[4];
-    elfhost_symtab_syms(vk, kNames, addrs, sizes, 4);
+    void *addrs[21];
+    size_t sizes[21];
+    elfhost_symtab_syms(vk, kNames, addrs, sizes, 21);
     patch_libvulkan_os_wait_from_cpu(addrs[0], sizes[0], addrs[1]);
     disable_libvulkan_runtime_asserts(addrs[2], sizes[2], addrs[3], sizes[3]);
+    patch_libvulkan_hw_dp4a(&addrs[4], &sizes[4]);
 }
 
 static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
@@ -923,13 +1283,30 @@ VK_EXPORT PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance ins
         p_csm = (PFN_vkCreateShaderModule)fn;
         return (PFN_vkVoidFunction)icd_CreateShaderModule;
     }
+    if (fn && pName && !strcmp(pName, "vkGetPhysicalDeviceProperties2")) {
+        __atomic_store_n(&p_gpdp2, (PFN_vkGetPhysicalDeviceProperties2)fn, __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)icd_GetPhysicalDeviceProperties2;
+    }
+    if (fn && pName && !strcmp(pName, "vkGetPhysicalDeviceProperties2KHR")) {
+        __atomic_store_n(&p_gpdp2_khr, (PFN_vkGetPhysicalDeviceProperties2KHR)fn, __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)icd_GetPhysicalDeviceProperties2KHR;
+    }
     return fn;
 }
 
 VK_EXPORT PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char *pName) {
     ensure_init();
     if (!p_gpda) return NULL;
-    return p_gpda(instance, pName);
+    PFN_vkVoidFunction fn = p_gpda(instance, pName);
+    if (fn && pName && !strcmp(pName, "vkGetPhysicalDeviceProperties2")) {
+        __atomic_store_n(&p_gpdp2, (PFN_vkGetPhysicalDeviceProperties2)fn, __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)icd_GetPhysicalDeviceProperties2;
+    }
+    if (fn && pName && !strcmp(pName, "vkGetPhysicalDeviceProperties2KHR")) {
+        __atomic_store_n(&p_gpdp2_khr, (PFN_vkGetPhysicalDeviceProperties2KHR)fn, __ATOMIC_RELEASE);
+        return (PFN_vkVoidFunction)icd_GetPhysicalDeviceProperties2KHR;
+    }
+    return fn;
 }
 
 VK_EXPORT PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
