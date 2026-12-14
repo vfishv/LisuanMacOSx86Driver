@@ -34,7 +34,6 @@ clang -O2 -Wall -Wextra -fobjc-arc \
     LisuanMonitor.m \
     -framework Cocoa \
     -framework IOKit \
-    -framework Metal \
     -framework QuartzCore \
     -o "$APP/Contents/MacOS/LisuanMonitor"
 

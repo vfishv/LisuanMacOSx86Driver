@@ -1,18 +1,17 @@
 /*
  * LisuanMonitor.m - Native macOS GPU Monitor & Menu Bar App for Lisuan LX 7G100.
  *
- * Telemetry sources:
+ * Telemetry sources (pure read-only sysctl + IOKit, zero Metal/Vulkan overhead):
  *   - LsDRM.kext v1.2.7+ sysctl "debug.lsdrm_sensors" (MCU mailbox: 6x temp, fan RPM,
  *     power/voltage, 7x module clocks, firmware version, VRAM visible+high, DRM pool stats)
- *   - LsDRM.kext v1.2.7+ sysctl "debug.lsdrm_ring_busy" (25 Hz lock-free Ring0 busy sampler)
+ *   - LsAccel.kext sysctl "debug.lsaccel_gpu_util" (kernel 25 Hz lock-free GPU utilization %)
  *   - LsAccel.kext sysctls "debug.lsaccel_{hwblits,flips,frames_ok}" (live presentation FPS)
- *   - Metal (MTLCreateSystemDefaultDevice) & IOKit IOPCIDevice (4c54:5006)
+ *   - IOKit IOPCIDevice (4c54:5006, cached at startup; zero Metal/Vulkan device initialization)
  */
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
-#import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
-#include <os/lock.h>
+#include <math.h>
 #include <sys/sysctl.h>
 #include <stdint.h>
 #include <string.h>
@@ -68,10 +67,8 @@ typedef struct {
     double   blitFps;
     double   flipFps;
 
-    /* Metal & IOKit fallback / supplement */
-    char     metalName[128];
-    uint64_t metalMaxWorkingSet;
-    uint64_t metalCurAllocated;
+    /* IOKit GPU identity & PCIe fallback / supplement (zero Metal init) */
+    char     gpuModelName[128];
     char     pciPath[64];
     uint32_t pciVendor;
     uint32_t pciDevice;
@@ -334,15 +331,23 @@ static BOOL readSysctlString(const char *name, char *buf, size_t bufLen) {
     return NO;
 }
 
-static id<MTLDevice> findLisuanMetalDevice(void) {
-    NSArray<id<MTLDevice>> *devs = MTLCopyAllDevices();
-    for (id<MTLDevice> d in devs) {
-        if (d.name && ([d.name localizedCaseInsensitiveContainsString:@"Lisuan"] ||
-                       [d.name localizedCaseInsensitiveContainsString:@"7G100"])) {
-            return d;
+static void readCFModelString(io_object_t obj, char *dst, size_t dstLen) {
+    if (!dst || dstLen == 0) return;
+    dst[0] = '\0';
+    CFTypeRef mod = IORegistryEntryCreateCFProperty(obj, CFSTR("model"), kCFAllocatorDefault, 0);
+    if (!mod) return;
+    if (CFGetTypeID(mod) == CFDataGetTypeID()) {
+        CFIndex ml = CFDataGetLength((CFDataRef)mod);
+        if (ml > 0) {
+            size_t copyLen = (size_t)ml;
+            if (copyLen >= dstLen) copyLen = dstLen - 1;
+            memcpy(dst, CFDataGetBytePtr((CFDataRef)mod), copyLen);
+            dst[copyLen] = '\0';
         }
+    } else if (CFGetTypeID(mod) == CFStringGetTypeID()) {
+        CFStringGetCString((CFStringRef)mod, dst, (CFIndex)dstLen, kCFStringEncodingUTF8);
     }
-    return nil;
+    CFRelease(mod);
 }
 
 static int countNonLisuanOnlineDisplays(void) {
@@ -395,7 +400,9 @@ static BOOL readSysctlU64OrU32(const char *name, uint64_t *out) {
 static void queryIOKitPCI(GpuSnapshot *snap) {
     snap->pciVendor = 0x4c54;
     snap->pciDevice = 0x5006;
+    strlcpy(snap->gpuModelName, "Lisuan 7G100 Series", sizeof(snap->gpuModelName));
     strlcpy(snap->pciPath, "PCIe 4c54:5006", sizeof(snap->pciPath));
+    snap->pciVramBytes = 0;
     snap->hasOtherGpu = NO;
     snap->otherGpuName[0] = '\0';
 
@@ -423,6 +430,9 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
         if (v == 0x4c54 && ((cc >> 16) & 0xffu) == 0x03u) {
             snap->pciVendor = v;
             snap->pciDevice = d;
+            char mname[128] = {0};
+            readCFModelString(obj, mname, sizeof(mname));
+            if (mname[0]) strlcpy(snap->gpuModelName, mname, sizeof(snap->gpuModelName));
             CFStringRef loc = IORegistryEntryCreateCFProperty(obj, CFSTR("pcidebug"), kCFAllocatorDefault, 0);
             if (loc && CFGetTypeID(loc) == CFStringGetTypeID()) {
                 CFStringGetCString(loc, snap->pciPath, sizeof(snap->pciPath), kCFStringEncodingUTF8);
@@ -450,21 +460,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
         } else if (v != 0 && v != 0xffff && ((cc >> 16) & 0xffu) == 0x03u) {
             snap->hasOtherGpu = YES;
             if (!snap->otherGpuName[0]) {
-                CFTypeRef mod = IORegistryEntryCreateCFProperty(obj, CFSTR("model"), kCFAllocatorDefault, 0);
-                if (mod) {
-                    if (CFGetTypeID(mod) == CFDataGetTypeID()) {
-                        CFIndex ml = CFDataGetLength((CFDataRef)mod);
-                        if (ml > 0) {
-                            size_t copyLen = (size_t)ml;
-                            if (copyLen >= sizeof(snap->otherGpuName)) copyLen = sizeof(snap->otherGpuName) - 1;
-                            memcpy(snap->otherGpuName, CFDataGetBytePtr((CFDataRef)mod), copyLen);
-                            snap->otherGpuName[copyLen] = '\0';
-                        }
-                    } else if (CFGetTypeID(mod) == CFStringGetTypeID()) {
-                        CFStringGetCString((CFStringRef)mod, snap->otherGpuName, sizeof(snap->otherGpuName), kCFStringEncodingUTF8);
-                    }
-                    CFRelease(mod);
-                }
+                readCFModelString(obj, snap->otherGpuName, sizeof(snap->otherGpuName));
                 if (!snap->otherGpuName[0]) {
                     const char *vname = (v == 0x1002) ? "AMD Radeon"
                                       : (v == 0x8086) ? "Intel GPU"
@@ -644,12 +640,29 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
 }
 
 - (void)updateWithSnapshot:(const GpuSnapshot *)snap totalBytes:(uint64_t)totalBytes {
-    _snap = *snap;
-    _hasData = YES;
     uint64_t vis = (snap->hasSensors && snap->s.vram_visual_bytes > 0) ? snap->s.vram_visual_bytes : (256ULL << 20);
     uint32_t mhb = (snap->hasSensors && snap->s.mhb_num > 0) ? snap->s.mhb_num : 6u;
+    BOOL changed = !_hasData ||
+                   _layout.totalBytes != totalBytes ||
+                   _layout.visualBytes != vis ||
+                   _layout.mhbNum != mhb ||
+                   _snap.hasSensors != snap->hasSensors ||
+                   _snap.hasExtVram != snap->hasExtVram ||
+                   _snap.s.vram_used_vis_bytes != snap->s.vram_used_vis_bytes ||
+                   _snap.s.vram_used_invis_bytes != snap->s.vram_used_invis_bytes ||
+                   _snap.s.pt_l2_count != snap->s.pt_l2_count ||
+                   _snap.s.pt_free_pages != snap->s.pt_free_pages ||
+                   _snap.ptL2Huge64k != snap->ptL2Huge64k ||
+                   _snap.cfActive != snap->cfActive ||
+                   _snap.cfCellsUsed != snap->cfCellsUsed ||
+                   _snap.hugeActive != snap->hugeActive ||
+                   _snap.evictReserveMb != snap->evictReserveMb ||
+                   _snap.evictActiveMb != snap->evictActiveMb ||
+                   _snap.mhbPf != snap->mhbPf;
+    _snap = *snap;
+    _hasData = YES;
     _layout = computeVramLayout(totalBytes, vis, mhb);
-    [self setNeedsDisplay:YES];
+    if (changed) [self setNeedsDisplay:YES];
 }
 
 - (void)setBar0Zoom:(BOOL)bar0Zoom {
@@ -1114,6 +1127,14 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     return tf;
 }
 
+static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
+    if (!lbl) return;
+    NSString *s = text ?: @"";
+    if (![lbl.stringValue isEqualToString:s]) {
+        lbl.stringValue = s;
+    }
+}
+
 /* ---- Main App Delegate ---- */
 @interface LisuanMonitorApp : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @end
@@ -1121,6 +1142,10 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 @implementation LisuanMonitorApp {
     NSWindow      *_win;
     NSStatusItem  *_statusItem;
+    CGFloat        _statusFixedWidth;
+    BOOL           _statusUsingFixedWidth;
+    NSString      *_lastStatusTitle;
+    NSString      *_lastHealthTitle;
     NSMenuItem    *_healthMenuItem;
     NSMenuItem    *_floatItem;
     NSMenuItem    *_diagMenuItem;
@@ -1137,6 +1162,21 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     BOOL           _diagBusy;
     CFAbsoluteTime _lastControlTime;
     NSTimeInterval _refreshInterval;
+    NSTimeInterval _activeTimerInterval;
+
+    /* Cached button visual state (avoid recreating NSAttributedString/CALayer every tick) */
+    BOOL           _btnStateValid;
+    BOOL           _btnPrevHasBoost;
+    BOOL           _btnPrevLockOn;
+    BOOL           _btnPrevHasAuto;
+    BOOL           _btnPrevAutoOn;
+    BOOL           _btnPrevHwActive;
+    BOOL           _btnPrevLocked;
+    BOOL           _btnPrevShowGpu;
+    BOOL           _btnPrevFaulted;
+    BOOL           _btnPrevDisabled;
+    uint32_t       _btnPrevSwitches;
+    BOOL           _btnPrevWinVisible;
 
     /* Header */
     NSTextField   *_hdrSub;
@@ -1177,14 +1217,22 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     NSTextField   *_vramDetailLbl;
     NSTextField   *_poolLbl;
 
-    /* Row 5: Driver Health & Engine Telemetry card (v1.0.7) */
+    /* Row 5: Driver Health & Engine Telemetry card (v1.0.7+) */
     NSTextField   *_healthBadgeLbl;
     NSTextField   *_healthStripLbl;
     NSTextField   *_engVal[4];
     NSTextField   *_engSub[4];
 
-    /* Telemetry state */
-    id<MTLDevice>  _mtlDev;
+    /* Telemetry state (all counter deltas accessed strictly on _pollQueue) */
+    BOOL           _pciCached;
+    uint32_t       _cachedPciVendor;
+    uint32_t       _cachedPciDevice;
+    uint64_t       _cachedPciVramBytes;
+    char           _cachedPciPath[64];
+    char           _cachedModelName[128];
+    BOOL           _cachedHasOtherGpu;
+    char           _cachedOtherGpuName[128];
+
     uint64_t       _prevBlits;
     uint64_t       _prevFlips;
     uint64_t       _prevSubmits;
@@ -1196,42 +1244,57 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     BOOL           _hasPrevCounters;
     CFAbsoluteTime _prevTime;
 
-    /* 25 Hz Ring0 busy ring buffer */
-    os_unfair_lock    _busyLock;
-    dispatch_source_t _fastTimer;
-    NSTimer          *_uiTimer;
-    uint32_t          _busySamples[25];
-    int               _busyIdx;
-    int               _busyCount;
-    BOOL              _busyAvailable;
+    /* Latest snapshot on main thread for instant UI/control responsiveness */
+    GpuSnapshot    _lastSnap;
+    BOOL           _hasLastSnap;
+
+    /* Serial background polling queue (keeps 65ms MCU mailbox off main thread) */
+    dispatch_queue_t _pollQueue;
+    BOOL             _pollInFlight;
+    NSTimer         *_uiTimer;
 }
 
 - (instancetype)init {
     self = [super init];
     if (self) {
-        _busyLock = OS_UNFAIR_LOCK_INIT;
         _refreshInterval = 1.0;
+        _activeTimerInterval = 0.0;
+        _pollQueue = dispatch_queue_create("com.lisuan.monitor.poll", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }
 
-- (GpuSnapshot)collectSnapshot {
+- (GpuSnapshot)collectSnapshotFull:(BOOL)fullDetail refreshPCI:(BOOL)refreshPCI {
     GpuSnapshot snap;
     memset(&snap, 0, sizeof(snap));
 
-    /* 1. Metal */
-    if (_mtlDev) {
-        strlcpy(snap.metalName, _mtlDev.name.UTF8String ?: "Lisuan 7G100", sizeof(snap.metalName));
-        snap.metalMaxWorkingSet = _mtlDev.recommendedMaxWorkingSetSize;
-        snap.metalCurAllocated  = _mtlDev.currentAllocatedSize;
-    } else {
-        strlcpy(snap.metalName, "Lisuan LX 7G100", sizeof(snap.metalName));
-        snap.metalMaxWorkingSet = 0;
+    /* 1. Cached static IOKit PCIe identity (zero Metal/Vulkan init; avoids walking IORegistry every 1s) */
+    if (!_pciCached || refreshPCI) {
+        GpuSnapshot pciTmp;
+        memset(&pciTmp, 0, sizeof(pciTmp));
+        queryIOKitPCI(&pciTmp);
+        _cachedPciVendor    = pciTmp.pciVendor;
+        _cachedPciDevice    = pciTmp.pciDevice;
+        _cachedPciVramBytes = pciTmp.pciVramBytes;
+        strlcpy(_cachedPciPath, pciTmp.pciPath, sizeof(_cachedPciPath));
+        strlcpy(_cachedModelName, pciTmp.gpuModelName, sizeof(_cachedModelName));
+        _cachedHasOtherGpu  = pciTmp.hasOtherGpu;
+        strlcpy(_cachedOtherGpuName, pciTmp.otherGpuName, sizeof(_cachedOtherGpuName));
+        _pciCached = YES;
+    }
+    snap.pciVendor    = _cachedPciVendor;
+    snap.pciDevice    = _cachedPciDevice;
+    snap.pciVramBytes = _cachedPciVramBytes;
+    strlcpy(snap.pciPath, _cachedPciPath, sizeof(snap.pciPath));
+    strlcpy(snap.gpuModelName, _cachedModelName, sizeof(snap.gpuModelName));
+    snap.hasOtherGpu  = _cachedHasOtherGpu;
+    strlcpy(snap.otherGpuName, _cachedOtherGpuName, sizeof(snap.otherGpuName));
+
+    if (refreshPCI) {
+        snap.otherOnlineDisplays = countNonLisuanOnlineDisplays();
     }
 
-    /* 2. IOKit PCIe & Dual-GPU / Fault state */
-    queryIOKitPCI(&snap);
-    snap.otherOnlineDisplays = countNonLisuanOnlineDisplays();
+    /* 2. Dual-GPU / Fault state (all lock-free simple sysctls) */
     snap.markerDisabled = (access(LS_GPU_DISABLED_MARKER, F_OK) == 0);
     uint32_t drmDis = 0, fbDis = 0, faultVal = 0, fTrips = 0;
     if (readSysctlU32("debug.lsdrm_disabled", &drmDis)) {
@@ -1246,75 +1309,91 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     if (readSysctlU32("debug.lsdrm_faulted", &faultVal) && faultVal != 0) {
         snap.gpuFaulted = YES;
     }
-    if (readSysctlU32("debug.lsdrm_fault_trips", &fTrips)) {
-        snap.faultTrips = fTrips;
-    }
-    if (!readSysctlString("debug.lsdrm_fault_reason", snap.faultReason, sizeof(snap.faultReason)) || !snap.faultReason[0]) {
+    if (fullDetail) {
+        if (readSysctlU32("debug.lsdrm_fault_trips", &fTrips)) {
+            snap.faultTrips = fTrips;
+        }
+        if (!readSysctlString("debug.lsdrm_fault_reason", snap.faultReason, sizeof(snap.faultReason)) || !snap.faultReason[0]) {
+            strlcpy(snap.faultReason, "none", sizeof(snap.faultReason));
+        }
+    } else {
         strlcpy(snap.faultReason, "none", sizeof(snap.faultReason));
     }
 
-    /* 3. LsDRM 1.2.7+ MCU & Pool Sensors + 1.3.27 Boost Lock + 1.3.51 Auto Dynamic Boost */
+    /* 3. LsDRM 1.2.7+ MCU & Pool Sensors */
     size_t sz = sizeof(snap.s);
     if (sysctlbyname("debug.lsdrm_sensors", &snap.s, &sz, NULL, 0) == 0 &&
         sz >= sizeof(snap.s) && snap.s.version == LS_DRM_SENSORS_ABI_VERSION) {
         snap.hasSensors = YES;
     }
-    /* Extended VRAM partition / CF / HugePage / Eviction counters (LsDRM 1.3.25+) */
-    snap.evictReserveMb = 256u;
-    if (readSysctlU32("debug.lsdrm_cf_enable", &snap.cfEnable)) {
-        snap.hasExtVram = YES;
-        readSysctlU32("debug.lsdrm_cf_active", &snap.cfActive);
-        readSysctlU32("debug.lsdrm_cf_cells_used", &snap.cfCellsUsed);
-        readSysctlU32("debug.lsdrm_pt_l2_64k", &snap.ptL2Huge64k);
-        readSysctlU32("debug.lsdrm_huge_active", &snap.hugeActive);
-        readSysctlU32("debug.lsdrm_evict_en", &snap.evictEn);
-        readSysctlU32("debug.lsdrm_evict_reserve_mb", &snap.evictReserveMb);
-        readSysctlU32("debug.lsdrm_evict_cnt", &snap.evictCnt);
-        readSysctlU32("debug.lsdrm_evict_mb", &snap.evictTotalMb);
-        readSysctlU32("debug.lsdrm_evict_active_mb", &snap.evictActiveMb);
-        readSysctlU32("debug.lsdrm_evict_restore_cnt", &snap.evictRestoreCnt);
-        readSysctlU32("debug.lsdrm_evict_fails", &snap.evictFails);
-        readSysctlU32("debug.lsdrm_mhb_pf", &snap.mhbPf);
-    }
-    /* Health, VPU, GCE/Zero-Copy, Display/IRQ & Underflow counters (pure read-only) */
+
+    /* Lock-free health counters needed by menu bar even when window is hidden */
     if (readSysctlU32("debug.lsdrm_reset_count", &snap.resetCount)) {
         snap.hasHealth = YES;
         readSysctlU32("debug.lsdrm_mhb_pf", &snap.mhbPf);
         readSysctlU32("debug.lsdrm_mhb_cl_ill", &snap.mhbClIll);
-        if (!readSysctlString("debug.lsdrm_last_guilty", snap.lastGuilty, sizeof(snap.lastGuilty)) || !snap.lastGuilty[0]) {
-            strlcpy(snap.lastGuilty, "none", sizeof(snap.lastGuilty));
-        }
         readSysctlU64OrU32("debug.lsdrm_syncobj_timeouts", &snap.syncobjTimeouts);
         readSysctlU64OrU32("debug.lsdrm_vpu_err_resets", &snap.vpuErrResets);
         readSysctlU64OrU32("debug.lsdrm_vpu_dec_jobs", &snap.vpuDecJobs);
         readSysctlU64OrU32("debug.lsdrm_vpu_enc_jobs", &snap.vpuEncJobs);
-        readSysctlU64OrU32("debug.lsdrm_gce_blits", &snap.gceBlits);
-        readSysctlU64OrU32("debug.lsdrm_zc_blits", &snap.zcBlits);
-        readSysctlU64OrU32("debug.lsdrm_zc_blits_tiled", &snap.zcBlitsTiled);
-        readSysctlU64OrU32("debug.lsdrm_pageoffs", &snap.pageoffs);
-        readSysctlU32("debug.lsdrm_msi_vecs", &snap.msiVecs);
-        readSysctlU32("debug.lsdrm_irq_active", &snap.irqActive);
-        readSysctlU64OrU32("debug.lsdrm_irq_count", &snap.irqCount);
-        readSysctlU64OrU32("debug.lsdrm_sched_throttles", &snap.schedThrottles);
-        readSysctlU64OrU32("debug.lsdrm_sched_ws_yields", &snap.schedWsYields);
+        if (fullDetail) {
+            if (!readSysctlString("debug.lsdrm_last_guilty", snap.lastGuilty, sizeof(snap.lastGuilty)) || !snap.lastGuilty[0]) {
+                strlcpy(snap.lastGuilty, "none", sizeof(snap.lastGuilty));
+            }
+            readSysctlU64OrU32("debug.lsdrm_gce_blits", &snap.gceBlits);
+            readSysctlU64OrU32("debug.lsdrm_zc_blits", &snap.zcBlits);
+            readSysctlU64OrU32("debug.lsdrm_zc_blits_tiled", &snap.zcBlitsTiled);
+            readSysctlU64OrU32("debug.lsdrm_pageoffs", &snap.pageoffs);
+            readSysctlU32("debug.lsdrm_msi_vecs", &snap.msiVecs);
+            readSysctlU32("debug.lsdrm_irq_active", &snap.irqActive);
+            readSysctlU64OrU32("debug.lsdrm_irq_count", &snap.irqCount);
+            readSysctlU64OrU32("debug.lsdrm_sched_throttles", &snap.schedThrottles);
+            readSysctlU64OrU32("debug.lsdrm_sched_ws_yields", &snap.schedWsYields);
+        } else {
+            strlcpy(snap.lastGuilty, "none", sizeof(snap.lastGuilty));
+        }
     } else {
         strlcpy(snap.lastGuilty, "none", sizeof(snap.lastGuilty));
     }
+
     readSysctlU64OrU32("debug.lsgopfb_flip_wait_timeouts", &snap.flipWaitTimeouts);
     readSysctlU64OrU32("debug.lsaccel_surface_gpu_timeouts", &snap.surfGpuTimeouts);
-    if (readSysctlU64OrU32("debug.lsgopfb_hw_vbl_cnt", &snap.hwVblCnt)) {
-        snap.hasHwVbl = YES;
-    }
-    readSysctlU32("debug.lsgopfb_hwcursor", &snap.hwCursorOn);
-    readSysctlU32("debug.lsgopfb_vrr", &snap.vrrOn);
-    readSysctlU32("debug.lsgopfb_hdr_active", &snap.hdrActive);
-    readSysctlU32("debug.lsgopfb_audio_mask", &snap.audioMask);
-    readSysctlU32("debug.lsgopfb_conn_mask", &snap.connMask);
     if (readSysctlU32("debug.lsgopfb_underflow_raw", &snap.underflowRaw)) {
         snap.hasUnderflow = YES;
         readSysctlU64OrU32("debug.lsgopfb_underflow_cnt", &snap.underflowCnt);
-        readSysctlString("debug.lsgopfb_underflow_detail", snap.underflowDetail, sizeof(snap.underflowDetail));
+        if (fullDetail) {
+            readSysctlString("debug.lsgopfb_underflow_detail", snap.underflowDetail, sizeof(snap.underflowDetail));
+        }
     }
+
+    /* Extended window-only sysctls (skip completely when window is closed/minimized to avoid gLock scans) */
+    snap.evictReserveMb = 256u;
+    if (fullDetail) {
+        if (readSysctlU32("debug.lsdrm_cf_enable", &snap.cfEnable)) {
+            snap.hasExtVram = YES;
+            readSysctlU32("debug.lsdrm_cf_active", &snap.cfActive);
+            readSysctlU32("debug.lsdrm_cf_cells_used", &snap.cfCellsUsed);
+            readSysctlU32("debug.lsdrm_pt_l2_64k", &snap.ptL2Huge64k);
+            readSysctlU32("debug.lsdrm_huge_active", &snap.hugeActive);
+            readSysctlU32("debug.lsdrm_evict_en", &snap.evictEn);
+            readSysctlU32("debug.lsdrm_evict_reserve_mb", &snap.evictReserveMb);
+            readSysctlU32("debug.lsdrm_evict_cnt", &snap.evictCnt);
+            readSysctlU32("debug.lsdrm_evict_mb", &snap.evictTotalMb);
+            readSysctlU32("debug.lsdrm_evict_active_mb", &snap.evictActiveMb);
+            readSysctlU32("debug.lsdrm_evict_restore_cnt", &snap.evictRestoreCnt);
+            readSysctlU32("debug.lsdrm_evict_fails", &snap.evictFails);
+            readSysctlU32("debug.lsdrm_mhb_pf", &snap.mhbPf);
+        }
+        if (readSysctlU64OrU32("debug.lsgopfb_hw_vbl_cnt", &snap.hwVblCnt)) {
+            snap.hasHwVbl = YES;
+        }
+        readSysctlU32("debug.lsgopfb_hwcursor", &snap.hwCursorOn);
+        readSysctlU32("debug.lsgopfb_vrr", &snap.vrrOn);
+        readSysctlU32("debug.lsgopfb_hdr_active", &snap.hdrActive);
+        readSysctlU32("debug.lsgopfb_audio_mask", &snap.audioMask);
+        readSysctlU32("debug.lsgopfb_conn_mask", &snap.connMask);
+    }
+
     uint32_t boostVal = 0;
     if (readSysctlU32("debug.lsdrm_boost", &boostVal)) {
         snap.hasBoost = YES;
@@ -1329,22 +1408,24 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         } else {
             snap.boostActive = snap.boostOn;
         }
-        if (readSysctlU32("debug.lsdrm_auto_boost_switches", &swVal)) {
+        if (fullDetail && readSysctlU32("debug.lsdrm_auto_boost_switches", &swVal)) {
             snap.autoBoostSwitches = swVal;
         }
     } else {
         snap.boostActive = snap.boostOn;
     }
 
-    /* 4. LsAccel live presentation counters */
-    uint64_t blits = 0, flips = 0, framesOk = 0;
-    if (readSysctlU64OrU32("debug.lsaccel_hwblits", &blits)) {
-        snap.hasAccel = YES;
-        snap.accelBlits = blits;
-        readSysctlU64OrU32("debug.lsaccel_flips", &flips);
-        readSysctlU64OrU32("debug.lsaccel_frames_ok", &framesOk);
-        snap.accelFlips = flips;
-        snap.accelFramesOk = framesOk;
+    /* 4. LsAccel live presentation counters (needed in full mode or sensorless fallback) */
+    if (fullDetail || !snap.hasSensors) {
+        uint64_t blits = 0, flips = 0, framesOk = 0;
+        if (readSysctlU64OrU32("debug.lsaccel_hwblits", &blits)) {
+            snap.hasAccel = YES;
+            snap.accelBlits = blits;
+            readSysctlU64OrU32("debug.lsaccel_flips", &flips);
+            readSysctlU64OrU32("debug.lsaccel_frames_ok", &framesOk);
+            snap.accelFlips = flips;
+            snap.accelFramesOk = framesOk;
+        }
     }
 
     /* 5. Deltas (FPS, jobs/sec, VPU/GCE/IRQ/VBL rates) */
@@ -1361,11 +1442,11 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             snap.vpuDecRate = (double)(snap.vpuDecJobs - _prevVpuDec) / dt;
         if (snap.hasHealth && snap.vpuEncJobs >= _prevVpuEnc)
             snap.vpuEncRate = (double)(snap.vpuEncJobs - _prevVpuEnc) / dt;
-        if (snap.hasHealth && snap.gceBlits >= _prevGceBlits)
+        if (fullDetail && snap.hasHealth && snap.gceBlits >= _prevGceBlits)
             snap.gceBlitRate = (double)(snap.gceBlits - _prevGceBlits) / dt;
-        if (snap.hasHealth && snap.irqCount >= _prevIrqCount)
+        if (fullDetail && snap.hasHealth && snap.irqCount >= _prevIrqCount)
             snap.irqRate = (double)(snap.irqCount - _prevIrqCount) / dt;
-        if (snap.hasHwVbl && snap.hwVblCnt >= _prevHwVbl)
+        if (fullDetail && snap.hasHwVbl && snap.hwVblCnt >= _prevHwVbl)
             snap.hwVblHz = (double)(snap.hwVblCnt - _prevHwVbl) / dt;
     }
     _prevTime = now;
@@ -1374,22 +1455,19 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     if (snap.hasHealth)  {
         _prevVpuDec = snap.vpuDecJobs;
         _prevVpuEnc = snap.vpuEncJobs;
-        _prevGceBlits = snap.gceBlits;
-        _prevIrqCount = snap.irqCount;
+        if (fullDetail) {
+            _prevGceBlits = snap.gceBlits;
+            _prevIrqCount = snap.irqCount;
+        }
     }
-    if (snap.hasHwVbl)   { _prevHwVbl = snap.hwVblCnt; }
+    if (fullDetail && snap.hasHwVbl) { _prevHwVbl = snap.hwVblCnt; }
     _hasPrevCounters = YES;
 
-    /* 6. GPU Utilization % from 25 Hz Ring0 busy ring buffer */
-    os_unfair_lock_lock(&_busyLock);
-    BOOL busyAvail = _busyAvailable;
-    int busyCnt = _busyCount;
-    int busySum = 0;
-    for (int i = 0; i < busyCnt; i++) busySum += _busySamples[i];
-    os_unfair_lock_unlock(&_busyLock);
-
-    if (busyAvail && busyCnt > 0) {
-        snap.gpuUtilPct = (100.0 * (double)busySum) / (double)busyCnt;
+    /* 6. GPU Utilization % from kernel lock-free 25 Hz sampler (LsAccel debug.lsaccel_gpu_util)
+     *    Eliminates user-space 25 Hz timer hammering LsDRM global gLock. */
+    uint32_t accelUtil = 0;
+    if (readSysctlU32("debug.lsaccel_gpu_util", &accelUtil)) {
+        snap.gpuUtilPct = (double)(accelUtil > 100u ? 100u : accelUtil);
         snap.hasUtil = YES;
     } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
         snap.gpuUtilPct = snap.s.ring_busy ? 100.0 : 0.0;
@@ -1399,13 +1477,20 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 }
 
 - (void)setupMenuBar {
+    NSFont *mbFont = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+    NSSize maxSz = [@"7G100⚡ 99°C · 100% · 12.0G" sizeWithAttributes:@{ NSFontAttributeName: mbFont }];
+    _statusFixedWidth = ceil(maxSz.width) + 12.0;
+    _statusUsingFixedWidth = NO;
     _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    _statusItem.button.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _statusItem.button.font = mbFont;
+    _statusItem.button.alignment = NSTextAlignmentCenter;
     _statusItem.button.title = @"7G100 …";
+    _lastStatusTitle = @"7G100 …";
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LisuanMonitor"];
     _healthMenuItem = [[NSMenuItem alloc] initWithTitle:@"健康: 采集中…" action:nil keyEquivalent:@""];
     _healthMenuItem.enabled = NO;
+    _lastHealthTitle = _healthMenuItem.title;
     [menu addItem:_healthMenuItem];
     [menu addItem:[NSMenuItem separatorItem]];
 
@@ -1442,16 +1527,71 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     _statusItem.menu = menu;
 }
 
+- (NSTimeInterval)effectivePollIntervalForVisible:(BOOL)visible {
+    if (visible) return _refreshInterval;
+    return (_refreshInterval < 3.0) ? 3.0 : _refreshInterval;
+}
+
+- (void)rescheduleTimerForVisible:(BOOL)visible {
+    NSTimeInterval want = [self effectivePollIntervalForVisible:visible];
+    if (_uiTimer && fabs(_activeTimerInterval - want) < 0.01) return;
+    if (_uiTimer) {
+        [_uiTimer invalidate];
+        _uiTimer = nil;
+    }
+    _activeTimerInterval = want;
+    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:want
+                                                target:self
+                                              selector:@selector(timerTick)
+                                              userInfo:nil
+                                               repeats:YES];
+    _uiTimer.tolerance = want * 0.2;
+    [[NSRunLoop mainRunLoop] addTimer:_uiTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)requestRefreshFull:(BOOL)fullDetail refreshPCI:(BOOL)refreshPCI {
+    if (_pollInFlight) return;
+    _pollInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_pollQueue, ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        GpuSnapshot snap = [s collectSnapshotFull:fullDetail refreshPCI:refreshPCI];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            s->_pollInFlight = NO;
+            [s applySnapshot:&snap];
+        });
+    });
+}
+
+- (void)timerTick {
+    BOOL winVisible = (_win != nil && _win.isVisible && !_win.isMiniaturized);
+    [self rescheduleTimerForVisible:winVisible];
+    [self requestRefreshFull:winVisible refreshPCI:NO];
+}
+
 - (void)showWindowAction:(id)sender {
     (void)sender;
     [_win makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
-    [self refreshUI];
+    [self rescheduleTimerForVisible:YES];
+    [self requestRefreshFull:YES refreshPCI:NO];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self rescheduleTimerForVisible:NO];
+}
+
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    (void)notification;
+    [self rescheduleTimerForVisible:NO];
 }
 
 - (void)windowDidDeminiaturize:(NSNotification *)notification {
     (void)notification;
-    [self refreshUI];
+    [self rescheduleTimerForVisible:YES];
+    [self requestRefreshFull:YES refreshPCI:NO];
 }
 
 - (void)changeRefreshRateAction:(id)sender {
@@ -1462,17 +1602,9 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     for (int i = 0; i < 3; i++) {
         _rateItems[i].state = (_rateItems[i].tag == sec) ? NSControlStateValueOn : NSControlStateValueOff;
     }
-    if (_uiTimer) {
-        [_uiTimer invalidate];
-        _uiTimer = nil;
-    }
-    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:_refreshInterval
-                                                target:self
-                                              selector:@selector(refreshUI)
-                                              userInfo:nil
-                                               repeats:YES];
-    [[NSRunLoop mainRunLoop] addTimer:_uiTimer forMode:NSRunLoopCommonModes];
-    [self refreshUI];
+    BOOL winVisible = (_win != nil && _win.isVisible && !_win.isMiniaturized);
+    [self rescheduleTimerForVisible:winVisible];
+    [self requestRefreshFull:winVisible refreshPCI:NO];
 }
 
 - (void)toggleFloatAction:(id)sender {
@@ -1482,7 +1614,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     _floatItem.state = isFloating ? NSControlStateValueOff : NSControlStateValueOn;
 }
 
-- (void)updateBoostButtons:(const GpuSnapshot *)snap {
+- (void)updateBoostButtons:(const GpuSnapshot *)snap winVisible:(BOOL)winVisible {
     BOOL hasBoost = snap->hasBoost && !snap->gpuDisabled && !snap->gpuFaulted;
     BOOL lockOn   = snap->boostOn;
     BOOL hasAuto  = snap->hasAutoBoost && !snap->gpuDisabled && !snap->gpuFaulted;
@@ -1491,14 +1623,64 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
     BOOL controlsLocked = (_boostBusy || _sheetOpen);
     BOOL showGpuToggle = (snap->hasOtherGpu || snap->gpuDisabled || snap->gpuFaulted);
-    _gpuToggleBtn.hidden  = !showGpuToggle;
+
+    if (_btnStateValid &&
+        _btnPrevHasBoost == hasBoost &&
+        _btnPrevLockOn == lockOn &&
+        _btnPrevHasAuto == hasAuto &&
+        _btnPrevAutoOn == autoOn &&
+        _btnPrevHwActive == hwActive &&
+        _btnPrevLocked == controlsLocked &&
+        _btnPrevShowGpu == showGpuToggle &&
+        _btnPrevFaulted == snap->gpuFaulted &&
+        _btnPrevDisabled == snap->gpuDisabled &&
+        _btnPrevSwitches == snap->autoBoostSwitches &&
+        (!winVisible || _btnPrevWinVisible)) {
+        return;
+    }
+    _btnStateValid     = YES;
+    _btnPrevHasBoost   = hasBoost;
+    _btnPrevLockOn     = lockOn;
+    _btnPrevHasAuto    = hasAuto;
+    _btnPrevAutoOn     = autoOn;
+    _btnPrevHwActive   = hwActive;
+    _btnPrevLocked     = controlsLocked;
+    _btnPrevShowGpu    = showGpuToggle;
+    _btnPrevFaulted    = snap->gpuFaulted;
+    _btnPrevDisabled   = snap->gpuDisabled;
+    _btnPrevSwitches   = snap->autoBoostSwitches;
+    _btnPrevWinVisible = winVisible;
+
     _gpuToggleItem.hidden = !showGpuToggle;
+    _boostItem.hidden     = !hasBoost;
+    _autoBoostItem.hidden = !hasAuto;
+    NSString *otherName = snap->otherGpuName[0]
+                        ? [NSString stringWithUTF8String:snap->otherGpuName]
+                        : @"其他显卡";
+    if (showGpuToggle) {
+        _gpuToggleItem.enabled = !controlsLocked;
+        if (snap->gpuFaulted) {
+            _gpuToggleItem.title = @"↻ 解除 7G100 故障离线状态";
+        } else if (snap->gpuDisabled) {
+            _gpuToggleItem.title = @"▶ 重新启用 Lisuan 7G100";
+        } else {
+            _gpuToggleItem.title = [NSString stringWithFormat:@"⏻ 停用 Lisuan 7G100 (保留 %@)", otherName];
+        }
+    }
+    if (hasBoost) {
+        _boostItem.state   = lockOn ? NSControlStateValueOn : NSControlStateValueOff;
+        _boostItem.enabled = !controlsLocked;
+    }
+    if (hasAuto) {
+        _autoBoostItem.state   = autoOn ? NSControlStateValueOn : NSControlStateValueOff;
+        _autoBoostItem.enabled = !controlsLocked;
+    }
+
+    if (!winVisible) return;
+
+    _gpuToggleBtn.hidden  = !showGpuToggle;
     if (showGpuToggle) {
         _gpuToggleBtn.enabled  = !controlsLocked;
-        _gpuToggleItem.enabled = !controlsLocked;
-        NSString *otherName = snap->otherGpuName[0]
-                            ? [NSString stringWithUTF8String:snap->otherGpuName]
-                            : @"其他显卡";
         NSString *gTitle = nil;
         NSColor *gFg = nil;
         CGColorRef gBg = NULL;
@@ -1513,7 +1695,6 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             gFg     = colRed();
             gBg     = [NSColor colorWithSRGBRed:0.32 green:0.10 blue:0.10 alpha:0.95].CGColor;
             gBorder = [colRed() colorWithAlphaComponent:0.85].CGColor;
-            _gpuToggleItem.title = @"↻ 解除 7G100 故障离线状态";
             _gpuToggleBtn.toolTip = [NSString stringWithFormat:
                 @"7G100 故障熔断已触发（原因：%s），点击尝试解除离线状态；若硬件已掉线请冷重启",
                 snap->faultReason];
@@ -1522,14 +1703,12 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             gFg     = colGreen();
             gBg     = [NSColor colorWithSRGBRed:0.06 green:0.26 blue:0.18 alpha:0.96].CGColor;
             gBorder = [colGreen() colorWithAlphaComponent:0.85].CGColor;
-            _gpuToggleItem.title = @"▶ 重新启用 Lisuan 7G100";
             _gpuToggleBtn.toolTip = @"重新启用 7G100：恢复显示输出（自动重探 DP 热插拔）与新应用 Metal/Vulkan/VPU 加速";
         } else {
             gTitle  = @"⏻ 停用 7G100";
             gFg     = [NSColor colorWithSRGBRed:0.98 green:0.65 blue:0.65 alpha:1.0];
             gBg     = [NSColor colorWithSRGBRed:0.24 green:0.11 blue:0.13 alpha:0.95].CGColor;
             gBorder = [colRed() colorWithAlphaComponent:0.65].CGColor;
-            _gpuToggleItem.title = [NSString stringWithFormat:@"⏻ 停用 Lisuan 7G100 (保留 %@)", otherName];
             _gpuToggleBtn.toolTip = [NSString stringWithFormat:
                 @"双卡模式（检测到 %@）：软停用 7G100（断开 7G100 显示输出、降频待机、新应用改用 %@；不强杀已运行进程）",
                 otherName, otherName];
@@ -1544,14 +1723,10 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
 
     _boostBtn.hidden      = !hasBoost;
-    _boostItem.hidden     = !hasBoost;
     _autoBoostBtn.hidden  = !hasAuto;
-    _autoBoostItem.hidden = !hasAuto;
 
     if (hasBoost) {
-        _boostItem.state   = lockOn ? NSControlStateValueOn : NSControlStateValueOff;
         _boostBtn.enabled  = !controlsLocked;
-        _boostItem.enabled = !controlsLocked;
         NSString *title = _boostBusy ? @"切换中…"
                         : (hasAuto ? (lockOn ? @"🔒 Lock ON" : @"🔒 Lock OFF")
                                    : (lockOn ? @"⚡ Boost ON" : @"⚡ Boost OFF"));
@@ -1570,9 +1745,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
 
     if (hasAuto) {
-        _autoBoostItem.state   = autoOn ? NSControlStateValueOn : NSControlStateValueOff;
         _autoBoostBtn.enabled  = !controlsLocked;
-        _autoBoostItem.enabled = !controlsLocked;
         BOOL autoEngaged = (autoOn && !lockOn && hwActive);
         NSString *aTitle = _boostBusy ? @"切换中…"
                          : (autoOn ? (lockOn ? @"⚡ Auto(已锁)"
@@ -1631,8 +1804,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     if (![self canTriggerControlAction]) return;
     _boostBusy = YES;
     _lastControlTime = CFAbsoluteTimeGetCurrent();
-    GpuSnapshot curSnap = [self collectSnapshot];
-    [self updateBoostButtons:&curSnap];
+    BOOL winVisible = (_win != nil && _win.isVisible && !_win.isMiniaturized);
+    if (_hasLastSnap) [self updateBoostButtons:&_lastSnap winVisible:winVisible];
     NSString *oidStr = [NSString stringWithUTF8String:oid];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1673,7 +1846,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_boostBusy = NO;
             self->_lastControlTime = CFAbsoluteTimeGetCurrent();
-            [self refreshUI];
+            BOOL vis = (self->_win != nil && self->_win.isVisible && !self->_win.isMiniaturized);
+            [self requestRefreshFull:vis refreshPCI:NO];
             if (!ok && !cancelled && errMsg.length > 0) {
                 NSAlert *al = [[NSAlert alloc] init];
                 al.messageText = failTitle;
@@ -1705,8 +1879,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     if (![self canTriggerControlAction]) return;
     _boostBusy = YES;
     _lastControlTime = CFAbsoluteTimeGetCurrent();
-    GpuSnapshot curSnap = [self collectSnapshot];
-    [self updateBoostButtons:&curSnap];
+    BOOL winVisible = (_win != nil && _win.isVisible && !_win.isMiniaturized);
+    if (_hasLastSnap) [self updateBoostButtons:&_lastSnap winVisible:winVisible];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL ok = NO;
@@ -1743,8 +1917,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_boostBusy = NO;
             self->_lastControlTime = CFAbsoluteTimeGetCurrent();
-            self->_mtlDev = findLisuanMetalDevice();
-            [self refreshUI];
+            BOOL vis = (self->_win != nil && self->_win.isVisible && !self->_win.isMiniaturized);
+            [self requestRefreshFull:vis refreshPCI:YES];
             if (!ok && !cancelled && errMsg.length > 0) {
                 NSAlert *al = [[NSAlert alloc] init];
                 al.messageText = failTitle;
@@ -1759,57 +1933,73 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 - (void)toggleGpuDisableAction:(id)sender {
     (void)sender;
     if (![self canTriggerControlAction]) return;
-    GpuSnapshot snap = [self collectSnapshot];
-    NSString *otherName = snap.otherGpuName[0]
-                        ? [NSString stringWithUTF8String:snap.otherGpuName]
-                        : @"其他显卡";
+    _lastControlTime = CFAbsoluteTimeGetCurrent();
 
-    if (snap.gpuDisabled || snap.gpuFaulted) {
-        NSString *cmd = @"/bin/rm -f /Library/GPUBundles/ls-gpu-disabled && "
-                        @"(/usr/sbin/sysctl -w debug.lsdrm_fault_clear=1 >/dev/null 2>&1 || true) && "
-                        @"(/usr/sbin/sysctl -w debug.lsdrm_disabled=0 >/dev/null 2>&1 || true) && "
-                        @"(/usr/sbin/sysctl -w debug.lsgopfb_disable=0 >/dev/null 2>&1 || true)";
-        [self runAdminShellCommand:cmd failTitle:@"重新启用 Lisuan 7G100 失败"];
-        return;
-    }
+    dispatch_async(_pollQueue, ^{
+        GpuSnapshot snap;
+        memset(&snap, 0, sizeof(snap));
+        queryIOKitPCI(&snap);
+        snap.otherOnlineDisplays = countNonLisuanOnlineDisplays();
+        snap.markerDisabled = (access(LS_GPU_DISABLED_MARKER, F_OK) == 0);
+        uint32_t drmDis = 0, fbDis = 0, faultVal = 0;
+        if (readSysctlU32("debug.lsdrm_disabled", &drmDis)) snap.drmDisabled = (drmDis != 0);
+        if (readSysctlU32("debug.lsgopfb_disable", &fbDis)) snap.fbDisabled = (fbDis != 0);
+        snap.gpuDisabled = (snap.markerDisabled || snap.drmDisabled || snap.fbDisabled);
+        if (readSysctlU32("debug.lsdrm_faulted", &faultVal) && faultVal != 0) snap.gpuFaulted = YES;
 
-    if (!snap.hasOtherGpu) {
-        NSAlert *al = [[NSAlert alloc] init];
-        al.messageText = @"当前为单显卡环境，无法停用 7G100";
-        al.informativeText = @"仅当系统同时存在其他独立/集成显卡时，才允许单独关闭 Lisuan 7G100。";
-        al.alertStyle = NSAlertStyleWarning;
-        [self presentSafeAlert:al completion:nil];
-        return;
-    }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSString *otherName = snap.otherGpuName[0]
+                                ? [NSString stringWithUTF8String:snap.otherGpuName]
+                                : @"其他显卡";
 
-    if (snap.otherOnlineDisplays <= 0) {
-        NSAlert *al = [[NSAlert alloc] init];
-        al.messageText = @"无法停用 Lisuan 7G100（防黑屏保护）";
-        al.informativeText = [NSString stringWithFormat:
-            @"未检测到 %@ 上有已点亮的在线显示器。\n\n为防止停用 7G100 后整个系统黑屏，请先将至少一台显示器接入 %@ 并确认显示正常，再执行停用。",
-            otherName, otherName];
-        al.alertStyle = NSAlertStyleWarning;
-        [self presentSafeAlert:al completion:nil];
-        return;
-    }
+            if (snap.gpuDisabled || snap.gpuFaulted) {
+                NSString *cmd = @"/bin/rm -f /Library/GPUBundles/ls-gpu-disabled && "
+                                @"(/usr/sbin/sysctl -w debug.lsdrm_fault_clear=1 >/dev/null 2>&1 || true) && "
+                                @"(/usr/sbin/sysctl -w debug.lsdrm_disabled=0 >/dev/null 2>&1 || true) && "
+                                @"(/usr/sbin/sysctl -w debug.lsgopfb_disable=0 >/dev/null 2>&1 || true)";
+                [self runAdminShellCommand:cmd failTitle:@"重新启用 Lisuan 7G100 失败"];
+                return;
+            }
 
-    NSAlert *confirm = [[NSAlert alloc] init];
-    confirm.messageText = @"停用 Lisuan 7G100 独立显卡？";
-    confirm.informativeText = [NSString stringWithFormat:
-        @"已检测到 %@ 上有 %d 台在线显示器。\n\n停用后将立即：\n• 断开 7G100 的显示输出（窗口自动移至 %@）\n• 将 7G100 降频至待机状态\n• 阻止新启动的 Metal / Vulkan / VPU 任务使用 7G100（改用 %@）\n\n不会强杀已运行的进程，可随时点击「启用 7G100」立即恢复。",
-        otherName, snap.otherOnlineDisplays, otherName, otherName];
-    confirm.alertStyle = NSAlertStyleInformational;
-    [confirm addButtonWithTitle:@"停用 7G100"];
-    [confirm addButtonWithTitle:@"取消"];
+            if (!snap.hasOtherGpu) {
+                NSAlert *al = [[NSAlert alloc] init];
+                al.messageText = @"当前为单显卡环境，无法停用 7G100";
+                al.informativeText = @"仅当系统同时存在其他独立/集成显卡时，才允许单独关闭 Lisuan 7G100。";
+                al.alertStyle = NSAlertStyleWarning;
+                [self presentSafeAlert:al completion:nil];
+                return;
+            }
 
-    [self presentSafeAlert:confirm completion:^(NSModalResponse resp) {
-        if (resp != NSAlertFirstButtonReturn) return;
-        NSString *cmd = @"/usr/bin/touch /Library/GPUBundles/ls-gpu-disabled && "
-                        @"/bin/chmod 644 /Library/GPUBundles/ls-gpu-disabled && "
-                        @"(/usr/sbin/sysctl -w debug.lsgopfb_disable=1 >/dev/null 2>&1 || true) && "
-                        @"(/usr/sbin/sysctl -w debug.lsdrm_disabled=1 >/dev/null 2>&1 || true)";
-        [self runAdminShellCommand:cmd failTitle:@"停用 Lisuan 7G100 失败"];
-    }];
+            if (snap.otherOnlineDisplays <= 0) {
+                NSAlert *al = [[NSAlert alloc] init];
+                al.messageText = @"无法停用 Lisuan 7G100（防黑屏保护）";
+                al.informativeText = [NSString stringWithFormat:
+                    @"未检测到 %@ 上有已点亮的在线显示器。\n\n为防止停用 7G100 后整个系统黑屏，请先将至少一台显示器接入 %@ 并确认显示正常，再执行停用。",
+                    otherName, otherName];
+                al.alertStyle = NSAlertStyleWarning;
+                [self presentSafeAlert:al completion:nil];
+                return;
+            }
+
+            NSAlert *confirm = [[NSAlert alloc] init];
+            confirm.messageText = @"停用 Lisuan 7G100 独立显卡？";
+            confirm.informativeText = [NSString stringWithFormat:
+                @"已检测到 %@ 上有 %d 台在线显示器。\n\n停用后将立即：\n• 断开 7G100 的显示输出（窗口自动移至 %@）\n• 将 7G100 降频至待机状态\n• 阻止新启动的 Metal / Vulkan / VPU 任务使用 7G100（改用 %@）\n\n不会强杀已运行的进程，可随时点击「启用 7G100」立即恢复。",
+                otherName, snap.otherOnlineDisplays, otherName, otherName];
+            confirm.alertStyle = NSAlertStyleInformational;
+            [confirm addButtonWithTitle:@"停用 7G100"];
+            [confirm addButtonWithTitle:@"取消"];
+
+            [self presentSafeAlert:confirm completion:^(NSModalResponse resp) {
+                if (resp != NSAlertFirstButtonReturn) return;
+                NSString *cmd = @"/usr/bin/touch /Library/GPUBundles/ls-gpu-disabled && "
+                                @"/bin/chmod 644 /Library/GPUBundles/ls-gpu-disabled && "
+                                @"(/usr/sbin/sysctl -w debug.lsgopfb_disable=1 >/dev/null 2>&1 || true) && "
+                                @"(/usr/sbin/sysctl -w debug.lsdrm_disabled=1 >/dev/null 2>&1 || true)";
+                [self runAdminShellCommand:cmd failTitle:@"停用 Lisuan 7G100 失败"];
+            }];
+        });
+    });
 }
 
 - (void)updateDiagButtonState {
@@ -1834,12 +2024,12 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     }
 }
 
-+ (NSString *)buildDiagnosticReportWithSnapshot:(const GpuSnapshot *)snap metalDevice:(id<MTLDevice>)dev {
++ (NSString *)buildDiagnosticReportWithSnapshot:(const GpuSnapshot *)snap {
     NSMutableString *out = [NSMutableString stringWithCapacity:16384];
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"yyyy-MM-dd HH:mm:ss Z";
     NSString *nowStr = [df stringFromDate:[NSDate date]];
-    NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.7";
+    NSString *appVer = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"1.0.8";
 
     [out appendFormat:@"====================================================================\n"];
     [out appendFormat:@"Lisuan LX 7G100 macOS Driver Diagnostic Report (LisuanMonitor %@)\n", appVer];
@@ -1893,10 +2083,10 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     [out appendString:@"\n"];
 
     [out appendString:@"[4] Hardware, Sensors & Health Summary\n"];
-    [out appendFormat:@"  Metal Device : %s (workingSet=%.2f GiB, curAlloc=%.1f MiB)\n",
-     dev ? (dev.name.UTF8String ?: "Lisuan") : snap->metalName,
-     dev ? (double)dev.recommendedMaxWorkingSetSize / (1024.0 * 1024.0 * 1024.0) : 0.0,
-     dev ? (double)dev.currentAllocatedSize / (1024.0 * 1024.0) : 0.0];
+    uint64_t repVram = (snap->hasSensors && snap->s.vram_total_bytes > 0) ? snap->s.vram_total_bytes : snap->pciVramBytes;
+    [out appendFormat:@"  GPU Device   : %s (VRAM=%.2f GiB, pure sysctl/IOKit mode)\n",
+     snap->gpuModelName[0] ? snap->gpuModelName : "Lisuan 7G100 Series",
+     (double)repVram / (1024.0 * 1024.0 * 1024.0)];
     [out appendFormat:@"  PCIe Device  : %04x:%04x (%s)  DualGPU=%s (%s, otherDisplays=%d)\n",
      snap->pciVendor, snap->pciDevice, snap->pciPath,
      snap->hasOtherGpu ? "YES" : "NO",
@@ -1970,11 +2160,9 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     _diagBusy = YES;
     [self updateDiagButtonState];
 
-    GpuSnapshot snap = [self collectSnapshot];
-    id<MTLDevice> dev = _mtlDev;
-
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *report = [LisuanMonitorApp buildDiagnosticReportWithSnapshot:&snap metalDevice:dev];
+    dispatch_async(_pollQueue, ^{
+        GpuSnapshot snap = [self collectSnapshotFull:YES refreshPCI:YES];
+        NSString *report = [LisuanMonitorApp buildDiagnosticReportWithSnapshot:&snap];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSDateFormatter *df = [[NSDateFormatter alloc] init];
             df.dateFormat = @"yyyyMMdd-HHmmss";
@@ -2052,9 +2240,14 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
 - (void)refreshVramDetailLine {
     NSColor *dotCol = colPurple();
-    NSString *txt = [_vramMapView activeDetailText:&dotCol];
-    _vramDetailDot.layer.backgroundColor = (dotCol ?: colPurple()).CGColor;
-    _vramDetailLbl.stringValue = txt ?: @"";
+    NSString *txt = [_vramMapView activeDetailText:&dotCol] ?: @"";
+    if (![_vramDetailLbl.stringValue isEqualToString:txt]) {
+        _vramDetailLbl.stringValue = txt;
+    }
+    CGColorRef wantCol = (dotCol ?: colPurple()).CGColor;
+    if (!_vramDetailDot.layer.backgroundColor || !CGColorEqualToColor(_vramDetailDot.layer.backgroundColor, wantCol)) {
+        _vramDetailDot.layer.backgroundColor = wantCol;
+    }
 }
 
 - (void)vramModeFullAction:(id)sender {
@@ -2340,20 +2533,22 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     [root addSubview:healthCard];
 }
 
-- (void)refreshUI {
-    GpuSnapshot snap = [self collectSnapshot];
+- (void)applySnapshot:(const GpuSnapshot *)snapPtr {
+    if (!snapPtr) return;
+    GpuSnapshot snap = *snapPtr;
+    _lastSnap = snap;
+    _hasLastSnap = YES;
     BOOL winVisible = (_win != nil && _win.isVisible && !_win.isMiniaturized);
 
-    /* Total VRAM (dynamic: LsDRM HW sensor -> PCI VRAM,totalsize -> Metal workingSet) */
+    /* Total VRAM (dynamic: LsDRM HW sensor -> PCI VRAM,totalsize) */
     uint64_t totalVramBytes = (snap.hasSensors && snap.s.vram_total_bytes > 0) ? snap.s.vram_total_bytes
-                            : (snap.pciVramBytes > 0) ? snap.pciVramBytes
-                            : snap.metalMaxWorkingSet;
+                            : snap.pciVramBytes;
     double totalGiB = (double)totalVramBytes / (1024.0 * 1024.0 * 1024.0);
     if (totalGiB < 1.0) totalGiB = 12.0;
 
     double usedBytes = (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL))
                      ? (double)(snap.s.vram_used_vis_bytes + snap.s.vram_used_invis_bytes)
-                     : (double)snap.metalCurAllocated;
+                     : 0.0;
     double usedMiB = usedBytes / (1024.0 * 1024.0);
     double usedGiB = usedBytes / (1024.0 * 1024.0 * 1024.0);
 
@@ -2371,7 +2566,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         avgTemp = (double)sum / 6.0;
     }
 
-    /* Health summary (always updated for menu bar even when window is hidden) */
+    /* Health summary (only touch menu item when string actually changes) */
     uint64_t totalTimeouts = snap.syncobjTimeouts + snap.flipWaitTimeouts + snap.surfGpuTimeouts;
     BOOL ufAlert = (snap.hasUnderflow && (snap.underflowCnt > 0 || (snap.underflowRaw & 0xFFFFu) != 0));
     BOOL hasAnyErr = (snap.mhbPf > 0 || snap.mhbClIll > 0 || snap.resetCount > 0 ||
@@ -2379,33 +2574,50 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
     NSString *ufField = snap.hasUnderflow ? extractUnderflowField(snap.underflowDetail) : @"--";
 
     if (_healthMenuItem) {
+        NSString *newHealth = nil;
         if (!snap.hasHealth) {
-            _healthMenuItem.title = @"健康: 等待 LsDRM 内核驱动";
+            newHealth = @"健康: 等待 LsDRM 内核驱动";
         } else if (!hasAnyErr) {
             NSString *ufTag = snap.hasUnderflow ? @"0 UF" : @"UF --";
-            _healthMenuItem.title = [NSString stringWithFormat:@"● 健康: 0 PF · 0 Reset · %@ · VPU %@",
-                                     ufTag, fmtCompactCount(snap.vpuDecJobs + snap.vpuEncJobs)];
+            newHealth = [NSString stringWithFormat:@"● 健康: 0 PF · 0 Reset · %@ · VPU %@",
+                         ufTag, fmtCompactCount(snap.vpuDecJobs + snap.vpuEncJobs)];
         } else {
-            _healthMenuItem.title = [NSString stringWithFormat:@"⚠ 异常: PF=%u Reset=%u TMO=%llu UF=%llu",
-                                     snap.mhbPf, snap.resetCount,
-                                     (unsigned long long)totalTimeouts,
-                                     (unsigned long long)snap.underflowCnt];
+            newHealth = [NSString stringWithFormat:@"⚠ 异常: PF=%u Reset=%u TMO=%llu UF=%llu",
+                         snap.mhbPf, snap.resetCount,
+                         (unsigned long long)totalTimeouts,
+                         (unsigned long long)snap.underflowCnt];
+        }
+        if (![_lastHealthTitle isEqualToString:newHealth]) {
+            _lastHealthTitle = newHealth;
+            _healthMenuItem.title = newHealth;
         }
     }
 
-    /* Menu Bar Title (always updated) */
+    /* Menu Bar Title: use fixed width in normal mode + diff-check string so AppKit never
+     * fires _adjustLength / FBSScene resize / multi-display WindowServer replicant redraws. */
+    BOOL wantFixedWidth = NO;
+    NSString *newStatusTitle = nil;
     if (snap.gpuFaulted) {
-        _statusItem.button.title = @"7G100 ⚠离线";
+        newStatusTitle = @"7G100 ⚠离线";
     } else if (snap.gpuDisabled) {
-        _statusItem.button.title = @"7G100 ⏸已停用";
+        newStatusTitle = @"7G100 ⏸已停用";
     } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
-        _statusItem.button.title = [NSString stringWithFormat:@"7G100%s %.0f°C · %.0f%% · %.1fG",
-                                    ((snap.hasBoost || snap.hasAutoBoost) && snap.boostActive) ? "⚡" : "",
-                                    avgTemp, snap.gpuUtilPct, usedGiB];
+        wantFixedWidth = YES;
+        newStatusTitle = [NSString stringWithFormat:@"7G100%s %2.0f°C · %2.0f%% · %.1fG",
+                          ((snap.hasBoost || snap.hasAutoBoost) && snap.boostActive) ? "⚡" : "",
+                          avgTemp, snap.gpuUtilPct, usedGiB];
     } else if (snap.hasAccel) {
-        _statusItem.button.title = [NSString stringWithFormat:@"7G100 · %.0ffps", snap.blitFps];
+        newStatusTitle = [NSString stringWithFormat:@"7G100 · %.0ffps", snap.blitFps];
     } else {
-        _statusItem.button.title = @"7G100";
+        newStatusTitle = @"7G100";
+    }
+    if (wantFixedWidth != _statusUsingFixedWidth) {
+        _statusUsingFixedWidth = wantFixedWidth;
+        _statusItem.length = wantFixedWidth ? _statusFixedWidth : NSVariableStatusItemLength;
+    }
+    if (![_lastStatusTitle isEqualToString:newStatusTitle]) {
+        _lastStatusTitle = newStatusTitle;
+        _statusItem.button.title = newStatusTitle;
     }
 
     /* Keep sparkline ring-buffers continuous even when window is hidden/minimized without redrawing */
@@ -2419,7 +2631,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         [_pwrSpark pushValue:(double)snap.s.total_power_w redraw:winVisible];
     }
 
-    [self updateBoostButtons:&snap];
+    [self updateBoostButtons:&snap winVisible:winVisible];
     if (!winVisible) return;
 
     /* Banner visibility & dynamic status */
@@ -2431,24 +2643,24 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.30 green:0.09 blue:0.10 alpha:0.92].CGColor;
         _bannerBox.layer.borderColor = [colRed() colorWithAlphaComponent:0.65].CGColor;
         _bannerLbl.textColor = colRed();
-        _bannerLbl.stringValue = [NSString stringWithFormat:
+        setLabelIfChanged(_bannerLbl, [NSString stringWithFormat:
             @"⚠ 7G100 故障熔断已触发（原因：%s · 累计 %u 次）— 已隔离离线，系统由 %@ 接管",
-            snap.faultReason, snap.faultTrips, otherName];
+            snap.faultReason, snap.faultTrips, otherName]);
     } else if (snap.gpuDisabled) {
         _bannerBox.hidden = NO;
         _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90].CGColor;
         _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.55].CGColor;
         _bannerLbl.textColor = colAmber();
-        _bannerLbl.stringValue = [NSString stringWithFormat:
+        setLabelIfChanged(_bannerLbl, [NSString stringWithFormat:
             @"⏸ 7G100 已停用（显示已断开，时钟待机，新应用改用 %@）— 点击「启用 7G100」随时恢复",
-            otherName];
+            otherName]);
     } else if (!snap.hasSensors) {
         _bannerBox.hidden = NO;
         _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90].CGColor;
         _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.50].CGColor;
         _bannerLbl.textColor = colAmber();
-        _bannerLbl.stringValue = @"等待 LsDRM 1.2.7 传感器接口（安装 LsDRM 1.2.7 并冷启动后自动显示温度 / 风扇 / 功耗 / 频率）";
-    } else {
+        setLabelIfChanged(_bannerLbl, @"等待 LsDRM 1.2.7 传感器接口（安装 LsDRM 1.2.7 并冷启动后自动显示温度 / 风扇 / 功耗 / 频率）");
+    } else if (!_bannerBox.hidden) {
         _bannerBox.hidden = YES;
     }
 
@@ -2457,49 +2669,52 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
                      ? [NSString stringWithUTF8String:snap.s.pci_unique]
                      : [NSString stringWithUTF8String:snap.pciPath];
     uint32_t mhb = (snap.hasSensors && snap.s.mhb_num) ? snap.s.mhb_num : 6;
-    _hdrSub.stringValue = [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · %.0f GiB GDDR6 · %@", mhb, totalGiB, pciStr];
+    setLabelIfChanged(_hdrSub, [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · %.0f GiB GDDR6 · %@", mhb, totalGiB, pciStr]);
 
     if (snap.gpuFaulted) {
-        _hdrBadge.stringValue = @"● 已熔断离线";
+        setLabelIfChanged(_hdrBadge, @"● 已熔断离线");
         _hdrBadge.textColor = colRed();
     } else if (snap.gpuDisabled) {
-        _hdrBadge.stringValue = @"● 已停用 (双卡)";
+        setLabelIfChanged(_hdrBadge, @"● 已停用 (双卡)");
         _hdrBadge.textColor = colAmber();
     } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FM) && snap.s.fm_version[0]) {
-        _hdrBadge.stringValue = [NSString stringWithFormat:@"● FW %s", snap.s.fm_version];
+        setLabelIfChanged(_hdrBadge, [NSString stringWithFormat:@"● FW %s", snap.s.fm_version]);
         _hdrBadge.textColor = colGreen();
     } else if (snap.hasAccel) {
-        _hdrBadge.stringValue = @"● Metal + LsAccel 在线";
+        setLabelIfChanged(_hdrBadge, @"● LsAccel 在线");
         _hdrBadge.textColor = colAmber();
     } else {
-        _hdrBadge.stringValue = @"● 基础模式";
+        setLabelIfChanged(_hdrBadge, @"● 基础模式");
         _hdrBadge.textColor = colMuted();
     }
 
     /* 1. GPU Utilization */
     if (snap.hasUtil) {
-        _utilVal.stringValue = [NSString stringWithFormat:@"%.0f %%", snap.gpuUtilPct];
-        _utilSub.stringValue = [NSString stringWithFormat:@"Ring0: %.0f jobs/s", snap.jobsPerSec];
+        setLabelIfChanged(_utilVal, [NSString stringWithFormat:@"%.0f %%", snap.gpuUtilPct]);
+        setLabelIfChanged(_utilSub, [NSString stringWithFormat:@"Ring0: %.0f jobs/s", snap.jobsPerSec]);
     } else {
-        _utilVal.stringValue = @"-- %";
-        _utilSub.stringValue = snap.hasAccel ? [NSString stringWithFormat:@"BLIT: %.0f fps", snap.blitFps] : @"需 LsDRM 1.2.7";
+        setLabelIfChanged(_utilVal, @"-- %");
+        setLabelIfChanged(_utilSub, snap.hasAccel ? [NSString stringWithFormat:@"BLIT: %.0f fps", snap.blitFps] : @"需 LsDRM 1.2.7");
     }
 
     /* 2. VRAM */
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POOL)) {
         double visMiB = (double)snap.s.vram_used_vis_bytes / (1024.0 * 1024.0);
         double hiMiB  = (double)snap.s.vram_used_invis_bytes / (1024.0 * 1024.0);
-        _vramSub.stringValue = [NSString stringWithFormat:@"Vis %.0fM + Hi %.0fM / %.0fG", visMiB, hiMiB, totalGiB];
+        setLabelIfChanged(_vramSub, [NSString stringWithFormat:@"Vis %.0fM + Hi %.0fM / %.0fG", visMiB, hiMiB, totalGiB]);
     } else {
-        _vramSub.stringValue = [NSString stringWithFormat:@"Metal / %.1f GiB 总显存", totalGiB];
+        setLabelIfChanged(_vramSub, [NSString stringWithFormat:@"PCIe / %.1f GiB 总显存", totalGiB]);
     }
     if (usedMiB >= 1024.0) {
-        _vramVal.stringValue = [NSString stringWithFormat:@"%.2f GiB", usedGiB];
+        setLabelIfChanged(_vramVal, [NSString stringWithFormat:@"%.2f GiB", usedGiB]);
     } else {
-        _vramVal.stringValue = [NSString stringWithFormat:@"%.0f MiB", usedMiB];
+        setLabelIfChanged(_vramVal, [NSString stringWithFormat:@"%.0f MiB", usedMiB]);
     }
-    _vramBar.fraction = usedGiB / totalGiB;
-    [_vramBar setNeedsDisplay:YES];
+    double newVramFrac = usedGiB / totalGiB;
+    if (fabs(_vramBar.fraction - newVramFrac) > 0.0005) {
+        _vramBar.fraction = newVramFrac;
+        [_vramBar setNeedsDisplay:YES];
+    }
 
     /* 3. Temperatures (6 sensors) */
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
@@ -2507,43 +2722,43 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             uint32_t t = snap.s.therm[i];
             uint32_t m = snap.s.therm_max[i];
             NSColor *tc = colorForTemp((double)t);
-            _tCur[i].stringValue = [NSString stringWithFormat:@"%u°C", t];
+            setLabelIfChanged(_tCur[i], [NSString stringWithFormat:@"%u°C", t]);
             _tCur[i].textColor = tc;
-            _tMax[i].stringValue = [NSString stringWithFormat:@"Max %u°", m];
+            setLabelIfChanged(_tMax[i], [NSString stringWithFormat:@"Max %u°", m]);
         }
         NSColor *ac = colorForTemp(avgTemp);
-        _tempVal.stringValue = [NSString stringWithFormat:@"%.1f °C", avgTemp];
+        setLabelIfChanged(_tempVal, [NSString stringWithFormat:@"%.1f °C", avgTemp]);
         _tempVal.textColor = ac;
-        _tempSub.stringValue = [NSString stringWithFormat:@"热点 %u°C · 峰值 %u°C", maxCur, maxRec];
+        setLabelIfChanged(_tempSub, [NSString stringWithFormat:@"热点 %u°C · 峰值 %u°C", maxCur, maxRec]);
         _tempSpark.strokeColor = ac;
     } else {
-        _tempVal.stringValue = @"-- °C";
-        _tempSub.stringValue = @"需 LsDRM 1.2.7";
+        setLabelIfChanged(_tempVal, @"-- °C");
+        setLabelIfChanged(_tempSub, @"需 LsDRM 1.2.7");
         for (int i = 0; i < 6; i++) {
-            _tCur[i].stringValue = @"--°C";
+            setLabelIfChanged(_tCur[i], @"--°C");
             _tCur[i].textColor = colMuted();
-            _tMax[i].stringValue = @"Max --°";
+            setLabelIfChanged(_tMax[i], @"Max --°");
         }
     }
 
     /* 4. Power & Fan */
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POWER)) {
-        _pwrVal.stringValue = [NSString stringWithFormat:@"%u W", snap.s.total_power_w];
-        _pwrDetail[0].stringValue = [NSString stringWithFormat:@"%u / %u / %u W",
-                                     snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w];
-        _pwrDetail[1].stringValue = [NSString stringWithFormat:@"%u / %u mV",
-                                     snap.s.engine_voltage_mv, snap.s.soc_voltage_mv];
+        setLabelIfChanged(_pwrVal, [NSString stringWithFormat:@"%u W", snap.s.total_power_w]);
+        setLabelIfChanged(_pwrDetail[0], [NSString stringWithFormat:@"%u / %u / %u W",
+                                          snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w]);
+        setLabelIfChanged(_pwrDetail[1], [NSString stringWithFormat:@"%u / %u mV",
+                                          snap.s.engine_voltage_mv, snap.s.soc_voltage_mv]);
     } else {
-        _pwrVal.stringValue = @"-- W";
-        _pwrDetail[0].stringValue = @"--";
-        _pwrDetail[1].stringValue = @"--";
+        setLabelIfChanged(_pwrVal, @"-- W");
+        setLabelIfChanged(_pwrDetail[0], @"--");
+        setLabelIfChanged(_pwrDetail[1], @"--");
     }
     if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FAN)) {
-        _pwrSub.stringValue = [NSString stringWithFormat:@"风扇: %u RPM", snap.s.fan_rpm];
-        _pwrDetail[2].stringValue = [NSString stringWithFormat:@"%u RPM", snap.s.fan_rpm];
+        setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"风扇: %u RPM", snap.s.fan_rpm]);
+        setLabelIfChanged(_pwrDetail[2], [NSString stringWithFormat:@"%u RPM", snap.s.fan_rpm]);
     } else {
-        _pwrSub.stringValue = @"风扇: -- RPM";
-        _pwrDetail[2].stringValue = @"--";
+        setLabelIfChanged(_pwrSub, @"风扇: -- RPM");
+        setLabelIfChanged(_pwrDetail[2], @"--");
     }
 
     /* 5. Clocks */
@@ -2553,27 +2768,27 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             snap.s.mhb_clk_mhz, snap.s.vem_clk_mhz, snap.s.vdd0_clk_mhz, snap.s.vdd1_clk_mhz
         };
         for (int i = 0; i < 7; i++) {
-            _clkVal[i].stringValue = [NSString stringWithFormat:@"%u MHz", clks[i]];
+            setLabelIfChanged(_clkVal[i], [NSString stringWithFormat:@"%u MHz", clks[i]]);
         }
     } else {
-        for (int i = 0; i < 7; i++) _clkVal[i].stringValue = @"-- MHz";
+        for (int i = 0; i < 7; i++) setLabelIfChanged(_clkVal[i], @"-- MHz");
     }
 
     /* 6. LsAccel Presentation */
     if (snap.hasAccel) {
-        _pwrDetail[3].stringValue = [NSString stringWithFormat:@"%.1f fps", snap.blitFps];
+        setLabelIfChanged(_pwrDetail[3], [NSString stringWithFormat:@"%.1f fps", snap.blitFps]);
         _pwrDetail[3].textColor = colGreen();
-        _pwrDetail[4].stringValue = [NSString stringWithFormat:@"%.1f fps", snap.flipFps];
+        setLabelIfChanged(_pwrDetail[4], [NSString stringWithFormat:@"%.1f fps", snap.flipFps]);
         _pwrDetail[4].textColor = colCyan();
-        _pwrDetail[5].stringValue = [NSString stringWithFormat:@"%llu 帧", (unsigned long long)snap.accelFramesOk];
+        setLabelIfChanged(_pwrDetail[5], [NSString stringWithFormat:@"%llu 帧", (unsigned long long)snap.accelFramesOk]);
     } else {
-        _pwrDetail[3].stringValue = @"--";
-        _pwrDetail[4].stringValue = @"--";
-        _pwrDetail[5].stringValue = @"--";
+        setLabelIfChanged(_pwrDetail[3], @"--");
+        setLabelIfChanged(_pwrDetail[4], @"--");
+        setLabelIfChanged(_pwrDetail[5], @"--");
     }
 
     /* 7. Visual VRAM Map & LsDRM Pool Bar */
-    _vramMapTitle.stringValue = [NSString stringWithFormat:@"显存物理分区实时分布 (%.0f GiB GDDR6 · %u×MHB)", totalGiB, mhb];
+    setLabelIfChanged(_vramMapTitle, [NSString stringWithFormat:@"显存物理分区实时分布 (%.0f GiB GDDR6 · %u×MHB)", totalGiB, mhb]);
     uint64_t mapTotalBytes = totalVramBytes ? totalVramBytes : (uint64_t)(totalGiB * 1024.0 * 1024.0 * 1024.0);
     [_vramMapView updateWithSnapshot:&snap totalBytes:mapTotalBytes];
     [self refreshVramDetailLine];
@@ -2590,31 +2805,30 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             }
         }
         NSString *pfTag = snap.hasExtVram ? [NSString stringWithFormat:@"  ·  PF: %u", snap.mhbPf] : @"";
-        _poolLbl.stringValue = [NSString stringWithFormat:
+        setLabelIfChanged(_poolLbl, [NSString stringWithFormat:
             @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu%@%@",
             snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
-            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, pfTag, boostTag];
+            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, pfTag, boostTag]);
     } else {
-        _poolLbl.stringValue = [NSString stringWithFormat:
-            @"Metal: %s  ·  总显存: %.1f GiB  ·  安装 LsDRM 1.2.7 后显示内核池水位",
-            snap.metalName, totalGiB];
+        setLabelIfChanged(_poolLbl, [NSString stringWithFormat:
+            @"GPU: %s  ·  总显存: %.1f GiB  ·  安装 LsDRM 1.2.7 后显示内核池水位",
+            snap.gpuModelName, totalGiB]);
     }
 
-    /* 8. Row 5: Driver Health & Engine Subsystems (v1.0.7) */
-    [self updateDiagButtonState];
+    /* 8. Row 5: Driver Health & Engine Subsystems */
     if (!snap.hasHealth) {
-        _healthBadgeLbl.stringValue = @"● 等待内核健康计数器";
+        setLabelIfChanged(_healthBadgeLbl, @"● 等待内核健康计数器");
         _healthBadgeLbl.textColor = colMuted();
-        _healthStripLbl.stringValue = @"未检测到 LsDRM 健康计数 sysctl";
+        setLabelIfChanged(_healthStripLbl, @"未检测到 LsDRM 健康计数 sysctl");
         _healthStripLbl.textColor = colMuted();
         for (int i = 0; i < 4; i++) {
-            _engVal[i].stringValue = @"--";
+            setLabelIfChanged(_engVal[i], @"--");
             _engVal[i].textColor = colMuted();
-            _engSub[i].stringValue = @"--";
+            setLabelIfChanged(_engSub[i], @"--");
         }
     } else {
         if (!hasAnyErr) {
-            _healthBadgeLbl.stringValue = snap.hasUnderflow ? @"● 全链路健康 · 0 错" : @"● 全链路健康 · 0 错 (Underflow 需 FB 1.2.26)";
+            setLabelIfChanged(_healthBadgeLbl, snap.hasUnderflow ? @"● 全链路健康 · 0 错" : @"● 全链路健康 · 0 错 (Underflow 需 FB 1.2.26)");
             _healthBadgeLbl.textColor = colGreen();
         } else {
             NSMutableArray<NSString *> *issues = [NSMutableArray array];
@@ -2625,7 +2839,7 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
             if (totalTimeouts > 0) [issues addObject:[NSString stringWithFormat:@"TMO=%llu", (unsigned long long)totalTimeouts]];
             if (snap.vpuErrResets > 0) [issues addObject:[NSString stringWithFormat:@"VPU=%llu", (unsigned long long)snap.vpuErrResets]];
             if (ufAlert) [issues addObject:[NSString stringWithFormat:@"UF=%@", ufField]];
-            _healthBadgeLbl.stringValue = [NSString stringWithFormat:@"⚠ %@", [issues componentsJoinedByString:@" · "]];
+            setLabelIfChanged(_healthBadgeLbl, [NSString stringWithFormat:@"⚠ %@", [issues componentsJoinedByString:@" · "]]);
             _healthBadgeLbl.textColor = (snap.gpuFaulted || snap.mhbPf > 0 || snap.mhbClIll > 0) ? colRed() : colAmber();
         }
 
@@ -2636,12 +2850,12 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
                         ? (ufAlert ? [NSString stringWithFormat:@"%llu (%@)", (unsigned long long)snap.underflowCnt, ufField]
                                    : [NSString stringWithFormat:@"%llu (正常)", (unsigned long long)snap.underflowCnt])
                         : @"-- (需 FB 1.2.26)";
-        _healthStripLbl.stringValue = [NSString stringWithFormat:
+        setLabelIfChanged(_healthStripLbl, [NSString stringWithFormat:
             @"PF %u  ·  CL非法 %u  ·  Reset %@  ·  超时 %llu  ·  VPU错 %llu  ·  Underflow %@",
             snap.mhbPf, snap.mhbClIll, resetStr,
             (unsigned long long)totalTimeouts,
             (unsigned long long)snap.vpuErrResets,
-            ufStr];
+            ufStr]);
         _healthStripLbl.textColor = hasAnyErr ? colAmber() : colText();
         _healthStripLbl.toolTip = snap.hasUnderflow && snap.underflowDetail[0]
                                 ? [NSString stringWithFormat:@"DHI_MMIO_12 (0xba48): %s", snap.underflowDetail]
@@ -2649,32 +2863,32 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 
         /* Cell 0: VPU Decode / Encode */
         double vpuRate = snap.vpuDecRate + snap.vpuEncRate;
-        _engVal[0].stringValue = [NSString stringWithFormat:@"D %@ · E %@",
-                                  fmtCompactCount(snap.vpuDecJobs), fmtCompactCount(snap.vpuEncJobs)];
+        setLabelIfChanged(_engVal[0], [NSString stringWithFormat:@"D %@ · E %@",
+                                       fmtCompactCount(snap.vpuDecJobs), fmtCompactCount(snap.vpuEncJobs)]);
         _engVal[0].textColor = (vpuRate > 0.5) ? colCyan() : colText();
-        _engSub[0].stringValue = [NSString stringWithFormat:@"实时 %.0f/s · 错 %llu",
-                                  vpuRate, (unsigned long long)snap.vpuErrResets];
+        setLabelIfChanged(_engSub[0], [NSString stringWithFormat:@"实时 %.0f/s · 错 %llu",
+                                       vpuRate, (unsigned long long)snap.vpuErrResets]);
 
         /* Cell 1: Zero-Copy & Ring1 GCE */
         if (snap.hasAccel && snap.accelBlits > 0) {
             double zcPct = 100.0 * (double)snap.zcBlitsTiled / (double)snap.accelBlits;
             if (zcPct > 100.0) zcPct = 100.0;
-            _engVal[1].stringValue = [NSString stringWithFormat:@"ZC %.1f%%", zcPct];
+            setLabelIfChanged(_engVal[1], [NSString stringWithFormat:@"ZC %.1f%%", zcPct]);
             _engVal[1].textColor = (zcPct >= 95.0) ? colGreen() : colAmber();
         } else {
-            _engVal[1].stringValue = [NSString stringWithFormat:@"GCE %@", fmtCompactCount(snap.gceBlits)];
+            setLabelIfChanged(_engVal[1], [NSString stringWithFormat:@"GCE %@", fmtCompactCount(snap.gceBlits)]);
             _engVal[1].textColor = colText();
         }
-        _engSub[1].stringValue = [NSString stringWithFormat:@"GCE %.0f/s · PO %@",
-                                  snap.gceBlitRate, fmtCompactCount(snap.pageoffs)];
+        setLabelIfChanged(_engSub[1], [NSString stringWithFormat:@"GCE %.0f/s · PO %@",
+                                       snap.gceBlitRate, fmtCompactCount(snap.pageoffs)]);
 
         /* Cell 2: Display VSync & MSI IRQ */
         if (snap.hasHwVbl && snap.hwVblHz >= 1.0) {
-            _engVal[2].stringValue = [NSString stringWithFormat:@"%.1fHz · %uMSI", snap.hwVblHz, snap.msiVecs];
+            setLabelIfChanged(_engVal[2], [NSString stringWithFormat:@"%.1fHz · %uMSI", snap.hwVblHz, snap.msiVecs]);
             _engVal[2].textColor = snap.irqActive ? colCyan() : colAmber();
         } else {
-            _engVal[2].stringValue = [NSString stringWithFormat:@"%u MSI · %s",
-                                      snap.msiVecs, snap.irqActive ? "IRQ" : "Poll"];
+            setLabelIfChanged(_engVal[2], [NSString stringWithFormat:@"%u MSI · %s",
+                                           snap.msiVecs, snap.irqActive ? "IRQ" : "Poll"]);
             _engVal[2].textColor = snap.irqActive ? colGreen() : colAmber();
         }
         NSMutableArray<NSString *> *dFlags = [NSMutableArray array];
@@ -2683,59 +2897,29 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
         if (snap.hdrActive)  [dFlags addObject:@"HDR"];
         if (snap.audioMask)  [dFlags addObject:@"音频"];
         NSString *dFlagStr = dFlags.count > 0 ? [dFlags componentsJoinedByString:@" "] : @"基础";
-        _engSub[2].stringValue = [NSString stringWithFormat:@"%.0f IRQ/s · %@", snap.irqRate, dFlagStr];
+        setLabelIfChanged(_engSub[2], [NSString stringWithFormat:@"%.0f IRQ/s · %@", snap.irqRate, dFlagStr]);
 
         /* Cell 3: Ring1 GCE Eviction & Scheduler */
         NSString *evAmt = (snap.evictTotalMb >= 1024u)
                         ? [NSString stringWithFormat:@"%.1fG", (double)snap.evictTotalMb / 1024.0]
                         : [NSString stringWithFormat:@"%uM", snap.evictTotalMb];
-        _engVal[3].stringValue = [NSString stringWithFormat:@"%u 次 · %@", snap.evictCnt, evAmt];
+        setLabelIfChanged(_engVal[3], [NSString stringWithFormat:@"%u 次 · %@", snap.evictCnt, evAmt]);
         _engVal[3].textColor = (snap.evictFails > 0) ? colAmber() : (snap.evictActiveMb > 0 ? colPurple() : colText());
-        _engSub[3].stringValue = [NSString stringWithFormat:@"Sys %uM · 限流 %@",
-                                  snap.evictActiveMb, fmtCompactCount(snap.schedThrottles)];
+        setLabelIfChanged(_engSub[3], [NSString stringWithFormat:@"Sys %uM · 限流 %@",
+                                       snap.evictActiveMb, fmtCompactCount(snap.schedThrottles)]);
     }
 }
 
 - (void)startTimers {
-    /* 25 Hz (40 ms) lock-free Ring0 busy sampler */
-    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
-    _fastTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-    dispatch_source_set_timer(_fastTimer, dispatch_time(DISPATCH_TIME_NOW, 0), 40 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
-    __weak typeof(self) weakSelf = self;
-    dispatch_source_set_event_handler(_fastTimer, ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s) return;
-        uint32_t busy = 0;
-        BOOL ok = readSysctlU32("debug.lsdrm_ring_busy", &busy);
-        os_unfair_lock_lock(&s->_busyLock);
-        if (ok) {
-            s->_busyAvailable = YES;
-            s->_busySamples[s->_busyIdx] = busy ? 1u : 0u;
-            s->_busyIdx = (s->_busyIdx + 1) % 25;
-            if (s->_busyCount < 25) s->_busyCount++;
-        } else {
-            s->_busyAvailable = NO;
-        }
-        os_unfair_lock_unlock(&s->_busyLock);
-    });
-    dispatch_resume(_fastTimer);
-
-    /* UI + MCU mailbox refresh (configurable 1s / 2s / 5s) */
-    _uiTimer = [NSTimer scheduledTimerWithTimeInterval:_refreshInterval
-                                                target:self
-                                              selector:@selector(refreshUI)
-                                              userInfo:nil
-                                               repeats:YES];
-    [[NSRunLoop mainRunLoop] addTimer:_uiTimer forMode:NSRunLoopCommonModes];
+    [self rescheduleTimerForVisible:YES];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
-    _mtlDev = findLisuanMetalDevice();
     [self setupMenuBar];
     [self buildUI];
     [_win makeKeyAndOrderFront:nil];
-    [self refreshUI];
+    [self requestRefreshFull:YES refreshPCI:YES];
     [self startTimers];
     [NSApp activateIgnoringOtherApps:YES];
 }
@@ -2743,7 +2927,8 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag {
     (void)sender;
     if (!flag) [_win makeKeyAndOrderFront:nil];
-    [self refreshUI];
+    [self rescheduleTimerForVisible:YES];
+    [self requestRefreshFull:YES refreshPCI:NO];
     return YES;
 }
 @end
@@ -2751,14 +2936,12 @@ static NSTextField *makeLabel(NSRect frame, NSString *text, CGFloat size, NSFont
 static int runCliOnce(void) {
     @autoreleasepool {
         LisuanMonitorApp *app = [[LisuanMonitorApp alloc] init];
-        /* Populate Metal device directly */
-        id<MTLDevice> dev = findLisuanMetalDevice();
-        GpuSnapshot snap = [app collectSnapshot];
+        GpuSnapshot snap = [app collectSnapshotFull:YES refreshPCI:YES];
+        uint64_t cliVram = (snap.hasSensors && snap.s.vram_total_bytes > 0) ? snap.s.vram_total_bytes : snap.pciVramBytes;
         printf("=== Lisuan LX 7G100 Monitor (CLI) ===\n");
-        printf("Metal Device : %s (workingSet=%.2f GiB, curAlloc=%.1f MiB)\n",
-               dev ? dev.name.UTF8String : "N/A",
-               dev ? (double)dev.recommendedMaxWorkingSetSize / (1024.0*1024.0*1024.0) : 0.0,
-               dev ? (double)dev.currentAllocatedSize / (1024.0*1024.0) : 0.0);
+        printf("GPU Device   : %s (VRAM=%.2f GiB, pure sysctl/IOKit)\n",
+               snap.gpuModelName[0] ? snap.gpuModelName : "Lisuan 7G100 Series",
+               (double)cliVram / (1024.0*1024.0*1024.0));
         printf("PCIe Device  : %04x:%04x (%s)\n", snap.pciVendor, snap.pciDevice, snap.pciPath);
         printf("Dual-GPU     : %s%s%s (non-Lisuan online displays=%d)\n",
                snap.hasOtherGpu ? "YES — " : "NO",
@@ -2845,15 +3028,19 @@ static int runCliOnce(void) {
 static int runCliDiag(void) {
     @autoreleasepool {
         LisuanMonitorApp *app = [[LisuanMonitorApp alloc] init];
-        id<MTLDevice> dev = findLisuanMetalDevice();
-        GpuSnapshot snap = [app collectSnapshot];
-        NSString *rep = [LisuanMonitorApp buildDiagnosticReportWithSnapshot:&snap metalDevice:dev];
+        GpuSnapshot snap = [app collectSnapshotFull:YES refreshPCI:YES];
+        NSString *rep = [LisuanMonitorApp buildDiagnosticReportWithSnapshot:&snap];
         fputs(rep.UTF8String ?: "", stdout);
     }
     return 0;
 }
 
 int main(int argc, const char *argv[]) {
+    /* Pure CPU 2D CoreAnimation backing: prevents CoreAnimation from initializing Metal
+     * shader pipelines (CA::CG::MetalContext) inside this lightweight monitor app, saving
+     * ~550 MB RAM, avoiding the 8s startup CPU spike, and keeping 7G100 GPU load at 0.00 ms/s. */
+    setenv("CA_NO_ACCEL", "1", 0);
+    setenv("CA_ACCEL_BACKING", "0", 0);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--once") == 0 || strcmp(argv[i], "--cli") == 0) {
             return runCliOnce();
