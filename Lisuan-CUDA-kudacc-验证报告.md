@@ -1,8 +1,8 @@
 # Lisuan 7G100 macOS 原生编译与执行 CUDA 算子验证报告（`kudacc-vk`）
 
 > 验证日期：2026-12-14  
-> 环境：macOS x86_64 · `LsDRM 1.3.59`（`Auto Boost 1836 ↔ 1998 MHz`）· `ls-vk-bridge` (`libvulkan_lisuan.dylib` → `libvulkan_gf.so` Vulkan 1.3.246)  
-> 独立工程目录：`/Users/q/kudacc-vk-demo`（`ewokos.projects` 软链至 `/Users/q/Documents/GitHub/ewokos.projects` `lisuan` 分支；零修改驱动源码与 kext）
+> 环境：macOS x86_64 · `LsDRM 1.3.59` → `1.3.60`（`Auto Boost 1836 ↔ 1998 MHz`）· `ls-vk-bridge` (`libvulkan_lisuan.dylib` → `libvulkan_gf.so` Vulkan 1.3.246)  
+> 独立工程目录：`/Users/q/kudacc-vk-demo`（`ewokos.projects` 软链至 `/Users/q/Documents/GitHub/ewokos.projects` `lisuan` 分支 `bdf8e355`；零修改驱动源码与 kext）
 
 ---
 
@@ -13,7 +13,8 @@
 1. **46/46 编译通过**：EwokOS 原版 `ops_all.cu` 中全部 46 个可编译 CUDA LLM 算子（未改一行源码）一次性编译为统一 `.kfatbin`（333 KB，含 Vulkan 1.1 SPIR-V）。
 2. **15/15 算子精度全通过（含 GGUF 量化、GQA 注意力与 Gated DeltaNet）**：在 Lisuan 7G100 上全部 **15/15 PASS**，其中 `vec_add`、`q8_0_gemv`、`q4k_row`、`q6k_row` 均达到 **`0.00e+00` 比特级一致**，`argmax_f32`（151,936 词表）、`attention_decode_gqa`、`ssm_conv_silu`、`gdn_step` 均达到 `1e-9 ~ 1e-7` 精度。
 3. **标准单文件 CUDA 程序一键直编直跑**：含 `#include <cuda_runtime.h>`、`cudaMalloc`、`cudaMemcpy`、`cudaStreamCreate`、`saxpy<<<...>>>` 与 `block_dot<<<...>>>`（`__shared__` + `__shfl_down_sync`）的标准 `.cu` 文件，一条 `./kudacc-cc` 命令编成 macOS 原生可执行文件，直接在 Lisuan 7G100 上通过（`saxpy max_err=0.00e+00`，`dot_prod rel_err=1.04e-09`）。
-4. **LsDRM 驱动零故障**：全程 `lsdrm_reset_count = 0`、`lsdrm_mhb_pf = 0`、`lsdrm_mhb_cl_ill = 0`、`lsdrm_syncobj_timeouts = 0`、`lsdrm_fault_trips = 0`。
+4. **上游 PR #21 全量 46-API KUDA M0 合规套件真机全通过**：未改一行上游 `libkuda` 核心与 `kuda/tests/host/test_m0_conformance.c` 源码，通过 `kuda_vk_bsp.c` 接入 `kuda_backend_bsp()` 强符号后，在 **Lisuan 7G100** 与 **AMD RX 6600** 上均达成 **`46/46 PASS`（135/135 断言全过，`0 FAIL / 0 UNSUPPORTED / 0 NOT_RUN`）**。
+5. **LsDRM 驱动零故障**：全程 `lsdrm_reset_count = 0`、`lsdrm_mhb_pf = 0`、`lsdrm_mhb_cl_ill = 0`、`lsdrm_syncobj_timeouts = 0`、`lsdrm_fault_trips = 0`。
 
 ---
 
@@ -75,9 +76,20 @@
 
 \* RX 6600 理论 FP32 为 8.93 TFLOPS，MoltenVK 下普通 `a*b+c` 未自动融合为单周期 FMA 故测得半速 `4.44 TFLOPS`。
 
-> **如何用作驱动回归测试**：后续修改 `LsDRM.kext` 或 `ls-vk-bridge` 后，只需执行一条命令即可在 1 秒内完成 15 个真实计算着色器的完整硬件回归：
+### 上游 PR #21：46-API KUDA M0 合规套件真机实测
+
+上游 `MisaZhu/ewokos.projects` 合入 PR #21（`a15dd97b`）新增覆盖全部 46 个 KUDA M0 Driver API（135 项断言）的合规测试 `kuda/tests/host/test_m0_conformance.c`。我们在 `/Users/q/kudacc-vk-demo/` 实现了 `kuda_vk_bsp.c`（覆写 `kuda_backend_bsp()` 弱符号），在 `kuda_vk.c` 中补齐基于原生 Vulkan `vkCmdCopyBuffer` 的 `kuMemcpyDtoD` 与基于 `vkCmdFillBuffer` 的 `kuMemsetD32`，并用 `kudacc --target lisuan` 将测试核 `m0_vector_add.cu` 编为真实 SPIR-V（`m0_vector_add.kfatbin`），直接链接**未修改的上游 `libkuda` 核心与测试源码**真机实测：
+
+| 运行后端 | 设备 / 驱动 | 加载镜像 | 结果（46 API / 135 断言） | 备注 |
+|---|---|---|---|---|
+| 上游 CPU 模拟后端 (`run_host_tests.sh`) | Host CPU sim | `vectorAdd.sm_87.cubin` | `45 PASS, 0 FAIL, 1 UNSUPPORTED, 0 NOT_RUN` | core-only 缺二进制解析器，`kuModuleLoad` 为 `UNSUPPORTED` |
+| **`kuda_vk_bsp` + `kuda_vk`（真机 GPU）** | **Lisuan 7G100 (`4c54:5006`, VRAM 11707 MiB)** | `ops_vk.kfatbin` (46 kernels) + `m0_vector_add.kfatbin` | **`46 PASS, 0 FAIL, 0 UNSUPPORTED, 0 NOT_RUN`** | `kuModuleLoad` 真实加载 `KFAT/KVK1`；`kernelParams` & `extra` 两次真机 SPIR-V 派发全过；`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0` |
+| **`kuda_vk_bsp` + `kuda_vk`（真机 GPU）** | **AMD RX 6600 (`1002:73ff`, MoltenVK 8176 MiB)** | `ops_vk.kfatbin` (46 kernels) + `m0_vector_add.kfatbin` | **`46 PASS, 0 FAIL, 0 UNSUPPORTED, 0 NOT_RUN`** | 同二进制跨厂商 Vulkan 1.1+ 全通过 |
+| **`kuda_vk_bsp` + `kuda_vk`（Linux 虚拟机）** | **Ubuntu 24.04.5 LTS（GCC 13.3.0 / glibc 2.39 / Mesa Lavapipe Vulkan 1.4.318）** | `ops_vk.kfatbin` (46 kernels) + `m0_vector_add.kfatbin` | **`46 PASS, 0 FAIL, 0 UNSUPPORTED, 0 NOT_RUN`** | `kudacc` 4/4 单测、`test_m0_vk`（GCC `-Wall -Wextra` 0 警告）、`test_kuda_vk`、`demos/hello_cuda`、`demos/bench_cuda` 全部原生编译通过；8/8 非 warp-32 算子 + `saxpy`（`0.00e+00`）PASS（Lavapipe `subgroupSize=8`） |
+
+> **如何用作驱动回归测试**：后续修改 `LsDRM.kext` 或 `ls-vk-bridge` 后，只需执行一条命令即可在数秒内完成 46-API M0 合规 + 15 个真实 LLM 计算着色器 + 标准 CUDA 程序的完整硬件回归：
 > ```bash
-> make -C /Users/q/kudacc-vk-demo test-lisuan demo-lisuan
+> make -C /Users/q/kudacc-vk-demo test-m0-lisuan test-lisuan demo-lisuan
 > ```
 
 ---
@@ -95,16 +107,19 @@
 
 ### 4.3 与本机 `Qwen4-35B-A3B`（`RX 6600 + DDR5`）对比及跨平台性
 - **本机 macOS 跑 `Qwen4-35B-A3B`**：继续用无头 **RX 6600（Metal 3）+ 64 GB DDR5**（`22.1–23.1 t/s`，桌面零负担）更稳更实用；7G100 因当前承接双屏桌面（占用 ~3–4.5 GB 显存且共用 Ring0），单卡并未留出显著更多显存。**若在无头独占 11.4 GB 显存（如 Ubuntu 或换主显）或双卡 19.4 GB 跑 20B–32B 稠密模型场景下，7G100 的显存与 260 GB/s 带宽优势即可全面释放。**
-- **Ubuntu / Windows 跨平台**：`.kfatbin` 内核为标准 Vulkan SPIR-V 字节码、三端二进制通用。Ubuntu 下安装 `libvulkan-dev` + `glslc` 几乎零改动直编直跑（且原生 Linux 驱动可开放独立计算/DMA 队列）；Windows 下补 ~60 行 Win32 进程/临时路径适配（或走 MSYS2/MinGW）即可直接对接 7G100 官方 Windows Vulkan 驱动。
+- **Ubuntu / Windows 跨平台**：`.kfatbin` 内核为标准 Vulkan SPIR-V 字节码、三端二进制通用。已在 **Ubuntu 24.04.5 LTS（x86_64，GCC 13.3.0 + glibc 2.39 + `libvulkan-dev` + `glslc` + Mesa Lavapipe）** 实测一键脚本 `test-linux.sh` 全量构建通过（补齐了 `kudacc-cc` 自动探测 `g++`/`c++`、`-D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE`、`CFLAGS="-std=gnu99"`、`python3` 替代 `xxd`、`VK_API_VERSION_1_3`/portability 头文件宏保护及 GCC `-Wstringop-truncation` 零警告修复）；在真机或 VFIO 直通的 Ubuntu + 官方 `lisuangpu-dkms` 环境下即可直接对拍 7G100 原生 Linux 独立计算/DMA 队列。Windows 下补 ~60 行 Win32 进程/临时路径适配（或走 MSYS2/MinGW）即可直接对接 7G100 官方 Windows Vulkan 驱动。
 
 ---
 
 ## 5. 上游贡献与仓库分支状态
 
-已向原仓库 `MisaZhu/ewokos.projects` 提交两份纯通用、零 Lisuan 专有内容的上游 PR，并在个人 fork `/Users/q/Documents/GitHub/ewokos.projects` 上维护集成 `lisuan` 分支：
+已向原仓库 `MisaZhu/ewokos.projects` 提交的两份纯通用、零 Lisuan 专有内容的上游 PR **均已合入 `upstream/main`**，并已完成本地分支同步与清理：
 
-- **PR #22**（`fix/kudacc-glsl-subword-access`, `open`）：https://github.com/MisaZhu/ewokos.projects/pull/22  
+- **PR #22**（`fix/kudacc-glsl-subword-access`，**✅ 已合入 `f8bcd8fb`**）：https://github.com/MisaZhu/ewokos.projects/pull/22  
   修复 `kudacc/src/codegen/glsl.c` 中 `int8_t`/`int16_t` 缺符号扩展、`& 0xffu`/`& 0xffffu` 缺外层括号、`uint16_t` 读写移位误用 `(ba & 1u) * 16u`、以及 `elem_kind()` 错将 `KFE_CHAR`/`KFE_SHORT` 归类为 `KMETA_ELEM_INT` 等 4 处缺陷，并补充 `tests/test_codegen.c` `subword` 回归测试。
-- **PR #24**（`main`, `open`）：https://github.com/MisaZhu/ewokos.projects/pull/24  
+- **PR #24**（`perf/kuda-q8-q5-warp-gemv`，**✅ 已合入 `9aa0c2da`**）：https://github.com/MisaZhu/ewokos.projects/pull/24  
   将 `q8_0_gemv.cu` 与 `q5k_gemv.cu` 的 `kudacc` 路径由单线程逐字节扫描升级为匹配 `llm.c` / `packed_ops.c`（`N*32` 线程）的 grid-stride Warp-32 并行归约（`__shfl_down_sync`）。
-- **`lisuan` 分支**（`/Users/q/Documents/GitHub/ewokos.projects`）：基于 `upstream/main` 依次整合 PR #22（`18e3b418`）+ PR #24（`83838778`）+ `kudacc-vk` Vulkan 1.1 SPIR-V 后端与 `subgroupAdd` 自动归约 Pass（`0848100d`），并已软链替代 `/Users/q/kudacc-vk-demo/ewokos.projects`。
+- **上游同步与分支状态**（`/Users/q/Documents/GitHub/ewokos.projects`）：
+  - `main` 已对齐 `upstream/main`（`9aa0c2da`，包含上游 PR #19 out-of-tree 构建、PR #21 46-API M0 合规测试 `a15dd97b`、PR #22、PR #23 Apache-2.0 协议对齐 `105d641d`、PR #24）；
+  - 已清理本地已合入临时分支（`fix/kudacc-glsl-subword-access`、`perf/kuda-q8-q5-warp-gemv`），仅保留 `main` 与 `lisuan`；
+  - **`lisuan` 分支**（`bdf8e355`）：已无冲突合入最新 `upstream/main`，相对上游仅保留纯 Vulkan 1.1 SPIR-V 后端与 `subgroupAdd` 自动归约 Pass 的 5 个文件差异（`+595/-10`），`make -C kudacc test` 4/4 全部通过，并软链供 `/Users/q/kudacc-vk-demo/ewokos.projects` 直接使用。
