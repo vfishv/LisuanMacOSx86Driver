@@ -12,10 +12,37 @@ index 78b2f1c..f621b0d 100644
  
  #define VK_VENDOR_ID_QUALCOMM 0x5143
 diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index daf2945..131cc12 100644
+index daf2945..89155a6 100644
 --- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -2489,7 +2489,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -1275,8 +1275,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     result.path = FA_SCALAR;
+     result.kv_rows = kv_rows;
+ 
+-    if (device->vendor_id == VK_VENDOR_ID_INTEL) {
++    if (device->vendor_id == VK_VENDOR_ID_INTEL || device->vendor_id == VK_VENDOR_ID_LISUAN) {
+         // Disable subgroup use due to performance issues when enforcing subgroup sizes
++        // (Lisuan 7G100 lacks parallel warp shuffle; subgroupShuffleXor expands to serial MOVLN loops).
+         result.subgroup_size = 32;
+         result.disable_subgroups = true;
+     } else if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture != AMD_GCN &&
+@@ -1346,6 +1347,15 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && (hsk > 128 || hsv > 128)) {
+         result.block_rows = std::min(result.block_rows, 8u);
+     }
++    if (device->vendor_id == VK_VENDOR_ID_LISUAN && (hsk > 128 || hsv > 128)) {
++        // MaxCrf=190 on 7G100 spills heavily at large Br/rows_per_thread for hsk/hsv>128:
++        // cap Br<=4 for 129..256 and Br<=2 for >256 (512/576 MLA: ~8000->~5100 insns),
++        // keeping row_split == block_rows (1 row/thread) so n_rows=2..3 never spills 4 rows/thread.
++        const uint32_t max_br = (hsk > 256 || hsv > 256) ? 2u : 4u;
++        result.block_rows = std::min(result.block_rows, max_br);
++        result.row_split = result.block_rows;
++        result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
++    }
+ 
+     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
+     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
+@@ -2489,7 +2499,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              } else if (!int_shmem_support(m_int, false)) {
                  device->mul_mat_m_int[i] = false;
                  device->mul_mat_l_int[i] = false;
@@ -27,7 +54,7 @@ index daf2945..131cc12 100644
                  device->mul_mat_l_int[i] = false;
              }
  
-@@ -2500,7 +2503,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -2500,7 +2513,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              } else if (!int_shmem_support(m_intid, true)) {
                  device->mul_mat_id_m_int[i] = false;
                  device->mul_mat_id_l_int[i] = false;
@@ -36,7 +63,7 @@ index daf2945..131cc12 100644
                  device->mul_mat_id_l_int[i] = false;
              }
          }
-@@ -3617,6 +3620,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3617,6 +3630,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
          rm_stdq = 2;
          rm_stdq_int = 2;
@@ -47,7 +74,7 @@ index daf2945..131cc12 100644
      }
      const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
      // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
-@@ -3629,7 +3636,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3629,7 +3646,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      };
      uint32_t rm_iq = 2 * rm_kq;
  
@@ -57,7 +84,7 @@ index daf2945..131cc12 100644
      // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
      // shaders that require a subgroup size >= 16; fall back to shared-memory reduction.
      const bool is_imagination_proprietary =
-@@ -4018,7 +4026,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -4018,7 +4036,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      }
  
      for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
@@ -66,3 +93,47 @@ index daf2945..131cc12 100644
              ggml_vk_create_pipeline2(device, device->pipeline_mul_mat_vec_p021_f16_f32[i], "mul_mat_vec_p021_f16_f32"+std::to_string(i+1), mul_mat_vec_p021_f16_f32_subgroup_add_len, mul_mat_vec_p021_f16_f32_subgroup_add_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_p021_push_constants), {1, 1, 1}, {device->subgroup_size, i + 1}, 1, true, true);
          } else {
              ggml_vk_create_pipeline2(device, device->pipeline_mul_mat_vec_p021_f16_f32[i], "mul_mat_vec_p021_f16_f32"+std::to_string(i+1), mul_mat_vec_p021_f16_f32_len,              mul_mat_vec_p021_f16_f32_data,              "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_p021_push_constants), {1, 1, 1}, {device->subgroup_size, i + 1}, 1, true);
+@@ -6066,7 +6084,8 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
+ 
+         device->add_rms_fusion = device->subgroup_arithmetic &&
+-                                 device->vendor_id != VK_VENDOR_ID_INTEL;
++                                 device->vendor_id != VK_VENDOR_ID_INTEL &&
++                                 device->vendor_id != VK_VENDOR_ID_LISUAN;
+         device->partials_binding_alignment =
+             std::max(4u, (uint32_t)device->properties.limits.minStorageBufferOffsetAlignment);
+ 
+@@ -6798,6 +6817,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context *
+                 dmmv_wg = DMMV_WG_SIZE_LARGE;
+             }
+         }
++    } else if (ctx->device->vendor_id == VK_VENDOR_ID_LISUAN) {
++        // Keep all 48 EUs saturated for tiny-M matvecs (e.g. MoE router f32 m=128/256: 182 -> 75 us).
++        if (m <= 512 && k >= 1024) {
++            dmmv_wg = DMMV_WG_SIZE_LARGE;
++        }
+     }
+ 
+     if (b_type == GGML_TYPE_Q8_1) {
+@@ -8049,6 +8073,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         }
+     case VK_VENDOR_ID_QUALCOMM:
+         return false;
++    case VK_VENDOR_ID_LISUAN:
++        // At n == 1 and k <= 4096, quantize_q8_1 + barrier overhead exceeds MMVQ savings on 7G100;
++        // keep MMVQ for larger k (e.g. q8_0 k=14336) and n > 1 batches.
++        return k > 4096;
+     default:
+         return true;
+     }
+@@ -18616,7 +18644,9 @@ static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_ba
+ static bool ggml_backend_vk_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+     ggml_backend_vk_device_context * dev_ctx = (ggml_backend_vk_device_context *)dev->context;
+ 
+-    return ggml_vk_get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
++    return (op->op == GGML_OP_MUL_MAT ||
++            op->op == GGML_OP_MUL_MAT_ID) &&
++           ggml_vk_get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
+ }
+ 
+ static ggml_backend_event_t ggml_backend_vk_device_event_new(ggml_backend_dev_t dev) {

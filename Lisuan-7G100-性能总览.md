@@ -1,6 +1,6 @@
 # Lisuan LX 7G100 创始版 — macOS 实测性能总览
 
-> **整理日期**：2026-12-14  
+> **整理日期**：2026-12-15  
 > **实测平台**：Intel Core i9-12900K (16C/24T) · 64 GB DDR5-4800 · **砺算 LX 7G100 创始版**（PCI `4c54:5006`，48 CU / 12 GiB GDDR6，FW `v2.7.2_80a8b7`）· macOS 26.7.3 Tahoe (x86_64)  
 > **驱动版本**：`LsDRM 1.3.60` · `LsGopFB 1.2.27` · `LsAccel 1.1.22` · `LsAudio 1.0.5` · `NVMTLDriver` + `libnvmtl_translate v3.2` + `libvulkan_lisuan`（Vulkan 1.3.246）  
 > **数据原则**：本文所有指标均来自本机实机测量，不采信未经实测的理论估算。
@@ -15,7 +15,7 @@
 | **FP32 通用算力 + 显存带宽** | **`11.28 TFLOPS` FP32 + `244–260 GB/s` 带宽**（量化最高 `290 GB/s`） | 算力对标 **GTX 1080 Ti / RTX 2080 Super**；有效带宽对标 **RTX 4060 ~ 85% RTX 3060 12GB**，**领先同机 RX 6600 约 +25%–33%** |
 | **实战 FP32 矩阵乘（手写双缓冲）** | **`4.18–4.41 TFLOPS`**（`SGEMM 2048³`） | **GTX 1660 Super / 接近 RTX 2060 非 Tensor FP32**，**已追平/反超同代码 RX 6600 (`3.84–4.22 TF`)** |
 | **3D 图形 / 桌面 / 视频硬编解** | **Geekbench 7 Metal `12010`** · 4K@120Hz+2K@60Hz · 4K10 HEVC/AV1 硬解 & 4K10 HEVC 硬编 | 日常 macOS 桌面与 4K 视频剪辑/硬编解流畅可用（不支持 VP8/VP9 硬解与 AV1 硬编） |
-| **AI 推理 / 量化 Prefill & Decode** | **无 Tensor Core** · FP16 **1× FP32 速 (`10.7 TF`)** · **INT8 `DP4A` 原生解锁 (`38.68 TOPS` @ `1836 MHz`)** + `llama.cpp` 7G100 专属调优 | `Auto Boost 1998 MHz` 下量化 Prefill 达 `q8_0` **`5.21 TF`** / `q4_0` **`4.95 TF`** / `q4_K` **`4.59 TF` (`176×`)** / `q5_K` **`4.25 TF`** / `iq4_nl` **`4.09 TF`** / `q6_K` **`3.66 TF`**；`n=1` Decode `q4_0` **`531 GF`** / `q4_K` **`419 GF`** / `q8_0` **`398 GF` (`212 GB/s`)** |
+| **AI 推理 / 量化 Prefill & Decode** | **无 Tensor Core** · FP16 **1× FP32 速 (`10.7 TF`)** · **INT8 `DP4A` 原生解锁 (`38.68 TOPS` @ `1836 MHz`)** + `llama.cpp` 7G100 专属补丁 | `Auto Boost 1998 MHz` 下量化 Prefill 达 `q8_0` **`5.21 TF`** / `q4_0` **`4.95 TF`** / `q4_K` **`4.59 TF` (`176×`)** / `q6_K` **`3.66 TF`**；`n=1` Decode `q4_0` **`531 GF`** / `q4_K` **`869 GF`**（`m=2048,k=4096`）；实跑 **`Qwen4:35b-a3b` `pp512 90.5 / tg64 24.4 t/s`**（单卡 **反超 RX 6600 Metal 3**）、**`qwen3-coder:30b` `pp512 132.2 / tg64 29.2–32.7 t/s`** |
 
 ---
 
@@ -40,7 +40,7 @@
 |---|---:|---:|---|
 | **FP32 峰值 FMA ALU** (`17.18 GF`) | **`11.22–11.28 TFLOPS`** | `4.46 TFLOPS`\* | 双倍工作量线性验通，硬件自动融合 FMA |
 | **FP16 峰值 `f16vec2` ALU** (`17–34 GF`) | **`10.14–10.66 TFLOPS`** | — | **实测 1× FP32 速率**（ISA 铁证：`G100TargetLowering` 把 `v2f16` 绑定到 2 个 32-bit `F32` CRF、`FMA.hp` 仅单标量 16-bit 精度、`mapDot2AddHalfInsts` 显式转 FP32 FMA 且 `libSC.so` 0 处生成 `0x0e DP2A`；仅省显存/带宽，无 2× FP16 ALU） |
-| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) & `llama.cpp` MMQ | **`3.20 TOPS`**（原厂软件展开）<br>**`38.68 TOPS`**（**原生 `DP4A`** @ `1836 MHz`）<br>**`4.59–5.21 TFLOPS`**（`llama.cpp` `n=512` @ `Auto Boost 1998 MHz`） | — | **`libvulkan_lisuan.dylib` 生产级透明接通 + [llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)（15 行 `0x4c54` 专属调优）**：① 常规 `1836 MHz` 标准 `dotPacked4x8EXT` 实测 **`38.68 TOPS` (`12.1×`, `bad=0`)**，并修复 `libSC.so` `shl i16` 误编译（解锁 `Q6_K`）；② 禁掉撞 `MaxCrf=190` 墙致 329–539 次溢写的 `128×128` `L` 瓦片后，`Auto Boost 1998 MHz` 同频 A/B 下 `n=512` Prefill 达 `q4_K` **`0.57 → 4.29–4.59 TF` (`+7.5×–8.0×`, 较原厂 `164–176×`)**、`q4_0` **`1.71 → 4.74–4.95 TF` (`+2.8×–2.9×`)**、`q8_0` **`5.21 TF`**、`q5_K` **`4.25 TF`**、`iq4_nl` **`4.09 TF`**、`q6_K` **`3.66 TF`**；③ `mul_mat_vec` 切回 SHMEM 归约并设 2 行/warp 后，同频 `n=1` Decode 全面反超原厂（`q4_0` **`531.4 GF` `+37.5%`**、`q4_K` **`401.5–419.4 GF` `+51%–61%`**、`q5_K` **`339.3 GF` `+37.6%`**、`q8_0` **`398.3 GF` `212 GB/s`**）；全量回归 **`1,505/1,505` PASS**，`LS_VK_DISABLE_HW_DP4A=1` 一键回退 |
+| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) & `llama.cpp` MMQ | **`3.20 TOPS`**（原厂软件展开）<br>**`38.68 TOPS`**（**原生 `DP4A`** @ `1836 MHz`）<br>**`4.59–5.21 TFLOPS`**（`llama.cpp` `n=512` @ `Auto Boost 1998 MHz`） | — | **`libvulkan_lisuan.dylib` 生产级透明接通 + [llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)（`0x4c54` 全套专属调优）**：① 常规 `1836 MHz` 标准 `dotPacked4x8EXT` 实测 **`38.68 TOPS` (`12.1×`, `bad=0`)**，并修复 `libSC.so` `shl i16` 误编译（解锁 `Q6_K`）与 `tryMapDp4aX2Rpt3Pattern` 空指针崩溃；② 禁掉撞 `MaxCrf=190` 墙致 329–539 次溢写的 `128×128` `L` 瓦片后，`Auto Boost 1998 MHz` 同频 A/B 下 `n=512` Prefill 达 `q4_K` **`0.57 → 4.29–4.59 TF` (`+7.5×–8.0×`, 较原厂 `164–176×`)**、`q4_0` **`1.71 → 4.74–4.95 TF` (`+2.8×–2.9×`)**、`q8_0` **`5.21 TF`**、`q5_K` **`4.25 TF`**、`iq4_nl` **`4.09 TF`**、`q6_K` **`3.66 TF`**；③ `mul_mat_vec` / `FlashAttention` / `add_rms` 规避串行 `MOVLN` + 限制大 Head Size (`>128`/`>256`) `Br` 防溢出超时 + 修复 `op_offload` 抢夺 CPU 逐元素 `MUL` 调度器 Bug + 调优短向量 `DMMV_WG_SIZE_LARGE` / `MMVQ` 阈值，单算子提速 `+41%–2.43×`，端到端 MoE `tg64` 再提 **`+52%–98%`**（`LS_VK_DISABLE_HW_DP4A=1` 一键回退） |
 | **GDDR6 显存复制** (`float4 Copy`, 128 MB RW) | **`244.4 GB/s`** (`0.549 ms`) | `195.2 GB/s` (`0.688 ms`) | **7G100 快 +25%** |
 | **GDDR6 STREAM Triad** (`float1`, 192 MB RW) | **`231.9–232.9 GB/s`** | `198.0 GB/s` | **7G100 快 +18%** |
 | **LLM FP32 GEMV** (`4096×4096`, `KUstream`) | **`259.9 GB/s`** (`0.258 ms/op`) | `195.5 GB/s` (`0.343 ms/op`) | **7G100 快 +33%** |
@@ -78,11 +78,11 @@
 
 | 测试项 | 配置 | 实测性能 | 备注 |
 |---|---|---:|---|
-| **`ggml-vulkan` 算子正确性** (`Vulkan0`) | 17 种浮点/量化 `MUL_MAT` | **217/217 PASS** | 修复 `libSC.so` 有符号 `unpack8(int32)` 缺陷后全通 |
-| **`ggml-vulkan` `MUL_MAT(q4_K)` 单行/小 batch** | `m=4096, n=1..3, k=14336` | **`471.9–516.6 GFLOPS`** (`248.9–682.1 µs`) | — |
-| **`ggml-vulkan` `MUL_MAT(q4_K)` 大 batch 预填充** | `m=4096, n=512, k=14336` | **`712.77 GFLOPS` (`84.36 ms`)** | 修复 `mul_mm.comp` 寄存器溢出前仅 `26.23 GFLOPS`（**提速 27.2×**） |
+| **`ggml-vulkan` 算子正确性回归** (`Vulkan0`) | `MUL_MAT` / `MUL_MAT_ID` / `RMS_NORM` / `FLASH_ATTN_EXT (hsk=192..576)` | **`633/633` · `274/274` · `121/121` · `1,338/1,338` PASS** | 全程 `lsdrm_reset_count +0`、`mhb_pf=0`（覆盖 DeepSeek MLA 576/512、Mistral4 MLA 320/256、`kv=65536`、`Q8_0`/`BF16`/sinks/sparse） |
+| **`ggml-vulkan` 量化单算子（`Auto Boost 1998 MHz`）** | `q4_K` `n=512` / `n=1` (`m=2048,k=4096`) / Router `f32` (`m=128,k=2048`) | **`4.59 TF` · `869 GF (19.3 µs)` · `75.2 µs (2.43×)`** | 禁 `L` 瓦片 + 规避串行 `MOVLN` + 调优 `DMMV_WG_SIZE_LARGE` 与 `MMVQ` 阈值 |
 | **Ollama `Qwen2.5-0.5B-Q4_K_M`** | 7G100 `100% GPU` (483 MB) | **Prefill `510.5 tok/s` · Decode `39.0–47.6 tok/s`** | 对比 12900K 24 线程 CPU：`430.9` / `26.4–28.5 tok/s` |
-| **本机跑 `Qwen4-35B-A3B` (33.6 GiB) 选型结论** | macOS 双屏在 7G100、RX 6600 无头 | **推荐 `RX 6600 Metal 3 + DDR5`：`pp256 = 63.8 t/s`、`tg = 22.1–23.1 t/s`** | 7G100 因承接双屏桌面（占 ~3–4.5 GB 且共用 Ring0），单卡留余显存与无头 RX 6600 相近；**无头独占 7G100（11.4 GB）或双卡 Vulkan（19.4 GB 跑 20B–32B 稠密模型）时 7G100 优势才彻底释放** |
+| **`Qwen4:35b-a3b`（`33.59 GiB`, `qwen4exp`, Q4_K_M）** | 7G100 `Vulkan0` `-ngl 1 / 8 -fa 1` (`-lm none -t 16`) | **`pp512 86.35 / 90.53 t/s` · `tg64 24.38 / 20.53 t/s`** | 修复 `op_offload` 调度器 Bug + FA/Decode 调优后 `tg64` 提速 **`+52%–76%`**，**`-ngl 1` 与 `-ngl 8` 在 `pp512` 与 `tg64` 上双双反超同机 RX 6600 Metal 3（`66.77–69.67 / 20.80–21.64 t/s`）**；双卡 `MTL0/Vulkan0 -ngl 20 -ts 14/6 -fa 0` 达 `pp512 52.45 / tg64 20.04 t/s`（`+20.7%`） |
+| **`qwen3-coder:30b`（`17.28 GiB`, `qwen3moe`, Q4_K_M）** | 7G100 `Vulkan0` `-ngl 1 / 8 -fa 1` (`-lm none -t 16`) | **`pp512 132.22 / 129.04 t/s` · `tg64 29.24–32.74 / 26.80 t/s`** | `-ngl 8` `tg64` 由 `13.55 → 26.80 t/s`（**`+97.8%` 近翻倍**）；双卡 `MTL0/Vulkan0 -ngl 30 -ts 20/10 -fa 0` `tg64` 由 `17.62 → 26.25 t/s`（**`+49.0%`**） |
 
 ---
 
