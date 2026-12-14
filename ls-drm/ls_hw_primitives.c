@@ -500,6 +500,39 @@ void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
 }
 
 /* LSGKMD.sys 30.0.2260.896:
+ *   fsgk_send_mail_box_req @ 0x14000faec..0x14000fc70
+ *   board boost cap query  @ 0x140010d68..0x140010df6 & 0x140014e29..0x140014e75
+ * Read-only MCU mailbox request:
+ *   Header: unit=0x41, func=0x02, len=(0+2)*4=0x08 -> 0x00080241.
+ *   Polls 0x22e004 until byte0 == 0 (success) or byte0 == 1 (MCU reject/unsupported, fast fail).
+ *   Reads 6 dwords from 0x22e008..0x22e01c; (words[5] & 1) != 0 indicates hardware Boost support.
+ * Returns: 1=supported, 0=unsupported, -2=MCU rejected (status=1), -1=timeout/invalid.
+ * Caller holds gMailboxLock and should gate on PCI device_id == 0x5006 per LSGKMD.sys. */
+int ls_gf_query_boost_cap(uint8_t *mmio, uint32_t out_words6[6]) {
+    if (out_words6) {
+        for (int i = 0; i < 6; i++) out_words6[i] = 0u;
+    }
+    if (!mmio) return -1;
+    w32(mmio, 0x22e000u, 0x00080241u);
+    w32(mmio, 0x22e004u, 0x000000ffu);
+    w32(mmio, 0x22e080u, 0x1u);
+    uint32_t tries = 0x15eu; /* 350 ms max */
+    for (;;) {
+        uint32_t st = r32(mmio, 0x22e004u) & 0xffu;
+        if (st == 0u) break;
+        if (st == 1u) return -2; /* LSGKMD.sys 0x14000fc33: fast reject */
+        if (g_ops.msleep) g_ops.msleep(1u);
+        if (--tries == 0u) return -1;
+    }
+    uint32_t w[6];
+    for (int i = 0; i < 6; i++) {
+        w[i] = r32(mmio, 0x22e008u + (uint32_t)i * 4u);
+        if (out_words6) out_words6[i] = w[i];
+    }
+    return (w[5] & 1u) ? 1 : 0;
+}
+
+/* LSGKMD.sys 30.0.2260.896:
  *   fsgk_send_mail_box_req @ 0x14000faec..0x14000fc1a
  *   escape cmd 0x300 sub=1 @ 0x140027081..0x1400270cb
  *   init/resume reapply    @ 0x140014e52..0x140014ee8

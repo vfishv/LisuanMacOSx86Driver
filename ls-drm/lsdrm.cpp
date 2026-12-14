@@ -215,6 +215,7 @@ struct LsDRMSlot {
     bool             suspended;
     bool             faulted;
     bool             readOnly;
+    bool             boostCap;
     bool             initMhbPci;
     bool             hwInited;
     uint32_t         consecResetFails;
@@ -283,6 +284,7 @@ static int       gHugePageEnabled     = 1; /* RW sysctl debug.lsdrm_huge_page (1
 static int       gHugePageBootOff     = 0; /* set by boot-arg -lsnohugepage */
 static int       gBoostLockEnabled    = 0; /* RW sysctl debug.lsdrm_boost (1.3.27 default OFF; lsboost=1 / -lsboostoff) */
 static int       gBoostBootOff        = 0; /* set by boot-arg -lsboostoff */
+static int       gBoostCap            = 0; /* RO hardware Boost support (1.3.60: dev==0x5006 & MCU 0x00080241 out[5]&1) */
 static int       gAutoBoostEnabled    = 0; /* RW sysctl debug.lsdrm_auto_boost (1.3.51 default OFF; lsautoboost=1 / -lsnoautoboost / -lsboostoff) */
 static int       gAutoBoostBootOff    = 0; /* set by boot-arg -lsnoautoboost or -lsboostoff */
 static volatile SInt32 gBoostHwActive = 0; /* RO sysctl debug.lsdrm_boost_active (0=1836MHz, 1=1998MHz manual or auto) */
@@ -532,7 +534,7 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
                     if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
                 } else {
                     if (mmio) lsdrm_arm_slot_irq_locked(sl, mmio);
-                    if (gBoostLockEnabled && !gBoostBootOff && !gUserDisabled && mmio) {
+                    if (gBoostLockEnabled && !gBoostBootOff && sl.boostCap && !gUserDisabled && mmio) {
                         boostMmio = mmio;
                     }
                 }
@@ -2596,7 +2598,7 @@ void LsDRMDevice::pauseAutoBoostTimer() {
 void LsDRMDevice::syncAutoBoostTimer() {
     fAutoBoostResetPending = 1;
     if (!fBoostTimer) return;
-    if (!gBoostBootOff && !gAutoBoostBootOff && !gUserDisabled && !gGpuFaulted &&
+    if (!gBoostBootOff && !gAutoBoostBootOff && gBoostCap != 0 && !gUserDisabled && !gGpuFaulted &&
         gAutoBoostEnabled != 0 && gBoostLockEnabled == 0) {
         fBoostTimer->setTimeoutMS(kAutoBoostTickMs);
     } else {
@@ -2606,7 +2608,7 @@ void LsDRMDevice::syncAutoBoostTimer() {
 
 void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
     (void)sender;
-    if (gBoostBootOff != 0 || gAutoBoostBootOff != 0 || gUserDisabled != 0 || gGpuFaulted != 0 ||
+    if (gBoostBootOff != 0 || gAutoBoostBootOff != 0 || gBoostCap == 0 || gUserDisabled != 0 || gGpuFaulted != 0 ||
         gAutoBoostEnabled == 0 || gBoostLockEnabled != 0 ||
         fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock) {
         ls_auto_boost_reset(&fAutoBoostSt);
@@ -2645,8 +2647,8 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
         IOLockLock(gLock);
         {
             LsDRMSlot &sl = gSlots[fSlot];
-            if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended &&
-                gBoostBootOff == 0 && gAutoBoostBootOff == 0 &&
+            if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended && sl.boostCap &&
+                gBoostBootOff == 0 && gAutoBoostBootOff == 0 && gBoostCap != 0 &&
                 gAutoBoostEnabled != 0 && gBoostLockEnabled == 0 &&
                 sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                 mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
@@ -2666,7 +2668,7 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
         IOLockUnlock(gMailboxLock);
     }
 
-    if (fBoostTimer && gBoostBootOff == 0 && gAutoBoostBootOff == 0 &&
+    if (fBoostTimer && gBoostBootOff == 0 && gAutoBoostBootOff == 0 && gBoostCap != 0 &&
         gAutoBoostEnabled != 0 && gBoostLockEnabled == 0) {
         fBoostTimer->setTimeoutMS(kAutoBoostTickMs);
     }
@@ -4155,12 +4157,57 @@ bool LsDRMDevice::start(IOService *provider) {
     changePowerStateTo(1);
 
     pci->setProperty("lsdrm-claimed", kOSBooleanTrue);
-    if (!effectiveRO && gBoostLockEnabled && !gBoostBootOff && gMailboxLock) {
+    /* 1.3.60: Probe hardware Boost support once at attach (LSGKMD.sys 0x140010d68 & 0x140014e29):
+     * only PCI device_id == 0x5006 sends read-only MCU mailbox 0x00080241; word5 bit0 == 1 => supported. */
+    bool slotBoostCap = false;
+    uint32_t boostCapWords[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    int boostCapRc = -99;
+    bool didBoostCapProbe = false;
+    if (!effectiveRO && pinfo.device_id == 0x5006u && gMailboxLock) {
+        IOLockLock(gMailboxLock);
+        uint8_t *capMmio = nullptr;
+        IOLockLock(gLock);
+        if (gSlots[s].used && !gSlots[s].gone && !gSlots[s].readOnly && !gSlots[s].suspended &&
+            gSlots[s].bar2Map && gSlots[s].bar2Map->getLength() >= kMinMmioLen) {
+            capMmio = (uint8_t *)gSlots[s].bar2Map->getVirtualAddress();
+        }
+        IOLockUnlock(gLock);
+        if (capMmio) {
+            didBoostCapProbe = true;
+            boostCapRc = ls_gf_query_boost_cap(capMmio, boostCapWords);
+            slotBoostCap = (boostCapRc == 1);
+        }
+        IOLockUnlock(gMailboxLock);
+    }
+    IOLockLock(gLock);
+    gSlots[s].boostCap = slotBoostCap;
+    {
+        int anyCap = 0;
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && !gSlots[i].readOnly && gSlots[i].boostCap) {
+                anyCap = 1;
+                break;
+            }
+        }
+        gBoostCap = anyCap;
+    }
+    IOLockUnlock(gLock);
+    if (!gBoostCap) {
+        gBoostLockEnabled = 0;
+        gAutoBoostEnabled = 0;
+        gBoostHwActive    = 0;
+    }
+    LSDRM_LOG("MCU boost capability probe dev=0x%04x rc=%d supported=%d words=[0x%x,0x%x,0x%x,0x%x,0x%x,0x%x]",
+              (unsigned)pinfo.device_id, boostCapRc, slotBoostCap ? 1 : 0,
+              boostCapWords[0], boostCapWords[1], boostCapWords[2],
+              boostCapWords[3], boostCapWords[4], boostCapWords[5]);
+
+    if (!effectiveRO && slotBoostCap && gBoostLockEnabled && !gBoostBootOff && gMailboxLock) {
         IOLockLock(gMailboxLock);
         uint8_t *boostMmio = nullptr;
         IOLockLock(gLock);
         if (gSlots[s].used && !gSlots[s].gone && !gSlots[s].readOnly && !gSlots[s].suspended &&
-            gSlots[s].bar2Map && gSlots[s].bar2Map->getLength() >= kMinMmioLen) {
+            gSlots[s].boostCap && gSlots[s].bar2Map && gSlots[s].bar2Map->getLength() >= kMinMmioLen) {
             boostMmio = (uint8_t *)gSlots[s].bar2Map->getVirtualAddress();
         }
         IOLockUnlock(gLock);
@@ -4172,7 +4219,7 @@ bool LsDRMDevice::start(IOService *provider) {
         }
         IOLockUnlock(gMailboxLock);
     }
-    if (!effectiveRO && !gBoostBootOff) {
+    if (!effectiveRO && slotBoostCap && !gBoostBootOff) {
         fBoostWorkLoop = IOWorkLoop::workLoop();
         if (fBoostWorkLoop) {
             fBoostTimer = IOTimerEventSource::timerEventSource(
@@ -4185,10 +4232,11 @@ bool LsDRMDevice::start(IOService *provider) {
             }
         }
     }
-    LSDRM_LOG("Stage 5 v1.3.0 attached %04x:%04x at %s -> /dev/dri/renderD%d + IOAccelLsDRMClient + LsDRMBlitSurface + S3 PM + GPU soft-reset (mode=%s, mhb_pci=%d, 128 VMs/13 procid LRU, per-VM 64k BOs, 262k O(1) umaps, zero-copy VRAM->BAR0, boot_mmio_writes=%d)",
+    LSDRM_LOG("Stage 5 v1.3.0 attached %04x:%04x at %s -> /dev/dri/renderD%d + IOAccelLsDRMClient + LsDRMBlitSurface + S3 PM + GPU soft-reset (mode=%s, mhb_pci=%d, 128 VMs/13 procid LRU, per-VM 64k BOs, 262k O(1) umaps, zero-copy VRAM->BAR0, boost_cap=%d, boot_mmio_writes=%d)",
               pinfo.vendor_id, pinfo.device_id, gSlots[s].unique, kRenderMinorBase + s,
               effectiveRO ? "RO" : "RENDER_LAZY", mhbFlag ? 1 : 0,
-              (!effectiveRO && gBoostLockEnabled && !gBoostBootOff) ? 4 : 0);
+              slotBoostCap ? 1 : 0,
+              (didBoostCapProbe ? 3 : 0) + ((!effectiveRO && slotBoostCap && gBoostLockEnabled && !gBoostBootOff) ? 4 : 0));
     LSDRM_LOG("straps(mmio=%d): bar0=0x%llx (%llu MiB, GOP reserve %llu MiB) vf=%u/%u gpc=0x%08x fbCfg=0x%08x slc=0x%06x mhb=%u vram=%llu MiB",
               mmioOk ? 1 : 0, (unsigned long long)bar0Phys, (unsigned long long)(visualVram >> 20),
               (unsigned long long)(kGopReserveBytes >> 20),
@@ -5420,7 +5468,7 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
                 }
             }
             sl.suspended = false;
-            if (gBoostLockEnabled && !gBoostBootOff && !sl.readOnly &&
+            if (gBoostLockEnabled && !gBoostBootOff && sl.boostCap && !sl.readOnly &&
                 sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                 boostMmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
             }
@@ -5486,7 +5534,18 @@ void LsDRMDevice::stop(IOService *provider) {
         sl.umapAddrBuckets = nullptr;
         sl.accelSvc = nullptr;
         sl.dev      = nullptr;
+        sl.boostCap = false;
         sl.gone = true;
+        {
+            int anyCap = 0;
+            for (int i = 0; i < kMaxDevices; i++) {
+                if (gSlots[i].used && !gSlots[i].gone && !gSlots[i].readOnly && gSlots[i].boostCap) {
+                    anyCap = 1;
+                    break;
+                }
+            }
+            gBoostCap = anyCap;
+        }
         if (sl.rdev) { ls_render_destroy(sl.rdev); sl.rdev = nullptr; }
         OSSafeReleaseNULL(sl.bar0Map);
         /* Defer bar2Map release until AFTER fIntSrc is disabled & removed from fWorkLoop */
@@ -5849,18 +5908,25 @@ static int lsdrm_sysctl_huge_page SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_boost_cap SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gBoostBootOff != 0) ? 0 : gBoostCap;
+    return sysctl_handle_int(oidp, &val, 0, req);
+}
+
 static int lsdrm_sysctl_boost SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
-    int val = (gBoostBootOff != 0) ? 0 : gBoostLockEnabled;
+    int val = (gBoostBootOff != 0 || gBoostCap == 0) ? 0 : gBoostLockEnabled;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
     if (gBoostBootOff != 0 && val != 0) return EPERM;
+    if (gBoostCap == 0 && val != 0) return ENOTSUP;
     int want = (val != 0) ? 1 : 0;
     if (!gMailboxLock || !gLock) return ENXIO;
     IOLockLock(gMailboxLock);
     uint8_t *mmios[kMaxDevices];
     int nMmio = 0;
-    bool sawAny = false, sawRO = false, sawSusp = false;
+    bool sawAny = false, sawRO = false, sawSusp = false, sawNoCap = false;
     IOLockLock(gLock);
     for (int i = 0; i < kMaxDevices; i++) {
         LsDRMSlot &sl = gSlots[i];
@@ -5873,6 +5939,7 @@ static int lsdrm_sysctl_boost SYSCTL_HANDLER_ARGS {
             return ENODEV;
         }
         if (sl.suspended) { sawSusp = true; continue; }
+        if (!sl.boostCap) { sawNoCap = true; continue; }
         if (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
             mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
         }
@@ -5881,7 +5948,7 @@ static int lsdrm_sysctl_boost SYSCTL_HANDLER_ARGS {
     if (nMmio == 0) {
         IOLockUnlock(gMailboxLock);
         if (!sawAny) return ENXIO;
-        return sawSusp ? EAGAIN : (sawRO ? ENOTSUP : ENXIO);
+        return sawSusp ? EAGAIN : ((sawRO || sawNoCap) ? ENOTSUP : ENXIO);
     }
     for (int i = 0; i < nMmio; i++) {
         ls_gf_set_boost_lock(mmios[i], (uint32_t)want);
@@ -5898,10 +5965,11 @@ static int lsdrm_sysctl_boost SYSCTL_HANDLER_ARGS {
 
 static int lsdrm_sysctl_auto_boost SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
-    int val = (gBoostBootOff != 0 || gAutoBoostBootOff != 0) ? 0 : gAutoBoostEnabled;
+    int val = (gBoostBootOff != 0 || gAutoBoostBootOff != 0 || gBoostCap == 0) ? 0 : gAutoBoostEnabled;
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
     if ((gBoostBootOff != 0 || gAutoBoostBootOff != 0) && val != 0) return EPERM;
+    if (gBoostCap == 0 && val != 0) return ENOTSUP;
     int want = (val != 0) ? 1 : 0;
     if (!gMailboxLock || !gLock) return ENXIO;
 
@@ -5915,7 +5983,7 @@ static int lsdrm_sysctl_auto_boost SYSCTL_HANDLER_ARGS {
         IOLockLock(gLock);
         for (int i = 0; i < kMaxDevices; i++) {
             LsDRMSlot &sl = gSlots[i];
-            if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended &&
+            if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended && sl.boostCap &&
                 sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                 mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
             }
@@ -6619,6 +6687,7 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_ms,   CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_parallel,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuParallelHits,   0, "VPU VC9000D+VC9000E simultaneous parallel hardware executions");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_err_resets,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuErrResets,      0, "VPU VCMD timeout/BUSERR/CMDERR auto-resets");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sensors,     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_sensors, "S,ls_drm_sensors_v1", "LsDRM hardware telemetry snapshot");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost_cap,          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost_cap, "I", "7G100 hardware MCU Boost support (0=unsupported/-lsboostoff, 1=supported per dev==0x5006 & MCU 0x00080241)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,              CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_auto_boost,         CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_auto_boost, "I", "7G100 Auto Dynamic MCU Boost (default 0=OFF; 1=auto 1998MHz on load >=50% 200ms / idle <25% 2.5s; lsautoboost=1 / -lsnoautoboost)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_boost_active,       CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gBoostHwActive, 0, "7G100 current active hardware MCU Boost state (0=1836MHz, 1=1998MHz via manual or auto)");
@@ -6883,6 +6952,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_parallel);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
+        sysctl_register_oid(&sysctl__debug_lsdrm_boost_cap);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_boost);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost_active);
@@ -7029,6 +7099,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_parallel);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sensors);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_cap);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_boost);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_active);

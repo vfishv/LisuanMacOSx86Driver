@@ -1,9 +1,9 @@
 # Lisuan LX 7G100 — macOS 26 (Tahoe) 优化与待办清单
 
-> **创建日期**：2026-12-08（最近更新：2026-12-13）  
+> **创建日期**：2026-12-08（最近更新：2026-12-14）  
 > **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
-> **基准提交**：`f26fc67`（`main`）  
-> **关联文档**：[Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
+> **基准提交**：`eb61a37`（`main`）  
+> **关联文档**：[Lisuan-7G100-性能总览.md](Lisuan-7G100-性能总览.md) · [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md) · [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
 
 ---
 
@@ -23,9 +23,9 @@
 | 组件 / 验收项 | 版本 / UUID / 实测数据 | 状态 |
 |---|---|---|
 | 系统与 SSV 密封 | `macOS 26.7.3 (25G342)`（Darwin `25.6.0`），在线 OTA 升级自动带着 4 份 kext 重建 AuxKC 并恢复 APFS **`Sealed: Yes`** | ✅ 通过 |
-| `LsDRM.kext` | `1.3.58` (`64AF958A-EB56-36C7-ACD7-4812B2DEAE68`)（含 64 MiB 页表池 + 双卡软停用 + 内核故障熔断 + 共享 `IOSurface` 孤立显存遥测、非阻塞 `ORPHAN_ONLY` 回收通道、4 GiB 水位门控与 scanout 双重保护） | ✅ 加载正常 |
+| `LsDRM.kext` | `1.3.60` (`A76210D6-A5EE-3C84-8242-5050C4482ACA`)（含 64 MiB 页表池 + 双卡软停用 + 内核故障熔断 + 共享 `IOSurface` 孤立显存回收 + O(1) 无扫描统计快路径 + 硬件 Boost 能力只读探针 `debug.lsdrm_boost_cap=1`） | ✅ 加载正常 |
 | `LsAccel.kext` | `1.1.22` (`3BE5A5A0-9FF3-322F-99AE-0C386E2EDA6E`)（动态显存探测 + 孤立显存回收位掩码 `deallocPhysical(1) / pageoff(2) / setPurgeable(4)`，冷启默认 `0`，实机 `=7` 全通） | ✅ 加载正常 |
-| `LsGopFB.kext` | `1.2.26` (`152BB826-30CB-3DF9-9E6C-2C8CFD28ABA6`)（动态显存探测 + 硬件光标保护） | ✅ 加载正常 |
+| `LsGopFB.kext` | `1.2.27` (`7514BE20-3295-314F-B553-B1E34226961C`)（动态显存探测 + 硬件光标保护 + DHI Underflow 探针 + 息屏 DPMS 与系统 S3 分离及 IRQ_HPD 边沿门控） | ✅ 加载正常 |
 | `LsAudio.kext` | `1.0.5` (`427C5282-7BB4-31E5-8C55-6192D150C83F`) | ✅ 加载正常 |
 | `NVMTLDriver.bundle` | `BAD7A694-176B-3F2B-B8D3-99D9877BB745` + `libvulkan_lisuan 81568325`（桌面进程 32 MiB CB 池省 224 MiB + 跨页预触碰免疫 XNU `_fpnoextflt` + ELF 加载加速 + 两轮高 Draw-Call 热路径优化 + 阶段 0 `SURF_OPEN newly_created` 防旧 `NVMTLVramAt` 假命中护栏） | ✅ 加载正常 |
 | 显卡与显示输出 | `Lisuan 7G100` (`4c54:5006` · 12 GB · **`Metal Support: Metal 4`**)，`26.5.2` 双屏 4K+2K 一次点亮；`26.7.3` 主屏 `DELL U2725QE` **`4K @ 120.00Hz`** 直出稳定 | ✅ 通过 |
@@ -273,31 +273,66 @@
     - 生产态（`orphan_unpin=7, hi_mb=4096`）：`test_surfshare_2proc` **14/14 ALL PASS**、`stage2_metal_test --ws-preflight` **9/9 ALL PASS**，实机桌面 10 秒即观测到真实应用触发 `purge_unpin_busy: 9→35` 且零闪烁/零花屏，`mhb_pf=0 / mhb_cl_ill=0 / reset_count=0 / faulted=0 / pageoff_fail=0`。（后续低优观察项：长跑观察 Sourcetree / 浏览器后台清理触发的 `purge_unpin_ok` 累积效果，再决定是否将冷启默认开关由 `0` 改为 `7` 或评估 `g_ic` 2 秒过期后的联动回收。）
 - [ ] **MMU 稀疏显存（`LS_GF_UPDATE_GPUVA`）**
   - 补实 `ls_render_core.c` 中空桩的 `LS_GF_UPDATE_GPUVA` 动态 L2 PTE 绑定/解绑，同步解锁 Metal 3 `MTLSparseTexture`、Metal 4 队列级 `updateTextureMappings` / `updateBufferMappings`（`NVMTLMetal4.m:631-634`）以及 macOS 26.4 Placement Sparse。
-- [ ] **VPU ↔ GPU 零拷贝直通、VPU 真 MSI 中断唤醒与第 3 条硬件环 VEM（`RB_INDEX_VEM = 2`）**
+- [ ] **VPU ↔ GPU 零拷贝直通、VPU 真 MSI 中断唤醒、Cutree 前瞻码控与第 3 条硬件环 VEM（`RB_INDEX_VEM = 2`）**
   - 评估在 Vector 1 解除 VPU IRQ（`0x3c000000`）屏蔽并做风暴防护，替代 200 µs 轮询压低多路视频并发 CPU 开销；
-  - 探索用 GPU Compute 或第 3 条环 VEM（硬件缩放 + YUV↔RGB CSC）消除 4K10 解码（`1.64 ms/f` CPU 拷贝）与 4K BGRA 录屏（`0.89 ms/f` CPU 转换）的 CPU/PCIe 瓶颈。
-- [ ] **双卡熔断与超显存换出微优化（2026-12-10 故障注入实测暴露的 2 项低优收口）**
+  - 探索用 GPU Compute 或第 3 条环 VEM（`hw_vem_copy` / `vem_csc` / `vem_sth` / `vem_bld` 硬件缩放 + YUV↔RGB CSC）消除 4K10 解码（`1.64 ms/f` CPU 拷贝）与 4K BGRA 录屏（`0.89 ms/f` CPU 转换）的 CPU/PCIe 瓶颈；
+  - 评估已在线初始化的硬件 `Cutree`（`0x62000`）前瞻码控接入 VC9000E 编码及低延迟场景权衡。
+- [x] **MCU 电源管理、风扇接口与持续满载 5–6 秒降半频机制离线+只读实证（2026-12-14 已查清并划定安全边界 ✅）**
+  - **离线反汇编官方 Windows `LSGKMD.sys`（`30.0.2260.896`）与 `LisuaneXtremeSoftware.exe`**：① 全文 11 处 `fsgk_send_mail_box_req`（`0x14000faec`）证实官方仅开放 **1 个**性能/电源写开关，即我们已接入的 `Boost Lock / Auto Boost`（`unit=0, func=1, arg0=3/0`，注册表 `LSREG_BOOST_LOCK_MODE`）；`fsgk_set_powerp_state` / `fsgk_set_stable_power_state` / `DxgkDdiSetTrackedWorkloadPowerLevel` 均为空壳；② `LSGKMD.sys` **0 次调用** `gf_set_hw_therm_fan_mode`（`unit=2, func=2`），控制中心亦无风扇曲线/功耗墙/电压调节；③ 额外确认 2 条纯只读查询：`unit=0x41, func=2`（6 dwords，word 5 bit 0 标示 Boost 支持）与 `unit=0x42, func=0`（26 dwords 完整时钟表）。
+  - **10 秒纯只读复测降半频与传感器节拍**：`t=0..5 s` `GPC=1998 MHz`（`11.76 TFLOPS`）→ `t=6..9 s` 仅 `GPC` 精确 `÷2` 降至 `999 MHz`（`7.13 TFLOPS`），`CGM=1998 / GL2=864 / MHB=904 / Engine=950 mV` 全程不变且 `t=10 s` 负载结束秒回 `1998 MHz`，实测温度仅 `43–46 °C`——实锤为固件内建持续高密 ALU 功率/电流保护（非过热降频，显存带宽/桌面/LLM Decode 均不触发）；同时证实 MCU 固件温度/功耗通道本身按 ~10–15 s 低频批量刷新（1 Hz 连续打邮箱会延后刷新，解释了压测 CSV 中温功读数滞后现象）。安全边界归档见第 7 节。
+  - **硬件 Boost 能力动态探测与 UI 门控落地（`LsDRM 1.3.60` `A76210D6` + `LisuanMonitor 1.0.9`，冷启实机验通 ✅）**：`ls_hw_primitives.c` 新增 `ls_gf_query_boost_cap()`（发 `0x00080241`、状态 `0x01` 快速失败、`verify_hw_primitives` **75/75 PASS**）；`LsDRM 1.3.60` 在 `attach()` 对 `device_id == 0x5006` 探测一次并暴露 RO `debug.lsdrm_boost_cap`（不支持或 `-lsboostoff` 时内核拒绝开启 Boost、`sysctl` `134/134` 对称、`NEW_EXT_SYMS=0`）；`LisuanMonitor 1.0.9` 按 `debug.lsdrm_boost_cap`（老内核回退 `0x5006`）条件显隐 `Auto`/`Lock` 按钮与菜单项并自动右对齐双卡按钮。冷启实机验收：`debug.lsdrm_boost_cap=1`、`--ws-preflight` **9/9 PASS (`[WS-5] 1729.7 FPS`)**、`mhb_pf=0 / mhb_cl_ill=0 / resets=0`。
+- [ ] **双卡熔断、超显存换出与孤立回收收口**（2026-12-10/13 实测遗留低优项）
   - `lsdrm_sysctl_fault_clear` 解除熔断状态后，若 PCIe 在线则顺手调用 `lsdrm_arm_slot_irq_locked` 自动重新使能 MSI 中断（当前需额外 `sysctl -w debug.lsdrm_reset=1` 才能从轮询切回 `irq_active=1`）；
-  - 双进程同时高频活跃占用 >11 GiB 显存时，评估在 `restore_bo_from_sysmem_locked` 的 `-ENOMEM` 路径做短暂退让/重试，减少极端超活跃工作集下的 `evict_fails`。
+  - 双进程同时高频活跃占用 >11 GiB 显存时，评估在 `restore_bo_from_sysmem_locked` 的 `-ENOMEM` 路径做短暂退让/重试，减少极端超活跃工作集下的 `evict_fails`；
+  - 长跑观察 `LsAccel 1.1.22` 共享 `IOSurface` 孤立显存回收（`debug.lsaccel_orphan_unpin=7`）累积收益与零回归表现，决定是否由默认 `0` 升为默认开启。
 - [ ] **显示管线既有细项收口**（同 macOS 15 待办）：
   - 切换 Dell 显示器分辨率/缩放时的闪烁排查；
   - `zerocopy=1` 偶发轻微闪烁与重度 WebGL / Safari 视频横线撕裂定位。
 
 ---
 
-## 6. 明确不建议主线推进 / 硬件与闭源 UMD 边界
+## 6. 后续可扩展研究方向（AI / 生态 / 应用兼容 / 底层架构）
+
+> 在 macOS 驱动主线已稳定收官的基础上，以下方向聚焦于 **释放 11.4 GiB 显存 + 260–290 GB/s 带宽实效**、**拓展复杂应用兼容边界** 及 **国产 GPU 底层原创研究**（2026-12-14 归档整理）：
+
+### 6.1 AI 与通用计算生态
+- [ ] **反哺 `llama.cpp`（`ggml-vulkan`）的 7G100 专属微架构调优**
+  - 依托 [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md) 摸清的硅片底牌（纯 `DEVICE_LOCAL` 避开 128 MiB BAR1、`DP4A Q8_0×Q8_1` 实测 `290.1 GB/s`、`FP16` 为 `1× FP32` 速率、5 秒 Watchdog 上限），核查并优化 `ggml-vulkan` 对 `vendor == 0x4c54` 的内存堆分配、`mul_mat_vec` subgroup/`DP4A` 路径，以及 **7G100 (11.4 GiB) + RX 6600 (8 GiB) ≈ 19.4 GiB 双卡 Vulkan** 跑 20B–32B 稠密模型的最佳配比。
+- [ ] **`stable-diffusion.cpp` / ComfyUI 原生 Vulkan 生图实测**
+  - 实测 SDXL / Flux 等扩散模型在 7G100 11.4 GiB Vulkan 1.3 下的实际出图耗时、显存水位与长跑稳定性。
+- [ ] **macOS (`LsDRM`) vs 原生 Ubuntu (`gf.ko`) 同卡跨平台性能横评**
+  - 在同一张 7G100 硬件上对比 macOS 与官方 Linux 驱动的 Vulkan 算力、GDDR6 带宽、PCIe DMA、LLM 推理、3D 帧率与满载降频曲线，量化 macOS 驱动栈的真实开销与反超项。
+
+### 6.2 上层应用、游戏与特性兼容拓展
+- [ ] **CrossOver / GPTK（D3DMetal）运行 Windows DX12 游戏实战排雷**
+  - 验证完整链路 `Windows DX12 → D3DMetal (Metal 3/4) → NVMTLDriver → libvulkan_lisuan → 7G100`，以此高压检验复杂着色器翻译、大纹理、Argument Buffer 与同步原语。
+- [ ] **专业创意软件实机矩阵验证**
+  - 系统测试 DaVinci Resolve（Metal 调色 + VC9000D/E 4K10 HEVC 硬编解闭环）、Final Cut Pro、Blender（Cycles / EEVEE）、Unreal / Unity 编辑器。
+- [ ] **7G100 驱动层光追（`VK_KHR_ray_query` / `acceleration_structure`）隔离摸底**
+  - 7G100 无专用 RT Core，但 `libvulkan_gf.so` 暴露了完整光追扩展；可在单进程离线/离屏条件下做低风险摸底，查明其实现方式与真实吞吐（不强推主线）。
+
+### 6.3 硬核底层逆向与开源技术沉淀
+- [ ] **7G100 TrueGPU 自研 ISA 指令集与 `libSC.so` 编译器分析**
+  - 抓取 `libSC.so` 编译简单 Compute Shader（`vec_add`、`fma`、`subgroupAdd`、`dp4a`）产出的最终 G100 机器码，分析其指令编码、寄存器文件、warp=32 谓词掩码、内存访存与 barrier 语义，探索编写迷你开源 **7G100 ISA 反汇编器**。
+- [ ] **独家硬件实证技术文档沉淀**
+  - 将已实机验证的硬件特性与踩坑记录（6-MHB `22/21` CF/CL 压缩物理映射、128 MiB BAR1 陷阱、ReBAR D3cold 掉电复位、VC9000D/E 12-bank MHB flush、TU `0.23` UV 定点截断等）持续整理入 [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) 或系列技术分享。
+
+---
+
+## 7. 明确不建议主线推进 / 硬件与闭源 UMD 边界
 
 以下特性已通过实机寄存器、反汇编与源码核实受限于 7G100 零售硅片或闭源 UMD，**不作为主线优化目标**：
 
-- **Metal 4 Machine Learning（`MTL4MachineLearningCommandEncoder` / `MTLTensor`）**：7G100 `libvulkan_gf.so` 无 Cooperative Matrix / Tensor 核心扩展，`NVMTLMetal4.m:532,768` 为空实现，强行软模拟无实用价值。
+- **Metal 4 Machine Learning（`MTL4MachineLearningCommandEncoder` / `MTLTensor`）与完整 CUDA/cuBLAS 生态**：7G100 `libvulkan_gf.so` 无 Cooperative Matrix / Tensor 核心扩展（`FP16` 实测 `1× FP32`、`DP4A` 仅 `~3 TOPS`），`NVMTLMetal4.m:532,768` 为空实现；轻量化自定义 CUDA-on-Vulkan 算子（`kudacc-vk`）适合作为驱动回归与定制 kernel 实验工具（见 [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md)），但不具备替代 PyTorch/cuBLAS/Tensor Core 生态的实用价值。
 - **Metal 4 Mesh Shader**：实机确认 `libvulkan_gf.so` 未暴露 `VK_EXT_mesh_shader` 与 `VK_KHR_fragment_shading_rate`。
-- **NVIDIA NGX MetalFX DLSS / 帧生成**：`ls-metal-plugin/src/NVMTLMetalFXDLSS.m` 仅面向 NVIDIA NGX，7G100 不适用（应优先验证上文 Apple 原生 MetalFX Compute 路径）。
+- **NVIDIA NGX MetalFX DLSS / 帧生成**：`ls-metal-plugin/src/NVMTLMetalFXDLSS.m` 仅面向 NVIDIA NGX，7G100 不适用（应优先使用已验通的 Apple 原生 MetalFX Compute 路径）。
 - **VP8 / VP9 硬件解码 & AV1 硬件编码**：实机 VC9000D 寄存器与 `gf_drv_video.so` 反汇编已证实硬件/UMD 均不支持，当前 `H.264 + HEVC (8/10-bit) + AV1` 解码与 `H.264 + HEVC (8/10-bit Main10)` 编码已覆盖全部硬件能力。
+- **MCU 风扇写控制、电压/功耗墙改写与绕过固件降半频保护（2026-12-14 实证划界）**：官方 Windows `LSGKMD.sys 30.0.2260.896` 与 `LisuaneXtremeSoftware.exe` 均未调用 `gf_set_hw_therm_fan_mode`（`mode` 枚举值全栈无文档/无调用点），且未开放功耗/电压调节；持续 5–6 秒满载 FMA 触发的 `GPC ÷ 2` 降频为固件硬件功率/电流保护。严禁盲试风扇写接口、未公开 MCU 写命令、绕过降频保护或读写 SPI Flash；现有 `Auto Boost`（`1836 ↔ 1998 MHz`）即为官方允许的最高安全上限。
 - **跨进程 `IOSurface` 2D Tiled + DCC（阶段 2B）**：已在 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md#L286-L294) 完成安全审计归档，存在 `libvulkan_gf.so` `__assert_fail` 杀 `WindowServer` 与静默花屏风险，主线不启用。
 
 ---
 
-## 7. macOS 26.7.3 专属验收与诊断命令速查
+## 8. macOS 26.7.3 专属验收与诊断命令速查
 
 ```bash
 # 1) 核对 KDK 与 4 份 kext 加载版本/UUID

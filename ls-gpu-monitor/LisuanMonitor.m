@@ -47,6 +47,8 @@ static NSColor *colorForTemp(double t) {
 typedef struct {
     BOOL hasSensors;
     ls_drm_sensors_v1 s;
+    BOOL hasBoostCapSysctl;
+    BOOL boostSupported;
     BOOL hasBoost;
     BOOL boostOn;
     BOOL hasAutoBoost;
@@ -1394,13 +1396,23 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
         readSysctlU32("debug.lsgopfb_conn_mask", &snap.connMask);
     }
 
+    uint32_t boostCapVal = 0;
+    if (readSysctlU32("debug.lsdrm_boost_cap", &boostCapVal)) {
+        snap.hasBoostCapSysctl = YES;
+        snap.boostSupported    = (boostCapVal != 0);
+    } else {
+        /* Backward-compatible fallback for LsDRM <= 1.3.59 (LSGKMD.sys first gate: PCI device_id == 0x5006) */
+        uint32_t devId = snap.hasSensors ? snap.s.device_id : snap.pciDevice;
+        snap.boostSupported = (devId == 0x5006u);
+    }
+
     uint32_t boostVal = 0;
-    if (readSysctlU32("debug.lsdrm_boost", &boostVal)) {
+    if (snap.boostSupported && readSysctlU32("debug.lsdrm_boost", &boostVal)) {
         snap.hasBoost = YES;
         snap.boostOn  = (boostVal != 0);
     }
     uint32_t autoVal = 0, activeVal = 0, swVal = 0;
-    if (readSysctlU32("debug.lsdrm_auto_boost", &autoVal)) {
+    if (snap.boostSupported && readSysctlU32("debug.lsdrm_auto_boost", &autoVal)) {
         snap.hasAutoBoost = YES;
         snap.autoBoostOn  = (autoVal != 0);
         if (readSysctlU32("debug.lsdrm_boost_active", &activeVal)) {
@@ -1725,6 +1737,26 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _boostBtn.hidden      = !hasBoost;
     _autoBoostBtn.hidden  = !hasAuto;
 
+    /* Dynamically right-align visible header capsule buttons so hiding Boost leaves zero empty gap */
+    {
+        CGFloat rightX = _win.contentView.bounds.size.width - 20.0;
+        CGFloat btnY   = _boostBtn.frame.origin.y;
+        if (hasBoost) {
+            NSRect f = NSMakeRect(rightX - 110.0, btnY, 110.0, 22.0);
+            if (!NSEqualRects(_boostBtn.frame, f)) _boostBtn.frame = f;
+            rightX -= 118.0;
+        }
+        if (hasAuto) {
+            NSRect f = NSMakeRect(rightX - 114.0, btnY, 114.0, 22.0);
+            if (!NSEqualRects(_autoBoostBtn.frame, f)) _autoBoostBtn.frame = f;
+            rightX -= 122.0;
+        }
+        if (showGpuToggle) {
+            NSRect f = NSMakeRect(rightX - 126.0, btnY, 126.0, 22.0);
+            if (!NSEqualRects(_gpuToggleBtn.frame, f)) _gpuToggleBtn.frame = f;
+        }
+    }
+
     if (hasBoost) {
         _boostBtn.enabled  = !controlsLocked;
         NSString *title = _boostBusy ? @"切换中…"
@@ -1862,6 +1894,9 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
 - (void)toggleBoostAction:(id)sender {
     (void)sender;
     if (![self canTriggerControlAction]) return;
+    if (_hasLastSnap && !_lastSnap.boostSupported) return;
+    uint32_t cap = 0;
+    if (readSysctlU32("debug.lsdrm_boost_cap", &cap) && cap == 0) return;
     uint32_t cur = 0;
     if (!readSysctlU32("debug.lsdrm_boost", &cur)) return;
     [self applySysctlToggle:"debug.lsdrm_boost" target:(cur ? 0 : 1) failTitle:@"切换 Boost Lock 失败"];
@@ -1870,6 +1905,9 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
 - (void)toggleAutoBoostAction:(id)sender {
     (void)sender;
     if (![self canTriggerControlAction]) return;
+    if (_hasLastSnap && !_lastSnap.boostSupported) return;
+    uint32_t cap = 0;
+    if (readSysctlU32("debug.lsdrm_boost_cap", &cap) && cap == 0) return;
     uint32_t cur = 0;
     if (!readSysctlU32("debug.lsdrm_auto_boost", &cur)) return;
     [self applySysctlToggle:"debug.lsdrm_auto_boost" target:(cur ? 0 : 1) failTitle:@"切换自动动态 Boost 失败"];
@@ -2970,7 +3008,9 @@ static int runCliOnce(void) {
             printf("Voltage      : Engine %u mV, SoC %u mV\n",
                    snap.s.engine_voltage_mv, snap.s.soc_voltage_mv);
             const char *boostCli = "";
-            if (snap.hasBoost || snap.hasAutoBoost) {
+            if (!snap.boostSupported) {
+                boostCli = " [Boost=N/A]";
+            } else if (snap.hasBoost || snap.hasAutoBoost) {
                 if (snap.boostOn) boostCli = " [Boost=LOCK]";
                 else if (snap.hasAutoBoost && snap.autoBoostOn) boostCli = snap.boostActive ? " [Boost=AUTO:ON]" : " [Boost=AUTO:IDLE]";
                 else boostCli = " [Boost=OFF]";

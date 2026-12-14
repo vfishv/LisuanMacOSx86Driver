@@ -45,10 +45,11 @@ static int      g_rec_c = 0;
 static uint8_t *g_mmio_base = (uint8_t *)0x10000000ULL;
 static uint32_t g_fake_read_seq = 0;
 static uint32_t g_fake_read_or_mask = 0;
+static uint32_t g_fake_mbox_status = 0;
 
 static uint32_t rec_r32(const volatile uint8_t *addr) {
     uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
-    uint32_t val = (off == 0x22e004u) ? 0u : ((0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8)) | g_fake_read_or_mask);
+    uint32_t val = (off == 0x22e004u) ? g_fake_mbox_status : ((0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8)) | g_fake_read_or_mask);
     if (g_rec_c) {
         if (g_nlog_c < MAX_LOG) g_log_c[g_nlog_c++] = (mmio_ev){ 0, off, val };
     } else {
@@ -650,6 +651,57 @@ int main(void) {
             g_nlog_c = 0; g_rec_c = 1;
             ls_gf_set_boost_lock(fake_mmio, 0u);
             check_mmio("ls_gf_set_boost_lock (OFF: arg0=0, LSGKMD.sys)");
+        }
+
+        /* 9b. ls_gf_query_boost_cap (LSGKMD.sys 0x140010d68..0x140010df6 & 0x140014e29..0x140014e75) */
+        {
+            uint32_t w0[6] = { 9u, 9u, 9u, 9u, 9u, 9u };
+            static const mmio_ev exp_cap0[10] = {
+                { 1, 0x22e000u, 0x00080241u },
+                { 1, 0x22e004u, 0x000000ffu },
+                { 1, 0x22e080u, 0x00000001u },
+                { 0, 0x22e004u, 0x00000000u },
+                { 0, 0x22e008u, 0x1234e008u },
+                { 0, 0x22e00cu, 0x1234e10cu },
+                { 0, 0x22e010u, 0x1234e210u },
+                { 0, 0x22e014u, 0x1234e314u },
+                { 0, 0x22e018u, 0x1234e418u },
+                { 0, 0x22e01cu, 0x1234e51cu },
+            };
+            g_fake_mbox_status = 0u; g_fake_read_or_mask = 0u; g_fake_read_seq = 0u;
+            g_nlog_ref = 10; memcpy(g_log_ref, exp_cap0, sizeof exp_cap0);
+            g_nlog_c = 0; g_rec_c = 1;
+            int rc0 = ls_gf_query_boost_cap(fake_mmio, w0);
+            check_mmio("ls_gf_query_boost_cap (MMIO trace, unit=0x41 func=0x02)");
+            int exp_rc0 = 0;
+            check_bytes("ls_gf_query_boost_cap (word5 bit0=0 -> rc=0)", &exp_rc0, sizeof exp_rc0, &rc0, sizeof rc0);
+
+            uint32_t w1[6] = { 0 };
+            g_fake_mbox_status = 0u; g_fake_read_or_mask = 1u; g_fake_read_seq = 0u;
+            g_nlog_c = 0; g_rec_c = 1;
+            int rc1 = ls_gf_query_boost_cap(fake_mmio, w1);
+            g_fake_read_or_mask = 0u;
+            int exp_rc1 = 1;
+            check_bytes("ls_gf_query_boost_cap (word5 bit0=1 -> rc=1)", &exp_rc1, sizeof exp_rc1, &rc1, sizeof rc1);
+
+            static const mmio_ev exp_rej[4] = {
+                { 1, 0x22e000u, 0x00080241u },
+                { 1, 0x22e004u, 0x000000ffu },
+                { 1, 0x22e080u, 0x00000001u },
+                { 0, 0x22e004u, 0x00000001u },
+            };
+            g_fake_mbox_status = 1u; g_fake_read_seq = 0u;
+            g_nlog_ref = 4; memcpy(g_log_ref, exp_rej, sizeof exp_rej);
+            g_nlog_c = 0; g_rec_c = 1;
+            int rcr = ls_gf_query_boost_cap(fake_mmio, w0);
+            g_fake_mbox_status = 0u;
+            check_mmio("ls_gf_query_boost_cap (status=1 fast-reject MMIO trace)");
+            int exp_rcr = -2;
+            check_bytes("ls_gf_query_boost_cap (status=1 -> rc=-2)", &exp_rcr, sizeof exp_rcr, &rcr, sizeof rcr);
+
+            int rcn = ls_gf_query_boost_cap(NULL, w0);
+            int exp_rcn = -1;
+            check_bytes("ls_gf_query_boost_cap (NULL mmio -> rc=-1)", &exp_rcn, sizeof exp_rcn, &rcn, sizeof rcn);
         }
 
         /* 10. ls_gf_msi_sync_mmio bit-for-bit vs gf_msi_init (misc.dis:0x510..0x6cc) + bounded timeout */
