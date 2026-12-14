@@ -15,7 +15,7 @@
 | **FP32 通用算力 + 显存带宽** | **`11.28 TFLOPS` FP32 + `244–260 GB/s` 带宽**（量化最高 `290 GB/s`） | 算力对标 **GTX 1080 Ti / RTX 2080 Super**；有效带宽对标 **RTX 4060 ~ 85% RTX 3060 12GB**，**领先同机 RX 6600 约 +25%–33%** |
 | **实战 FP32 矩阵乘（手写双缓冲）** | **`4.18–4.41 TFLOPS`**（`SGEMM 2048³`） | **GTX 1660 Super / 接近 RTX 2060 非 Tensor FP32**，**已追平/反超同代码 RX 6600 (`3.84–4.22 TF`)** |
 | **3D 图形 / 桌面 / 视频硬编解** | **Geekbench 7 Metal `12010`** · 4K@120Hz+2K@60Hz · 4K10 HEVC/AV1 硬解 & 4K10 HEVC 硬编 | 日常 macOS 桌面与 4K 视频剪辑/硬编解流畅可用（不支持 VP8/VP9 硬解与 AV1 硬编） |
-| **AI 推理 / 量化 Prefill** | **无 Tensor Core** · FP16 实测 **1× FP32 速 (`10.7 TF`)** · **INT8 `DP4A` 已原生解锁 (`38.68 TOPS` @ 1836 MHz)** | 量化 LLM Prefill 实测 `q8_0` **`4.64 TF` (`168×`)** / `q5_K` **`3.34 TF` (`128×`)** / `q6_K` **`3.03 TF`** / `q4_0` **`1.58 TF` (`58×`)**，大幅缩小与中端 RTX 卡的 Prefill 差距 |
+| **AI 推理 / 量化 Prefill & Decode** | **无 Tensor Core** · FP16 **1× FP32 速 (`10.7 TF`)** · **INT8 `DP4A` 原生解锁 (`38.68 TOPS` @ `1836 MHz`)** + `llama.cpp` 7G100 专属调优 | `Auto Boost 1998 MHz` 下量化 Prefill 达 `q8_0` **`5.21 TF`** / `q4_0` **`4.95 TF`** / `q4_K` **`4.59 TF` (`176×`)** / `q5_K` **`4.25 TF`** / `iq4_nl` **`4.09 TF`** / `q6_K` **`3.66 TF`**；`n=1` Decode `q4_0` **`531 GF`** / `q4_K` **`419 GF`** / `q8_0` **`398 GF` (`212 GB/s`)** |
 
 ---
 
@@ -26,7 +26,7 @@
 | 核心频率 / GL2 缓存频率 | 常规 **`1836 MHz / 738 MHz`** · Auto Boost **`1998 MHz / 864 MHz`** | `LsDRM` 滞回自动调频（`Ring0 >= 50%` 持续 `>= 200 ms` 升频，官方 Windows 唯一开放提频档位）；连续烤 48 CU 满载 FMA 超过 5–6 秒会触发固件 `GPC ÷ 2`（`999 / 904 MHz`）功率/电流保护（桌面/带宽/LLM Decode 不触发）；MCU 温功传感器约 10–15 s 低频批量刷新 |
 | PCIe 链路 | **PCIe Gen4 ×16**（`lnksta=1104`） | 物理链路满宽；单次 64 MB `cudaMemcpy` H2D `7.7 GB/s` / D2H `3.7 GB/s` |
 | 显存堆结构（3 个 Heap） | **Heap 0**：`128 MiB` BAR1（`DEVICE_LOCAL \| HOST_VISIBLE`）<br>**Heap 1**：`11,579 MiB` 独占 GDDR6（纯 `DEVICE_LOCAL`）<br>**Heap 2**：`32,768 MiB` SysMem | **关键坑点**：分配 GPU 缓冲必须避开 128 MiB BAR1，优先纯 `DEVICE_LOCAL`，否则溢出到 SysMem 带宽暴跌至 `15 GB/s` |
-| Subgroup / Shared Memory | **`subgroupSize = 32`**，`ops = 0xff`（`arith`/`shuffle`/`ballot`/`quad` 全支持）；`maxSharedMem = 32,768 B` | 与 NVIDIA CUDA warp=32 同宽；支持原生 `subgroupShuffleDown` 与 `subgroupAdd` |
+| Subgroup / Shared Memory | **`subgroupSize = 32`**，`ops = 0xff`（`arith`/`shuffle`/`ballot`/`quad` 全支持）；`maxSharedMem = 32,768 B` | 与 NVIDIA warp=32 同宽，但 **ISA 实证无硬件并行跨通道洗牌指令**（仅标量 `MOVLN`）：`subgroupAdd` 展开为 ~180 条串行指令、`subgroupShuffle` 退化为 32 轮瀑布循环，归约算子优先走 Shared Memory（[llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch) 令 `n=1` Decode 提速 `+15%–61%`） |
 | Vulkan 1.2 / 1.3 计算扩展 | ✅ `shaderFloat16`、`shaderInt8`、`storageBuffer8BitAccess`、`storageBuffer16BitAccess`、`shaderIntegerDotProduct`、`bufferDeviceAddress`、`push_descriptor`<br>❌ 无 `VK_KHR_cooperative_matrix` | 确认无硬件矩阵核心扩展；支持原生 8-bit/16-bit 显存加载与 64-bit GPU 地址 |
 | 队列族 | `QF 0`（图形+计算×8）、`QF 1`（DMA×8）、`QF 2`（异步计算×8） | 当前 macOS `LsDRM` 用户态提交统一走 **Ring0（`QF 0`）**，内核内部拷贝走 **Ring1 GCE** |
 
@@ -39,8 +39,8 @@
 | 基准项 | **Lisuan 7G100 (`1998 MHz`)** | **同机 AMD RX 6600 (MoltenVK)** | 说明 |
 |---|---:|---:|---|
 | **FP32 峰值 FMA ALU** (`17.18 GF`) | **`11.22–11.28 TFLOPS`** | `4.46 TFLOPS`\* | 双倍工作量线性验通，硬件自动融合 FMA |
-| **FP16 峰值 `f16vec2` ALU** (`17–34 GF`) | **`10.14–10.66 TFLOPS`** | — | **实测 1× FP32 速率**（ISA 实证：`libSC.so` 无 `f16` 寄存器类，软提升至 32-bit `MAD`；省显存/带宽，不翻倍 ALU） |
-| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) | **`3.20 TOPS`**（原厂软件展开）<br>**`38.68 TOPS`**（**已上线原生 `DP4A`** @ `1836 MHz`） | — | **`libvulkan_lisuan.dylib` 已生产级透明接通**：开启 `has_sdot_4x8`/`has_udot_4x8` + `emit_alu` 映射 `dx.op.tertiary.i32(163/164)` + `VK_KHR_shader_integer_dot_product` 声明（`llama.cpp` `int dot: 1`），并修复 `libSC.so` `shl i16` 误编译（解锁 `Q6_K`）；常规 `1836 MHz` 实测 **`38.68 TOPS`**（**`12.1×`**，`bad=0`），`llama.cpp` `n=512` Prefill 达 `q8_0` **`4.64 TF` (`168×`)**、`q5_K` **`3.34 TF` (`128×`)**、`iq4_nl` **`3.32 TF`**、`q6_K` **`3.03 TF`**、`q4_0` **`1.58 TF` (`58×`)**、`q4_K` **`0.61 TF` (`23.5×`)**；`LS_VK_DISABLE_HW_DP4A=1` 一键回退 |
+| **FP16 峰值 `f16vec2` ALU** (`17–34 GF`) | **`10.14–10.66 TFLOPS`** | — | **实测 1× FP32 速率**（ISA 铁证：`G100TargetLowering` 把 `v2f16` 绑定到 2 个 32-bit `F32` CRF、`FMA.hp` 仅单标量 16-bit 精度、`mapDot2AddHalfInsts` 显式转 FP32 FMA 且 `libSC.so` 0 处生成 `0x0e DP2A`；仅省显存/带宽，无 2× FP16 ALU） |
+| **INT8 `DP4A` 峰值** (`dotPacked4x8EXT`) & `llama.cpp` MMQ | **`3.20 TOPS`**（原厂软件展开）<br>**`38.68 TOPS`**（**原生 `DP4A`** @ `1836 MHz`）<br>**`4.59–5.21 TFLOPS`**（`llama.cpp` `n=512` @ `Auto Boost 1998 MHz`） | — | **`libvulkan_lisuan.dylib` 生产级透明接通 + [llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)（15 行 `0x4c54` 专属调优）**：① 常规 `1836 MHz` 标准 `dotPacked4x8EXT` 实测 **`38.68 TOPS` (`12.1×`, `bad=0`)**，并修复 `libSC.so` `shl i16` 误编译（解锁 `Q6_K`）；② 禁掉撞 `MaxCrf=190` 墙致 329–539 次溢写的 `128×128` `L` 瓦片后，`Auto Boost 1998 MHz` 同频 A/B 下 `n=512` Prefill 达 `q4_K` **`0.57 → 4.29–4.59 TF` (`+7.5×–8.0×`, 较原厂 `164–176×`)**、`q4_0` **`1.71 → 4.74–4.95 TF` (`+2.8×–2.9×`)**、`q8_0` **`5.21 TF`**、`q5_K` **`4.25 TF`**、`iq4_nl` **`4.09 TF`**、`q6_K` **`3.66 TF`**；③ `mul_mat_vec` 切回 SHMEM 归约并设 2 行/warp 后，同频 `n=1` Decode 全面反超原厂（`q4_0` **`531.4 GF` `+37.5%`**、`q4_K` **`401.5–419.4 GF` `+51%–61%`**、`q5_K` **`339.3 GF` `+37.6%`**、`q8_0` **`398.3 GF` `212 GB/s`**）；全量回归 **`1,505/1,505` PASS**，`LS_VK_DISABLE_HW_DP4A=1` 一键回退 |
 | **GDDR6 显存复制** (`float4 Copy`, 128 MB RW) | **`244.4 GB/s`** (`0.549 ms`) | `195.2 GB/s` (`0.688 ms`) | **7G100 快 +25%** |
 | **GDDR6 STREAM Triad** (`float1`, 192 MB RW) | **`231.9–232.9 GB/s`** | `198.0 GB/s` | **7G100 快 +18%** |
 | **LLM FP32 GEMV** (`4096×4096`, `KUstream`) | **`259.9 GB/s`** (`0.258 ms/op`) | `195.5 GB/s` (`0.343 ms/op`) | **7G100 快 +33%** |
@@ -48,7 +48,7 @@
 | **VK 1.3 原生 `DP4A` `Q8_0×Q8_1`** (`4096²`) | **`290.1 GB/s`** (`0.065 ms/op`) | — | 误差 `3.1e-5`，触及 GDDR6 + GL2 缓存上限 |
 | **纯 CUDA 原生 144B GGUF `Q4_K`** (`4096²`) | **`106.0–107.9 GB/s`** (`0.088 ms/op`) | `121.6–125.2 GB/s` (`0.076 ms/op`) | 误差 `1.2e-4`，零改动 GGUF 磁盘格式 |
 | **实战矩阵乘 `SGEMM 2048³`** (`db16 swz`, 32 KB SMEM) | **`4.18–4.41 TFLOPS`** (`3.89 ms`) | `3.84–4.22 TFLOPS` (`4.07 ms`) | 误差 `5.0e-9`，**反超同代码 RX 6600**；按 ISA 改写为 **Warp-Tiled 零 Bank 冲突 + `As` 向量读** 后，仅在常规 `1836 MHz` 即达 **`4.40 TFLOPS`**（较基线 `4.01 TF` **+9.7%** 峰值 / **+13.4%** 均值，`err=0.0`） |
-| **`rmsnorm 64×4096`** (`×50 KUstream`) | **`30.8–36.6 µs/op`** (`58–69 GB/s`) | `12.2–13.6 µs/op` (`155–174 GB/s`) | — |
+| **`rmsnorm 64×4096`** (`×50 KUstream`) | **`30.8–36.6 µs/op`** (`58–69 GB/s`) | `12.2–13.6 µs/op` (`155–174 GB/s`) | ISA 实证根因：kernel 用 `__shfl_down_sync`，7G100 无硬件并行洗牌，编译为 5 轮×32 迭代串行 `MOVLN` 瀑布循环（换 Shared Memory 归约即可消除） |
 | **PCIe `cudaMemcpy` H2D / D2H** (`64 MB`) | **`7.13–7.70 / 3.69 GB/s`** | `6.21 / 5.91 GB/s` | 7G100 走单次 64 MB 大 DMA；RX 6600 走 8 MB 乒乓流水 |
 | **Kernel 发射延迟**（批提交 / 同步往返） | **`5.2 µs` / `76–90 µs`** | `1.8 µs` / `118.7 µs` | 同步往返 7G100 低于 MoltenVK |
 

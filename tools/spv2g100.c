@@ -40,9 +40,18 @@ int main(int argc, char **argv) {
     const char *out_bin  = argv[2];
     uint32_t    nbind    = (argc >= 4) ? (uint32_t)atoi(argv[3]) : 4u;
     uint32_t    pc_bytes = (argc >= 5) ? (uint32_t)atoi(argv[4]) : 64u;
-    uint32_t    spec[3]  = {0, 0, 0};
-    if (argc >= 6 && strchr(argv[5], ',')) {
-        sscanf(argv[5], "%u,%u,%u", &spec[0], &spec[1], &spec[2]);
+    uint32_t    spec[16] = {0};
+    uint32_t    nspec    = 0;
+    if (argc >= 6 && argv[5][0]) {
+        const char *p = argv[5];
+        while (*p && nspec < 16) {
+            char *end = NULL;
+            unsigned long v = strtoul(p, &end, 0);
+            if (end == p) break;
+            spec[nspec++] = (uint32_t)v;
+            if (*end == ',') p = end + 1;
+            else break;
+        }
     }
     const char *entry    = (argc >= 7) ? argv[6] : "main";
 
@@ -194,10 +203,13 @@ int main(int argc, char **argv) {
     VkPipelineLayout pl = VK_NULL_HANDLE;
     p_vkCreatePipelineLayout(dev, &plci, NULL, &pl);
 
-    VkSpecializationMapEntry sentries[3] = { {0, 0, 4}, {1, 4, 4}, {2, 8, 4} };
+    VkSpecializationMapEntry sentries[16];
+    for (uint32_t i = 0; i < nspec; i++) {
+        sentries[i] = (VkSpecializationMapEntry){ i, i * 4u, 4u };
+    }
     VkSpecializationInfo sinfo = {
-        .mapEntryCount = 3, .pMapEntries = sentries,
-        .dataSize = sizeof(spec), .pData = spec,
+        .mapEntryCount = nspec, .pMapEntries = sentries,
+        .dataSize = nspec * 4u, .pData = spec,
     };
     VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -208,7 +220,7 @@ int main(int argc, char **argv) {
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = sm,
             .pName = entry,
-            .pSpecializationInfo = (spec[0] > 0) ? &sinfo : NULL,
+            .pSpecializationInfo = (nspec > 0) ? &sinfo : NULL,
         },
         .layout = pl,
     };

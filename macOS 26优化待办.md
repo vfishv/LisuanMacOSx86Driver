@@ -305,8 +305,11 @@
 > 在 macOS 驱动主线已稳定收官的基础上，以下方向聚焦于 **释放 11.4 GiB 显存 + 260–290 GB/s 带宽实效**、**拓展复杂应用兼容边界** 及 **国产 GPU 底层原创研究**（2026-12-14 归档整理）：
 
 ### 6.1 AI 与通用计算生态
-- [ ] **反哺 `llama.cpp`（`ggml-vulkan`）的 7G100 专属微架构调优**
-  - 依托 [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md) 摸清的硅片底牌（纯 `DEVICE_LOCAL` 避开 128 MiB BAR1、`DP4A Q8_0×Q8_1` 实测 `290.1 GB/s`、`FP16` 为 `1× FP32` 速率、5 秒 Watchdog 上限），核查并优化 `ggml-vulkan` 对 `vendor == 0x4c54` 的内存堆分配、`mul_mat_vec` subgroup/`DP4A` 路径，以及 **7G100 (11.4 GiB) + RX 6600 (8 GiB) ≈ 19.4 GiB 双卡 Vulkan** 跑 20B–32B 稠密模型的最佳配比。
+- [x] **反哺 `llama.cpp`（`ggml-vulkan`）的 7G100 专属微架构调优与原生硬件 `DP4A` 解锁（2026-12-14/15 已落地验收 ✅）**
+  - **ICD 层透明解锁硬件 `DP4A`**：[ls_vk_icd.c](ls-vk-bridge/ls_vk_icd.c)（`UUID=A0221C78-33C3-352D-B0D1-2CD879607D85`）开启 `has_sdot_4x8`/`has_udot_4x8`、直译 `dx.op.tertiary.i32(163/164)`、修复 `libSC.so` `G100HpCvt` `shl i16` 误编译（解锁 `Q6_K`）并声明 `VK_KHR_shader_integer_dot_product`（`llama.cpp` 自动 `int dot: 1`，`LS_VK_DISABLE_HW_DP4A=1` 一键回退），常规 `1836 MHz` 标准 `dotPacked4x8EXT` 从 `3.20 → 38.68 TOPS`（`12.1×`, `bad=0`）。
+  - **`llama.cpp` 15 行 `vendor == 0x4c54` 专属补丁（[patches/llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch)）**：① 关闭撞 `MaxCrf=190` 墙致 329–539 次 `LDPI/STPI` 溢写的 MMQ `L` 瓦片（改走 0 溢写 `M` 瓦片）；② 在 `mul_mat_vec`/`mul_mat_vec_q8_1`/`mul_mat_vec_p021` 关闭会展开 64–180 条串行 `MOVLN` 的 subgroup 归约改走 SHMEM；③ 设 `rm_stdq=rm_stdq_int=rm_kq_int=2`。
+  - **实机同频 A/B 验收（`Auto Boost 1998 MHz`）**：`n=512` Prefill 达 `q4_K` **`0.57 → 4.29–4.59 TF`（`+7.5×–8.0×`，较原厂 `164–176×`）**、`q4_0` **`1.71 → 4.74–4.95 TF`（`+2.8×–2.9×`）**、`q8_0` **`5.21 TF`**、`q5_K` **`4.25 TF`**、`iq4_nl` **`4.09 TF`**、`q6_K` **`3.66 TF`**；`n=1` Decode 全面提速并反超原厂（`q4_0` **`531.4 GF` `+37.5%`**、`q4_K` **`401.5–419.4 GF` `+51%–61%`**、`q5_K` **`339.3 GF` `+37.6%`**、`q8_0` **`398.3 GF` `212 GB/s`**）；全量回归 **`1,505/1,505` PASS**（`1092 MUL_MAT` + `407 MUL_MAT_ID` + `6 FLASH_ATTN_EXT`），`lsdrm_faulted=0 / mhb_pf=0 / mhb_cl_ill=0`。
+  - *后续可选*：实测真实 GGUF 端到端 `llama-bench`（含 **7G100 11.4 GiB + RX 6600 8 GiB ≈ 19.4 GiB 双卡 Vulkan** 跑 20B–32B 模型配比）。
 - [ ] **`stable-diffusion.cpp` / ComfyUI 原生 Vulkan 生图实测**
   - 实测 SDXL / Flux 等扩散模型在 7G100 11.4 GiB Vulkan 1.3 下的实际出图耗时、显存水位与长跑稳定性。
 - [ ] **macOS (`LsDRM`) vs 原生 Ubuntu (`gf.ko`) 同卡跨平台性能横评**
@@ -321,8 +324,8 @@
   - 7G100 无专用 RT Core，但 `libvulkan_gf.so` 暴露了完整光追扩展；可在单进程离线/离屏条件下做低风险摸底，查明其实现方式与真实吞吐（不强推主线）。
 
 ### 6.3 硬核底层逆向与开源技术沉淀
-- [ ] **7G100 TrueGPU 自研 ISA 指令集与 `libSC.so` 编译器分析**
-  - 抓取 `libSC.so` 编译简单 Compute Shader（`vec_add`、`fma`、`subgroupAdd`、`dp4a`）产出的最终 G100 机器码，分析其指令编码、寄存器文件、warp=32 谓词掩码、内存访存与 barrier 语义，探索编写迷你开源 **7G100 ISA 反汇编器**。
+- [x] **7G100 TrueGPU 自研 ISA 指令集与 `libSC.so` 编译器分析（2026-12-14/15 已落地工具链并完成全量审计 ✅）**
+  - 已构建纯离线工具链 [tools/spv2g100.c](tools/spv2g100.c)（支持最多 16 路 spec constant）+ [tools/pe_asmlang.c](tools/pe_asmlang.c) + [tools/g100-disasm.sh](tools/g100-disasm.sh)，完整提取 7G100 全部 64 条硬件 ALU opcode、`256-CRF / 8-warp` 占用率公式、`gScConfig` 全部 126 个编译器开关（含 `MaxCrf=190`、`EnableUseSMMapWave=0`），并一举坐实 FP16 1× 封口、硬件 `DP4A` 12× 解锁、无并行 Warp Shuffle（串行 `MOVLN`）以及 `libSC.so` `tryMapDp4aX2Rpt3Pattern + 0x5abf99` `UseList==NULL` 潜在空指针缺陷；全部结论已同步沉淀入 [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) 与 [Lisuan-7G100-性能总览.md](Lisuan-7G100-性能总览.md)。
 - [ ] **独家硬件实证技术文档沉淀**
   - 将已实机验证的硬件特性与踩坑记录（6-MHB `22/21` CF/CL 压缩物理映射、128 MiB BAR1 陷阱、ReBAR D3cold 掉电复位、VC9000D/E 12-bank MHB flush、TU `0.23` UV 定点截断等）持续整理入 [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) 或系列技术分享。
 
@@ -332,7 +335,7 @@
 
 以下特性已通过实机寄存器、反汇编与源码核实受限于 7G100 零售硅片或闭源 UMD，**不作为主线优化目标**：
 
-- **Metal 4 Machine Learning（`MTL4MachineLearningCommandEncoder` / `MTLTensor`）与完整 CUDA/cuBLAS 生态**：7G100 `libvulkan_gf.so` 无 Cooperative Matrix / Tensor 核心扩展（`FP16` 实测 `1× FP32`、`DP4A` 仅 `~3 TOPS`），`NVMTLMetal4.m:532,768` 为空实现；轻量化自定义 CUDA-on-Vulkan 算子（`kudacc-vk`）适合作为驱动回归与定制 kernel 实验工具（见 [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md)），但不具备替代 PyTorch/cuBLAS/Tensor Core 生态的实用价值。
+- **Metal 4 Machine Learning（`MTL4MachineLearningCommandEncoder` / `MTLTensor`）与完整 CUDA/cuBLAS 生态**：7G100 `libvulkan_gf.so` 无 Cooperative Matrix / Tensor 核心扩展（ISA 已坐实 `FP16` 仅 `1× FP32` 速、无 `DP2A` 生成，仅 INT8 `DP4A` 可在 Vulkan 侧以 `38.68 TOPS` 加速量化推理），`NVMTLMetal4.m:532,768` 为空实现；轻量化自定义 CUDA-on-Vulkan 算子（`kudacc-vk`）适合作为驱动回归与定制 kernel 实验工具（见 [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md)），但不具备替代 PyTorch/cuBLAS/Tensor Core 生态的实用价值。
 - **Metal 4 Mesh Shader**：实机确认 `libvulkan_gf.so` 未暴露 `VK_EXT_mesh_shader` 与 `VK_KHR_fragment_shading_rate`。
 - **NVIDIA NGX MetalFX DLSS / 帧生成**：`ls-metal-plugin/src/NVMTLMetalFXDLSS.m` 仅面向 NVIDIA NGX，7G100 不适用（应优先使用已验通的 Apple 原生 MetalFX Compute 路径）。
 - **VP8 / VP9 硬件解码 & AV1 硬件编码**：实机 VC9000D 寄存器与 `gf_drv_video.so` 反汇编已证实硬件/UMD 均不支持，当前 `H.264 + HEVC (8/10-bit) + AV1` 解码与 `H.264 + HEVC (8/10-bit Main10)` 编码已覆盖全部硬件能力。
