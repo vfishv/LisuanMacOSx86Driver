@@ -1,6 +1,6 @@
 # Lisuan LX 7G100 — macOS 26 (Tahoe) 优化与待办清单
 
-> **创建日期**：2026-12-08（最近更新：2026-12-14）  
+> **创建日期**：2026-12-08（最近更新：2026-12-15）  
 > **实机验证环境**：**macOS 26.7.3 Tahoe**（Build `25G342`，Darwin `25.6.0`，`xnu-12377.161.15.701.48~2/RELEASE_X86_64`，由 `26.5.2 / 25F84` 在线升级直通，APFS `Sealed: Yes`）· **Xcode 26.6 (`17F113`)** · **`MacOSX26.5.sdk` (`25F70`)** · **Apple Clang `21.0.0`** · **`KDK_26.7.3_25G342.kdk`**  
 > **基准提交**：`390b872`（`main`）  
 > **关联文档**：[Lisuan-7G100-性能总览.md](Lisuan-7G100-性能总览.md) · [Lisuan-CUDA-kudacc-验证报告.md](Lisuan-CUDA-kudacc-验证报告.md) · [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) · [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) · [README.md](README.md) · [how2Build.md](how2Build.md)
@@ -322,8 +322,13 @@
 ### 6.2 上层应用、游戏与特性兼容拓展
 - [ ] **CrossOver / GPTK（D3DMetal）运行 Windows DX12 游戏实战排雷**
   - 验证完整链路 `Windows DX12 → D3DMetal (Metal 3/4) → NVMTLDriver → libvulkan_lisuan → 7G100`，以此高压检验复杂着色器翻译、大纹理、Argument Buffer 与同步原语。
-- [ ] **专业创意软件实机矩阵验证**
-  - 系统测试 DaVinci Resolve（Metal 调色 + VC9000D/E 4K10 HEVC 硬编解闭环）、Final Cut Pro、Blender（Cycles / EEVEE）、Unreal / Unity 编辑器。
+- [ ] **专业创意软件实机矩阵验证（Blender 5.2.1 原生双击 + Workbench + EEVEE 已全通 ✅，其余待测）**
+  - **✅ Blender 5.2.1 LTS（2026-12-15 实机全通：原生双击启动 + Workbench + EEVEE，零 GPU Hang / 零内核故障）**：
+    - **金属驱动层**（`e976834`、`fbc370e`，`NVMTLDriver 850D78DE`）：① 修复 [nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c) 间接绘制步长（`sizeof(VkDrawIndirectCommand)` / `sizeof(VkDrawIndexedIndirectCommand)`）、`DRAW_INDIRECT`/`VERTEX_INPUT` 同步屏障（含提交前清零屏障与 RenderPass 外部依赖）及 `nvmtl_snapshot_set_c` 的 `last_tex_lim[2]` 复用防护，根治 Workbench 首帧 Submit #81 Ring0 GPU hang；② 在 [NVMTLDevice.m](ls-metal-plugin/src/NVMTLDevice.m) 的 `-[NVMTLDevice name]` 中通过 `dladdr` 仅对 Blender 的 `supports_barycentric_whitelist()` 放行 `"AMD "` 前缀，同时保持 `supportsShaderBarycentricCoordinates = NO` 及系统/日志原样显示 `Lisuan 7G100 Series`，免 `DYLD_INSERT_LIBRARIES` 支持直接双击 `/Applications/Blender.app` 启动；
+    - **Vulkan ICD / `libSC.so` 编译器层**（`2bd3ff5`，[ls_vk_icd.c](ls-vk-bridge/ls_vk_icd.c) `patch_libvulkan_upcast_phis32`，`LS_VK_DISABLE_PHI32_UPCAST=1` 可回退）：将 `nir_to_dxil + 0x3b1` 调用 `dxil_nir_lower_upcast_phis(nir, 16)` 改为 `32`（保留 `Disable16BitHP = 0`），根治 EEVEE `_eevee_shadow_tilemap_bounds_comp` 在 `libSC.so + 0x439c1c` 触发 `%205 = phi i16` `SIGABRT (EXIT=134)`；
+    - **AIR→SPIR-V 转译器层**（[patches/translator-blender-workbench-eevee.patch](patches/translator-blender-workbench-eevee.patch)，`libnvmtl_translate FF3D97FA`）：合入 6 项通用修复（`core_inst.rs` `emit_load` 对称恢复 `local_pointer_field_loads`、`table_ubo.rs` `TABLE_ENTRIES 64→192` 消除 bindless 越界、`inline.rs` 保留 LLVM 19+ `splat (...)` 常量及单返回值内联同时改写 `before` 块、`atomic.rs`/`fetch_coord.rs` 支持纹理原子可选 texel `offset`、`memcpy_memset.rs` `emit_leaf_memcpy` 支持可恢复 `local_pointer_field_loads` 并跳过 0 索引中间链）；离线 511/511 缓存 Blender 着色器 `spirv-val` 全通（`FAIL=0, OOB=0`），5 个 EEVEE 修复着色器 `LS_VK_MOCK=1` 编译全通；
+    - **实机验收（macOS `26.7.3` + 7G100，原生无环境变量）**：Workbench 4K（`3840×1944`）5 帧热渲染均速 `355 ms/frame`，1280×720 同进程 Workbench（`2.26 s`）→ EEVEE 16 TAA（`5.40 s`）连续渲染画面精确；EEVEE 32 TAA 1280×720 PBR 金属球 + 粗糙度立方体 + 地面 Virtual Shadow Map 投射阴影**热帧 `0.66 s`**；全程 `BLENDER_EXIT=0`、`debug.lsdrm_reset_count` 增量 **`+0`**、`mhb_pf=0`。（注：Cycles Metal GPU 路径追踪属独立 `ccl::MetalDevice` 管线尚未实测，默认 CPU Cycles 不受影响。）
+  - **待测**：DaVinci Resolve（Metal 调色 + VC9000D/E 4K10 HEVC 硬编解闭环）、Final Cut Pro、Blender Cycles Metal GPU、Unreal / Unity 编辑器。
 - [ ] **7G100 驱动层光追（`VK_KHR_ray_query` / `acceleration_structure`）隔离摸底**
   - 7G100 无专用 RT Core，但 `libvulkan_gf.so` 暴露了完整光追扩展；可在单进程离线/离屏条件下做低风险摸底，查明其实现方式与真实吞吐（不强推主线）。
 
