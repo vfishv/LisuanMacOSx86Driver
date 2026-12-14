@@ -140,10 +140,30 @@ flowchart LR
 
 ### 2. 7G100 ISA 和 CPU 的 x86-64 有什么本质不同？
 
-1. **SIMT 宽并行执行**：x86-64 普通一条指令只算 1 个标量（AVX2 最多 8 个 FP32），而 GPU ISA 一条指令同时驱动一整束线程（数十路像素或矩阵元素）并行计算，并用硬件执行掩码处理 `if/else` 分支；
-2. **原生内置图形/纹理硬件指令**：除了高速 FP32 FMA（融合乘加），7G100 ISA 直接内置纹理采样（硬件自动做双线性过滤、Mipmap、2D Tiled 解码与 DCC 无损压缩解包）、32 KiB 片上共享内存（Shared/Threadgroup Memory）同步屏障和超越函数指令；
-3. **零开销线程束切换抗延迟**：CPU 靠大缓存和乱序执行对抗内存延迟，GPU 则为每个计算单元配备海量寄存器，一条 ISA 指令等待 GDDR6 显存回数据时，硬件在 1 个时钟周期内直接切到下一组就绪线程束继续运算；
-4. **无需像 x86 那样背负几十年历史包袱**：因为应用发布的都是中间码（AIR / SPIR-V / DXIL），真正落到硬件的原生 ISA 由显卡驱动里的编译器现场生成，所以 GPU 厂商每代架构都能大刀阔斧革新原生 ISA 以榨干芯片性能。
+1. **SIMT 宽并行执行**：x86-64 普通一条指令只算 1 个标量（AVX2 最多 8 个 FP32），而 7G100 ISA 每条固定 **128-bit（16 字节）定长指令** 同时驱动一整束 **32 线程（`subgroupSize = 32`）** 并行执行，并用硬件谓词寄存器（`@p0..@p7`）处理分支掩码；
+2. **原生内置图形/纹理硬件指令**：除了高速 FP32 `FMA`/`MAD`（融合乘加），7G100 ISA 直接内置纹理采样（`SMP`，自动完成双线性过滤、Mipmap、2D Tiled 解码与 DCC 解包）、32 KiB 片上共享内存读写（`SMRD`/`SMWR`，32-bit DWORD 寻址）、同步屏障（`SYNC`）以及超越函数流水线（`RCP`/`RSQ`/`SQRT`）；
+3. **零开销线程束切换抗延迟**：7G100 每个硬件调度分区配备 **256 个向量寄存器（CRF，`r0..r255`）**，最多驻留 **8 个 warp**（实证公式：`min(8, 256 / align4(CRFs))`）。使用 ≤ 32 个 CRF 可享 100% 满占用率（8 warp）；若用满 85–128 个 CRF（如 8×8 大寄存器分块矩阵乘），占用率降至 2 warp（25%）；
+4. **指令取指压缩（`.rpN`）与无需背负历史包袱**：7G100 ISA 支持用 `.rp3` 把 4 条连续寄存器运算压进 1 条 128-bit 指令（例如 `FMA.crf3.rp3 r60, r60, r98, r111.rp0`），成倍节省指令缓存带宽；同时因为应用只分发中间码（AIR / SPIR-V / DXIL），GPU 厂商每代架构都能独立演进底层机器码。
+
+### 3. 实战透视：我们用离线反汇编工具（`tools/g100-disasm.sh`）看到的真实 7G100 机器码
+
+利用 `LS_DRM_MOCK=1` + `VK_KHR_pipeline_executable_properties` 与原生反汇编宿主（[g100-disasm.sh](file:///Users/q/WorkBuddy/2026-11-05-06-55-24/tools/g100-disasm.sh)），我们无需任何真机提交就能把任意 Vulkan 着色器反汇编成 7G100 官方原生指令。一段最简单的 `c[i] = a[i] * 2.0 + b[i]` 编译后仅 **8 条 128-bit 指令（128 字节）**：
+
+```asm
+  0x0000  ILD_SGV.e           r0.x, gid.x              ; 取全局线程号 gl_GlobalInvocationID.x
+  0x0001  IADDI.s             r0, 0, r0 << 2           ; 乘 4 变成字节偏移
+  0x0002  LD.llc              r1.x, [r0.x.nlk], u[33]  ; 从显存 SSBO[0] 读 a[i]
+  0x0003  LD.llc              r2.x, [r0.x.nlk], u[34]  ; 从显存 SSBO[1] 读 b[i]
+  0x0004  FMULI               r1, 0x40000000, r1       ; a[i] * 2.0f
+  0x0005  FADD.crf2.cdly.dly1 r1, r2, r1               ; + b[i]（.cdly/.dly1 为显式流水线相关性标记）
+  0x0006  ST.llc              [r0.x], r1.x, u[35]      ; 写回显存 SSBO[2] c[i]
+  0x0007  JUMP                0                        ; 结束线程束
+```
+
+借助这套工具透视真实基准算子，我们还一次性解开了此前 7G100 实测里的三个性能悬案：
+- **为什么 FP16 (`f16vec2`) 实测只有 1× FP32 算力（`10.7 TF`）**：虽然 7G100 硅片 ISA 存在 `.hp` 修饰符（`FMA.hp`）与 `DP2A`，但 `libSC.so` LLVM 后端未注册 `f16`/`v2f16` 寄存器类，Vulkan 的 `f16vec2` 会被拆成两个 32-bit CRF 并软提升到普通 FP32 `MAD` 管线执行（仅省显存与带宽，ALU 吞吐上限仍是 1× FP32）；
+- **为什么 Vulkan INT8 `DP4A` 实测仅 `2.16–3.57 TOPS`（并已真机解锁 `38.08 TOPS` 隐藏算力）**：7G100 硬件与 `libSC.so` 后端实际具备原生 `DP4A`（opcode `0x05`）支持，但 `libvulkan_gf.so` 的 Mesa `spirv_to_nir → gfvk_nir2dxil` 前端尚未把 `dotPacked4x8EXT` 映射到 `dx.op.dot4AddPacked(163)`，而是提前软件展开成 **14 条标量整数指令**（移位 + 4×`IMUL` + 4×`IADD`），算出的 `3.51 TOPS` 与真机 `3.57 TOPS` 几乎完全吻合。我们在隔离实验环境直通 `dx.op.dot4AddPacked(163)` 让 `libSC.so` 生成原生 **`DP4A.s1.s0.x1`** 后，仅在常规 **1836 MHz** 真机实测即飙升至 **`38.08 TOPS`**（较同频软件路径 `3.23 TOPS` **提速 11.8×**，100% 比特精确，证明 7G100 硅片内置与 `IADD` 双发射的独立高速 `DP4A` 硬件单元，`1998 MHz` Auto Boost 折合 **`~41.4 TOPS`**）；
+- **为什么手写双缓冲 `SGEMM` 存在优化空间**：反汇编发现 64 个累加器并无寄存器溢出，主要受限于 `As` 跨步标量 `SMRD` + 20 条移位算址指令与 2-way bank 冲突；按 ISA 规律改用 **Warp-Tiled 零 Bank 冲突布局 + `As` 连续 `vec4` 向量读 + `FMA.crf3.rp3`** 后，热循环指令从 **99 条骤降至 33 条**，在 **常规 1836 MHz**（未开 Auto Boost）下就把 `SGEMM 2048³` 从 `4.01 → 4.40 TFLOPS`（平均 `3.73 → 4.23 TFLOPS`，`+13.4%`，`err = 0.0`）。
 
 ---
 
