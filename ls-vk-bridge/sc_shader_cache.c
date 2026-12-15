@@ -171,17 +171,26 @@ static int tbl_lookup(const void *ptr, uint8_t out_sha[32]) {
     return found;
 }
 
-static int tbl_remove(const void *ptr, uint8_t *out_is_cached) {
-    if (!ptr) return 0;
-    int found = 0;
+/* Returns: -1 if SCShaderInfo still referenced (+0x2c8 or +0x2c9 != 0),
+ *           1 if removed from g_tbl (with *out_is_cached filled),
+ *           0 if unreferenced and not tracked in g_tbl. */
+static int tbl_remove_if_unreferenced(const void *info, uint8_t *out_is_cached) {
+    if (!info) return 0;
+    const uint8_t *b = (const uint8_t *)info;
     pthread_mutex_lock(&g_tbl_mtx);
+    if (__atomic_load_n(&b[0x2c8], __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&b[0x2c9], __ATOMIC_ACQUIRE) != 0u) {
+        pthread_mutex_unlock(&g_tbl_mtx);
+        return -1;
+    }
+    int found = 0;
     if (g_tbl_cap > 0u) {
         size_t mask = g_tbl_cap - 1u;
-        size_t idx = ptr_hash(ptr) & mask;
+        size_t idx = ptr_hash(info) & mask;
         for (size_t step = 0; step < g_tbl_cap; step++) {
             void *cur = g_tbl[idx].ptr;
             if (cur == NULL) break;
-            if (cur == ptr) {
+            if (cur == info) {
                 if (out_is_cached) *out_is_cached = g_tbl[idx].is_cached_alloc;
                 g_tbl[idx].ptr = (void *)1;
                 g_tbl_cnt--;
@@ -508,6 +517,11 @@ static int try_load_from_disk(const char *path, void *arg_ptr, const uint8_t key
         return 0;
     }
 
+    /* Defensively clear ownership flags on freshly deserialized SCShaderInfo
+     * (+0x2c8 = device in-memory cache, +0x2c9 = live shader object). */
+    ((uint8_t *)info)[0x2c8] = 0u;
+    ((uint8_t *)info)[0x2c9] = 0u;
+
     if (!tbl_insert(info, key, 1u)) {
         g_fn_free_cache_info(info);
         return 0;
@@ -609,8 +623,23 @@ int ls_sccache_compile_hook(void *arg) {
 
 int ls_sccache_free_info_hook(void *info) {
     if (!info) return 0;
+    if (!g_cache_enabled) return g_orig_free_info(info);
+
+    /*
+     * Mirror SCFreeShaderInfo() ownership guard (SCShaderInfo+0x2c8 / +0x2c9):
+     *   +0x2c8: held by the Vulkan device in-memory shader cache (cleared on device destroy)
+     *   +0x2c9: held by a live shader object (cleared on shader unref)
+     * While either byte is non-zero, SCFreeShaderInfo() returns 0 without freeing.
+     * Removing from g_tbl or calling SCFreeCacheShaderInfo() while +0x2c8/+0x2c9 is set
+     * causes immediate use-after-free on device cache reuse and double-free / wrong-free
+     * inside SCFreeShaderInfo() on device teardown.
+     */
     uint8_t is_cached = 0u;
-    if (tbl_remove(info, &is_cached) && is_cached) {
+    int rc = tbl_remove_if_unreferenced(info, &is_cached);
+    if (rc < 0) {
+        return 0;
+    }
+    if (rc > 0 && is_cached) {
         g_fn_free_cache_info(info);
         return 0;
     }
