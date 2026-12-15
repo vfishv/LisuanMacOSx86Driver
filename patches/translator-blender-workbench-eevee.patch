@@ -152,6 +152,71 @@ index 9538c9d3..4292eb8f 100644
      }
  
      fn collect_memcpy_leaves(
+diff --git a/translator/translator/src/native/emitter/functions.rs b/translator/translator/src/native/emitter/functions.rs
+index 2ab7902b..a687d78b 100644
+--- a/translator/translator/src/native/emitter/functions.rs
++++ b/translator/translator/src/native/emitter/functions.rs
+@@ -757,20 +757,46 @@ impl Emitter {
+         let mut structured_active = false;
+         let retry_debug = crate::env_vars::retry_debug();
+         let planner_started = retry_debug.then(std::time::Instant::now);
+-        let has_convergent_barrier = self.ir.functions.iter().any(|function| {
+-            function.blocks.iter().any(|block| {
+-                block.typed.as_ref().is_some_and(|typed| {
+-                    typed.insts.iter().any(|inst| {
+-                        inst.call().as_ref().is_some_and(|call| {
+-                            matches!(
+-                                call.callee.as_str(),
+-                                "air.wg.barrier" | "air.simdgroup.barrier"
+-                            )
+-                        })
+-                    })
+-                })
+-            })
+-        });
++        let has_convergent_barrier = {
++            let mut visited = HashSet::default();
++            let mut worklist = vec![f.name.as_str()];
++            let mut found = false;
++            while let Some(name) = worklist.pop() {
++                if !visited.insert(name) {
++                    continue;
++                }
++                let Some(function) = self.ir.functions.iter().find(|fun| fun.name == name) else {
++                    continue;
++                };
++                for block in &function.blocks {
++                    let Some(typed) = block.typed.as_ref() else {
++                        continue;
++                    };
++                    for inst in &typed.insts {
++                        let Some(call) = inst.call() else {
++                            continue;
++                        };
++                        if matches!(
++                            call.callee.as_str(),
++                            "air.wg.barrier" | "air.simdgroup.barrier"
++                        ) {
++                            found = true;
++                            break;
++                        }
++                        if !visited.contains(call.callee.as_str()) {
++                            worklist.push(call.callee.as_str());
++                        }
++                    }
++                    if found {
++                        break;
++                    }
++                }
++                if found {
++                    break;
++                }
++            }
++            found
++        };
+         let bounded_barrier_plan = has_convergent_barrier
+             && body_blocks.len() <= crate::native::cfg::CROSS_ARM_EDGE_MAX_BLOCKS;
+         let skip_source_cfg_construction = !bounded_barrier_plan
 diff --git a/translator/translator/src/native/inline.rs b/translator/translator/src/native/inline.rs
 index 88033488..d21d9ced 100644
 --- a/translator/translator/src/native/inline.rs
@@ -491,6 +556,453 @@ index 343a7154..66900508 100644
  #[test]
  fn runtime_storage_image_atomic_requires_scalar_format_and_host_support() {
      let tmp = std::env::temp_dir().join(format!(
+diff --git a/translator/translator/src/native/tests/threadgroup.rs b/translator/translator/src/native/tests/threadgroup.rs
+index a2d6de5a..0fe2a5c1 100644
+--- a/translator/translator/src/native/tests/threadgroup.rs
++++ b/translator/translator/src/native/tests/threadgroup.rs
+@@ -3189,6 +3189,84 @@ fn native_dense_barrier_kernel_preserves_source_reconvergence() {
+     validation.expect("valid structured barriers");
+ }
+ 
++#[test]
++fn native_barrier_free_large_helper_does_not_enter_whole_cfg_state_machine() {
++    // Regression test for Blender's _gpu_shader_2D_update_mipmaps_srgba_8_8_8_8_comp:
++    // a barrier-free acyclic helper with >128 blocks in a module whose caller has
++    // air.wg.barrier must not inherit bounded_barrier_plan and be forced into
++    // renest_whole_cfg_dispatch (an artificial OpLoopMerge state machine).
++    let mut ll = String::from(
++        "target triple = \"spirv-unknown-vulkan1.2\"\n\
++         define internal fastcc i32 @helper(i32 %x, i32 %k) {\n\
++         entry:\n\
++         \x20 switch i32 %k, label %done [\n\
++         \x20   i32 2, label %c2\n\
++         \x20   i32 1, label %c1\n\
++         \x20 ]\n\
++         c2:\n\
++         \x20 %a0 = add i32 %x, 1\n\
++         \x20 br label %d0\n",
++    );
++    // 45 diamonds (~135 blocks total) inside case 2 falling through into c1.
++    for i in 0..45 {
++        let cur = format!("%a{i}");
++        let next = format!("%a{}", i + 1);
++        let next_blk = if i + 1 == 45 {
++            "c1".to_string()
++        } else {
++            format!("d{}", i + 1)
++        };
++        ll.push_str(&format!(
++            "d{i}:\n\
++             \x20 %cmp{i} = icmp slt i32 {cur}, 10\n\
++             \x20 br i1 %cmp{i}, label %t{i}, label %f{i}\n\
++             t{i}:\n\
++             \x20 %tv{i} = add i32 {cur}, 2\n\
++             \x20 br label %m{i}\n\
++             f{i}:\n\
++             \x20 %fv{i} = add i32 {cur}, 3\n\
++             \x20 br label %m{i}\n\
++             m{i}:\n\
++             \x20 {next} = phi i32 [ %tv{i}, %t{i} ], [ %fv{i}, %f{i} ]\n\
++             \x20 br label %{next_blk}\n"
++        ));
++    }
++    ll.push_str(
++        "c1:\n\
++         \x20 %from = phi i32 [ %x, %entry ], [ %a45, %m44 ]\n\
++         \x20 %res = add i32 %from, 5\n\
++         \x20 br label %done\n\
++         done:\n\
++         \x20 %retv = phi i32 [ %x, %entry ], [ %res, %c1 ]\n\
++         \x20 ret i32 %retv\n\
++         }\n\
++         define void @k(ptr addrspace(1) %out) {\n\
++         entry:\n\
++         \x20 %v = load i32, ptr addrspace(1) %out, align 4\n\
++         \x20 call void @air.wg.barrier(i32 3, i32 1)\n\
++         \x20 %r = call fastcc i32 @helper(i32 %v, i32 %v)\n\
++         \x20 store i32 %r, ptr addrspace(1) %out, align 4\n\
++         \x20 ret void\n\
++         }\n\
++         declare void @air.wg.barrier(i32, i32)\n\
++         !air.kernel = !{!0}\n!0 = !{ptr @k, !1, !2}\n!1 = !{}\n!2 = !{!3}\n\
++         !3 = !{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.arg_type_name\", !\"int*\", !\"air.arg_name\", !\"out\"}\n",
++    );
++    let tmp = std::env::temp_dir().join(format!("m2v_barrier_free_helper_{}", std::process::id()));
++    std::fs::create_dir_all(&tmp).expect("scratch");
++    let spv = crate::translate_sanitized_native(&ll, Stage::Kernel, &tmp)
++        .expect("barrier-free large helper translates");
++    let asm = disassemble(&spv).expect("disassemble");
++    assert!(asm.contains("OpControlBarrier"), "{asm}");
++    assert!(
++        !asm.contains("OpLoopMerge"),
++        "acyclic barrier-free helper must not become a whole-CFG dispatch loop:\n{asm}"
++    );
++    let validation = tools::spirv_val_bytes(&spv, &tmp);
++    let _ = std::fs::remove_dir_all(&tmp);
++    validation.expect("valid SPIR-V");
++}
++
+ const TGCEIL_K32_LL: &str = r#"; ModuleID = 'k32.metal'
+ source_filename = "k32.metal"
+ target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+diff --git a/translator/translator/src/passes/access/access_provenance.rs b/translator/translator/src/passes/access/access_provenance.rs
+index eada64c3..8e1712ea 100644
+--- a/translator/translator/src/passes/access/access_provenance.rs
++++ b/translator/translator/src/passes/access/access_provenance.rs
+@@ -137,6 +137,7 @@ pub(in crate::passes) fn recover_inlined_local_pointer_fields(ctx: &mut Ctx, ent
+         }
+     }
+     if !replacements.is_empty() {
++        rewrite_recovered_pointer_bitcast_accesses(ctx, entry_idx, &replacements);
+         let replacement_map = replacements.iter().copied().collect();
+         ctx.emit_sidecar.remap_ids(&replacement_map);
+         let func = &mut ctx.module.functions[entry_idx];
+@@ -592,6 +593,7 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
+             _ => None,
+         })
+         .collect::<Vec<_>>();
++    rewrite_recovered_pointer_bitcast_accesses(ctx, entry_idx, &replacements);
+     for (from, to) in replacements {
+         replace_id_in_function(&mut ctx.module.functions[entry_idx], from, to);
+     }
+@@ -608,6 +610,146 @@ pub(in crate::passes) fn recover_unique_local_pointer_field_loads(ctx: &mut Ctx,
+     );
+ }
+ 
++fn bitcastable_numeric_bits(ctx: &Ctx, ty: Word) -> Option<u32> {
++    let def = type_def_of(ctx, ty)?;
++    match def.class.opcode {
++        Op::TypeInt | Op::TypeFloat => match def.operands.first() {
++            Some(Operand::LiteralBit32(bits)) => Some(*bits),
++            _ => None,
++        },
++        Op::TypeVector => {
++            let (Some(Operand::IdRef(component)), Some(Operand::LiteralBit32(lanes))) =
++                (def.operands.first(), def.operands.get(1))
++            else {
++                return None;
++            };
++            let comp_def = type_def_of(ctx, *component)?;
++            if !matches!(comp_def.class.opcode, Op::TypeInt | Op::TypeFloat) {
++                return None;
++            }
++            let Some(Operand::LiteralBit32(bits)) = comp_def.operands.first() else {
++                return None;
++            };
++            bits.checked_mul(*lanes)
++        }
++        _ => None,
++    }
++}
++
++/// When a recovered local pointer field replaces an opaque pointer `from` with a typed pointer `to`
++/// whose pointee type differs from a same-width numeric `OpLoad` result or `OpStore` value (for
++/// example LLVM bitcast-elided `load <4 x i32>, ptr %gl_FragCoord` where `%gl_FragCoord` points to
++/// `<4 x float>`), split the access into a pointee-typed access plus `OpBitcast` before replacing
++/// `from` with `to`.
++fn rewrite_recovered_pointer_bitcast_accesses(
++    ctx: &mut Ctx,
++    entry_idx: usize,
++    replacements: &[(Word, Word)],
++) {
++    let replacement_map: HashMap<Word, Word> = replacements.iter().copied().collect();
++    let value_types = function_value_types(ctx, entry_idx);
++    let mut target_pointees: HashMap<Word, Word> = HashMap::default();
++    for &(from, mut to) in replacements {
++        let mut hops = 0usize;
++        while let Some(&next) = replacement_map.get(&to) {
++            if next == to || hops >= replacements.len() {
++                break;
++            }
++            to = next;
++            hops += 1;
++        }
++        let Some(to_ty) = value_types.get(&to).copied() else {
++            continue;
++        };
++        let Some(def) = type_def_of(ctx, to_ty) else {
++            continue;
++        };
++        if def.class.opcode == Op::TypePointer {
++            if let Some(Operand::IdRef(pointee)) = def.operands.get(1) {
++                target_pointees.insert(from, *pointee);
++            }
++        }
++    }
++    if target_pointees.is_empty() {
++        return;
++    }
++
++    let n_blocks = ctx.module.functions[entry_idx].blocks.len();
++    for bi in 0..n_blocks {
++        let old = ctx.module.functions[entry_idx].blocks[bi]
++            .instructions
++            .clone();
++        let mut changed = false;
++        let mut rebuilt = Vec::with_capacity(old.len());
++        for mut inst in old {
++            match inst.class.opcode {
++                Op::Load => {
++                    if let (Some(result_id), Some(want_ty), Some(Operand::IdRef(ptr))) =
++                        (inst.result_id, inst.result_type, inst.operands.first())
++                    {
++                        if let Some(&pointee_ty) = target_pointees.get(ptr) {
++                            if want_ty != pointee_ty
++                                && bitcastable_numeric_bits(ctx, want_ty).is_some_and(|bits| {
++                                    bitcastable_numeric_bits(ctx, pointee_ty) == Some(bits)
++                                })
++                            {
++                                let raw = ctx.module.fresh_id();
++                                rebuilt.push(Instruction::new(
++                                    Op::Load,
++                                    Some(pointee_ty),
++                                    Some(raw),
++                                    inst.operands,
++                                ));
++                                rebuilt.push(Instruction::new(
++                                    Op::Bitcast,
++                                    Some(want_ty),
++                                    Some(result_id),
++                                    vec![Operand::IdRef(raw)],
++                                ));
++                                changed = true;
++                                continue;
++                            }
++                        }
++                    }
++                    rebuilt.push(inst);
++                }
++                Op::Store => {
++                    if let (Some(Operand::IdRef(ptr)), Some(Operand::IdRef(val))) =
++                        (inst.operands.first(), inst.operands.get(1))
++                    {
++                        if let (Some(&pointee_ty), Some(&val_ty)) =
++                            (target_pointees.get(ptr), value_types.get(val))
++                        {
++                            if val_ty != pointee_ty
++                                && bitcastable_numeric_bits(ctx, val_ty).is_some_and(|bits| {
++                                    bitcastable_numeric_bits(ctx, pointee_ty) == Some(bits)
++                                })
++                            {
++                                let cast = ctx.module.fresh_id();
++                                rebuilt.push(Instruction::new(
++                                    Op::Bitcast,
++                                    Some(pointee_ty),
++                                    Some(cast),
++                                    vec![Operand::IdRef(*val)],
++                                ));
++                                inst.operands[1] = Operand::IdRef(cast);
++                                rebuilt.push(inst);
++                                changed = true;
++                                continue;
++                            }
++                        }
++                    }
++                    rebuilt.push(inst);
++                }
++                _ => rebuilt.push(inst),
++            }
++        }
++        if changed {
++            ctx.module.functions[entry_idx].blocks[bi].instructions = rebuilt;
++        }
++    }
++}
++
+ fn dynamic_pointer_field_entries(
+     root: &LocalPointerFieldKey,
+     fact: &crate::emit_sidecar::LocalPointerDynamicFieldLoad,
+@@ -1338,4 +1480,190 @@ mod tests {
+             vec![Operand::IdRef(source)]
+         );
+     }
++
++    #[test]
++    fn recover_unique_local_pointer_field_loads_bitcasts_mismatched_vector_load() {
++        let mut module = Module::new();
++        module.header = Some(ModuleHeader::new(40));
++        let uint = 1;
++        let float = 2;
++        let v4uint = 3;
++        let v4float = 4;
++        let ulong = 5;
++        let struct_ty = 6;
++        let ptr_fn_struct = 7;
++        let ptr_fn_ulong = 8;
++        let ptr_fn_v4float = 9;
++        let ptr_fn_uchar = 10;
++        let uchar = 11;
++        let zero = 12;
++        let marker = 13;
++        let root = 14;
++        let source = 15;
++        let slot = 16;
++        let loaded_ptr = 17;
++        let loaded_bits = 18;
++        module.types_global_values = vec![
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(uint),
++                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::TypeFloat,
++                None,
++                Some(float),
++                vec![Operand::LiteralBit32(32)],
++            ),
++            Instruction::new(
++                Op::TypeVector,
++                None,
++                Some(v4uint),
++                vec![Operand::IdRef(uint), Operand::LiteralBit32(4)],
++            ),
++            Instruction::new(
++                Op::TypeVector,
++                None,
++                Some(v4float),
++                vec![Operand::IdRef(float), Operand::LiteralBit32(4)],
++            ),
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(ulong),
++                vec![Operand::LiteralBit32(64), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::TypeInt,
++                None,
++                Some(uchar),
++                vec![Operand::LiteralBit32(8), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::TypeStruct,
++                None,
++                Some(struct_ty),
++                vec![Operand::IdRef(ulong)],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_struct),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(struct_ty),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_ulong),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(ulong),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_v4float),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(v4float),
++                ],
++            ),
++            Instruction::new(
++                Op::TypePointer,
++                None,
++                Some(ptr_fn_uchar),
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(uchar),
++                ],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(uint),
++                Some(zero),
++                vec![Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(Op::ConstantNull, Some(ulong), Some(marker), vec![]),
++        ];
++        module.functions.push(Function {
++            def: None,
++            parameters: vec![],
++            blocks: vec![Block {
++                label: Some(Instruction::new(Op::Label, None, Some(20), vec![])),
++                instructions: vec![
++                    Instruction::new(
++                        Op::Variable,
++                        Some(ptr_fn_struct),
++                        Some(root),
++                        vec![Operand::StorageClass(StorageClass::Function)],
++                    ),
++                    Instruction::new(
++                        Op::Variable,
++                        Some(ptr_fn_v4float),
++                        Some(source),
++                        vec![Operand::StorageClass(StorageClass::Function)],
++                    ),
++                    Instruction::new(
++                        Op::InBoundsAccessChain,
++                        Some(ptr_fn_ulong),
++                        Some(slot),
++                        vec![Operand::IdRef(root), Operand::IdRef(zero)],
++                    ),
++                    Instruction::new(
++                        Op::Store,
++                        None,
++                        None,
++                        vec![Operand::IdRef(slot), Operand::IdRef(marker)],
++                    ),
++                    Instruction::new(
++                        Op::Load,
++                        Some(ptr_fn_uchar),
++                        Some(loaded_ptr),
++                        vec![Operand::IdRef(slot)],
++                    ),
++                    Instruction::new(
++                        Op::Load,
++                        Some(v4uint),
++                        Some(loaded_bits),
++                        vec![Operand::IdRef(loaded_ptr)],
++                    ),
++                ],
++            }],
++            end: None,
++        });
++        let mut ctx = Ctx::new(module);
++        ctx.emit_sidecar.local_pointer_field_stores.push(
++            crate::emit_sidecar::LocalPointerFieldStore {
++                id: marker,
++                source,
++                root,
++                indices: vec![0],
++            },
++        );
++
++        recover_unique_local_pointer_field_loads(&mut ctx, 0);
++
++        let body = &ctx.module.functions[0].blocks[0].instructions;
++        let bitcast = body
++            .iter()
++            .find(|inst| inst.result_id == Some(loaded_bits))
++            .expect("bitcast produces original loaded_bits id");
++        assert_eq!(bitcast.class.opcode, Op::Bitcast);
++        assert_eq!(bitcast.result_type, Some(v4uint));
++        let Operand::IdRef(raw_load_id) = bitcast.operands[0] else {
++            panic!("expected bitcast source id");
++        };
++        let raw_load = body
++            .iter()
++            .find(|inst| inst.result_id == Some(raw_load_id))
++            .expect("pointee-typed load");
++        assert_eq!(raw_load.class.opcode, Op::Load);
++        assert_eq!(raw_load.result_type, Some(v4float));
++        assert_eq!(raw_load.operands, vec![Operand::IdRef(source)]);
++    }
+ }
 diff --git a/translator/translator/src/passes/air_calls/images/atomic.rs b/translator/translator/src/passes/air_calls/images/atomic.rs
 index 15a1d203..ce754118 100644
 --- a/translator/translator/src/passes/air_calls/images/atomic.rs
@@ -604,6 +1116,821 @@ index 865d11ad..2ecab689 100644
      if dim == Dim::DimCube && !arrayed && layer.is_some() {
          let face = layer.ok_or("air.read_texture: cube face layer missing")?;
          let face32 = coerce_image_coord32(ctx, face, out, "air.write_texture cube face")?;
+diff --git a/translator/translator/src/passes/air_calls/rawbyte_unary.rs b/translator/translator/src/passes/air_calls/rawbyte_unary.rs
+index 84a73a48..34a687ed 100644
+--- a/translator/translator/src/passes/air_calls/rawbyte_unary.rs
++++ b/translator/translator/src/passes/air_calls/rawbyte_unary.rs
+@@ -462,6 +462,46 @@ pub(in crate::passes) fn half_glsl_op(
+     out
+ }
+ 
++fn constant_f32_scalar_or_splat(ctx: &Ctx, id: Word) -> Option<f32> {
++    let inst = type_def_of(ctx, id)?;
++    let rty = inst.result_type?;
++    match inst.class.opcode {
++        Op::ConstantNull => {
++            if is_f32_scalar_or_vector(ctx, rty) || is_half_scalar_or_vector(ctx, rty) {
++                Some(0.0)
++            } else {
++                None
++            }
++        }
++        Op::Constant => {
++            let Operand::LiteralBit32(bits) = inst.operands.first()? else {
++                return None;
++            };
++            match scalar_bit_width(ctx, rty) {
++                32 => Some(f32::from_bits(*bits)),
++                16 => Some(crate::float16::f16_bits_to_f32((*bits & 0xffff) as u16)),
++                _ => None,
++            }
++        }
++        Op::ConstantComposite => {
++            let mut first: Option<f32> = None;
++            for operand in &inst.operands {
++                let Operand::IdRef(elem_id) = operand else {
++                    return None;
++                };
++                let value = constant_f32_scalar_or_splat(ctx, *elem_id)?;
++                match first {
++                    None => first = Some(value),
++                    Some(prev) if prev.to_bits() == value.to_bits() => {}
++                    Some(_) => return None,
++                }
++            }
++            first
++        }
++        _ => None,
++    }
++}
++
+ pub(in crate::passes) fn lower_metal_pow(
+     ctx: &mut Ctx,
+     res: Word,
+@@ -471,6 +511,203 @@ pub(in crate::passes) fn lower_metal_pow(
+ ) -> Vec<Instruction> {
+     let float_ty = float_equivalent(ctx, rty);
+     let n = vector_len(ctx, float_ty);
++    if let Some(exp_const) = constant_f32_scalar_or_splat(ctx, exponent) {
++        if exp_const == 0.0 {
++            let one_rty = if float_ty == rty {
++                splat_or_scalar(ctx, rty, 1.0, n)
++            } else {
++                let one_half = ctx.const_half(1.0);
++                if n > 1 {
++                    splat(ctx, rty, one_half, n)
++                } else {
++                    one_half
++                }
++            };
++            return vec![Instruction::new(
++                Op::CopyObject,
++                Some(rty),
++                Some(res),
++                vec![Operand::IdRef(one_rty)],
++            )];
++        }
++        if exp_const.is_finite() {
++            let ext = ctx.glsl();
++            let mut out = Vec::new();
++            let basef = if float_ty == rty {
++                base
++            } else {
++                let wide = ctx.module.fresh_id();
++                out.push(Instruction::new(
++                    Op::FConvert,
++                    Some(float_ty),
++                    Some(wide),
++                    vec![Operand::IdRef(base)],
++                ));
++                wide
++            };
++            let exp_const_f = splat_or_scalar(ctx, float_ty, exp_const, n);
++            let is_integral = exp_const == exp_const.trunc();
++            let is_odd = is_integral && (exp_const * 0.5).trunc() * 2.0 != exp_const;
++            let result_f = if float_ty == rty {
++                res
++            } else {
++                ctx.module.fresh_id()
++            };
++            let magnitude_base = ctx.module.fresh_id();
++            out.push(Instruction::new(
++                Op::ExtInst,
++                Some(float_ty),
++                Some(magnitude_base),
++                vec![
++                    Operand::IdRef(ext),
++                    Operand::LiteralExtInstInteger(GLSLstd450::FAbs as u32),
++                    Operand::IdRef(basef),
++                ],
++            ));
++            if is_integral && !is_odd {
++                out.push(Instruction::new(
++                    Op::ExtInst,
++                    Some(float_ty),
++                    Some(result_f),
++                    vec![
++                        Operand::IdRef(ext),
++                        Operand::LiteralExtInstInteger(GLSLstd450::Pow as u32),
++                        Operand::IdRef(magnitude_base),
++                        Operand::IdRef(exp_const_f),
++                    ],
++                ));
++            } else if is_odd {
++                let bool_ty = if n > 1 {
++                    ctx.ty_vec_bool(n)
++                } else {
++                    ctx.ty_bool()
++                };
++                let int_scalar_ty = ctx.ty_sint();
++                let int_ty = if n > 1 {
++                    ctx.ty_vec_sint(n)
++                } else {
++                    int_scalar_ty
++                };
++                let zero_int_scalar = ctx.const_int_of(int_scalar_ty, 0);
++                let zero_int = if n > 1 {
++                    splat(ctx, int_ty, zero_int_scalar, n)
++                } else {
++                    zero_int_scalar
++                };
++                let magnitude = ctx.module.fresh_id();
++                let negated = ctx.module.fresh_id();
++                let base_bits = ctx.module.fresh_id();
++                let base_sign_neg = ctx.module.fresh_id();
++                out.extend([
++                    Instruction::new(
++                        Op::ExtInst,
++                        Some(float_ty),
++                        Some(magnitude),
++                        vec![
++                            Operand::IdRef(ext),
++                            Operand::LiteralExtInstInteger(GLSLstd450::Pow as u32),
++                            Operand::IdRef(magnitude_base),
++                            Operand::IdRef(exp_const_f),
++                        ],
++                    ),
++                    Instruction::new(
++                        Op::FNegate,
++                        Some(float_ty),
++                        Some(negated),
++                        vec![Operand::IdRef(magnitude)],
++                    ),
++                    Instruction::new(
++                        Op::Bitcast,
++                        Some(int_ty),
++                        Some(base_bits),
++                        vec![Operand::IdRef(basef)],
++                    ),
++                    Instruction::new(
++                        Op::SLessThan,
++                        Some(bool_ty),
++                        Some(base_sign_neg),
++                        vec![Operand::IdRef(base_bits), Operand::IdRef(zero_int)],
++                    ),
++                    Instruction::new(
++                        Op::Select,
++                        Some(float_ty),
++                        Some(result_f),
++                        vec![
++                            Operand::IdRef(base_sign_neg),
++                            Operand::IdRef(negated),
++                            Operand::IdRef(magnitude),
++                        ],
++                    ),
++                ]);
++            } else {
++                let bool_ty = if n > 1 {
++                    ctx.ty_vec_bool(n)
++                } else {
++                    ctx.ty_bool()
++                };
++                let zero = splat_or_scalar(ctx, float_ty, 0.0, n);
++                let infinity = splat_or_scalar(ctx, float_ty, f32::INFINITY, n);
++                let not_a_number = splat_or_scalar(ctx, float_ty, f32::NAN, n);
++                let magnitude = ctx.module.fresh_id();
++                let base_is_negative = ctx.module.fresh_id();
++                let base_is_finite = ctx.module.fresh_id();
++                let out_of_domain = ctx.module.fresh_id();
++                out.extend([
++                    Instruction::new(
++                        Op::ExtInst,
++                        Some(float_ty),
++                        Some(magnitude),
++                        vec![
++                            Operand::IdRef(ext),
++                            Operand::LiteralExtInstInteger(GLSLstd450::Pow as u32),
++                            Operand::IdRef(magnitude_base),
++                            Operand::IdRef(exp_const_f),
++                        ],
++                    ),
++                    Instruction::new(
++                        Op::FOrdLessThan,
++                        Some(bool_ty),
++                        Some(base_is_negative),
++                        vec![Operand::IdRef(basef), Operand::IdRef(zero)],
++                    ),
++                    Instruction::new(
++                        Op::FOrdNotEqual,
++                        Some(bool_ty),
++                        Some(base_is_finite),
++                        vec![Operand::IdRef(magnitude_base), Operand::IdRef(infinity)],
++                    ),
++                    Instruction::new(
++                        Op::LogicalAnd,
++                        Some(bool_ty),
++                        Some(out_of_domain),
++                        vec![
++                            Operand::IdRef(base_is_negative),
++                            Operand::IdRef(base_is_finite),
++                        ],
++                    ),
++                    Instruction::new(
++                        Op::Select,
++                        Some(float_ty),
++                        Some(result_f),
++                        vec![
++                            Operand::IdRef(out_of_domain),
++                            Operand::IdRef(not_a_number),
++                            Operand::IdRef(magnitude),
++                        ],
++                    ),
++                ]);
++            }
++            if float_ty != rty {
++                out.push(Instruction::new(
++                    Op::FConvert,
++                    Some(rty),
++                    Some(res),
++                    vec![Operand::IdRef(result_f)],
++                ));
++            }
++            return out;
++        }
++    }
+     let bool_ty = if n > 1 {
+         ctx.ty_vec_bool(n)
+     } else {
+@@ -1104,4 +1341,108 @@ mod tests {
+             }
+         }
+     }
++
++    fn emitted_const_pow(x: f32, y: f32) -> f32 {
++        if y == 0.0 {
++            return 1.0;
++        }
++        assert!(y.is_finite());
++        let magnitude_base = x.abs();
++        let magnitude = powr(magnitude_base, y);
++        let is_integral = y == y.trunc();
++        let is_odd = is_integral && (y * 0.5).trunc() * 2.0 != y;
++        if is_integral && !is_odd {
++            magnitude
++        } else if is_odd {
++            if (x.to_bits() as i32) < 0 {
++                -magnitude
++            } else {
++                magnitude
++            }
++        } else if x < 0.0 && magnitude_base != f32::INFINITY {
++            f32::NAN
++        } else {
++            magnitude
++        }
++    }
++
++    #[test]
++    fn constant_exponent_pow_specializations_match_emitted_pow_on_every_edge() {
++        let bases = [
++            0.0f32,
++            -0.0,
++            -2.0,
++            -1.0,
++            f32::NEG_INFINITY,
++            f32::INFINITY,
++            2.0,
++            f32::NAN,
++        ];
++        let exponents = [
++            0.0f32,
++            -0.0,
++            1.0,
++            -1.0,
++            2.0,
++            -2.0,
++            3.0,
++            -3.0,
++            4.0,
++            0.5,
++            2.4,
++            0.416_666_66,
++            -2.6,
++        ];
++        for &x in &bases {
++            for &y in &exponents {
++                let full = emitted_pow(x, y);
++                let specialized = emitted_const_pow(x, y);
++                if full.is_nan() {
++                    assert!(
++                        specialized.is_nan(),
++                        "const pow({x}, {y}) = {specialized}, expected NaN"
++                    );
++                } else {
++                    assert_eq!(
++                        specialized.to_bits(),
++                        full.to_bits(),
++                        "const pow({x}, {y}) mismatch: specialized={specialized} full={full}"
++                    );
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn lower_metal_pow_specializes_finite_constant_exponents() {
++        let mut ctx = super::Ctx::new(super::Module::new());
++        let f32_ty = ctx.ty_float();
++        let base = ctx.module.fresh_id();
++        let c_zero = ctx.const_float(0.0);
++        let c_even = ctx.const_float(2.0);
++        let c_odd = ctx.const_float(3.0);
++        let c_frac = ctx.const_float(2.4);
++        let c_inf = ctx.const_float(f32::INFINITY);
++
++        let res0 = ctx.module.fresh_id();
++        let out0 = super::lower_metal_pow(&mut ctx, res0, f32_ty, base, c_zero);
++        assert_eq!(out0.len(), 1);
++        assert_eq!(out0[0].class.opcode, super::Op::CopyObject);
++
++        let res_even = ctx.module.fresh_id();
++        let out_even = super::lower_metal_pow(&mut ctx, res_even, f32_ty, base, c_even);
++        assert_eq!(out_even.len(), 2, "even integer exponent only needs FAbs+Pow");
++
++        let res_odd = ctx.module.fresh_id();
++        let out_odd = super::lower_metal_pow(&mut ctx, res_odd, f32_ty, base, c_odd);
++        assert_eq!(out_odd.len(), 6, "odd integer exponent skips parity/domain checks");
++
++        let res_frac = ctx.module.fresh_id();
++        let out_frac = super::lower_metal_pow(&mut ctx, res_frac, f32_ty, base, c_frac);
++        assert_eq!(out_frac.len(), 6, "non-integer constant exponent skips parity checks");
++
++        let res_inf = ctx.module.fresh_id();
++        let out_inf = super::lower_metal_pow(&mut ctx, res_inf, f32_ty, base, c_inf);
++        assert!(out_inf.len() > 20, "non-finite constant keeps full guard ladder");
++    }
+ }
+diff --git a/translator/translator/src/passes/stage_input/mod.rs b/translator/translator/src/passes/stage_input/mod.rs
+index 6d53ceba..7c9c0885 100644
+--- a/translator/translator/src/passes/stage_input/mod.rs
++++ b/translator/translator/src/passes/stage_input/mod.rs
+@@ -3351,6 +3351,140 @@ mod tests {
+             "independently bound root remains unchanged"
+         );
+     }
++
++    #[test]
++    fn split_explicit_layout_aliases_updates_value_only_struct_and_constant_composite() {
++        let mut module = Module::new();
++        module.header = Some(ModuleHeader::new(40));
++        let float = 1;
++        let uint = 2;
++        let three = 3;
++        let arr_f3 = 4;
++        let block_st = 5;
++        let ptr_ssbo_block = 6;
++        let ssbo_var = 7;
++        let local_st = 8;
++        let ptr_fn_local = 9;
++        let value_st = 10;
++        let null_f3 = 11;
++        let null_f = 12;
++        let const_val_st = 13;
++        module.types_global_values = vec![
++            ty(Op::TypeFloat, float, vec![Operand::LiteralBit32(32)]),
++            ty(
++                Op::TypeInt,
++                uint,
++                vec![Operand::LiteralBit32(32), Operand::LiteralBit32(0)],
++            ),
++            Instruction::new(
++                Op::Constant,
++                Some(uint),
++                Some(three),
++                vec![Operand::LiteralBit32(3)],
++            ),
++            ty(
++                Op::TypeArray,
++                arr_f3,
++                vec![Operand::IdRef(float), Operand::IdRef(three)],
++            ),
++            ty(Op::TypeStruct, block_st, vec![Operand::IdRef(arr_f3)]),
++            ty(
++                Op::TypePointer,
++                ptr_ssbo_block,
++                vec![
++                    Operand::StorageClass(StorageClass::StorageBuffer),
++                    Operand::IdRef(block_st),
++                ],
++            ),
++            Instruction::new(
++                Op::Variable,
++                Some(ptr_ssbo_block),
++                Some(ssbo_var),
++                vec![Operand::StorageClass(StorageClass::StorageBuffer)],
++            ),
++            ty(Op::TypeStruct, local_st, vec![Operand::IdRef(arr_f3)]),
++            ty(
++                Op::TypePointer,
++                ptr_fn_local,
++                vec![
++                    Operand::StorageClass(StorageClass::Function),
++                    Operand::IdRef(local_st),
++                ],
++            ),
++            // Value-only struct (not pointed to by Function/Private/Workgroup or StorageBuffer)
++            ty(
++                Op::TypeStruct,
++                value_st,
++                vec![Operand::IdRef(arr_f3), Operand::IdRef(float)],
++            ),
++            Instruction::new(Op::ConstantNull, Some(arr_f3), Some(null_f3), vec![]),
++            Instruction::new(Op::ConstantNull, Some(float), Some(null_f), vec![]),
++            Instruction::new(
++                Op::ConstantComposite,
++                Some(value_st),
++                Some(const_val_st),
++                vec![Operand::IdRef(null_f3), Operand::IdRef(null_f)],
++            ),
++        ];
++
++        let mut defs = module
++            .types_global_values
++            .iter()
++            .filter_map(|inst| inst.result_id.map(|id| (id, inst.clone())))
++            .collect::<HashMap<_, _>>();
++        let mut ctx = Ctx::new(module);
++        split_explicit_layout_type_aliases(&mut ctx, &[(ssbo_var, block_st)], &mut defs);
++
++        let null_f3_ty = ctx
++            .module
++            .types_global_values
++            .iter()
++            .find(|inst| inst.result_id == Some(null_f3))
++            .and_then(|inst| inst.result_type)
++            .expect("null_f3 result type");
++        assert_ne!(
++            null_f3_ty, arr_f3,
++            "ConstantNull followed cloned unlaid array"
++        );
++        let value_st_member0 = match defs
++            .get(&value_st)
++            .and_then(|inst| inst.operands.first())
++        {
++            Some(Operand::IdRef(member)) => *member,
++            _ => panic!("value_st member 0"),
++        };
++        assert_eq!(
++            value_st_member0, null_f3_ty,
++            "value-only struct member must match cloned ConstantNull constituent type"
++        );
++        let block_st_member0 = match defs
++            .get(&block_st)
++            .and_then(|inst| inst.operands.first())
++        {
++            Some(Operand::IdRef(member)) => *member,
++            _ => panic!("block_st member 0"),
++        };
++        assert_eq!(
++            block_st_member0, arr_f3,
++            "StorageBuffer block struct keeps laid-out array type"
++        );
++        let clone_pos = ctx
++            .module
++            .types_global_values
++            .iter()
++            .position(|inst| inst.result_id == Some(null_f3_ty))
++            .expect("cloned array position");
++        let value_st_pos = ctx
++            .module
++            .types_global_values
++            .iter()
++            .position(|inst| inst.result_id == Some(value_st))
++            .expect("value_st position");
++        assert!(
++            clone_pos < value_st_pos,
++            "cloned array must be defined before value-only struct"
++        );
++    }
+ }
+ 
+ /// The value type of an `interpolant<T>` input: the 32-bit float scalar and vectors Vulkan can interpolate at run time.
+diff --git a/translator/translator/src/passes/workgroup/types.rs b/translator/translator/src/passes/workgroup/types.rs
+index 780ffc19..11cd6ecf 100644
+--- a/translator/translator/src/passes/workgroup/types.rs
++++ b/translator/translator/src/passes/workgroup/types.rs
+@@ -107,27 +107,71 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
+         }
+     }
+ 
+-    let insert_at = ctx
+-        .module
+-        .types_global_values
++    let explicit_layout_roots = block_structs
+         .iter()
+-        .position(|inst| {
+-            inst.class.opcode == Op::TypePointer
+-                && matches!(
+-                    inst.operands.first(),
+-                    Some(Operand::StorageClass(
+-                        StorageClass::Workgroup | StorageClass::Function | StorageClass::Private
+-                    ))
+-                )
+-                && matches!(
+-                    inst.operands.get(1),
+-                    Some(Operand::IdRef(pointee)) if cloned.contains_key(pointee)
+-                )
+-        })
+-        .unwrap_or(ctx.module.types_global_values.len());
+-    ctx.module
+-        .types_global_values
+-        .splice(insert_at..insert_at, cloned_types);
++        .copied()
++        .chain(
++            ctx.module
++                .types_global_values
++                .iter()
++                .chain(ctx.new_globals.iter())
++                .filter(|inst| {
++                    inst.class.opcode == Op::TypePointer
++                        && matches!(
++                            inst.operands.first(),
++                            Some(Operand::StorageClass(
++                                StorageClass::StorageBuffer
++                                    | StorageClass::Uniform
++                                    | StorageClass::PushConstant
++                                    | StorageClass::PhysicalStorageBuffer
++                            ))
++                        )
++                })
++                .filter_map(|inst| match inst.operands.get(1) {
++                    Some(Operand::IdRef(pointee)) => Some(*pointee),
++                    _ => None,
++                }),
++        )
++        .collect::<HashSet<_>>();
++    let explicit_layout_types = layout_types_reachable_from(&explicit_layout_roots, defs);
++
++    // Insert each cloned type immediately after the original type it was cloned from so every
++    // clone is defined after all of its operands and before every downstream type, pointer,
++    // constant, or function signature that references the original type.
++    let mut clone_by_new = cloned_types
++        .into_iter()
++        .filter_map(|inst| inst.result_id.map(|id| (id, inst)))
++        .collect::<HashMap<_, _>>();
++    let mut after_old = cloned
++        .iter()
++        .filter_map(|(&old, &new)| Some((old, clone_by_new.remove(&new)?)))
++        .collect::<HashMap<_, _>>();
++    let mut rebuilt_globals =
++        Vec::with_capacity(ctx.module.types_global_values.len() + after_old.len());
++    for inst in std::mem::take(&mut ctx.module.types_global_values) {
++        let id = inst.result_id;
++        rebuilt_globals.push(inst);
++        if let Some(cloned_inst) = id.and_then(|id| after_old.remove(&id)) {
++            rebuilt_globals.push(cloned_inst);
++        }
++    }
++    ctx.module.types_global_values = rebuilt_globals;
++    if !after_old.is_empty() {
++        let mut rebuilt_new = Vec::with_capacity(ctx.new_globals.len() + after_old.len());
++        for inst in std::mem::take(&mut ctx.new_globals) {
++            let id = inst.result_id;
++            rebuilt_new.push(inst);
++            if let Some(cloned_inst) = id.and_then(|id| after_old.remove(&id)) {
++                rebuilt_new.push(cloned_inst);
++            }
++        }
++        let mut leftovers = after_old.into_iter().collect::<Vec<_>>();
++        leftovers.sort_by_key(|(old, _)| *old);
++        for (_, inst) in leftovers {
++            rebuilt_new.push(inst);
++        }
++        ctx.new_globals = rebuilt_new;
++    }
+ 
+     let mut cache_updates = vec![];
+     repoint_unlaid_pointer_types(
+@@ -137,6 +181,20 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
+         &mut cache_updates,
+     );
+     repoint_unlaid_pointer_types(&mut ctx.new_globals, &cloned, defs, &mut cache_updates);
++    repoint_unlaid_value_types(
++        &mut ctx.module.types_global_values,
++        &cloned,
++        &explicit_layout_types,
++        defs,
++        &mut cache_updates,
++    );
++    repoint_unlaid_value_types(
++        &mut ctx.new_globals,
++        &cloned,
++        &explicit_layout_types,
++        defs,
++        &mut cache_updates,
++    );
+     for instruction in ctx
+         .module
+         .all_inst_iter_mut()
+@@ -149,13 +207,13 @@ pub(in crate::passes) fn split_explicit_layout_type_aliases(
+             instruction.result_type = Some(replacement);
+         }
+     }
+-    for (id, old_operands, new_operands) in cache_updates {
+-        let old_key = (Op::TypePointer, None, old_operands);
++    repair_laid_out_constant_composites(ctx, &cloned, defs);
++    for (op, id, old_operands, new_operands) in cache_updates {
++        let old_key = (op, None, old_operands);
+         if ctx.struct_cache.get(&old_key) == Some(&id) {
+             ctx.struct_cache.remove(&old_key);
+         }
+-        ctx.struct_cache
+-            .insert((Op::TypePointer, None, new_operands), id);
++        ctx.struct_cache.insert((op, None, new_operands), id);
+     }
+ }
+ 
+@@ -374,7 +432,7 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
+     instructions: &mut [Instruction],
+     cloned: &HashMap<Word, Word>,
+     defs: &mut HashMap<Word, Instruction>,
+-    cache_updates: &mut Vec<(Word, Vec<Operand>, Vec<Operand>)>,
++    cache_updates: &mut Vec<(Op, Word, Vec<Operand>, Vec<Operand>)>,
+ ) {
+     for inst in instructions {
+         if inst.class.opcode != Op::TypePointer {
+@@ -400,11 +458,160 @@ pub(in crate::passes) fn repoint_unlaid_pointer_types(
+         let Some(id) = inst.result_id else { continue };
+         let old_operands = inst.operands.clone();
+         inst.operands[1] = Operand::IdRef(new_pointee);
+-        cache_updates.push((id, old_operands, inst.operands.clone()));
++        cache_updates.push((Op::TypePointer, id, old_operands, inst.operands.clone()));
+         defs.insert(id, inst.clone());
+     }
+ }
+ 
++/// Pure SSA value-only composite types (such as a `OpTypeStruct` passed/returned by value and
++/// never stored in a buffer or local variable) and function signatures referencing a cloned
++/// type must also migrate their member/element/parameter operands to the unlaid clone so their
++/// `OpConstantComposite`, `OpCompositeExtract`, and `OpFunction` result types remain consistent.
++fn repoint_unlaid_value_types(
++    instructions: &mut [Instruction],
++    cloned: &HashMap<Word, Word>,
++    explicit_layout_types: &HashSet<Word>,
++    defs: &mut HashMap<Word, Instruction>,
++    cache_updates: &mut Vec<(Op, Word, Vec<Operand>, Vec<Operand>)>,
++) {
++    for inst in instructions {
++        let Some(id) = inst.result_id else {
++            continue;
++        };
++        match inst.class.opcode {
++            Op::TypeStruct | Op::TypeArray | Op::TypeRuntimeArray => {
++                if explicit_layout_types.contains(&id) || cloned.contains_key(&id) {
++                    continue;
++                }
++                let old_operands = inst.operands.clone();
++                let mut changed = false;
++                if inst.class.opcode == Op::TypeStruct {
++                    for operand in &mut inst.operands {
++                        if let Operand::IdRef(member) = operand {
++                            if let Some(&new_member) = cloned.get(member) {
++                                *member = new_member;
++                                changed = true;
++                            }
++                        }
++                    }
++                } else if let Some(Operand::IdRef(elem)) = inst.operands.first_mut() {
++                    if let Some(&new_elem) = cloned.get(elem) {
++                        *elem = new_elem;
++                        changed = true;
++                    }
++                }
++                if changed {
++                    cache_updates.push((inst.class.opcode, id, old_operands, inst.operands.clone()));
++                    defs.insert(id, inst.clone());
++                }
++            }
++            Op::TypeFunction => {
++                let old_operands = inst.operands.clone();
++                let mut changed = false;
++                for operand in &mut inst.operands {
++                    if let Operand::IdRef(param_or_ret) = operand {
++                        if let Some(&new_ty) = cloned.get(param_or_ret) {
++                            *param_or_ret = new_ty;
++                            changed = true;
++                        }
++                    }
++                }
++                if changed {
++                    cache_updates.push((Op::TypeFunction, id, old_operands, inst.operands.clone()));
++                    defs.insert(id, inst.clone());
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++/// If a constant composite retains an explicit-layout composite type (not in `cloned`), yet one
++/// of its `OpConstantNull`/`OpUndef` constituents had its `result_type` migrated from `old` to
++/// `cloned[old]`, mint a matching `OpConstantNull`/`OpUndef` of the expected member/element type
++/// immediately before the composite.
++fn repair_laid_out_constant_composites(
++    ctx: &mut Ctx,
++    cloned: &HashMap<Word, Word>,
++    defs: &HashMap<Word, Instruction>,
++) {
++    let mut const_ops: HashMap<Word, (Op, Word)> = HashMap::default();
++    for inst in ctx
++        .module
++        .types_global_values
++        .iter()
++        .chain(ctx.new_globals.iter())
++    {
++        if matches!(inst.class.opcode, Op::ConstantNull | Op::Undef) {
++            if let (Some(id), Some(ty)) = (inst.result_id, inst.result_type) {
++                const_ops.insert(id, (inst.class.opcode, ty));
++            }
++        }
++    }
++    let mut minted: HashMap<(Op, Word), Word> = HashMap::default();
++    let globals = std::mem::take(&mut ctx.module.types_global_values);
++    let new_globals = std::mem::take(&mut ctx.new_globals);
++    let (rebuilt_globals, rebuilt_new_globals) = {
++        let mut repair_section = |section: Vec<Instruction>| -> Vec<Instruction> {
++            let mut rebuilt = Vec::with_capacity(section.len());
++            for mut inst in section {
++                if matches!(
++                    inst.class.opcode,
++                    Op::ConstantComposite | Op::SpecConstantComposite
++                ) {
++                    if let Some(composite_ty) = inst.result_type.and_then(|ty| defs.get(&ty)) {
++                        for (idx, operand) in inst.operands.iter_mut().enumerate() {
++                            let Operand::IdRef(constituent_id) = operand else {
++                                continue;
++                            };
++                            let expected_ty = match composite_ty.class.opcode {
++                                Op::TypeStruct => match composite_ty.operands.get(idx) {
++                                    Some(Operand::IdRef(member)) => Some(*member),
++                                    _ => None,
++                                },
++                                Op::TypeArray | Op::TypeVector | Op::TypeMatrix => {
++                                    match composite_ty.operands.first() {
++                                        Some(Operand::IdRef(elem)) => Some(*elem),
++                                        _ => None,
++                                    }
++                                }
++                                _ => None,
++                            };
++                            let Some(expected_ty) = expected_ty else {
++                                continue;
++                            };
++                            let Some(&(op, actual_ty)) = const_ops.get(constituent_id) else {
++                                continue;
++                            };
++                            if actual_ty != expected_ty
++                                && cloned.get(&expected_ty) == Some(&actual_ty)
++                            {
++                                let replacement =
++                                    *minted.entry((op, expected_ty)).or_insert_with(|| {
++                                        let fresh = ctx.module.fresh_id();
++                                        rebuilt.push(Instruction::new(
++                                            op,
++                                            Some(expected_ty),
++                                            Some(fresh),
++                                            vec![],
++                                        ));
++                                        fresh
++                                    });
++                                *constituent_id = replacement;
++                            }
++                        }
++                    }
++                }
++                rebuilt.push(inst);
++            }
++            rebuilt
++        };
++        (repair_section(globals), repair_section(new_globals))
++    };
++    ctx.module.types_global_values = rebuilt_globals;
++    ctx.new_globals = rebuilt_new_globals;
++}
++
+ pub(in crate::passes) fn layout_types_reachable_from(
+     roots: &HashSet<Word>,
+     defs: &HashMap<Word, Instruction>,
 diff --git a/translator/wrapper/src/table_ubo.rs b/translator/wrapper/src/table_ubo.rs
 index 33d4437e..3af73e33 100644
 --- a/translator/wrapper/src/table_ubo.rs
