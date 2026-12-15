@@ -14,7 +14,7 @@
 | **显存容量** | **`12 GiB` GDDR6**（Vulkan `11,707 MiB` / 可用 `~9.7–11.3 GiB`） | **RTX 3060 (12G) / RTX 2080 Ti (11G)**，领先 RX 6600 (8G) |
 | **FP32 通用算力 + 显存带宽** | **`11.28 TFLOPS` FP32 + `244–265 GB/s` 带宽**（量化最高 `290 GB/s`） | 算力对标 **GTX 1080 Ti / RTX 2080 Super**；有效带宽达 GDDR6 理论 `308 GB/s` 的 **86.1%**，对标 **RTX 4060 ~ 85% RTX 3060 12GB**，**领先同机 RX 6600 约 +25%–33%** |
 | **实战 FP32 矩阵乘（手写双缓冲）** | **`4.18–4.41 TFLOPS`**（`SGEMM 2048³`） | **GTX 1660 Super / 接近 RTX 2060 非 Tensor FP32**，**已追平/反超同代码 RX 6600 (`3.84–4.22 TF`)** |
-| **3D 图形 / 桌面 / 视频硬编解** | **Geekbench 7 Metal `12010`** · 4K@120Hz+2K@60Hz · 4K10 HEVC/AV1 硬解 & 4K10 HEVC 硬编 | 日常 macOS 桌面与 4K 视频剪辑/硬编解流畅可用（不支持 VP8/VP9 硬解与 AV1 硬编） |
+| **3D 图形 / 桌面 / 视频硬编解** | **Geekbench 7 Metal `12010`** · 4K@120Hz+2K@60Hz · 4K10 HEVC/AV1 硬解 & 4K10 HEVC 硬编 | 日常 macOS 桌面、Blender Workbench/EEVEE、Godot 4 与 4K 视频硬编解流畅可用（不支持 VP8/VP9 硬解与 AV1 硬编；无专用硬件光追核心，Vulkan 光追走纯软件计算 BVH） |
 | **AI 推理 / 量化 Prefill & Decode** | **无 Tensor Core** · FP16 **1× FP32 速 (`10.7 TF`)** · **INT8 `DP4A` 原生解锁 (`38.68 TOPS` @ `1836 MHz`)** + `llama.cpp` 7G100 专属补丁 | `Auto Boost 1998 MHz` 下量化 Prefill 达 `q8_0` **`5.21 TF`** / `q4_0` **`4.95 TF`** / `q4_K` **`4.59 TF` (`176×`)** / `q6_K` **`3.66 TF`**；`n=1` Decode `q4_0` **`531 GF`** / `q4_K` **`869 GF`**（`m=2048,k=4096`）；实跑 **`Qwen4:35b-a3b` `pp512 90.5 / tg64 24.4 t/s`**（单卡 **反超 RX 6600 Metal 3**）、**`qwen3-coder:30b` `pp512 132.2 / tg64 29.2–32.7 t/s`** |
 
 ---
@@ -27,7 +27,7 @@
 | PCIe 链路 | **PCIe Gen4 ×16**（`lnksta=1104`） | 物理链路满宽；单次 64 MB `cudaMemcpy` H2D `7.7 GB/s` / D2H `3.7 GB/s` |
 | 显存堆结构（3 个 Heap） | **Heap 0**：`128 MiB` BAR1（`DEVICE_LOCAL \| HOST_VISIBLE`）<br>**Heap 1**：`11,579 MiB` 独占 GDDR6（纯 `DEVICE_LOCAL`）<br>**Heap 2**：`32,768 MiB` SysMem | **关键坑点**：分配 GPU 缓冲必须避开 128 MiB BAR1，优先纯 `DEVICE_LOCAL`，否则溢出到 SysMem 带宽暴跌至 `15 GB/s` |
 | Subgroup / Shared Memory | **`subgroupSize = 32`**，`ops = 0xff`（`arith`/`shuffle`/`ballot`/`quad` 全支持）；`maxSharedMem = 32,768 B` | 与 NVIDIA warp=32 同宽，实测 subgroup 跨通道洗牌/归约开销明显高于片上 Shared Memory，归约算子优先走 Shared Memory（[llama-cpp-lisuan-7g100-vulkan.patch](patches/llama-cpp-lisuan-7g100-vulkan.patch) 令 `n=1` Decode 提速 `+15%–61%`） |
-| Vulkan 1.2 / 1.3 计算扩展 | ✅ `shaderFloat16`、`shaderInt8`、`storageBuffer8BitAccess`、`storageBuffer16BitAccess`、`shaderIntegerDotProduct`、`bufferDeviceAddress`、`push_descriptor`<br>❌ 无 `VK_KHR_cooperative_matrix` | 确认无硬件矩阵核心扩展；支持原生 8-bit/16-bit 显存加载与 64-bit GPU 地址 |
+| Vulkan 1.2 / 1.3 计算与光追扩展 | ✅ `shaderFloat16`、`shaderInt8`、`storageBuffer8BitAccess`、`storageBuffer16BitAccess`、`shaderIntegerDotProduct`、`bufferDeviceAddress`、`push_descriptor`<br>❌ 无 `VK_KHR_cooperative_matrix`<br>⚠️ 光追扩展（`ray_query` / `acceleration_structure` 等）为 **纯软件 Compute BVH** | 确认无硬件矩阵核心扩展且 **无硬件光追核心（0 RT Core）**（Vulkan 光追由驱动通用计算着色器执行软件 BVH 遍历实现）；支持原生 8-bit/16-bit 显存加载与 64-bit GPU 地址 |
 | 队列族 | `QF 0`（图形+计算×8）、`QF 1`（DMA×8）、`QF 2`（异步计算×8） | 当前 macOS `LsDRM` 用户态提交统一走 **Ring0（`QF 0`）**，内核内部拷贝走 **Ring1 GCE** |
 
 ---
