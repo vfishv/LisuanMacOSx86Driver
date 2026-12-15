@@ -9,6 +9,7 @@
  */
 #include "elfhost.h"
 #include "drm_backend.h"
+#include "sc_shader_cache.h"
 
 #define VK_NO_PROTOTYPES 1
 #include <vulkan/vulkan.h>
@@ -1351,18 +1352,55 @@ static void patch_libvulkan_all(elfhost_module *vk) {
     patch_libvulkan_upcast_phis32(addrs[21], sizes[21], addrs[22]);
 }
 
+static pthread_mutex_t g_sc_load_mtx = PTHREAD_MUTEX_INITIALIZER;
+static elfhost_module *g_sc_mod      = NULL;
+static int             g_sc_tag      = 0;
+
+static void *icd_dlsym_hook(void *ctx, void *handle, const char *name) {
+    (void)ctx;
+    if (handle == (void *)&g_sc_tag && g_sc_mod && name) {
+        void *orig = elfhost_sym(g_sc_mod, name);
+        if (orig && strcmp(name, "SCCompileShader") == 0) {
+            return (void *)ls_sccache_compile_hook;
+        }
+        if (orig && strcmp(name, "SCFreeShaderInfo") == 0) {
+            return (void *)ls_sccache_free_info_hook;
+        }
+        return orig;
+    }
+    return NULL;
+}
+
 static void *icd_dlopen_hook(void *ctx, const char *file, int flags) {
     (void)ctx; (void)flags;
     if (!file || !g_libdir[0]) return NULL;
     const char *base = strrchr(file, '/');
     base = base ? base + 1 : file;
     if (!strcmp(base, "libSC.so")) {
-        char path[PATH_MAX], err[256];
-        snprintf(path, sizeof path, "%s/libSC.so", g_libdir);
-        elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
-        if (!sc) fprintf(stderr, "[ls-vk-icd] FAILED loading %s: %s\n", path, err);
-        else patch_libsc_all(sc);
-        return sc;
+        pthread_mutex_lock(&g_sc_load_mtx);
+        if (!g_sc_mod) {
+            char path[PATH_MAX], err[256];
+            snprintf(path, sizeof path, "%s/libSC.so", g_libdir);
+            elfhost_module *sc = elfhost_load(path, NULL, NULL, err, sizeof err);
+            if (!sc) {
+                fprintf(stderr, "[ls-vk-icd] FAILED loading %s: %s\n", path, err);
+                pthread_mutex_unlock(&g_sc_load_mtx);
+                return NULL;
+            }
+            patch_libsc_all(sc);
+            ls_sccache_init(
+                path,
+                (pfn_sc_compile_t)elfhost_sym(sc, "SCCompileShader"),
+                (pfn_sc_free_info_t)elfhost_sym(sc, "SCFreeShaderInfo"),
+                (pfn_sc_gen_cache_t)elfhost_sym(sc, "SCGenShaderCache"),
+                (pfn_sc_load_cache_t)elfhost_sym(sc, "SCLoadShaderCache"),
+                (pfn_sc_free_cache_t)elfhost_sym(sc, "SCFreeShaderCache"),
+                (pfn_sc_free_cache_info_t)elfhost_sym(sc, "SCFreeCacheShaderInfo")
+            );
+            g_sc_mod = sc;
+        }
+        pthread_mutex_unlock(&g_sc_load_mtx);
+        return (void *)&g_sc_tag;
     }
     return NULL;
 }
@@ -1425,7 +1463,7 @@ static void icd_init_once(void) {
 
     char vkpath[PATH_MAX], err[256];
     snprintf(vkpath, sizeof vkpath, "%s/libvulkan_gf.so", g_libdir);
-    elfhost_resolver res = { drm_backend_resolve, icd_dlopen_hook, NULL };
+    elfhost_resolver res = { drm_backend_resolve, icd_dlopen_hook, icd_dlsym_hook };
     g_vk_mod = elfhost_load(vkpath, &res, NULL, err, sizeof err);
     if (!g_vk_mod) {
         fprintf(stderr, "[ls-vk-icd] elfhost_load(%s) failed: %s\n", vkpath, err);
