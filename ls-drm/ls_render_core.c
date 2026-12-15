@@ -4618,6 +4618,23 @@ int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
     return ls_render_recover_gpu_ex(d, do_hw_reset, 0, NULL);
 }
 
+uint32_t ls_render_fault_offline_syncs(ls_render_dev *d, int pci_alive) {
+    if (!d) return 0u;
+    syncobj_retire_all_on_reset(d);
+    uint32_t saturated = 0u;
+    if (pci_alive && d->env.vram_cpu_base) {
+        for (uint32_t i = 0u; i < LS_MAX_SYNCS; i++) {
+            if (!d->syncs[i].used) continue;
+            volatile uint64_t *fv = (volatile uint64_t *)(d->env.vram_cpu_base + d->syncs[i].vram_off);
+            *fv = UINT64_MAX;
+            d->syncs[i].last_signaled_val = UINT64_MAX;
+            saturated++;
+        }
+        __sync_synchronize();
+    }
+    return saturated;
+}
+
 /* ---- Stage 5 Hardware DMA Blit Engine (IOSurface host RAM -> BAR0 GOP scanout) ---- */
 static int blit_ensure_vm(ls_render_dev *d) {
     if (d->blit_vm_ready) return 0;

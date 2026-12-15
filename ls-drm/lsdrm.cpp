@@ -461,9 +461,12 @@ static void lsdrm_trip_fault_locked(LsDRMSlot &sl, const char *reason, uint8_t *
     gFaultTrips++;
     strlcpy(gFaultReason, (reason && reason[0]) ? reason : "hw_fault", sizeof(gFaultReason));
     lsdrm_disarm_slot_irq_locked(sl, pciAlive ? mmio : nullptr);
+    /* 1.3.61: Saturate all active user-mapped sync BOs to UINT64_MAX (when PCIe link is alive) and
+     * retire syncobjs so user-space sync BO CPU waiters cannot spin until the 40s watchdog. */
+    uint32_t satSyncs = sl.rdev ? ls_render_fault_offline_syncs(sl.rdev, pciAlive ? 1 : 0) : 0u;
     lsdrm_wake_fence_waiters();
-    LSDRM_ERR("FAULT CIRCUIT BREAKER TRIPPED #%u (reason=%s, pci_alive=%d) — 7G100 quarantined offline",
-              gFaultTrips, gFaultReason, pciAlive ? 1 : 0);
+    LSDRM_ERR("FAULT CIRCUIT BREAKER TRIPPED #%u (reason=%s, pci_alive=%d, sat_syncs=%u) — 7G100 quarantined offline",
+              gFaultTrips, gFaultReason, pciAlive ? 1 : 0, satSyncs);
 }
 
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
@@ -1326,6 +1329,7 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
         IOLockLock(gLock);
         LsDRMSlot &sl = gSlots[s];
         if (!sl.used || sl.gone) { IOLockUnlock(gLock); return ENXIO; }
+        if (nr == 0xbf && sl.faulted) { IOLockUnlock(gLock); return ENODEV; }
         if (sl.suspended)        { IOLockUnlock(gLock); return EAGAIN; }
         if (sl.readOnly) {
             if (nr == 0xbf) ((ls_drm_syncobj_create *)data)->handle = ++sl.nextSyncobj;
@@ -1368,6 +1372,7 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
         LsDRMSlot &sl = gSlots[s];
         int err = 0;
         if (!sl.used || sl.gone) err = ENXIO;
+        else if (sl.faulted)     err = ENODEV;
         else if (sl.suspended)   err = EAGAIN;
         else if (!sl.readOnly) {
             err = ensureRenderInitedLocked(sl);
@@ -1415,6 +1420,7 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
             IOLockLock(gLock);
             LsDRMSlot &sl = gSlots[s];
             if (!sl.used || sl.gone) err = ENXIO;
+            else if (sl.faulted)     err = ENODEV;
             else if (sl.suspended)   err = EAGAIN;
             else if (!sl.readOnly) {
                 err = ensureRenderInitedLocked(sl);
@@ -1513,6 +1519,8 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
         LsDRMSlot &sl = gSlots[s];
         if (!sl.used || sl.gone) {
             err = ENXIO;
+        } else if (sl.faulted) {
+            err = ENODEV;
         } else if (sl.suspended) {
             err = EAGAIN;
         } else if (sl.readOnly) {
@@ -1554,7 +1562,7 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
             if (!bar0) { err = ENXIO; break; }
             volatile uint64_t *fv = (volatile uint64_t *)(bar0 + fenceOff);
             int wr = lsdrm_wait_fence_deadline(fv, waitFence, deadlineNs, 5000u, &gSlots[s].gone, &startReset);
-            if (wr == ENXIO) { err = ENXIO; break; }
+            if (wr == ENXIO || wr == ENODEV) { err = wr; break; }
             if (wr == ETIMEDOUT) {
                 uint64_t waitedMs = (k_now_ns() - startNs) / 1000000ULL;
                 if ((deadlineNs == UINT64_MAX || waitedMs >= 4500ULL) &&
@@ -1572,6 +1580,7 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
 
         /* LS_SYNCOBJ_EVAL_WAIT_SUBMIT: wait for another thread to submit fence / CPU-signal */
         if (gSlots[s].gone) { err = ENXIO; break; }
+        if (gSlots[s].faulted || gGpuFaulted != 0) { err = ENODEV; break; }
         if (!loggedWaitSubmit && (now - startNs) >= 5000000000ULL) {
             loggedWaitSubmit = true;
             if (!isTimeline) {
@@ -7003,7 +7012,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.59 StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+    LSDRM_LOG("loaded (1.3.61 FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
               gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }

@@ -420,6 +420,9 @@ uint32_t ls_render_is_busy(const ls_render_dev *dev);
 void ls_render_drain_idle(ls_render_dev *dev, uint32_t max_ms);
 int  ls_render_recover_gpu_ex(ls_render_dev *dev, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out);
 int  ls_render_recover_gpu(ls_render_dev *dev, int do_hw_reset);
+/* 1.3.61: Saturate all active BAR0 sync BOs to UINT64_MAX (when pci_alive) and retire syncobjs on circuit-breaker trip
+ * so user-space sync BO CPU waiters exit immediately instead of spinning until the 40s watchdog. */
+uint32_t ls_render_fault_offline_syncs(ls_render_dev *dev, int pci_alive);
 
 /* 1.3.44 Phase 2 S3: enumerate live BAR0 ranges (pt_arena + allocated BAR0 BO spans) for CPU save/restore */
 typedef struct ls_s3_vram_span {

@@ -3800,6 +3800,84 @@ int main(void) {
         if (!okaf) fails++;
     }
 
+    /* CHECK AG: 1.3.61 ls_render_fault_offline_syncs (pci_alive=0 safe vs pci_alive=1 UINT64_MAX saturation + syncobj retire) */
+    {
+        int okag = 1;
+        uint32_t sat0 = 99u, sat1 = 0u;
+        ls_render_env envAG = env;
+        envAG.vram_reserve_low  = 32ULL << 20;
+        envAG.visual_vram_size  = 256ULL << 20;
+        envAG.total_vram_size   = 512ULL << 20;
+        envAG.now_ns_fn         = sim_ab_now_ns;
+        envAG.udelay_fn         = NULL;
+
+        ls_render_dev *rAG = ls_render_create(&envAG);
+        if (!rAG || ls_render_hw_init(rAG) != 0) {
+            okag = 0;
+        } else {
+            const uint64_t owAG = 0xA6136101ULL;
+            ls_render_set_owner_proc(rAG, owAG, 2061, "WindowServer");
+
+            /* Create 2 user-mapped sync BOs (one signaled to 7, one untouched at 0) */
+            ls_sync_create_uapi sc1 = { .ring_buffer = 0 };
+            ls_sync_create_uapi sc2 = { .ring_buffer = 0 };
+            if (ls_render_gf_ioctl(rAG, LS_GF_SYNC_CREATE, &sc1) != 0) okag = 0;
+            if (ls_render_gf_ioctl(rAG, LS_GF_SYNC_CREATE, &sc2) != 0) okag = 0;
+            uint64_t off1 = 0, off2 = 0;
+            if (ls_render_sync_vram_off(rAG, sc1.sync_object_handle, &off1) != 0) okag = 0;
+            if (ls_render_sync_vram_off(rAG, sc2.sync_object_handle, &off2) != 0) okag = 0;
+            volatile uint64_t *fv1 = (volatile uint64_t *)(envAG.vram_cpu_base + off1);
+            volatile uint64_t *fv2 = (volatile uint64_t *)(envAG.vram_cpu_base + off2);
+            *fv1 = 7ULL;
+            *fv2 = 0ULL;
+
+            /* Create a binary syncobj bound to an uncompleted Ring0 fence via LS_GF_CS */
+            uint32_t soH = 0;
+            if (ls_render_syncobj_create(rAG, 0u, &soH) != 0) okag = 0;
+            ls_dma_info_uapi dmaAG;
+            memset(&dmaAG, 0, sizeof dmaAG);
+            dmaAG.dma_gpu_va       = 0x20000000ULL;
+            dmaAG.dma_size_in_byte = 64u;
+            ls_submit_cmd_uapi csAG;
+            memset(&csAG, 0, sizeof csAG);
+            csAG.dma_count                    = 1u;
+            csAG.dma_info                     = (uint64_t)(uintptr_t)&dmaAG;
+            csAG.signal_objects.syncobj_count = 1u;
+            csAG.signal_objects.syncobj       = (uint64_t)(uintptr_t)&soH;
+            if (ls_render_gf_ioctl(rAG, LS_GF_CS, &csAG) != 0) okag = 0;
+
+            uint64_t wf = 0;
+            uint32_t fs = 0;
+            int evBefore = ls_render_syncobj_eval_wait(rAG, &soH, NULL, 1u,
+                                                       LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs);
+            if (evBefore != LS_SYNCOBJ_EVAL_WAIT_FENCE) okag = 0;
+
+            /* 1) pci_alive=0 (PCIe link lost): retires syncobjs in RAM, MUST NOT touch BAR0 VRAM */
+            sat0 = ls_render_fault_offline_syncs(rAG, 0);
+            int evAfter0 = ls_render_syncobj_eval_wait(rAG, &soH, NULL, 1u,
+                                                       LS_DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, &wf, &fs);
+            if (sat0 != 0u || evAfter0 != LS_SYNCOBJ_EVAL_READY || *fv1 != 7ULL || *fv2 != 0ULL) {
+                printf("    [AG pci=0] sat0=%u evAfter0=%d fv1=%llu fv2=%llu\n",
+                       sat0, evAfter0, (unsigned long long)*fv1, (unsigned long long)*fv2);
+                okag = 0;
+            }
+
+            /* 2) pci_alive=1 (reset_storm): saturates ALL active sync BOs in BAR0 VRAM to UINT64_MAX */
+            sat1 = ls_render_fault_offline_syncs(rAG, 1);
+            if (sat1 != 2u || *fv1 != UINT64_MAX || *fv2 != UINT64_MAX) {
+                printf("    [AG pci=1] sat1=%u fv1=0x%llx fv2=0x%llx\n",
+                       sat1, (unsigned long long)*fv1, (unsigned long long)*fv2);
+                okag = 0;
+            }
+
+            ls_render_release_owner(rAG, owAG);
+            ls_render_destroy(rAG);
+        }
+        printf("  [CHECK AG] 1.3.61 ls_render_fault_offline_syncs (pci0_sat=%u pci1_sat=%u UINT64_MAX): %s\n",
+               sat0, sat1, okag ? "PASS" : "FAIL");
+        if (!okag) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),
