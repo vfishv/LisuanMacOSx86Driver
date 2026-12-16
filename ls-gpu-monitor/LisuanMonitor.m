@@ -22,19 +22,171 @@
 
 #define HISTORY_LEN 60
 
-/* ---- Palette ---- */
-static NSColor *colBG(void)      { return [NSColor colorWithSRGBRed:0.059 green:0.075 blue:0.102 alpha:1.0]; }
-static NSColor *colCard(void)    { return [NSColor colorWithSRGBRed:0.094 green:0.118 blue:0.161 alpha:1.0]; }
-static NSColor *colBorder(void)  { return [NSColor colorWithSRGBRed:0.161 green:0.200 blue:0.271 alpha:1.0]; }
-static NSColor *colText(void)    { return [NSColor colorWithSRGBRed:0.933 green:0.949 blue:0.976 alpha:1.0]; }
-static NSColor *colMuted(void)   { return [NSColor colorWithSRGBRed:0.541 green:0.604 blue:0.706 alpha:1.0]; }
-static NSColor *colCyan(void)    { return [NSColor colorWithSRGBRed:0.220 green:0.741 blue:0.973 alpha:1.0]; }
-static NSColor *colPurple(void)  { return [NSColor colorWithSRGBRed:0.655 green:0.545 blue:0.980 alpha:1.0]; }
-static NSColor *colGreen(void)   { return [NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:1.0]; }
-static NSColor *colAmber(void)   { return [NSColor colorWithSRGBRed:0.961 green:0.620 blue:0.043 alpha:1.0]; }
-static NSColor *colRed(void)     { return [NSColor colorWithSRGBRed:0.973 green:0.443 blue:0.443 alpha:1.0]; }
-static NSColor *colBlue(void)    { return [NSColor colorWithSRGBRed:0.376 green:0.647 blue:0.980 alpha:1.0]; }
-static NSColor *colPink(void)    { return [NSColor colorWithSRGBRed:0.957 green:0.447 blue:0.714 alpha:1.0]; }
+/* ---- Theme & Palette (Dark / Light / Follow System) ---- */
+typedef NS_ENUM(NSInteger, LisuanThemeMode) {
+    LisuanThemeModeSystem = 0,
+    LisuanThemeModeDark   = 1,
+    LisuanThemeModeLight  = 2,
+};
+
+#define LS_PREF_THEME_MODE @"LisuanMonitorThemeMode"
+
+static BOOL gIsDarkTheme = YES;
+
+static BOOL systemIsDarkMode(void) {
+    if (NSApp) {
+        NSAppearanceName match = [NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[
+            NSAppearanceNameAqua, NSAppearanceNameDarkAqua
+        ]];
+        if ([match isEqualToString:NSAppearanceNameDarkAqua]) return YES;
+        if ([match isEqualToString:NSAppearanceNameAqua]) return NO;
+    }
+    NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+    return (style && [style caseInsensitiveCompare:@"Dark"] == NSOrderedSame);
+}
+
+static NSColor *colBG(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.059 green:0.075 blue:0.102 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.945 green:0.953 blue:0.969 alpha:1.0];
+}
+static NSColor *colCard(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.094 green:0.118 blue:0.161 alpha:1.0]
+        : [NSColor colorWithSRGBRed:1.000 green:1.000 blue:1.000 alpha:1.0];
+}
+static NSColor *colBorder(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.161 green:0.200 blue:0.271 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.847 green:0.875 blue:0.918 alpha:1.0];
+}
+static NSColor *colWell(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.060 green:0.080 blue:0.110 alpha:0.90]
+        : [NSColor colorWithSRGBRed:0.961 green:0.969 blue:0.980 alpha:1.00];
+}
+static NSColor *colTrack(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.140 green:0.180 blue:0.240 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.886 green:0.910 blue:0.945 alpha:1.0];
+}
+static NSColor *colRibbonTrack(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.120 green:0.150 blue:0.210 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.906 green:0.925 blue:0.957 alpha:1.0];
+}
+static NSColor *colSparkGuide(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.06]
+        : [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.07];
+}
+static NSColor *colText(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.933 green:0.949 blue:0.976 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.067 green:0.094 blue:0.153 alpha:1.0];
+}
+static NSColor *colMuted(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.541 green:0.604 blue:0.706 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.369 green:0.416 blue:0.494 alpha:1.0];
+}
+static NSColor *colCyan(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.220 green:0.741 blue:0.973 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.008 green:0.518 blue:0.780 alpha:1.0];
+}
+static NSColor *colPurple(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.655 green:0.545 blue:0.980 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.486 green:0.227 blue:0.929 alpha:1.0];
+}
+static NSColor *colGreen(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.020 green:0.588 blue:0.412 alpha:1.0];
+}
+static NSColor *colAmber(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.961 green:0.620 blue:0.043 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.820 green:0.451 blue:0.020 alpha:1.0];
+}
+static NSColor *colRed(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.973 green:0.443 blue:0.443 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.863 green:0.149 blue:0.149 alpha:1.0];
+}
+static NSColor *colBlue(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.376 green:0.647 blue:0.980 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.145 green:0.388 blue:0.922 alpha:1.0];
+}
+static NSColor *colPink(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.957 green:0.447 blue:0.714 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.859 green:0.153 blue:0.467 alpha:1.0];
+}
+
+/* Semantic capsule & banner surfaces */
+static NSColor *colPillNeutralBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.16 green:0.19 blue:0.25 alpha:0.95]
+        : [NSColor colorWithSRGBRed:0.91 green:0.93 blue:0.96 alpha:1.00];
+}
+static NSColor *colPillSubtleBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.13 green:0.16 blue:0.22 alpha:0.90]
+        : [NSColor colorWithSRGBRed:0.93 green:0.95 blue:0.98 alpha:1.00];
+}
+static NSColor *colPillNeutralBorder(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithWhite:0.32 alpha:0.75]
+        : [NSColor colorWithSRGBRed:0.76 green:0.80 blue:0.87 alpha:1.00];
+}
+static NSColor *colPillNeutralFg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithWhite:0.78 alpha:1.0]
+        : [NSColor colorWithSRGBRed:0.22 green:0.27 blue:0.35 alpha:1.0];
+}
+static NSColor *colPillCyanBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.06 green:0.22 blue:0.28 alpha:0.95]
+        : [NSColor colorWithSRGBRed:0.88 green:0.96 blue:1.00 alpha:1.00];
+}
+static NSColor *colPillAmberBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.30 green:0.19 blue:0.04 alpha:0.98]
+        : [NSColor colorWithSRGBRed:1.00 green:0.95 blue:0.84 alpha:1.00];
+}
+static NSColor *colPillGreenBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.06 green:0.26 blue:0.18 alpha:0.96]
+        : [NSColor colorWithSRGBRed:0.86 green:0.98 blue:0.93 alpha:1.00];
+}
+static NSColor *colPillRedBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.32 green:0.10 blue:0.10 alpha:0.95]
+        : [NSColor colorWithSRGBRed:1.00 green:0.91 blue:0.91 alpha:1.00];
+}
+static NSColor *colPillRedSoftBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.24 green:0.11 blue:0.13 alpha:0.95]
+        : [NSColor colorWithSRGBRed:1.00 green:0.93 blue:0.93 alpha:1.00];
+}
+static NSColor *colPillRedSoftFg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.98 green:0.65 blue:0.65 alpha:1.0]
+        : colRed();
+}
+static NSColor *colBannerWarnBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90]
+        : [NSColor colorWithSRGBRed:1.00 green:0.96 blue:0.86 alpha:1.00];
+}
+static NSColor *colBannerFaultBg(void) {
+    return gIsDarkTheme
+        ? [NSColor colorWithSRGBRed:0.30 green:0.09 blue:0.10 alpha:0.92]
+        : [NSColor colorWithSRGBRed:1.00 green:0.91 blue:0.91 alpha:1.00];
+}
 
 static NSColor *colorForTemp(double t) {
     if (t <= 0)  return colMuted();
@@ -513,12 +665,12 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
-    [[NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.11 alpha:0.9] setFill];
+    [colWell() setFill];
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:5 yRadius:5];
     [bg fill];
 
     /* Subtle 50% horizontal guide */
-    [[NSColor colorWithSRGBRed:1 green:1 blue:1 alpha:0.06] setStroke];
+    [colSparkGuide() setStroke];
     NSBezierPath *guide = [NSBezierPath bezierPath];
     [guide moveToPoint:NSMakePoint(2, b.size.height * 0.5)];
     [guide lineToPoint:NSMakePoint(b.size.width - 2, b.size.height * 0.5)];
@@ -550,7 +702,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
     [area lineToPoint:NSMakePoint(lastX, 2.0)];
     [area closePath];
 
-    [[_strokeColor colorWithAlphaComponent:0.18] setFill];
+    [[_strokeColor colorWithAlphaComponent:(gIsDarkTheme ? 0.18 : 0.14)] setFill];
     [area fill];
 
     [_strokeColor setStroke];
@@ -585,7 +737,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
-    [[NSColor colorWithSRGBRed:0.14 green:0.18 blue:0.24 alpha:1.0] setFill];
+    [colTrack() setFill];
     [[NSBezierPath bezierPathWithRoundedRect:b xRadius:3 yRadius:3] fill];
     double f = _fraction < 0 ? 0 : (_fraction > 1 ? 1 : _fraction);
     if (f > 0.001) {
@@ -880,7 +1032,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
     [NSGraphicsContext saveGraphicsState];
     NSBezierPath *ribClip = [NSBezierPath bezierPathWithRoundedRect:ribR xRadius:3.5 yRadius:3.5];
     [ribClip addClip];
-    [[NSColor colorWithSRGBRed:0.12 green:0.15 blue:0.21 alpha:1.0] setFill];
+    [colRibbonTrack() setFill];
     [ribClip fill];
 
     if (_bar0Zoom) {
@@ -1150,15 +1302,23 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     NSString      *_lastHealthTitle;
     NSMenuItem    *_healthMenuItem;
     NSMenuItem    *_floatItem;
+    NSMenuItem    *_themeItems[3];
     NSMenuItem    *_diagMenuItem;
     NSMenuItem    *_rateItems[3];
     NSMenuItem    *_gpuToggleItem;
     NSMenuItem    *_autoBoostItem;
     NSMenuItem    *_boostItem;
+    NSButton      *_themeBtn;
     NSButton      *_gpuToggleBtn;
     NSButton      *_autoBoostBtn;
     NSButton      *_boostBtn;
     NSButton      *_diagBtn;
+    LisuanThemeMode _themeMode;
+    BOOL           _observingAppearance;
+    NSMutableArray<NSTextField *> *_primaryLabels;
+    NSMutableArray<NSTextField *> *_mutedLabels;
+    NSMutableArray<NSView *>      *_dividerViews;
+    NSMutableArray<NSView *>      *_subBoxViews;
     BOOL           _boostBusy;
     BOOL           _sheetOpen;
     BOOL           _diagBusy;
@@ -1262,8 +1422,153 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
         _refreshInterval = 1.0;
         _activeTimerInterval = 0.0;
         _pollQueue = dispatch_queue_create("com.lisuan.monitor.poll", DISPATCH_QUEUE_SERIAL);
+        _primaryLabels = [NSMutableArray array];
+        _mutedLabels   = [NSMutableArray array];
+        _dividerViews  = [NSMutableArray array];
+        _subBoxViews   = [NSMutableArray array];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        if ([ud objectForKey:LS_PREF_THEME_MODE] != nil) {
+            NSInteger saved = [ud integerForKey:LS_PREF_THEME_MODE];
+            _themeMode = (saved >= LisuanThemeModeSystem && saved <= LisuanThemeModeLight)
+                       ? (LisuanThemeMode)saved : LisuanThemeModeSystem;
+        } else {
+            _themeMode = LisuanThemeModeSystem;
+        }
+        gIsDarkTheme = (_themeMode == LisuanThemeModeDark) ? YES
+                     : (_themeMode == LisuanThemeModeLight) ? NO
+                     : systemIsDarkMode();
     }
     return self;
+}
+
+- (void)dealloc {
+    if (_observingAppearance && NSApp) {
+        [NSApp removeObserver:self forKeyPath:@"effectiveAppearance"];
+        _observingAppearance = NO;
+    }
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    (void)object; (void)change; (void)context;
+    if ([keyPath isEqualToString:@"effectiveAppearance"] && _themeMode == LisuanThemeModeSystem) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyTheme];
+        });
+    }
+}
+
+- (NSTextField *)addThemedLabel:(NSView *)parent frame:(NSRect)frame text:(NSString *)text
+                           size:(CGFloat)size weight:(NSFontWeight)weight
+                          muted:(BOOL)isMuted align:(NSTextAlignment)align mono:(BOOL)mono {
+    NSTextField *tf = makeLabel(frame, text, size, weight, isMuted ? colMuted() : colText(), align, mono);
+    [parent addSubview:tf];
+    if (isMuted) [_mutedLabels addObject:tf];
+    else         [_primaryLabels addObject:tf];
+    return tf;
+}
+
+static void markSubtreeNeedsDisplay(NSView *v) {
+    [v setNeedsDisplay:YES];
+    for (NSView *sub in v.subviews) {
+        markSubtreeNeedsDisplay(sub);
+    }
+}
+
+- (void)updateThemeButtonState {
+    for (int i = 0; i < 3; i++) {
+        if (_themeItems[i]) {
+            _themeItems[i].state = (_themeItems[i].tag == (NSInteger)_themeMode)
+                                 ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    }
+    if (!_themeBtn) return;
+    NSString *title = gIsDarkTheme ? @"☾ 深色" : @"☀ 浅色";
+    NSColor *fg = gIsDarkTheme ? colPillNeutralFg() : colAmber();
+    _themeBtn.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
+        NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: fg,
+    }];
+    _themeBtn.layer.backgroundColor = gIsDarkTheme ? colPillNeutralBg().CGColor : colPillAmberBg().CGColor;
+    _themeBtn.layer.borderColor     = gIsDarkTheme ? colPillNeutralBorder().CGColor : [colAmber() colorWithAlphaComponent:0.55].CGColor;
+    NSString *modeDesc = (_themeMode == LisuanThemeModeSystem) ? @"跟随系统"
+                       : (_themeMode == LisuanThemeModeDark)   ? @"深色模式" : @"浅色模式";
+    _themeBtn.toolTip = [NSString stringWithFormat:
+        @"外观主题：%@（点击立即切换深色 / 浅色；菜单栏可设为跟随系统）", modeDesc];
+}
+
+- (void)applyTheme {
+    gIsDarkTheme = (_themeMode == LisuanThemeModeDark) ? YES
+                 : (_themeMode == LisuanThemeModeLight) ? NO
+                 : systemIsDarkMode();
+    if (_win) {
+        _win.appearance = [NSAppearance appearanceNamed:(gIsDarkTheme ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
+        _win.backgroundColor = colBG();
+        if (_win.contentView.layer) {
+            _win.contentView.layer.backgroundColor = colBG().CGColor;
+        }
+    }
+    for (NSTextField *lbl in _primaryLabels) lbl.textColor = colText();
+    for (NSTextField *lbl in _mutedLabels)   lbl.textColor = colMuted();
+    for (NSView *dv in _dividerViews) {
+        dv.layer.backgroundColor = [colBorder() colorWithAlphaComponent:0.65].CGColor;
+    }
+    for (NSView *bx in _subBoxViews) {
+        bx.layer.backgroundColor = colWell().CGColor;
+        bx.layer.borderColor     = [colBorder() colorWithAlphaComponent:0.75].CGColor;
+    }
+
+    if (_utilVal)   _utilVal.textColor = colCyan();
+    if (_utilSpark) _utilSpark.strokeColor = colCyan();
+    if (_vramVal)   _vramVal.textColor = colPurple();
+    if (_vramBar)   _vramBar.barColor = colPurple();
+    if (_vramSpark) _vramSpark.strokeColor = colPurple();
+    if (_pwrVal)    _pwrVal.textColor = colAmber();
+    if (_pwrSpark)  _pwrSpark.strokeColor = colAmber();
+    if (_clkVal[0]) _clkVal[0].textColor = colCyan();
+    for (int i = 1; i < 7; i++) {
+        if (_clkVal[i]) _clkVal[i].textColor = colText();
+    }
+    for (int i = 0; i < 6; i++) {
+        if (_pwrDetail[i]) _pwrDetail[i].textColor = colText();
+    }
+
+    _btnStateValid = NO;
+    [self updateThemeButtonState];
+    [self updateDiagButtonState];
+    [self updateVramModeButtons];
+    [self refreshVramDetailLine];
+
+    if (_hasLastSnap) {
+        [self applySnapshot:&_lastSnap];
+    } else if (_bannerBox) {
+        _bannerBox.layer.backgroundColor = colBannerWarnBg().CGColor;
+        _bannerBox.layer.borderColor     = [colAmber() colorWithAlphaComponent:0.50].CGColor;
+        _bannerLbl.textColor             = colAmber();
+    }
+    if (_win && _win.contentView) {
+        markSubtreeNeedsDisplay(_win.contentView);
+    }
+}
+
+- (void)setThemeModeAndPersist:(LisuanThemeMode)mode {
+    _themeMode = mode;
+    [[NSUserDefaults standardUserDefaults] setInteger:(NSInteger)mode forKey:LS_PREF_THEME_MODE];
+    [self applyTheme];
+}
+
+- (void)toggleThemeButtonAction:(id)sender {
+    (void)sender;
+    [self setThemeModeAndPersist:(gIsDarkTheme ? LisuanThemeModeLight : LisuanThemeModeDark)];
+}
+
+- (void)changeThemeModeAction:(id)sender {
+    NSMenuItem *item = (NSMenuItem *)sender;
+    NSInteger tag = item.tag;
+    if (tag < LisuanThemeModeSystem || tag > LisuanThemeModeLight) tag = LisuanThemeModeSystem;
+    [self setThemeModeAndPersist:(LisuanThemeMode)tag];
 }
 
 - (GpuSnapshot)collectSnapshotFull:(BOOL)fullDetail refreshPCI:(BOOL)refreshPCI {
@@ -1508,6 +1813,23 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
 
     [menu addItemWithTitle:@"显示监控窗口" action:@selector(showWindowAction:) keyEquivalent:@"o"];
     _floatItem = [menu addItemWithTitle:@"窗口置顶" action:@selector(toggleFloatAction:) keyEquivalent:@"t"];
+
+    NSMenuItem *themeRoot = [[NSMenuItem alloc] initWithTitle:@"外观主题" action:nil keyEquivalent:@""];
+    NSMenu *themeMenu = [[NSMenu alloc] initWithTitle:@"外观主题"];
+    NSArray<NSString *> *themeTitles = @[@"跟随系统", @"深色模式", @"浅色模式"];
+    for (int i = 0; i < 3; i++) {
+        NSMenuItem *ti = [[NSMenuItem alloc] initWithTitle:themeTitles[i]
+                                                    action:@selector(changeThemeModeAction:)
+                                             keyEquivalent:@""];
+        ti.tag = i;
+        ti.target = self;
+        ti.state = ((NSInteger)_themeMode == i) ? NSControlStateValueOn : NSControlStateValueOff;
+        [themeMenu addItem:ti];
+        _themeItems[i] = ti;
+    }
+    themeRoot.submenu = themeMenu;
+    [menu addItem:themeRoot];
+
     _diagMenuItem = [menu addItemWithTitle:@"导出完整诊断报告…" action:@selector(exportDiagnosticAction:) keyEquivalent:@"e"];
 
     NSMenuItem *rateRoot = [[NSMenuItem alloc] initWithTitle:@"刷新频率" action:nil keyEquivalent:@""];
@@ -1700,12 +2022,12 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
         if (_boostBusy) {
             gTitle  = @"切换中…";
             gFg     = colMuted();
-            gBg     = [NSColor colorWithSRGBRed:0.16 green:0.19 blue:0.25 alpha:0.95].CGColor;
-            gBorder = [NSColor colorWithWhite:0.32 alpha:0.75].CGColor;
+            gBg     = colPillNeutralBg().CGColor;
+            gBorder = colPillNeutralBorder().CGColor;
         } else if (snap->gpuFaulted) {
             gTitle  = @"↻ 恢复 7G100";
             gFg     = colRed();
-            gBg     = [NSColor colorWithSRGBRed:0.32 green:0.10 blue:0.10 alpha:0.95].CGColor;
+            gBg     = colPillRedBg().CGColor;
             gBorder = [colRed() colorWithAlphaComponent:0.85].CGColor;
             _gpuToggleBtn.toolTip = [NSString stringWithFormat:
                 @"7G100 故障熔断已触发（原因：%s），点击尝试解除离线状态；若硬件已掉线请冷重启",
@@ -1713,13 +2035,13 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
         } else if (snap->gpuDisabled) {
             gTitle  = @"▶ 启用 7G100";
             gFg     = colGreen();
-            gBg     = [NSColor colorWithSRGBRed:0.06 green:0.26 blue:0.18 alpha:0.96].CGColor;
+            gBg     = colPillGreenBg().CGColor;
             gBorder = [colGreen() colorWithAlphaComponent:0.85].CGColor;
             _gpuToggleBtn.toolTip = @"重新启用 7G100：恢复显示输出（自动重探 DP 热插拔）与新应用 Metal/Vulkan/VPU 加速";
         } else {
             gTitle  = @"⏻ 停用 7G100";
-            gFg     = [NSColor colorWithSRGBRed:0.98 green:0.65 blue:0.65 alpha:1.0];
-            gBg     = [NSColor colorWithSRGBRed:0.24 green:0.11 blue:0.13 alpha:0.95].CGColor;
+            gFg     = colPillRedSoftFg();
+            gBg     = colPillRedSoftBg().CGColor;
             gBorder = [colRed() colorWithAlphaComponent:0.65].CGColor;
             _gpuToggleBtn.toolTip = [NSString stringWithFormat:
                 @"双卡模式（检测到 %@）：软停用 7G100（断开 7G100 显示输出、降频待机、新应用改用 %@；不强杀已运行进程）",
@@ -1740,7 +2062,12 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     /* Dynamically right-align visible header capsule buttons so hiding Boost leaves zero empty gap */
     {
         CGFloat rightX = _win.contentView.bounds.size.width - 20.0;
-        CGFloat btnY   = _boostBtn.frame.origin.y;
+        CGFloat btnY   = _themeBtn.frame.origin.y;
+        {
+            NSRect f = NSMakeRect(rightX - 66.0, btnY, 66.0, 22.0);
+            if (!NSEqualRects(_themeBtn.frame, f)) _themeBtn.frame = f;
+            rightX -= 74.0;
+        }
         if (hasBoost) {
             NSRect f = NSMakeRect(rightX - 110.0, btnY, 110.0, 22.0);
             if (!NSEqualRects(_boostBtn.frame, f)) _boostBtn.frame = f;
@@ -1762,18 +2089,16 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
         NSString *title = _boostBusy ? @"切换中…"
                         : (hasAuto ? (lockOn ? @"🔒 Lock ON" : @"🔒 Lock OFF")
                                    : (lockOn ? @"⚡ Boost ON" : @"⚡ Boost OFF"));
-        NSColor *fg = _boostBusy ? colMuted() : (lockOn ? colAmber() : [NSColor colorWithWhite:0.78 alpha:1.0]);
+        NSColor *fg = _boostBusy ? colMuted() : (lockOn ? colAmber() : colPillNeutralFg());
         NSAttributedString *at = [[NSAttributedString alloc] initWithString:title attributes:@{
             NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
             NSForegroundColorAttributeName: fg,
         }];
         _boostBtn.attributedTitle = at;
-        _boostBtn.layer.backgroundColor = lockOn
-            ? [NSColor colorWithSRGBRed:0.30 green:0.19 blue:0.04 alpha:0.98].CGColor
-            : [NSColor colorWithSRGBRed:0.16 green:0.19 blue:0.25 alpha:0.95].CGColor;
+        _boostBtn.layer.backgroundColor = lockOn ? colPillAmberBg().CGColor : colPillNeutralBg().CGColor;
         _boostBtn.layer.borderColor = lockOn
             ? [colAmber() colorWithAlphaComponent:0.85].CGColor
-            : [NSColor colorWithWhite:0.32 alpha:0.75].CGColor;
+            : colPillNeutralBorder().CGColor;
     }
 
     if (hasAuto) {
@@ -1785,20 +2110,19 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
                                    : @"Auto OFF");
         NSColor *aFg = _boostBusy ? colMuted()
                      : (autoEngaged ? colAmber()
-                                    : (autoOn ? colCyan() : [NSColor colorWithWhite:0.72 alpha:1.0]));
+                                    : (autoOn ? colCyan() : colPillNeutralFg()));
         NSAttributedString *aat = [[NSAttributedString alloc] initWithString:aTitle attributes:@{
             NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold],
             NSForegroundColorAttributeName: aFg,
         }];
         _autoBoostBtn.attributedTitle = aat;
         _autoBoostBtn.layer.backgroundColor = autoEngaged
-            ? [NSColor colorWithSRGBRed:0.30 green:0.19 blue:0.04 alpha:0.98].CGColor
-            : (autoOn ? [NSColor colorWithSRGBRed:0.06 green:0.22 blue:0.27 alpha:0.95].CGColor
-                      : [NSColor colorWithSRGBRed:0.16 green:0.19 blue:0.25 alpha:0.95].CGColor);
+            ? colPillAmberBg().CGColor
+            : (autoOn ? colPillCyanBg().CGColor : colPillNeutralBg().CGColor);
         _autoBoostBtn.layer.borderColor = autoEngaged
             ? [colAmber() colorWithAlphaComponent:0.85].CGColor
             : (autoOn ? [colCyan() colorWithAlphaComponent:0.75].CGColor
-                      : [NSColor colorWithWhite:0.32 alpha:0.75].CGColor);
+                      : colPillNeutralBorder().CGColor);
         _autoBoostBtn.toolTip = [NSString stringWithFormat:
             @"自动动态 MCU Boost（负载 ≥50%% 持续 200ms 自动 1998 MHz，空闲 <25%% 持续 2.5s 自动回落 1836 MHz；累计切换 %u 次）",
             snap->autoBoostSwitches];
@@ -2050,8 +2374,8 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
             NSForegroundColorAttributeName: fg,
         }];
         _diagBtn.layer.backgroundColor = _diagBusy
-            ? [NSColor colorWithSRGBRed:0.13 green:0.16 blue:0.22 alpha:0.90].CGColor
-            : [NSColor colorWithSRGBRed:0.06 green:0.22 blue:0.28 alpha:0.95].CGColor;
+            ? colPillSubtleBg().CGColor
+            : colPillCyanBg().CGColor;
         _diagBtn.layer.borderColor = _diagBusy
             ? [colBorder() colorWithAlphaComponent:0.85].CGColor
             : [colCyan() colorWithAlphaComponent:0.75].CGColor;
@@ -2268,8 +2592,8 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
             NSForegroundColorAttributeName: fg,
         }];
         b.layer.backgroundColor = active
-            ? [NSColor colorWithSRGBRed:0.06 green:0.22 blue:0.28 alpha:0.95].CGColor
-            : [NSColor colorWithSRGBRed:0.13 green:0.16 blue:0.22 alpha:0.90].CGColor;
+            ? colPillCyanBg().CGColor
+            : colPillSubtleBg().CGColor;
         b.layer.borderColor = active
             ? [colCyan() colorWithAlphaComponent:0.75].CGColor
             : [colBorder() colorWithAlphaComponent:0.85].CGColor;
@@ -2312,7 +2636,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _win.title = @"Lisuan LX 7G100 — GPU 实时监控";
     _win.releasedWhenClosed = NO;
     _win.backgroundColor = colBG();
-    _win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+    _win.appearance = [NSAppearance appearanceNamed:(gIsDarkTheme ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua)];
     _win.titlebarAppearsTransparent = YES;
     _win.delegate = self;
     [_win center];
@@ -2324,11 +2648,10 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     CGFloat y = H - 54.0;
 
     /* ---- Header ---- */
-    [root addSubview:makeLabel(NSMakeRect(20, y + 18, 260, 24), @"Lisuan LX 7G100", 19, NSFontWeightBold, colText(), NSTextAlignmentLeft, NO)];
-    _hdrSub = makeLabel(NSMakeRect(20, y - 2, 420, 18), @"48 CU (3072 FP32) · -- GiB GDDR6 · PCIe 4c54:5006", 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO);
-    [root addSubview:_hdrSub];
+    [self addThemedLabel:root frame:NSMakeRect(20, y + 18, 190, 24) text:@"Lisuan LX 7G100" size:19 weight:NSFontWeightBold muted:NO align:NSTextAlignmentLeft mono:NO];
+    _hdrSub = [self addThemedLabel:root frame:NSMakeRect(20, y - 2, 420, 18) text:@"48 CU (3072 FP32) · -- GiB GDDR6 · PCIe 4c54:5006" size:11.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:NO];
 
-    _gpuToggleBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 386, y + 19, 126, 22)];
+    _gpuToggleBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 460, y + 19, 126, 22)];
     _gpuToggleBtn.bordered = NO;
     _gpuToggleBtn.bezelStyle = NSBezelStyleInline;
     _gpuToggleBtn.wantsLayer = YES;
@@ -2339,7 +2662,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _gpuToggleBtn.hidden = YES;
     [root addSubview:_gpuToggleBtn];
 
-    _autoBoostBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 252, y + 19, 114, 22)];
+    _autoBoostBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 326, y + 19, 114, 22)];
     _autoBoostBtn.bordered = NO;
     _autoBoostBtn.bezelStyle = NSBezelStyleInline;
     _autoBoostBtn.wantsLayer = YES;
@@ -2351,7 +2674,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _autoBoostBtn.hidden = YES;
     [root addSubview:_autoBoostBtn];
 
-    _boostBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 130, y + 19, 110, 22)];
+    _boostBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 204, y + 19, 110, 22)];
     _boostBtn.bordered = NO;
     _boostBtn.bezelStyle = NSBezelStyleInline;
     _boostBtn.wantsLayer = YES;
@@ -2363,6 +2686,17 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _boostBtn.hidden = YES;
     [root addSubview:_boostBtn];
 
+    _themeBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 86, y + 19, 66, 22)];
+    _themeBtn.bordered = NO;
+    _themeBtn.bezelStyle = NSBezelStyleInline;
+    _themeBtn.wantsLayer = YES;
+    _themeBtn.layer.cornerRadius = 11.0;
+    _themeBtn.layer.borderWidth = 1.0;
+    _themeBtn.target = self;
+    _themeBtn.action = @selector(toggleThemeButtonAction:);
+    [root addSubview:_themeBtn];
+    [self updateThemeButtonState];
+
     _hdrBadge = makeLabel(NSMakeRect(W - 220, y - 2, 200, 18), @"FW: --", 11.5, NSFontWeightMedium, colCyan(), NSTextAlignmentRight, YES);
     [root addSubview:_hdrBadge];
 
@@ -2371,7 +2705,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _bannerBox = [[NSView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 26)];
     _bannerBox.wantsLayer = YES;
     _bannerBox.layer.cornerRadius = 6;
-    _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.9].CGColor;
+    _bannerBox.layer.backgroundColor = colBannerWarnBg().CGColor;
     _bannerBox.layer.borderWidth = 1.0;
     _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.5].CGColor;
     _bannerLbl = makeLabel(NSMakeRect(10, 4, W - 60, 18),
@@ -2388,53 +2722,52 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
 
     /* Card 1: GPU Utilization */
     CardView *c1 = [[CardView alloc] initWithFrame:NSMakeRect(20, y, cw, ch)];
-    [c1 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"GPU 占用率", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:c1 frame:NSMakeRect(12, ch - 24, cw - 24, 16) text:@"GPU 占用率" size:11 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
     _utilVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- %", 22, NSFontWeightBold, colCyan(), NSTextAlignmentLeft, YES);
-    _utilSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"Ring0: -- jobs/s", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _utilSub = [self addThemedLabel:c1 frame:NSMakeRect(12, ch - 74, cw - 24, 15) text:@"Ring0: -- jobs/s" size:10.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     _utilSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colCyan() maxValue:100.0];
-    [c1 addSubview:_utilVal]; [c1 addSubview:_utilSub]; [c1 addSubview:_utilSpark];
+    [c1 addSubview:_utilVal]; [c1 addSubview:_utilSpark];
     [root addSubview:c1];
 
     /* Card 2: VRAM */
     CardView *c2 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap), y, cw, ch)];
-    [c2 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"显存占用 (VRAM)", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:c2 frame:NSMakeRect(12, ch - 24, cw - 24, 16) text:@"显存占用 (VRAM)" size:11 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
     _vramVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- GiB", 22, NSFontWeightBold, colPurple(), NSTextAlignmentLeft, YES);
-    _vramSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"总计 -- GiB", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _vramSub = [self addThemedLabel:c2 frame:NSMakeRect(12, ch - 74, cw - 24, 15) text:@"总计 -- GiB" size:10.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     _vramBar = [[ThinBarView alloc] initWithFrame:NSMakeRect(10, 52, cw - 20, 5)];
     _vramBar.barColor = colPurple();
     _vramSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 36) color:colPurple() maxValue:12288.0];
-    [c2 addSubview:_vramVal]; [c2 addSubview:_vramSub]; [c2 addSubview:_vramBar]; [c2 addSubview:_vramSpark];
+    [c2 addSubview:_vramVal]; [c2 addSubview:_vramBar]; [c2 addSubview:_vramSpark];
     [root addSubview:c2];
 
     /* Card 3: Core Temp */
     CardView *c3 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap) * 2, y, cw, ch)];
-    [c3 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"核心温度 (均温)", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:c3 frame:NSMakeRect(12, ch - 24, cw - 24, 16) text:@"核心温度 (均温)" size:11 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
     _tempVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- °C", 22, NSFontWeightBold, colGreen(), NSTextAlignmentLeft, YES);
-    _tempSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"峰值: -- °C", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _tempSub = [self addThemedLabel:c3 frame:NSMakeRect(12, ch - 74, cw - 24, 15) text:@"峰值: -- °C" size:10.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     _tempSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colGreen() maxValue:100.0];
-    [c3 addSubview:_tempVal]; [c3 addSubview:_tempSub]; [c3 addSubview:_tempSpark];
+    [c3 addSubview:_tempVal]; [c3 addSubview:_tempSpark];
     [root addSubview:c3];
 
     /* Card 4: Power & Fan */
     CardView *c4 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap) * 3, y, cw, ch)];
-    [c4 addSubview:makeLabel(NSMakeRect(12, ch - 24, cw - 24, 16), @"功耗 & 风扇", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:c4 frame:NSMakeRect(12, ch - 24, cw - 24, 16) text:@"功耗 & 风扇" size:11 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
     _pwrVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- W", 22, NSFontWeightBold, colAmber(), NSTextAlignmentLeft, YES);
-    _pwrSub = makeLabel(NSMakeRect(12, ch - 74, cw - 24, 15), @"风扇: -- RPM", 10.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
+    _pwrSub = [self addThemedLabel:c4 frame:NSMakeRect(12, ch - 74, cw - 24, 15) text:@"风扇: -- RPM" size:10.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     _pwrSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colAmber() maxValue:250.0];
-    [c4 addSubview:_pwrVal]; [c4 addSubview:_pwrSub]; [c4 addSubview:_pwrSpark];
+    [c4 addSubview:_pwrVal]; [c4 addSubview:_pwrSpark];
     [root addSubview:c4];
 
     /* ---- Row 2: 6-Channel Die Thermal Strip (clean numeric readout without progress bars) ---- */
     y -= 82.0;
     CardView *thermCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 70)];
-    [thermCard addSubview:makeLabel(NSMakeRect(14, 46, 320, 18), @"片上 6 路温度传感器 (Die Thermal Zones)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:thermCard frame:NSMakeRect(14, 46, 320, 18) text:@"片上 6 路温度传感器 (Die Thermal Zones)" size:12 weight:NSFontWeightSemibold muted:NO align:NSTextAlignmentLeft mono:NO];
     CGFloat tw = (W - 40 - 28 - 5 * 10.0) / 6.0;
     for (int i = 0; i < 6; i++) {
         CGFloat tx = 14.0 + i * (tw + 10.0);
         _tCur[i] = makeLabel(NSMakeRect(tx, 22, tw, 22), @"--°C", 15, NSFontWeightBold, colGreen(), NSTextAlignmentLeft, YES);
-        _tMax[i] = makeLabel(NSMakeRect(tx, 7, tw, 13), @"Max --°", 9.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
         [thermCard addSubview:_tCur[i]];
-        [thermCard addSubview:_tMax[i]];
+        _tMax[i] = [self addThemedLabel:thermCard frame:NSMakeRect(tx, 7, tw, 13) text:@"Max --°" size:9.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     }
     [root addSubview:thermCard];
 
@@ -2444,22 +2777,22 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     CGFloat dH = 212.0;
 
     CardView *clkCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, halfW, dH)];
-    [clkCard addSubview:makeLabel(NSMakeRect(14, dH - 28, halfW - 28, 18), @"模块频率 (Module Clocks)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:clkCard frame:NSMakeRect(14, dH - 28, halfW - 28, 18) text:@"模块频率 (Module Clocks)" size:12 weight:NSFontWeightSemibold muted:NO align:NSTextAlignmentLeft mono:NO];
     NSArray *clkNames = @[@"GPC (Engine 引擎)", @"CGM (全局时钟)", @"GL2 (L2 缓存)", @"MHB (显存控制器)", @"VEM (视频编码)", @"VDD0 (视频解码0)", @"VDD1 (视频解码1)"];
     for (int i = 0; i < 7; i++) {
         CGFloat ry = dH - 56.0 - i * 23.0;
-        [clkCard addSubview:makeLabel(NSMakeRect(14, ry, 150, 18), clkNames[i], 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO)];
+        [self addThemedLabel:clkCard frame:NSMakeRect(14, ry, 150, 18) text:clkNames[i] size:11.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:NO];
         _clkVal[i] = makeLabel(NSMakeRect(halfW - 124, ry, 110, 18), @"-- MHz", 12, NSFontWeightSemibold, (i == 0 ? colCyan() : colText()), NSTextAlignmentRight, YES);
         [clkCard addSubview:_clkVal[i]];
     }
     [root addSubview:clkCard];
 
     CardView *pwrCard = [[CardView alloc] initWithFrame:NSMakeRect(20 + halfW + 12.0, y, halfW, dH)];
-    [pwrCard addSubview:makeLabel(NSMakeRect(14, dH - 28, halfW - 28, 18), @"供电 / 电压 & 显示合成引擎", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:pwrCard frame:NSMakeRect(14, dH - 28, halfW - 28, 18) text:@"供电 / 电压 & 显示合成引擎" size:12 weight:NSFontWeightSemibold muted:NO align:NSTextAlignmentLeft mono:NO];
     NSArray *pwrNames = @[@"整卡 / 核心 / 显存功耗", @"核心 / SoC 电压", @"散热风扇转速", @"LsAccel HW-BLIT 帧率", @"LsAccel Flip 帧率", @"累计合成帧数"];
     for (int i = 0; i < 6; i++) {
         CGFloat ry = dH - 58.0 - i * 26.0;
-        [pwrCard addSubview:makeLabel(NSMakeRect(14, ry, 145, 18), pwrNames[i], 11.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, NO)];
+        [self addThemedLabel:pwrCard frame:NSMakeRect(14, ry, 145, 18) text:pwrNames[i] size:11.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:NO];
         _pwrDetail[i] = makeLabel(NSMakeRect(halfW - 164, ry, 150, 18), @"--", 12, NSFontWeightSemibold, colText(), NSTextAlignmentRight, YES);
         [pwrCard addSubview:_pwrDetail[i]];
     }
@@ -2468,8 +2801,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     /* ---- Row 4: Real-Time Visual VRAM Partition Map & LsDRM Kernel Pool Card ---- */
     y -= 182.0;
     CardView *poolCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 170)];
-    _vramMapTitle = makeLabel(NSMakeRect(14, 144, 420, 18), @"显存物理分区实时分布 (12 GiB GDDR6 · 6×MHB)", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO);
-    [poolCard addSubview:_vramMapTitle];
+    _vramMapTitle = [self addThemedLabel:poolCard frame:NSMakeRect(14, 144, 420, 18) text:@"显存物理分区实时分布 (12 GiB GDDR6 · 6×MHB)" size:12 weight:NSFontWeightSemibold muted:NO align:NSTextAlignmentLeft mono:NO];
 
     _vramFullBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 40 - 166, 143, 68, 20)];
     _vramFullBtn.bordered = NO;
@@ -2507,23 +2839,22 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     _vramDetailDot.layer.backgroundColor = colPurple().CGColor;
     [poolCard addSubview:_vramDetailDot];
 
-    _vramDetailLbl = makeLabel(NSMakeRect(27, 30, W - 82, 16), @"等待内核显存布局遥测…", 10.8, NSFontWeightMedium, colText(), NSTextAlignmentLeft, YES);
-    [poolCard addSubview:_vramDetailLbl];
+    _vramDetailLbl = [self addThemedLabel:poolCard frame:NSMakeRect(27, 30, W - 82, 16) text:@"等待内核显存布局遥测…" size:10.8 weight:NSFontWeightMedium muted:NO align:NSTextAlignmentLeft mono:YES];
 
     /* Subtle Divider */
     NSView *poolDiv = [[NSView alloc] initWithFrame:NSMakeRect(14, 25, W - 68, 1)];
     poolDiv.wantsLayer = YES;
     poolDiv.layer.backgroundColor = [colBorder() colorWithAlphaComponent:0.65].CGColor;
     [poolCard addSubview:poolDiv];
+    [_dividerViews addObject:poolDiv];
 
-    _poolLbl = makeLabel(NSMakeRect(14, 6, W - 68, 16), @"等待内核连接…", 10.8, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
-    [poolCard addSubview:_poolLbl];
+    _poolLbl = [self addThemedLabel:poolCard frame:NSMakeRect(14, 6, W - 68, 16) text:@"等待内核连接…" size:10.8 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     [root addSubview:poolCard];
 
     /* ---- Row 5: Driver Health, VPU, GCE/Zero-Copy, Display/IRQ & Underflow Card (v1.0.7) ---- */
     y -= 140.0;
     CardView *healthCard = [[CardView alloc] initWithFrame:NSMakeRect(20, y, W - 40, 128)];
-    [healthCard addSubview:makeLabel(NSMakeRect(14, 102, 166, 18), @"驱动健康 & 引擎子系统", 12, NSFontWeightSemibold, colText(), NSTextAlignmentLeft, NO)];
+    [self addThemedLabel:healthCard frame:NSMakeRect(14, 102, 166, 18) text:@"驱动健康 & 引擎子系统" size:12 weight:NSFontWeightSemibold muted:NO align:NSTextAlignmentLeft mono:NO];
     _healthBadgeLbl = makeLabel(NSMakeRect(184, 102, 352, 18), @"● 检测中…", 11, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, YES);
     [healthCard addSubview:_healthBadgeLbl];
 
@@ -2548,6 +2879,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     hDiv.wantsLayer = YES;
     hDiv.layer.backgroundColor = [colBorder() colorWithAlphaComponent:0.65].CGColor;
     [healthCard addSubview:hDiv];
+    [_dividerViews addObject:hDiv];
 
     NSArray<NSString *> *engTitles = @[@"VPU 编解码 (VC9000)", @"零拷贝 & Ring1 GCE", @"显示 & MSI 中断", @"显存换出 & 调度"];
     CGFloat eGap = 8.0;
@@ -2557,15 +2889,15 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
         NSView *box = [[NSView alloc] initWithFrame:NSMakeRect(ex, 10, eW, 54)];
         box.wantsLayer = YES;
         box.layer.cornerRadius = 6.0;
-        box.layer.backgroundColor = [NSColor colorWithSRGBRed:0.06 green:0.08 blue:0.11 alpha:0.90].CGColor;
+        box.layer.backgroundColor = colWell().CGColor;
         box.layer.borderWidth = 0.8;
-        box.layer.borderColor = [colBorder() colorWithAlphaComponent:0.70].CGColor;
+        box.layer.borderColor = [colBorder() colorWithAlphaComponent:0.75].CGColor;
+        [_subBoxViews addObject:box];
 
-        [box addSubview:makeLabel(NSMakeRect(7, 37, eW - 14, 13), engTitles[i], 9.5, NSFontWeightSemibold, colMuted(), NSTextAlignmentLeft, NO)];
+        [self addThemedLabel:box frame:NSMakeRect(7, 37, eW - 14, 13) text:engTitles[i] size:9.5 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
         _engVal[i] = makeLabel(NSMakeRect(7, 19, eW - 14, 16), @"--", 11.5, NSFontWeightBold, colText(), NSTextAlignmentLeft, YES);
-        _engSub[i] = makeLabel(NSMakeRect(7, 4, eW - 14, 13), @"--", 9.5, NSFontWeightRegular, colMuted(), NSTextAlignmentLeft, YES);
         [box addSubview:_engVal[i]];
-        [box addSubview:_engSub[i]];
+        _engSub[i] = [self addThemedLabel:box frame:NSMakeRect(7, 4, eW - 14, 13) text:@"--" size:9.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
         [healthCard addSubview:box];
     }
     [root addSubview:healthCard];
@@ -2678,7 +3010,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
                         : @"其他显卡";
     if (snap.gpuFaulted) {
         _bannerBox.hidden = NO;
-        _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.30 green:0.09 blue:0.10 alpha:0.92].CGColor;
+        _bannerBox.layer.backgroundColor = colBannerFaultBg().CGColor;
         _bannerBox.layer.borderColor = [colRed() colorWithAlphaComponent:0.65].CGColor;
         _bannerLbl.textColor = colRed();
         setLabelIfChanged(_bannerLbl, [NSString stringWithFormat:
@@ -2686,7 +3018,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
             snap.faultReason, snap.faultTrips, otherName]);
     } else if (snap.gpuDisabled) {
         _bannerBox.hidden = NO;
-        _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90].CGColor;
+        _bannerBox.layer.backgroundColor = colBannerWarnBg().CGColor;
         _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.55].CGColor;
         _bannerLbl.textColor = colAmber();
         setLabelIfChanged(_bannerLbl, [NSString stringWithFormat:
@@ -2694,7 +3026,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
             otherName]);
     } else if (!snap.hasSensors) {
         _bannerBox.hidden = NO;
-        _bannerBox.layer.backgroundColor = [NSColor colorWithSRGBRed:0.25 green:0.17 blue:0.04 alpha:0.90].CGColor;
+        _bannerBox.layer.backgroundColor = colBannerWarnBg().CGColor;
         _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.50].CGColor;
         _bannerLbl.textColor = colAmber();
         setLabelIfChanged(_bannerLbl, @"等待 LsDRM 1.2.7 传感器接口（安装 LsDRM 1.2.7 并冷启动后自动显示温度 / 风扇 / 功耗 / 频率）");
@@ -2954,8 +3286,13 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+    if (NSApp && !_observingAppearance) {
+        [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:NSKeyValueObservingOptionNew context:NULL];
+        _observingAppearance = YES;
+    }
     [self setupMenuBar];
     [self buildUI];
+    [self applyTheme];
     [_win makeKeyAndOrderFront:nil];
     [self requestRefreshFull:YES refreshPCI:YES];
     [self startTimers];
