@@ -221,11 +221,47 @@ static void mkdir_p(const char *path) {
     (void)mkdir(tmp, 0755);
 }
 
+/* Real probe-write (mirrors NVMTLLibraryLoad.m): macOS Seatbelt sandboxes such as
+ * WindowServer report access(W_OK) == 0 on /Library/GPUBundles/nvmtl/sccache while
+ * denying open(O_CREAT) inside it. A real create+unlink probe reliably detects writability. */
+static int dir_probe_writable(const char *path) {
+    if (!path || !path[0]) return 0;
+    char probe[PATH_MAX];
+    int n = snprintf(probe, sizeof probe, "%s/.ls_sccache_probe.%d.%lx",
+                     path, (int)getpid(), (unsigned long)pthread_self());
+    if (n <= 0 || (size_t)n >= sizeof probe) return 0;
+    int fd = open(probe, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+    if (fd < 0) return 0;
+    close(fd);
+    (void)unlink(probe);
+    return 1;
+}
+
 static int try_prepare_dir(const char *cand, char out[PATH_MAX]) {
     if (!cand || !cand[0]) return 0;
     snprintf(out, PATH_MAX, "%s", cand);
     mkdir_p(out);
-    return (access(out, R_OK | W_OK | X_OK) == 0);
+    if (dir_probe_writable(out)) return 1;
+    out[0] = '\0';
+    return 0;
+}
+
+/* Try the process's per-user Darwin cache folder (confstr(_CS_DARWIN_USER_CACHE_DIR)),
+ * preferring the named <progname>/lisuan-vk-sc subdir that WindowServer's Seatbelt profile allows. */
+static int try_prepare_darwin_user_cache(char out[PATH_MAX]) {
+    char ucd[PATH_MAX];
+    size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+    if (n == 0u || n > sizeof ucd || !ucd[0]) return 0;
+    size_t ulen = strlen(ucd);
+    while (ulen > 1u && ucd[ulen - 1u] == '/') ucd[--ulen] = '\0';
+    const char *prog = getprogname();
+    char cand[PATH_MAX];
+    if (prog && prog[0]) {
+        snprintf(cand, sizeof cand, "%s/%s/lisuan-vk-sc", ucd, prog);
+        if (try_prepare_dir(cand, out)) return 1;
+    }
+    snprintf(cand, sizeof cand, "%s/lisuan-vk-sc", ucd);
+    return try_prepare_dir(cand, out);
 }
 
 static int dir_is_trusted_sys_cache(const char *path, int want_write) {
@@ -236,7 +272,7 @@ static int dir_is_trusted_sys_cache(const char *path, int want_write) {
     if (st.st_uid != 88u && st.st_uid != 0u) return 0;
     if ((st.st_mode & 0022u) != 0u) return 0;
     if (want_write) {
-        return (st.st_uid == geteuid() && access(path, R_OK | W_OK | X_OK) == 0);
+        return (st.st_uid == geteuid() && dir_probe_writable(path));
     }
     return (access(path, R_OK | X_OK) == 0);
 }
@@ -278,12 +314,14 @@ void ls_sccache_init(const char *libsc_path,
     const char *tr = getenv("LS_VK_CACHE_TRACE");
     g_cache_trace = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
 
-    /* Two-tier cache directory selection:
-     *   - Explicit LS_VK_CACHE_DIR: writable if permitted, else read-only lookup if readable.
-     *   - _windowserver (UID 88): writable shared system cache at /Library/GPUBundles/nvmtl/sccache
-     *     only when pre-created with _windowserver ownership and 0755 permissions (no g+w/o+w).
-     *   - Other system daemons (UID < 500): read-only lookup in trusted /Library/GPUBundles/nvmtl/sccache.
-     *   - Normal users (UID >= 500): writable ~/Library/Caches/lisuan-vk-sc (or $TMPDIR fallback),
+    /* Two-tier cache directory selection (real probe-write verified against Seatbelt sandboxes):
+     *   - Explicit LS_VK_CACHE_DIR: writable if probe-write succeeds, else read-only lookup if readable.
+     *   - _windowserver (UID 88): try trusted /Library/GPUBundles/nvmtl/sccache for write; if Seatbelt
+     *     denies writes there (macOS 26), fall back to _CS_DARWIN_USER_CACHE_DIR/<progname>/lisuan-vk-sc
+     *     while still keeping /Library/GPUBundles/nvmtl/sccache as the read-only prewarmed tier.
+     *   - Other system daemons (UID < 500): try per-process Darwin cache dir for write (if allowed by
+     *     sandbox) plus read-only lookup in trusted /Library/GPUBundles/nvmtl/sccache.
+     *   - Normal users (UID >= 500): writable ~/Library/Caches/lisuan-vk-sc (or Darwin cache / $TMPDIR),
      *     plus read-only fallback lookup in trusted /Library/GPUBundles/nvmtl/sccache when present. */
     g_cache_dir[0]    = '\0';
     g_ro_cache_dir[0] = '\0';
@@ -299,8 +337,14 @@ void ls_sccache_init(const char *libsc_path,
     } else if (geteuid() == 88u) {
         if (dir_is_trusted_sys_cache(LS_SCCACHE_SYS_DIR, 1)) {
             snprintf(g_cache_dir, sizeof g_cache_dir, "%s", LS_SCCACHE_SYS_DIR);
+        } else {
+            (void)try_prepare_darwin_user_cache(g_cache_dir);
+            if (dir_is_trusted_sys_cache(LS_SCCACHE_SYS_DIR, 0)) {
+                snprintf(g_ro_cache_dir, sizeof g_ro_cache_dir, "%s", LS_SCCACHE_SYS_DIR);
+            }
         }
     } else if (geteuid() < 500u) {
+        (void)try_prepare_darwin_user_cache(g_cache_dir);
         if (dir_is_trusted_sys_cache(LS_SCCACHE_SYS_DIR, 0)) {
             snprintf(g_ro_cache_dir, sizeof g_ro_cache_dir, "%s", LS_SCCACHE_SYS_DIR);
         }
@@ -311,6 +355,9 @@ void ls_sccache_init(const char *libsc_path,
             char cand[PATH_MAX];
             snprintf(cand, sizeof cand, "%s/Library/Caches/lisuan-vk-sc", home);
             dir_ok = try_prepare_dir(cand, g_cache_dir);
+        }
+        if (!dir_ok) {
+            dir_ok = try_prepare_darwin_user_cache(g_cache_dir);
         }
         if (!dir_ok) {
             const char *tmpd = getenv("TMPDIR");
@@ -344,6 +391,8 @@ void ls_sccache_init(const char *libsc_path,
         };
         CC_SHA256_Update(&ctx, meta, sizeof meta);
     }
+    hash_str(&ctx, "MAX_CRF",    getenv("LS_VK_SC_MAX_CRF"));
+    hash_str(&ctx, "OPT_ALLOCA", getenv("LS_VK_SC_OPT_ALLOCA_SM"));
     hash_str(&ctx, "DIS_DP4A",   getenv("LS_VK_DISABLE_HW_DP4A"));
     CC_SHA256_Final(g_salt_sha256, &ctx);
 
@@ -555,8 +604,8 @@ static int try_load_from_disk(const char *path, void *arg_ptr, const uint8_t key
         return 0;
     }
 
-    /* Defensively clear ownership flags on freshly deserialized SCShaderInfo
-     * (+0x2c8 = device in-memory cache, +0x2c9 = live shader object). */
+    /* Defensively clear libvulkan_gf.so ownership flags on freshly deserialized
+     * SCShaderInfo (+0x2c8 = device cache, +0x2c9 = gf_shader). */
     ((uint8_t *)info)[0x2c8] = 0u;
     ((uint8_t *)info)[0x2c9] = 0u;
 
@@ -674,13 +723,13 @@ int ls_sccache_free_info_hook(void *info) {
     if (!g_cache_enabled) return g_orig_free_info(info);
 
     /*
-     * Mirror SCFreeShaderInfo() ownership guard (SCShaderInfo+0x2c8 / +0x2c9):
-     *   +0x2c8: held by the Vulkan device in-memory shader cache (cleared on device destroy)
-     *   +0x2c9: held by a live shader object (cleared on shader unref)
-     * While either byte is non-zero, SCFreeShaderInfo() returns 0 without freeing.
+     * Mirror libSC.so SCFreeShaderInfo() ownership guard (SCShaderInfo+0x2c8 / +0x2c9):
+     *   +0x2c8: held by libvulkan_gf.so device in-memory shader cache (gf_DestroyDevice clears)
+     *   +0x2c9: held by a live gf_shader (gf_shader_unref clears)
+     * While either byte is non-zero, real SCFreeShaderInfo() returns 0 without freeing.
      * Removing from g_tbl or calling SCFreeCacheShaderInfo() while +0x2c8/+0x2c9 is set
      * causes immediate use-after-free on device cache reuse and double-free / wrong-free
-     * inside SCFreeShaderInfo() on device teardown.
+     * inside SCFreeShaderInfo() on gf_DestroyDevice.
      */
     uint8_t is_cached = 0u;
     int rc = tbl_remove_if_unreferenced(info, &is_cached);

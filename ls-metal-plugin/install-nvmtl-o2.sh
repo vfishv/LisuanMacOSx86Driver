@@ -115,13 +115,29 @@ if [ -f "$ALLOW_SRC" ]; then
     chmod 644 "$ALLOW_DST"
 fi
 
-# 预热 VideoToolbox default.metallib 常用着色器到系统共享缓存（_windowserver:wheel 0644）
+# 预热 VideoToolbox default.metallib 与桌面核心着色器到系统共享缓存（_windowserver:wheel 0755/0644）
 PREWARM_BIN="$ROOT/ls-metal-plugin/build/prewarm_vt_cache"
-if [ -x "$PREWARM_BIN" ]; then
+WS_PREFLIGHT_BIN="$ROOT/ls-metal-plugin/stage2_metal_test"
+if [ -x "$PREWARM_BIN" ] || [ -x "$WS_PREFLIGHT_BIN" ]; then
     STAGE="/tmp/nvmtl-prewarm-${STAMP}"
-    mkdir -p "$STAGE/aircache" "$STAGE/spvcache"
-    echo "=== 预热 VideoToolbox 共享着色器缓存（首次约 15-25s，后续沙箱进程 <1s 命中）==="
-    if NVMTL_AIRCACHE="$STAGE/aircache" NVMTL_CACHE_SYNC_IO=1 "$PREWARM_BIN"; then
+    mkdir -p "$STAGE/aircache" "$STAGE/spvcache" "$STAGE/sccache"
+    echo "=== 预热系统共享着色器缓存（aircache / spvcache / sccache，后续沙箱进程 <1s 命中）==="
+    PREWARM_OK=0
+    if [ -x "$PREWARM_BIN" ]; then
+        if NVMTL_AIRCACHE="$STAGE/aircache" NVMTL_CACHE_SYNC_IO=1 \
+           LS_VK_CACHE_DIR="$STAGE/sccache" "$PREWARM_BIN"; then
+            PREWARM_OK=1
+        else
+            echo "  警告：VideoToolbox 预热未完全成功（不影响部署，运行期按需回填）" >&2
+        fi
+    fi
+    if [ -x "$WS_PREFLIGHT_BIN" ]; then
+        if NVMTL_AIRCACHE="$STAGE/aircache" NVMTL_CACHE_SYNC_IO=1 \
+           LS_VK_CACHE_DIR="$STAGE/sccache" "$WS_PREFLIGHT_BIN" --ws-preflight >/dev/null 2>&1; then
+            PREWARM_OK=1
+        fi
+    fi
+    if [ "$PREWARM_OK" = "1" ]; then
         for c in aircache spvcache; do
             if [ -d "$STAGE/$c" ]; then
                 find "$STAGE/$c" -maxdepth 1 -type f -exec cp -f {} "/Library/GPUBundles/nvmtl/$c/" \;
@@ -130,8 +146,14 @@ if [ -x "$PREWARM_BIN" ]; then
                 chmod 0755 "/Library/GPUBundles/nvmtl/$c"
             fi
         done
-    else
-        echo "  警告：VideoToolbox 预热未完全成功（不影响部署，运行期按需回填）" >&2
+        if [ -d "$STAGE/sccache" ]; then
+            cp -R "$STAGE/sccache/." "/Library/GPUBundles/nvmtl/sccache/" 2>/dev/null || true
+            chown -R _windowserver:wheel "/Library/GPUBundles/nvmtl/sccache"
+            find "/Library/GPUBundles/nvmtl/sccache" -type d -exec chmod 0755 {} \;
+            find "/Library/GPUBundles/nvmtl/sccache" -type f -exec chmod 0644 {} \;
+        fi
+        SC_CNT=$(find "/Library/GPUBundles/nvmtl/sccache" -type f 2>/dev/null | wc -l | tr -d ' ')
+        echo "  sccache 预热条目  ：${SC_CNT} files (/Library/GPUBundles/nvmtl/sccache)"
     fi
     rm -rf "$STAGE"
 fi
