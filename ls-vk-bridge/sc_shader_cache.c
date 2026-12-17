@@ -30,6 +30,7 @@
 #define LS_SCCACHE_VERSION    1u
 #define LS_SCCACHE_MAX_BLOB   (16u * 1024u * 1024u)
 #define LS_SCCACHE_MIN_BLOB   0x308u
+#define LS_SCCACHE_SYS_DIR    "/Library/GPUBundles/nvmtl/sccache"
 
 typedef struct {
     uint32_t magic;
@@ -59,6 +60,7 @@ static pfn_sc_free_cache_info_t g_fn_free_cache_info   = NULL;
 static int      g_cache_enabled = 0;
 static int      g_cache_trace   = 0;
 static char     g_cache_dir[PATH_MAX];
+static char     g_ro_cache_dir[PATH_MAX];
 static uint8_t  g_salt_sha256[32];
 
 static pthread_mutex_t g_tbl_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -226,6 +228,19 @@ static int try_prepare_dir(const char *cand, char out[PATH_MAX]) {
     return (access(out, R_OK | W_OK | X_OK) == 0);
 }
 
+static int dir_is_trusted_sys_cache(const char *path, int want_write) {
+    if (!path || !path[0]) return 0;
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    /* Anti-poisoning: must be owned by _windowserver (88) or root (0) with no g+w / o+w. */
+    if (st.st_uid != 88u && st.st_uid != 0u) return 0;
+    if ((st.st_mode & 0022u) != 0u) return 0;
+    if (want_write) {
+        return (st.st_uid == geteuid() && access(path, R_OK | W_OK | X_OK) == 0);
+    }
+    return (access(path, R_OK | X_OK) == 0);
+}
+
 static void hash_str(CC_SHA256_CTX *ctx, const char *tag, const char *val) {
     uint32_t tl = (uint32_t)strlen(tag);
     CC_SHA256_Update(ctx, &tl, 4u);
@@ -263,34 +278,54 @@ void ls_sccache_init(const char *libsc_path,
     const char *tr = getenv("LS_VK_CACHE_TRACE");
     g_cache_trace = (tr && tr[0] && strcmp(tr, "0") != 0) ? 1 : 0;
 
-    /* Pick a writable cache directory (supports App Sandbox TMPDIR fallback).
-     * Skip system daemons (e.g. _windowserver UID 88, root UID 0) by default
-     * unless LS_VK_CACHE_DIR is explicitly requested. */
-    int dir_ok = 0;
+    /* Two-tier cache directory selection:
+     *   - Explicit LS_VK_CACHE_DIR: writable if permitted, else read-only lookup if readable.
+     *   - _windowserver (UID 88): writable shared system cache at /Library/GPUBundles/nvmtl/sccache
+     *     only when pre-created with _windowserver ownership and 0755 permissions (no g+w/o+w).
+     *   - Other system daemons (UID < 500): read-only lookup in trusted /Library/GPUBundles/nvmtl/sccache.
+     *   - Normal users (UID >= 500): writable ~/Library/Caches/lisuan-vk-sc (or $TMPDIR fallback),
+     *     plus read-only fallback lookup in trusted /Library/GPUBundles/nvmtl/sccache when present. */
+    g_cache_dir[0]    = '\0';
+    g_ro_cache_dir[0] = '\0';
     const char *env_dir = getenv("LS_VK_CACHE_DIR");
     if (env_dir && env_dir[0]) {
-        dir_ok = try_prepare_dir(env_dir, g_cache_dir);
+        if (!try_prepare_dir(env_dir, g_cache_dir)) {
+            g_cache_dir[0] = '\0';
+            struct stat est;
+            if (lstat(env_dir, &est) == 0 && S_ISDIR(est.st_mode) && access(env_dir, R_OK | X_OK) == 0) {
+                snprintf(g_ro_cache_dir, sizeof g_ro_cache_dir, "%s", env_dir);
+            }
+        }
+    } else if (geteuid() == 88u) {
+        if (dir_is_trusted_sys_cache(LS_SCCACHE_SYS_DIR, 1)) {
+            snprintf(g_cache_dir, sizeof g_cache_dir, "%s", LS_SCCACHE_SYS_DIR);
+        }
     } else if (geteuid() < 500u) {
-        g_cache_enabled = 0;
-        return;
-    }
-    if (!dir_ok) {
+        if (dir_is_trusted_sys_cache(LS_SCCACHE_SYS_DIR, 0)) {
+            snprintf(g_ro_cache_dir, sizeof g_ro_cache_dir, "%s", LS_SCCACHE_SYS_DIR);
+        }
+    } else {
+        int dir_ok = 0;
         const char *home = getenv("HOME");
         if (home && home[0]) {
             char cand[PATH_MAX];
             snprintf(cand, sizeof cand, "%s/Library/Caches/lisuan-vk-sc", home);
             dir_ok = try_prepare_dir(cand, g_cache_dir);
         }
-    }
-    if (!dir_ok) {
-        const char *tmpd = getenv("TMPDIR");
-        if (tmpd && tmpd[0]) {
-            char cand[PATH_MAX];
-            snprintf(cand, sizeof cand, "%s/lisuan-vk-sc", tmpd);
-            dir_ok = try_prepare_dir(cand, g_cache_dir);
+        if (!dir_ok) {
+            const char *tmpd = getenv("TMPDIR");
+            if (tmpd && tmpd[0]) {
+                char cand[PATH_MAX];
+                snprintf(cand, sizeof cand, "%s/lisuan-vk-sc", tmpd);
+                dir_ok = try_prepare_dir(cand, g_cache_dir);
+            }
+        }
+        if (!dir_ok) g_cache_dir[0] = '\0';
+        if (dir_is_trusted_sys_cache(LS_SCCACHE_SYS_DIR, 0)) {
+            snprintf(g_ro_cache_dir, sizeof g_ro_cache_dir, "%s", LS_SCCACHE_SYS_DIR);
         }
     }
-    if (!dir_ok) {
+    if (!g_cache_dir[0] && !g_ro_cache_dir[0]) {
         g_cache_enabled = 0;
         return;
     }
@@ -314,7 +349,9 @@ void ls_sccache_init(const char *libsc_path,
 
     g_cache_enabled = 1;
     if (g_cache_trace) {
-        fprintf(stderr, "[ls-sccache] enabled dir=%s\n", g_cache_dir);
+        fprintf(stderr, "[ls-sccache] enabled rw=%s ro=%s\n",
+                g_cache_dir[0] ? g_cache_dir : "(none)",
+                g_ro_cache_dir[0] ? g_ro_cache_dir : "(none)");
     }
 }
 
@@ -436,7 +473,8 @@ static int compute_compile_key(const void *arg_ptr, uint8_t out_key[32]) {
     return 1;
 }
 
-static void key_to_paths(const uint8_t key[32], char shard[PATH_MAX], char path[PATH_MAX]) {
+static void key_to_paths(const char *base_dir, const uint8_t key[32],
+                         char shard[PATH_MAX], char path[PATH_MAX]) {
     static const char hex[] = "0123456789abcdef";
     char h[65];
     for (int i = 0; i < 32; i++) {
@@ -444,8 +482,8 @@ static void key_to_paths(const uint8_t key[32], char shard[PATH_MAX], char path[
         h[i * 2 + 1] = hex[key[i] & 0xf];
     }
     h[64] = '\0';
-    snprintf(shard, PATH_MAX, "%s/%c%c", g_cache_dir, h[0], h[1]);
-    snprintf(path, PATH_MAX, "%s/%c%c/%s.scbin", g_cache_dir, h[0], h[1], h);
+    snprintf(shard, PATH_MAX, "%s/%c%c", base_dir, h[0], h[1]);
+    snprintf(path, PATH_MAX, "%s/%c%c/%s.scbin", base_dir, h[0], h[1], h);
 }
 
 static int read_all_fd(int fd, uint8_t *buf, size_t n) {
@@ -469,16 +507,16 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t n) {
     return 0;
 }
 
-static int try_load_from_disk(const char *path, void *arg_ptr, const uint8_t key[32]) {
-    int fd = open(path, O_RDONLY);
+static int try_load_from_disk(const char *path, void *arg_ptr, const uint8_t key[32], int allow_unlink) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return 0;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 ||
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)(sizeof(LsScCacheDiskHdr) + LS_SCCACHE_MIN_BLOB) ||
         st.st_size > (off_t)(sizeof(LsScCacheDiskHdr) + LS_SCCACHE_MAX_BLOB)) {
         close(fd);
-        (void)unlink(path);
+        if (allow_unlink) (void)unlink(path);
         return 0;
     }
 
@@ -490,14 +528,14 @@ static int try_load_from_disk(const char *path, void *arg_ptr, const uint8_t key
         hdr.blob_size > LS_SCCACHE_MAX_BLOB ||
         (off_t)(sizeof hdr + hdr.blob_size) != st.st_size) {
         close(fd);
-        (void)unlink(path);
+        if (allow_unlink) (void)unlink(path);
         return 0;
     }
 
     uint8_t *blob = (uint8_t *)malloc(hdr.blob_size);
     if (!blob) { close(fd); return 0; }
     if (read_all_fd(fd, blob, hdr.blob_size) != 0) {
-        free(blob); close(fd); (void)unlink(path); return 0;
+        free(blob); close(fd); if (allow_unlink) (void)unlink(path); return 0;
     }
     close(fd);
 
@@ -506,14 +544,14 @@ static int try_load_from_disk(const char *path, void *arg_ptr, const uint8_t key
     CC_SHA256(blob, (CC_LONG)hdr.blob_size, digest);
     if (inner_sz != hdr.blob_size || memcmp(digest, hdr.blob_sha256_16, 16u) != 0) {
         free(blob);
-        (void)unlink(path);
+        if (allow_unlink) (void)unlink(path);
         return 0;
     }
 
     void *info = g_fn_load_cache(blob);
     free(blob);
     if (!info) {
-        (void)unlink(path);
+        if (allow_unlink) (void)unlink(path);
         return 0;
     }
 
@@ -584,10 +622,18 @@ int ls_sccache_compile_hook(void *arg) {
     }
 
     char shard[PATH_MAX], path[PATH_MAX];
-    key_to_paths(key, shard, path);
-
+    int hit_ok = 0;
     double t0 = g_cache_trace ? mono_ms() : 0.0;
-    if (try_load_from_disk(path, arg, key)) {
+    if (g_cache_dir[0]) {
+        key_to_paths(g_cache_dir, key, shard, path);
+        hit_ok = try_load_from_disk(path, arg, key, 1);
+    }
+    if (!hit_ok && g_ro_cache_dir[0] && strcmp(g_ro_cache_dir, g_cache_dir) != 0) {
+        char ro_shard[PATH_MAX], ro_path[PATH_MAX];
+        key_to_paths(g_ro_cache_dir, key, ro_shard, ro_path);
+        hit_ok = try_load_from_disk(ro_path, arg, key, 0);
+    }
+    if (hit_ok) {
         uint64_t h = __atomic_add_fetch(&g_hits, 1u, __ATOMIC_RELAXED);
         if (g_cache_trace) {
             void *info = *(void **)((uint8_t *)arg + 0x58u);
@@ -608,7 +654,9 @@ int ls_sccache_compile_hook(void *arg) {
             uint32_t st60_after = st60 ? *st60 : 0u;
             int mut = (st60 != NULL && st60_after != st60_before) ? 1 : 0;
             tbl_insert(info, key, 0u);
-            save_to_disk(shard, path, info, mut, st60_after);
+            if (g_cache_dir[0]) {
+                save_to_disk(shard, path, info, mut, st60_after);
+            }
             uint64_t m = __atomic_add_fetch(&g_misses, 1u, __ATOMIC_RELAXED);
             if (g_cache_trace) {
                 uint32_t stype = *(uint32_t *)((uint8_t *)info + 0x04u);

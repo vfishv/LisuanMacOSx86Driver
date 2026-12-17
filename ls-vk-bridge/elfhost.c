@@ -571,30 +571,69 @@ elfhost_module *elfhost_load(const char *path, const elfhost_resolver *extra, vo
     int fd = open(path, O_RDONLY);
     if (fd < 0) { fail(err, errn, "open failed"); return NULL; }
     struct stat st; fstat(fd, &st);
-    uint8_t *file = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
-    if (file == MAP_FAILED) { fail(err, errn, "mmap of file failed"); return NULL; }
+    uint8_t *file = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (file == MAP_FAILED) { close(fd); fail(err, errn, "mmap of file failed"); return NULL; }
     const Ehdr *eh = (const Ehdr *)file;
     if ((size_t)st.st_size < sizeof *eh || memcmp(eh->ident, "\x7f" "ELF\x02\x01", 6) || eh->machine != 62 ||
         eh->type != 3 || eh->phoff + (uint64_t)eh->phnum * sizeof(Phdr) > (uint64_t)st.st_size) {
-        fail(err, errn, "not an x86-64 ELF shared object"); munmap(file, (size_t)st.st_size); return NULL;
+        close(fd); fail(err, errn, "not an x86-64 ELF shared object"); munmap(file, (size_t)st.st_size); return NULL;
     }
     const Phdr *ph = (const Phdr *)(file + eh->phoff);
     uint64_t lo = UINT64_MAX, hi = 0;
     for (int i = 0; i < eh->phnum; i++) if (ph[i].type == PT_LOAD) {
-        if (ph[i].offset + ph[i].filesz > (uint64_t)st.st_size) { fail(err, errn, "segment past end of file"); munmap(file, (size_t)st.st_size); return NULL; }
+        if (ph[i].offset + ph[i].filesz > (uint64_t)st.st_size) { close(fd); fail(err, errn, "segment past end of file"); munmap(file, (size_t)st.st_size); return NULL; }
         if (ph[i].vaddr < lo) lo = ph[i].vaddr;
         if (ph[i].vaddr + ph[i].memsz > hi) hi = ph[i].vaddr + ph[i].memsz;
     }
-    if (lo != 0 || hi == 0) { fail(err, errn, "unexpected PT_LOAD layout"); munmap(file, (size_t)st.st_size); return NULL; }
+    if (lo != 0 || hi == 0) { close(fd); fail(err, errn, "unexpected PT_LOAD layout"); munmap(file, (size_t)st.st_size); return NULL; }
 
     elfhost_module *m = calloc(1, sizeof *m);
     snprintf(m->path, sizeof m->path, "%s", path);
     { const char *b = strrchr(m->path, '/'); m->base_name = b ? b + 1 : m->path; }
     m->span = (size_t)((hi + 0xfff) & ~0xfffULL);
     m->base = mmap(NULL, m->span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (m->base == MAP_FAILED) { free(m); munmap(file, (size_t)st.st_size); fail(err, errn, "mmap image failed"); return NULL; }
-    for (int i = 0; i < eh->phnum; i++) if (ph[i].type == PT_LOAD)
-        memcpy(m->base + ph[i].vaddr, file + ph[i].offset, (size_t)ph[i].filesz);
+    if (m->base == MAP_FAILED) { close(fd); free(m); munmap(file, (size_t)st.st_size); fail(err, errn, "mmap image failed"); return NULL; }
+    /* Map pure read-only (R--) page-aligned PT_LOAD pages directly from fd via MAP_PRIVATE|MAP_FIXED
+     * so macOS UBC shares clean read-only pages zero-copy across all desktop processes and never
+     * faults untouched pages into RSS. Writable and executable segments remain anonymous so
+     * relocations, %fs rewriting, and Hardened Runtime PROT_EXEC are completely unaffected. */
+    const int allow_ro_filemap = !(getenv("ELFHOST_NO_FILEMAP") && getenv("ELFHOST_NO_FILEMAP")[0] == '1');
+    size_t ro_shared_bytes = 0;
+    for (int i = 0; i < eh->phnum; i++) if (ph[i].type == PT_LOAD) {
+        int mapped_ro = 0;
+        if (allow_ro_filemap &&
+            (ph[i].flags & (PF_R | PF_W | PF_X)) == PF_R &&
+            (ph[i].vaddr & 0xfffULL) == 0 &&
+            (ph[i].offset & 0xfffULL) == 0 &&
+            ph[i].filesz == ph[i].memsz &&
+            ph[i].filesz >= 0x1000ULL) {
+            uint64_t map_sz = ph[i].filesz & ~0xfffULL;
+            int overlap = 0;
+            for (int j = 0; j < eh->phnum; j++) {
+                if (j == i || ph[j].type != PT_LOAD) continue;
+                uint64_t j0 = ph[j].vaddr & ~0xfffULL;
+                uint64_t j1 = (ph[j].vaddr + ph[j].memsz + 0xfffULL) & ~0xfffULL;
+                if (ph[i].vaddr < j1 && ph[i].vaddr + map_sz > j0) { overlap = 1; break; }
+            }
+            if (!overlap) {
+                void *p = mmap(m->base + ph[i].vaddr, (size_t)map_sz, PROT_READ,
+                               MAP_PRIVATE | MAP_FIXED, fd, (off_t)ph[i].offset);
+                if (p == (void *)(m->base + ph[i].vaddr)) {
+                    uint64_t rem = ph[i].filesz - map_sz;
+                    if (rem) memcpy(m->base + ph[i].vaddr + map_sz, file + ph[i].offset + map_sz, (size_t)rem);
+                    ro_shared_bytes += (size_t)map_sz;
+                    mapped_ro = 1;
+                }
+            }
+        }
+        if (!mapped_ro) {
+            memcpy(m->base + ph[i].vaddr, file + ph[i].offset, (size_t)ph[i].filesz);
+        }
+    }
+    close(fd);
+    if (ro_shared_bytes) {
+        LOG("%s: file-mapped %zu KiB clean R-- segments (shared UBC)\n", m->base_name, ro_shared_bytes >> 10);
+    }
     m->phdr = (const Phdr *)(m->base + eh->phoff); m->phnum = eh->phnum;
 
     const Dyn *dyn = NULL;

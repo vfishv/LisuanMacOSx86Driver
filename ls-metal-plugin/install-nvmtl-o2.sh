@@ -89,10 +89,10 @@ if [ -f "$GF_VA_SRC" ] && [ ! -f "$GF_VA_DST" ]; then
     chmod 644 "$GF_VA_DST"
 fi
 
-# #503: 共享着色器缓存目录（aircache / spvcache），仅 _windowserver 可写（0755），防止其他账号投毒，
+# #503: 共享着色器缓存目录（aircache / spvcache / sccache），仅 _windowserver 可写（0755），防止其他账号投毒，
 # 并让 WindowServer 与所有沙箱进程（VTDecoderXPCService / WallpaperVideoExtension / Safari / Chrome）
-# 均可只读命中预热的 AIR/SPIR-V 缓存而非冷启动从零翻译。
-for c in aircache spvcache; do
+# 均可只读命中预热的 AIR/SPIR-V/SC 缓存而非冷启动从零翻译/编译。
+for c in aircache spvcache sccache; do
     CACHE_DIR="/Library/GPUBundles/nvmtl/$c"
     if [ -d "$CACHE_DIR" ] && [ -n "$(find "$CACHE_DIR" \( ! -user _windowserver -o -perm -o+w -o -perm -g+w \) -print -quit 2>/dev/null)" ]; then
         rm -rf "$CACHE_DIR"
@@ -144,6 +144,6 @@ echo "  libnvmtl_translate：${XLATE_DST} (UUID=${XLATE_UUID:-N/A})"
 echo "  libvulkan_lisuan  ：${VK_DST} (UUID=${VK_UUID:-N/A}, IOKit-first 零泄漏)"
 echo "  liblsvt_h264      ：${VPU_DST} (UUID=${VPU_UUID:-N/A}, VC9000D/E VideoToolbox)"
 echo "  nvmtl-allow.txt   ：${ALLOW_DST} (零排除)"
-echo "  shader cache      ：/Library/GPUBundles/nvmtl/{aircache,spvcache} (_windowserver:wheel 0755, files 0644)"
+echo "  shader cache      ：/Library/GPUBundles/nvmtl/{aircache,spvcache,sccache} (_windowserver:wheel 0755, files 0644)"
 echo "  gf_drv_video.so   ：$([ -f "$GF_VA_DST" ] && echo "$GF_VA_DST (OK)" || echo "未找到，请手动拷贝")"
 echo "  说明              ：新启动的 App 立即生效；重启或 sudo killall VTDecoderXPCService WallpaperVideoExtension 后两项白名单服务即刻生效。"

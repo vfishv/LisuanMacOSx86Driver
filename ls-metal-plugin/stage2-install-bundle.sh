@@ -104,7 +104,7 @@ fi
 # Stash clean _windowserver-only shader caches before recursive root:wheel chown (#503)
 CACHE_TMP=$(mktemp -d "/tmp/ls-shader-cache.XXXXXX")
 trap 'rm -rf "$CACHE_TMP"' EXIT
-for c in aircache spvcache; do
+for c in aircache spvcache sccache; do
     if [ -d "$NV/$c" ]; then
         if [ -z "$(find "$NV/$c" \( ! -user _windowserver -o -perm -o+w -o -perm -g+w \) -print -quit 2>/dev/null)" ]; then
             mv "$NV/$c" "$CACHE_TMP/$c"
@@ -121,7 +121,7 @@ chmod 644 "$DST/nvmtl-allow.txt" "$NV/lisuan_icd.json"
 codesign -f -s - "$DST/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" "$NV/"*.dylib >/dev/null 2>&1 || true
 
 # Shared shader caches (#503): MUST run AFTER recursive chown/chmod above so WindowServer keeps write access
-for c in aircache spvcache; do
+for c in aircache spvcache sccache; do
     if [ -d "$CACHE_TMP/$c" ]; then
         mv "$CACHE_TMP/$c" "$NV/$c"
     else
