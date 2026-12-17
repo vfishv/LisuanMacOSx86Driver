@@ -1943,6 +1943,15 @@ static inline int nvmtl_syslog_profile_on(void)
 static _Atomic uint64_t g_buf_vram_cnt, g_buf_vram_bytes, g_buf_bar1_cnt, g_buf_bar1_bytes, g_buf_sys_cnt, g_buf_sys_bytes;
 static _Atomic uint64_t g_idx_vram_draws, g_idx_bar1_draws, g_idx_sys_draws;
 static size_t g_bar1_bytes; static int g_bar1_off;
+static int nvmtl_is_windowserver(void)
+{
+    static int is_ws = -1;
+    if (is_ws < 0) {
+        const char *me = getprogname();
+        is_ws = (me && strcmp(me, "WindowServer") == 0) ? 1 : 0;
+    }
+    return is_ws;
+}
 static int bar1_on(void)
 {
     static int env = -1;
@@ -1951,7 +1960,10 @@ static int bar1_on(void)
         const char *e = getenv("NVMTL_SHARED_VRAM");
         if (b && *b) env = atoll(b) > 0;
         else if (e && *e) env = e[0] == '1';
-        else env = (nvmtl_vk_vendor() == 0x4c54);
+        /* On 7G100 (0x4c54), the CPU-visible BAR0 user pool is ~56 MiB total across 50+ macOS
+         * desktop processes. Reserve BAR0 Shared buffers for WindowServer by default so background
+         * daemons do not exhaust BAR0 and stay in hardware-snooped system RAM instead. */
+        else env = (nvmtl_vk_vendor() == 0x4c54) && nvmtl_is_windowserver();
         if (!env) nvlog("vk: shared-in-VRAM off - Shared stays in system RAM at every size (NVMTL_SHARED_VRAM=1 or NVMTL_BAR1_BUDGET_MB opts in)");
     }
     return env;
@@ -1987,7 +1999,7 @@ static int bar1_memtype(uint32_t bits, VkDeviceSize size)
         VkDeviceSize budget = heap > (256ull << 20) ? heap - (256ull << 20) : 0;
         if (budget == 0 && nvmtl_vk_vendor() == 0x4c54 && heap >= (64ull << 20)) {
             VkDeviceSize half = heap / 2;
-            VkDeviceSize def = 48ull << 20;
+            VkDeviceSize def = 16ull << 20;
             budget = def < half ? def : half;
         }
         { static long long bcap = -2; if (bcap == -2) { const char *e = getenv("NVMTL_BAR1_BUDGET_MB"); bcap = (e && *e) ? atoll(e) : -1; }
@@ -13907,8 +13919,32 @@ static pool_block *g_private_pool;   /* NVMTL_PRIVATE_POOL: small private buffer
 static pool_block *g_image_pool;     /* NVMTL_IMAGE_POOL: small optimal images */
 static pool_block **pool_head(int vram);
 static uint64_t g_vpool_blocks;
+static uint64_t g_spool_created;
 static pthread_mutex_t g_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static size_t g_pool_align;
+
+static size_t sys_pool_block_bytes(uint64_t created, size_t min_len)
+{
+    /* Progressive block sizing (2 MiB -> 8 MiB -> 32 MiB) avoids zero-faulting 32 MiB of system
+     * RAM in lightweight macOS desktop daemons that only allocate a few KiB of internal/shared
+     * buffers, while heavier apps ramp straight to 32 MiB blocks. Override via NVMTL_SYS_POOL_INIT_MB. */
+    static size_t init_sz = 0;
+    if (!init_sz) {
+        const char *e = getenv("NVMTL_SYS_POOL_INIT_MB");
+        long mb = (e && *e) ? atol(e) : 2;
+        if (mb < 1) mb = 1;
+        if ((size_t)mb > (NVMTL_POOL_BLOCK >> 20)) mb = (long)(NVMTL_POOL_BLOCK >> 20);
+        init_sz = (size_t)mb << 20;
+    }
+    size_t sz = (created == 0) ? init_sz
+              : (created == 1) ? ((init_sz < (8u << 20)) ? (8u << 20) : NVMTL_POOL_BLOCK)
+                               : NVMTL_POOL_BLOCK;
+    if (sz < min_len) {
+        sz = (min_len <= (8u << 20)) ? (8u << 20) : NVMTL_POOL_BLOCK;
+    }
+    if (sz > NVMTL_POOL_BLOCK) sz = NVMTL_POOL_BLOCK;
+    return sz;
+}
 
 static size_t pool_align(void)
 {
@@ -13992,16 +14028,17 @@ static int vpool_heap_create(size_t size, nvk_heap *out)
 static int pool_buffer_create_in(int vram, size_t size, nvk_buffer *out)
 {
     size_t al = pool_align(), len = (size + al - 1) / al * al; if (!len) len = al;
-    const size_t blk_sz = vram ? vpool_block_bytes() : NVMTL_POOL_BLOCK;
-    if (len > blk_sz) return -1;
+    const size_t max_blk_sz = vram ? vpool_block_bytes() : NVMTL_POOL_BLOCK;
+    if (len > max_blk_sz) return -1;
     pthread_mutex_lock(&g_pool_lock);
     pool_block **head = vram ? &g_vpool : &g_pool;
     pool_block *blk = *head; size_t off = 0; int got = 0;
     for (; blk; blk = blk->next) if (pool_block_take(blk, len, &off)) { got = 1; break; }
     if (!got) {
+        const size_t alloc_sz = vram ? max_blk_sz : sys_pool_block_bytes(g_spool_created, len);
         pool_block *nb = calloc(1, sizeof *nb);
-        if (!nb || (vram ? vpool_heap_create(blk_sz, &nb->heap) : nvmtl_vk_heap_create(blk_sz, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
-        nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++;
+        if (!nb || (vram ? vpool_heap_create(alloc_sz, &nb->heap) : nvmtl_vk_heap_create(alloc_sz, 1, &nb->heap))) { free(nb); pthread_mutex_unlock(&g_pool_lock); return -1; }
+        nb->vram = vram; nb->next = *head; *head = nb; g_pool_blocks++; if (vram) g_vpool_blocks++; else g_spool_created++;
         nvmtl_vk_heap_zero(&nb->heap, vram ? "buffer pool (VRAM through BAR1)" : "buffer pool");   // mapped: a host memset, no submit under the pool lock
         nvlog("buffer pool: block #%llu mapped (%zu MiB, %s; %llu VRAM blocks, memory type %u); %llu pooled buffers live in %llu bytes of ranges",
               (unsigned long long)g_pool_blocks, nb->heap.size >> 20, pool_place_why(vram), (unsigned long long)g_vpool_blocks,

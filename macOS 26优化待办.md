@@ -343,6 +343,13 @@
 ### 6.3 硬件实证与开源技术文档沉淀
 - [x] **硬件实证技术文档沉淀（2026-12-15 已同步更新 ✅）**
   - 已将实机验证的 5 大平台适配与硬件排雷案例（6-MHB `22/21` CF/CL 物理映射、128 MiB BAR1 窗口陷阱、ReBAR/D3cold 掉电冷复位、VC9000D/E 12-Bank 显存冲刷、TU `0.23` UV 定点截断）整理沉淀入 [Lisuan-显卡与显存原理科普.md](Lisuan-显卡与显存原理科普.md) 第九节，并同步更新 [Lisuan-7G100-性能总览.md](Lisuan-7G100-性能总览.md)。
+- [x] **多进程桌面 BAR0 门控、SysMem 缓冲池渐进扩容与压测探针（2026-12-17 已落地验收 ✅）**
+  - 在 [ls-metal-plugin/src/nvmtl_vk.c](ls-metal-plugin/src/nvmtl_vk.c) 中将 7G100 默认 BAR0 Shared 缓冲收束为 `WindowServer` 专属（默认预算 `16 MiB`，支持 `NVMTL_SHARED_VRAM=1` / `NVMTL_BAR1_BUDGET_MB=N` 显式覆写），并将 SysMem 共享缓冲池由首分配即 memset 缺页 `32 MiB` 改为 **`2 → 8 → 32 MiB` 渐进扩容**（`NVMTL_SYS_POOL_INIT_MB=32` 可一键回退）；新增多进程桌面占用 A/B 压测工具 [tools/ls_metal_multiproc_footprint.m](tools/ls_metal_multiproc_footprint.m)。
+  - 16 并发桌面守护进程免重启直载 `--bundle` A/B 实测：单进程常驻 RSS 由 `77.65 → 45.62 MiB`（**`-32.0 MiB/进程` / `-41.3%`**，按 54 桌面进程折合节省 **`~1.73 GiB`** 物理内存），非 `WindowServer` 进程占 BAR0 比例由 `16/16 → 0/16`，全程 `reset_count=0 / mhb_pf=0 / faulted=0`。
+- [x] **Intel 12–14 代（Alder Lake+）宿主机 XNU 深 C-State Panic 排雷结论（2026-12-17 已查实 ✅）**
+  - **根因界定**：在混合架构（P+E 核，如 i9-12900K）macOS 26 宿主机上执行满线程高并发 CPU+GPU 压测时，偶发 XNU 调度器深 C-State 唤醒与跨核 IPI 竞态引发的内核 Panic（`recount_current_processor_usage` / `pmap` TLB shootdown），属 Intel 混合架构 Hackintosh 宿主机侧问题，与 `LsDRM.kext` 显卡驱动无关（全程 `debug.lsdrm_reset_count = 0`）。
+  - **误区纠偏**：核实 macOS 26 内核后确认 `machdep.xcpm.mid_cst_control_limit` 与 `machdep.xcpm.maxintdelay` 均为只读状态量，无法通过 `sysctl -w` 修改；且在启用 `debug=0x100` 启动参数时若强行激活 `maxintdelay` 反而会在 S3 睡眠路径引发内核主动 Panic，也不能阻断单核 Core C6 休眠。
+  - **有效处置**：① 免重启缓解：压测/推理工具限制并发线程数（如 `llama.cpp -t 4..16`），避免多路重负载同时打满全部物理线程；② 永久根治（需重启）：在主板 BIOS 关闭深 C-State（C6+）或在 OpenCore 中配置 `CpuTopologyRebuild.kext` 修复混合核拓扑。
 
 ---
 
@@ -391,4 +398,8 @@ sudo bash ls-drm/install-kexts.sh
 
 # 7) 7G100 一键压力测试与性能分析（严格绑定 Lisuan 7G100，支持 --quick / --standard / --soak / --oversub）
 bash tools/ls_gpu_stress.sh --quick
+
+# 8) 多进程 macOS 桌面守护进程显存 / BO / umap / RSS 占用回归（支持 --bundle 免安装直载 A/B）
+xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -fobjc-arc tools/ls_metal_multiproc_footprint.m -framework Foundation -framework Metal -o tools/build/ls_metal_multiproc_footprint
+./tools/build/ls_metal_multiproc_footprint --procs 16
 ```
