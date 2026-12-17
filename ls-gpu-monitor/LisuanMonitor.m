@@ -11,7 +11,10 @@
 #import <Cocoa/Cocoa.h>
 #import <IOKit/IOKitLib.h>
 #import <QuartzCore/QuartzCore.h>
+#include <fcntl.h>
+#include <mach-o/loader.h>
 #include <math.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <stdint.h>
 #include <string.h>
@@ -19,6 +22,61 @@
 #include "ls_drm_sensors_abi.h"
 
 #define LS_GPU_DISABLED_MARKER "/Library/GPUBundles/ls-gpu-disabled"
+#define LS_INSTALLED_ICD_PATH  "/Library/GPUBundles/nvmtl/libvulkan_lisuan.dylib"
+#define LS_INSTALLED_SCCACHE   "/Library/GPUBundles/nvmtl/sccache"
+
+/* Pure read-only Mach-O header probe (no dlopen, no subprocess, zero Vulkan init) to classify
+ * the installed /Library/GPUBundles/nvmtl/libvulkan_lisuan.dylib as Bridge (links libiconv)
+ * vs Native (standalone Mach-O ICD). Cached by (mtime, size). */
+static const char *detectInstalledIcdTag(void) {
+    static time_t sMtime = 0;
+    static long   sNsec  = 0;
+    static off_t  sSize  = -1;
+    static const char *sTag = "None";
+
+    struct stat st;
+    if (stat(LS_INSTALLED_ICD_PATH, &st) != 0) {
+        sSize = -1;
+        sTag  = "None";
+        return sTag;
+    }
+    if (st.st_size == sSize && st.st_mtimespec.tv_sec == sMtime && st.st_mtimespec.tv_nsec == sNsec) {
+        return sTag;
+    }
+    sSize  = st.st_size;
+    sMtime = st.st_mtimespec.tv_sec;
+    sNsec  = st.st_mtimespec.tv_nsec;
+    sTag   = "Native";
+
+    int fd = open(LS_INSTALLED_ICD_PATH, O_RDONLY);
+    if (fd < 0) return sTag;
+    uint8_t buf[8192];
+    ssize_t nr = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (nr < (ssize_t)sizeof(struct mach_header_64)) return sTag;
+
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)buf;
+    if (mh->magic != MH_MAGIC_64) return sTag;
+    size_t off = sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh->ncmds && off + sizeof(struct load_command) <= (size_t)nr; i++) {
+        const struct load_command *lc = (const struct load_command *)(buf + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > (size_t)nr) break;
+        if (lc->cmd == LC_LOAD_DYLIB && lc->cmdsize >= sizeof(struct dylib_command)) {
+            const struct dylib_command *dc = (const struct dylib_command *)lc;
+            uint32_t noff = dc->dylib.name.offset;
+            if (noff < lc->cmdsize) {
+                const char *name = (const char *)(buf + off + noff);
+                size_t maxlen = lc->cmdsize - noff;
+                if (memmem(name, maxlen, "libiconv", 8) != NULL) {
+                    sTag = "Bridge";
+                    break;
+                }
+            }
+        }
+        off += lc->cmdsize;
+    }
+    return sTag;
+}
 
 #define HISTORY_LEN 60
 
@@ -941,9 +999,11 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
                 if (outColor) *outColor = colAmber();
                 double pct = (bar0CapMiB > 0) ? (100.0 * visUsedMiB / bar0CapMiB) : 0.0;
                 double freeM = (bar0CapMiB > visUsedMiB) ? (bar0CapMiB - visUsedMiB) : 0.0;
-                return [NSString stringWithFormat:@"BAR0 CPU 可见池 (dom=1) [%@–%@]  已用 %.1f / %.0f MiB (%.1f%%) · 剩余 %.1fM · WC 直写",
+                NSString *resHint = (bar0CapMiB >= 48.0) ? @"WS 留 16M + Sync 留 8M"
+                                  : (bar0CapMiB > 16.0)  ? @"Sync 留 8M" : @"无保留";
+                return [NSString stringWithFormat:@"BAR0 CPU 可见池 (dom=1) [%@–%@]  已用 %.1f / %.0f MiB (%.1f%%) · 剩余 %.1fM (%@) · WC 直写",
                         fmtHexAddr(_layout.bar0Base), fmtHexAddr(_layout.bar0Base + _layout.bar0Size),
-                        visUsedMiB, bar0CapMiB, pct, freeM];
+                        visUsedMiB, bar0CapMiB, pct, freeM, resHint];
             }
         }
     }
@@ -963,9 +1023,11 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
             if (outColor) *outColor = colAmber();
             double pct = (bar0CapMiB > 0) ? (100.0 * visUsedMiB / bar0CapMiB) : 0.0;
             double freeM = (bar0CapMiB > visUsedMiB) ? (bar0CapMiB - visUsedMiB) : 0.0;
-            return [NSString stringWithFormat:@"BAR0 CPU 可见池 (dom=1) [%@–%@]  已用 %.1f / %.0f MiB (%.1f%%) · 剩余 %.1f MiB",
+            NSString *resHint = (bar0CapMiB >= 48.0) ? @"WS 留 16M + Sync 留 8M"
+                              : (bar0CapMiB > 16.0)  ? @"Sync 留 8M" : @"无保留";
+            return [NSString stringWithFormat:@"BAR0 CPU 可见池 (dom=1) [%@–%@]  已用 %.1f / %.0f MiB (%.1f%%) · 剩余 %.1f MiB (%@)",
                     fmtHexAddr(_layout.bar0Base), fmtHexAddr(_layout.bar0Base + _layout.bar0Size),
-                    visUsedMiB, bar0CapMiB, pct, freeM];
+                    visUsedMiB, bar0CapMiB, pct, freeM, resHint];
         }
         case 3: {
             if (outColor) *outColor = colPink();
@@ -1055,6 +1117,17 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
         NSRectFill(NSMakeRect(qw * 3.0, ribR.origin.y, qw, ribR.size.height));
         [[colAmber() colorWithAlphaComponent:0.90] setFill];
         NSRectFill(NSMakeRect(qw * 3.0, ribR.origin.y, qw * boFill, ribR.size.height));
+        /* Reserve watermark guides inside BAR0 BO quarter: 16M WS reserve + 8M sync bypass reserve */
+        if (bar0CapMiB > 16.0) {
+            CGFloat syncW = qw * (8.0 / bar0CapMiB);
+            [[colRed() colorWithAlphaComponent:0.60] setFill];
+            NSRectFill(NSMakeRect(qw * 4.0 - syncW, ribR.origin.y, 1.2, ribR.size.height));
+            if (bar0CapMiB >= 48.0) {
+                CGFloat wsSyncW = qw * (24.0 / bar0CapMiB);
+                [[colCyan() colorWithAlphaComponent:0.80] setFill];
+                NSRectFill(NSMakeRect(qw * 4.0 - wsSyncW, ribR.origin.y, 1.2, ribR.size.height));
+            }
+        }
     } else if (totalMiB > 0) {
         double lowReserveMiB = (double)(_layout.gopSize + _layout.ptSize + _layout.bar0Size + _layout.cfSize) / (1024.0 * 1024.0);
         double hiUsedClamped = highUsedMiB > highCapMiB ? highCapMiB : highUsedMiB;
@@ -1115,6 +1188,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
         BOOL hasDynamicFill = NO;
         BOOL hatched = NO;
         BOOL hasEvictStripe = NO;
+        BOOL hasBar0ReserveStripe = NO;
 
         if (_bar0Zoom) {
             uint64_t halfGop = _layout.gopSize / 2ULL;
@@ -1127,7 +1201,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
                 hasDynamicFill = YES; fillFrac = ptFrac;
             } else {
                 c = colAmber(); title = @"BAR0 BO (dom=1)"; sub = fmtCompactBytes(_layout.bar0Size);
-                hasDynamicFill = YES; fillFrac = bar0Frac;
+                hasDynamicFill = YES; fillFrac = bar0Frac; hasBar0ReserveStripe = YES;
             }
         } else {
             if (i == 0) {
@@ -1175,6 +1249,26 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
             [self drawHatchInRect:er color:[colAmber() colorWithAlphaComponent:0.45]];
             [[colAmber() colorWithAlphaComponent:0.75] setFill];
             NSRectFill(NSMakeRect(er.origin.x, er.origin.y, 1.0, er.size.height));
+        }
+
+        /* Right-edge BAR0 reserve stripes in BAR0 zoom view: 16M WindowServer + 8M sync bypass */
+        if (hasBar0ReserveStripe && bar0CapMiB > 16.0) {
+            CGFloat syncW = sr.size.width * (8.0 / bar0CapMiB);
+            if (syncW < 8.0) syncW = 8.0;
+            NSRect syncR = NSMakeRect(sr.origin.x + sr.size.width - syncW, sr.origin.y, syncW, sr.size.height);
+            if (bar0CapMiB >= 48.0) {
+                CGFloat wsW = sr.size.width * (16.0 / bar0CapMiB);
+                NSRect wsR = NSMakeRect(syncR.origin.x - wsW, sr.origin.y, wsW, sr.size.height);
+                [[colCyan() colorWithAlphaComponent:0.14] setFill];
+                NSRectFill(wsR);
+                [[colCyan() colorWithAlphaComponent:0.70] setFill];
+                NSRectFill(NSMakeRect(wsR.origin.x, wsR.origin.y, 1.0, wsR.size.height));
+            }
+            [[colRed() colorWithAlphaComponent:0.18] setFill];
+            NSRectFill(syncR);
+            [self drawHatchInRect:syncR color:[colRed() colorWithAlphaComponent:0.38]];
+            [[colRed() colorWithAlphaComponent:0.75] setFill];
+            NSRectFill(NSMakeRect(syncR.origin.x, syncR.origin.y, 1.0, syncR.size.height));
         }
 
         if (hatched) {
@@ -3175,10 +3269,15 @@ static void markSubtreeNeedsDisplay(NSView *v) {
             }
         }
         NSString *pfTag = snap.hasExtVram ? [NSString stringWithFormat:@"  ·  PF: %u", snap.mhbPf] : @"";
+        const char *icdTag = detectInstalledIcdTag();
+        NSString *perVmUmap = (snap.s.active_vms > 0)
+            ? [NSString stringWithFormat:@" (%.0f/VM)", (double)snap.s.umap_count / (double)snap.s.active_vms]
+            : @"";
         setLabelIfChanged(_poolLbl, [NSString stringWithFormat:
-            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u  ·  Submits: %llu%@%@",
+            @"BOs: %u  ·  VMs: %u  ·  L2 PT: %u (Free %u)  ·  Umaps: %u%@  ·  ICD: %s  ·  Submits: %llu%@%@",
             snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
-            snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, pfTag, boostTag]);
+            snap.s.pt_free_pages, snap.s.umap_count, perVmUmap, icdTag,
+            (unsigned long long)snap.s.submits, pfTag, boostTag]);
     } else {
         setLabelIfChanged(_poolLbl, [NSString stringWithFormat:
             @"GPU: %s  ·  总显存: %.1f GiB  ·  安装 LsDRM 1.2.7 后显示内核池水位",
@@ -3370,9 +3469,13 @@ static int runCliOnce(void) {
                        snap.cfActive, snap.cfCellsUsed, vl.cfSlotTotal, snap.hugeActive,
                        snap.ptL2Huge64k, snap.evictReserveMb, snap.evictActiveMb, snap.mhbPf);
             }
-            printf("DRM Pool     : BOs=%u VMs=%u L2_PT=%u PT_Free=%u Umaps=%u Submits=%llu RingBusy=%u\n",
+            printf("DRM Pool     : BOs=%u VMs=%u L2_PT=%u PT_Free=%u Umaps=%u (%.1f/VM) Submits=%llu RingBusy=%u ICD=%s sccache=%s\n",
                    snap.s.bo_count, snap.s.active_vms, snap.s.pt_l2_count,
-                   snap.s.pt_free_pages, snap.s.umap_count, (unsigned long long)snap.s.submits, snap.s.ring_busy);
+                   snap.s.pt_free_pages, snap.s.umap_count,
+                   snap.s.active_vms ? (double)snap.s.umap_count / (double)snap.s.active_vms : 0.0,
+                   (unsigned long long)snap.s.submits, snap.s.ring_busy,
+                   detectInstalledIcdTag(),
+                   (access(LS_INSTALLED_SCCACHE, R_OK | X_OK) == 0) ? "ON" : "OFF");
         } else {
             printf("Sensors      : debug.lsdrm_sensors not available yet (install LsDRM 1.2.7 + cold reboot)\n");
         }

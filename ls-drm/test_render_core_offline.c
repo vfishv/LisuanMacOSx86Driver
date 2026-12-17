@@ -3878,6 +3878,102 @@ int main(void) {
         if (!okag) fails++;
     }
 
+    /* CHECK AH: BAR0 WindowServer 16 MiB dedicated reserve + 8 MiB sync bypass reserve */
+    {
+        int okah = 1;
+        uint64_t app_used_mb = 0, app_spill_mb = 0, ws_used_mb = 0, ws_spill_mb = 0;
+        int sync_ok = 0;
+        ls_render_env envAH = env;
+        envAH.vram_reserve_low  = 128ULL << 20;
+        envAH.visual_vram_size  = 256ULL << 20; /* 64 MiB BAR0 user pool above [128..192 MiB) PT arena */
+        envAH.total_vram_size   = 512ULL << 20;
+        envAH.now_ns_fn         = sim_ab_now_ns;
+        envAH.udelay_fn         = NULL;
+        envAH.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAH.sysmem_free_fn    = sim_ab_sys_free;
+        envAH.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAH = ls_render_create(&envAH);
+        if (!rAH || ls_render_hw_init(rAH) != 0) {
+            okah = 0;
+        } else {
+            const uint64_t owApp = 0xA8415050ULL;
+            const uint64_t owWS  = 0xA8575300ULL;
+            ls_render_diag dah;
+
+            /* 1) Non-WS app fills BAR0 up to 40 MiB (= 64 MiB - 16 MiB WS - 8 MiB sync) */
+            ls_render_set_owner_proc(rAH, owApp, 3001, "ControlCenter");
+            for (int i = 0; i < 10; i++) {
+                ls_gem_create_uapi ci;
+                memset(&ci, 0, sizeof ci);
+                ci.sizeInByte      = 4ULL << 20;
+                ci.align           = 65536ULL;
+                ci.preferredDomain = 1u; /* BAR0 visible VRAM */
+                if (ls_render_gf_ioctl(rAH, LS_GF_GEM_CREATE, &ci) != 0 || ci.buffer == 0u) okah = 0;
+            }
+            ls_render_get_diag(rAH, &dah);
+            app_used_mb = dah.vram_used_bytes >> 20;
+            if (app_used_mb != 40ULL) okah = 0;
+
+            /* 2) Next non-WS dom=1 BO MUST spill cleanly to SysMem (BAR0 stays at 40 MiB!) */
+            {
+                ls_gem_create_uapi ci;
+                memset(&ci, 0, sizeof ci);
+                ci.sizeInByte      = 4ULL << 20;
+                ci.align           = 65536ULL;
+                ci.preferredDomain = 1u;
+                if (ls_render_gf_ioctl(rAH, LS_GF_GEM_CREATE, &ci) != 0 || ci.buffer == 0u) okah = 0;
+            }
+            ls_render_get_diag(rAH, &dah);
+            app_spill_mb = dah.vram_used_bytes >> 20;
+            if (app_spill_mb != 40ULL) okah = 0;
+
+            /* 3) WindowServer allocates 16 MiB into its reserved [40..56 MiB] BAR0 headroom */
+            ls_render_set_owner_proc(rAH, owWS, 188, "WindowServer");
+            for (int i = 0; i < 4; i++) {
+                ls_gem_create_uapi ci;
+                memset(&ci, 0, sizeof ci);
+                ci.sizeInByte      = 4ULL << 20;
+                ci.align           = 65536ULL;
+                ci.preferredDomain = 1u;
+                if (ls_render_gf_ioctl(rAH, LS_GF_GEM_CREATE, &ci) != 0 || ci.buffer == 0u) okah = 0;
+            }
+            ls_render_get_diag(rAH, &dah);
+            ws_used_mb = dah.vram_used_bytes >> 20;
+            if (ws_used_mb != 56ULL) okah = 0;
+
+            /* 4) WindowServer past 56 MiB spills to SysMem, protecting 8 MiB sync bypass reserve */
+            {
+                ls_gem_create_uapi ci;
+                memset(&ci, 0, sizeof ci);
+                ci.sizeInByte      = 4ULL << 20;
+                ci.align           = 65536ULL;
+                ci.preferredDomain = 1u;
+                if (ls_render_gf_ioctl(rAH, LS_GF_GEM_CREATE, &ci) != 0 || ci.buffer == 0u) okah = 0;
+            }
+            ls_render_get_diag(rAH, &dah);
+            ws_spill_mb = dah.vram_used_bytes >> 20;
+            if (ws_spill_mb != 56ULL) okah = 0;
+
+            /* 5) Sync BO (is_bypass=1) still succeeds in final [56..64 MiB] bypass reserve */
+            ls_sync_create_uapi scAH = { .ring_buffer = 0 };
+            if (ls_render_gf_ioctl(rAH, LS_GF_SYNC_CREATE, &scAH) == 0 && scAH.sync_object_handle != 0u) {
+                sync_ok = 1;
+            } else {
+                okah = 0;
+            }
+
+            ls_render_release_owner(rAH, owApp);
+            ls_render_release_owner(rAH, owWS);
+            ls_render_destroy(rAH);
+        }
+        printf("  [CHECK AH] BAR0 WindowServer 16 MiB reserve (app=%llu->%lluM ws=%llu->%lluM sync=%d): %s\n",
+               (unsigned long long)app_used_mb, (unsigned long long)app_spill_mb,
+               (unsigned long long)ws_used_mb, (unsigned long long)ws_spill_mb,
+               sync_ok, okah ? "PASS" : "FAIL");
+        if (!okah) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),

@@ -2317,10 +2317,13 @@ static int restore_bo_from_sysmem_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm
             d->evict_restore_bytes += b->size;
             return 0;
         }
-        /* 64K or CF-attached BO fallback: try BAR0 with 8 MiB bypass reserve (matches lisuan_gem.c:2081-2086) */
+        /* 64K or CF-attached BO fallback: try BAR0 with 8 MiB bypass reserve (+ 16 MiB WindowServer reserve for non-WS) */
+        int is_ws_r = (d->cur_owner_id != 0ULL && d->ws_owner_id != 0ULL && d->cur_owner_id == d->ws_owner_id) ||
+                      is_windowserver_name(vm->proc_name);
         uint64_t bar0_pool = (d->env.visual_vram_size > d->pt_arena_end)
                            ? (d->env.visual_vram_size - d->pt_arena_end) : 0ULL;
         uint64_t bar0_res  = (bar0_pool > (16ULL << 20)) ? (8ULL << 20) : 0ULL;
+        if (!is_ws_r && bar0_pool >= (48ULL << 20)) bar0_res += (16ULL << 20);
         if (d->vram_used + b->size + bar0_res <= bar0_pool &&
             vram_alloc(d, b->size, align, &new_off) == 0) {
             got_bar0 = 1;
@@ -2410,11 +2413,20 @@ static ls_bo *alloc_bo_slot(ls_render_dev *d, uint64_t size, uint64_t align, int
     memset(b, 0, sizeof *b);
 
     /* Reserve 8 MiB (2,048 4KB pages) of BAR0 visible pool exclusively for is_bypass=1
-     * (LS_GF_SYNC_CREATE), spilling normal user BOs to sysmem before BAR0 runs dry. */
+     * (LS_GF_SYNC_CREATE), plus an additional 16 MiB watermark exclusively for WindowServer
+     * when bar0_pool >= 48 MiB and SysMem fallback is available. Non-WS user BOs spill cleanly
+     * to SysMem once BAR0 reaches bar0_pool - 24 MiB, guaranteeing WindowServer + sync BOs
+     * never starve under 50+ concurrent desktop processes. */
+    int is_ws = (d->cur_owner_id != 0ULL && d->ws_owner_id != 0ULL && d->cur_owner_id == d->ws_owner_id) ||
+                is_windowserver_name(vm->proc_name);
     uint64_t bar0_pool = (d->env.visual_vram_size > d->pt_arena_end)
                        ? (d->env.visual_vram_size - d->pt_arena_end) : 0;
     uint64_t bar0_bypass_reserve = (bar0_pool > (16ULL << 20)) ? (8ULL << 20) : 0;
-    int bar0_ok_for_user = (d->vram_used + size + bar0_bypass_reserve <= bar0_pool);
+    uint64_t bar0_ws_reserve     = (!is_ws && bar0_pool >= (48ULL << 20) &&
+                                    d->env.sysmem_alloc_fn && d->env.sysmem_page_pa_fn)
+                                 ? (16ULL << 20) : 0;
+    uint64_t bar0_user_reserve   = bar0_bypass_reserve + bar0_ws_reserve;
+    int bar0_ok_for_user = (d->vram_used + size + bar0_user_reserve <= bar0_pool);
 
     int use_sys = (!is_bypass && want_dom == 1 && d->env.sysmem_alloc_fn && d->env.sysmem_page_pa_fn);
     if (use_sys) {
@@ -2427,8 +2439,6 @@ static ls_bo *alloc_bo_slot(ls_render_dev *d, uint64_t size, uint64_t align, int
     } else if (!is_bypass && want_dom == 2 && d->invis_vram_size > 0) {
         uint64_t off = 0;
         uint64_t req_align = align ? align : LS_PAGE_SIZE;
-        int is_ws = (d->cur_owner_id != 0ULL && d->ws_owner_id != 0ULL && d->cur_owner_id == d->ws_owner_id) ||
-                    is_windowserver_name(vm->proc_name);
         uint64_t reserve = is_ws ? 0ULL : d->evict_reserve_bytes;
         if (!invis_vram_can_fit(d, size, req_align, reserve) && d->evict_enabled) {
             evict_cold_vram_locked(d, size, req_align, d->cur_owner_id, reserve);
