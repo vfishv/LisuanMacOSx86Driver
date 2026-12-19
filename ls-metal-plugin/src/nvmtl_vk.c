@@ -4418,14 +4418,17 @@ static int ensure_descriptors_locked(void)
                       for (uint32_t k = 0; k < NVMTL_BINDLESS_SLOTS; k++) { nvmtl_sl_write(&g_sl, k, 2, nvmtl_heap_storage_dummy(), 0); if (tf) { nvmtl_sl_write(&g_sl, k, 3, g_dummyTexView, 0); nvmtl_sl_write(&g_sl, k, 4, g_dummyTexView, 0); } }
                   pthread_mutex_unlock(&g_sl_lock);
               } else if (hnb == 5) nvlog("vk: BINDLESS heap bindings 2-4 left unwritten for unfilled slots (%s)", prefill ? "no storage dummy" : "NVMTL_HEAP_PREFILL=0"); }
-            if (nvmtl_typed_dummies_wanted() && hnb == 5) {
+            if (nvmtl_typed_dummies_wanted()) {
                 // slots 1..5 = the typed dummies (translator's BINDLESS_DUMMY_SLOT_2D .. _CUBE_ARRAY); a type whose dummy
-                // failed to create keeps the array dummy, and the slot stays reserved so no texture can land there
+                // failed to create keeps the array dummy, and the slot stays reserved so no texture can land there.
+                // Must reserve slots 1..5 for binding 0 regardless of hnb (1, 2, or 5), because NVMTLLibraryLoad.m
+                // enables translator typed-dummy redirection (cap bit 8) whenever nvmtl_typed_dummies_wanted() is true.
                 void *sampled[5] = { g_dummyImg.view, g_dummyStexArray.view, g_dummyStex3D.view, g_dummyStexCube.view, g_dummyStexCubeArray.view };
                 void *storage[5] = { g_dummyStex.view, g_dummyStexArray.view, g_dummyStex3D.view, g_dummyStexCube.view, g_dummyStexCubeArray.view };
                 for (uint32_t k = 0; k < 5; k++) {
                     const uint32_t slot = 1 + k;
-                    void *sv = sampled[k] ? sampled[k] : g_dummyImg.view, *tv = storage[k] ? storage[k] : nvmtl_heap_storage_dummy();
+                    void *sv = sampled[k] ? sampled[k] : g_dummyImg.view;
+                    void *tv = (hnb == 5) ? (storage[k] ? storage[k] : nvmtl_heap_storage_dummy()) : NULL;
                     VkDescriptorImageInfo si = { VK_NULL_HANDLE, (VkImageView)sv, k ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
                     VkDescriptorImageInfo ti = { VK_NULL_HANDLE, (VkImageView)tv, VK_IMAGE_LAYOUT_GENERAL };
                     VkWriteDescriptorSet w[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, hset, 0, slot, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &si, NULL, NULL },
@@ -4435,8 +4438,8 @@ static int ensure_descriptors_locked(void)
                 }
                 pthread_mutex_lock(&g_heap_lock); if (g_heap_next < 6) g_heap_next = 6; pthread_mutex_unlock(&g_heap_lock);
                 g_heap_typed_dummies = 1;
-                nvlog("vk: BINDLESS heap slots 1-5 reserved for typed dummies (2D, 2D array%s, 3D%s, cube%s, cube array%s) - a null resource id reads/writes the dummy of its declared type",
-                      g_dummyStexArray.view ? "" : " MISSING", g_dummyStex3D.view ? "" : " MISSING", g_dummyStexCube.view ? "" : " MISSING", g_dummyStexCubeArray.view ? "" : " MISSING");
+                nvlog("vk: BINDLESS heap slots 1-5 reserved for typed dummies (hnb=%u: 2D, 2D array%s, 3D%s, cube%s, cube array%s) - a null resource id reads/writes the dummy of its declared type",
+                      hnb, g_dummyStexArray.view ? "" : " MISSING", g_dummyStex3D.view ? "" : " MISSING", g_dummyStexCube.view ? "" : " MISSING", g_dummyStexCubeArray.view ? "" : " MISSING");
             }
             g_heapLayout = hl; g_heapPool = hp; g_heapSet = hset;
             {   static const char *const tn[] = { "SAMPLER", "COMBINED", "SAMPLED_IMAGE", "STORAGE_IMAGE", "UNIFORM_TEXEL", "STORAGE_TEXEL" };

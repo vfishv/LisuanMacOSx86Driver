@@ -2332,7 +2332,10 @@ static void markSubtreeNeedsDisplay(NSView *v) {
 }
 
 - (void)runAdminShellCommand:(NSString *)shellCmd failTitle:(NSString *)failTitle {
-    if (![self canTriggerControlAction]) return;
+    // Callers (toggleGpuDisableAction:) already passed canTriggerControlAction and stamped
+    // _lastControlTime before the async snapshot/confirmation step; re-checking the 0.4s
+    // debounce here swallowed immediate re-enable clicks (~5ms later) and fast sheet confirms.
+    if (_boostBusy) return;
     _boostBusy = YES;
     _lastControlTime = CFAbsoluteTimeGetCurrent();
     BOOL winVisible = (_win != nil && _win.isVisible && !_win.isMiniaturized);

@@ -824,7 +824,10 @@ static bool nvmtl_other_metal_gpu(void)
         io_name_t cls = {0};
         IOObjectGetClass(s, cls);
         CFTypeRef mp = IORegistryEntryCreateCFProperty(s, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
-        if (mp) { if (strncmp(cls, "NV", 2)) found = true; CFRelease(mp); }
+        if (mp) {
+            if (strncmp(cls, "NV", 2) && strcmp(cls, "LsVkAccel") && strcmp(cls, "LsAccel")) found = true;
+            CFRelease(mp);
+        }
         IOObjectRelease(s);
     }
     IOObjectRelease(it);
@@ -875,6 +878,19 @@ static bool nvmtl_lisuan_disabled_or_faulted(void)
     }
     return false;
 }
+static bool nvmtl_lisuan_bootarg_fboff(void)
+{
+    char bootargs[1024] = {0};
+    size_t n = sizeof(bootargs) - 1;
+    if (sysctlbyname("kern.bootargs", bootargs, &n, NULL, 0) != 0) return false;
+    char *save = NULL;
+    for (char *tok = strtok_r(bootargs, " \t\r\n", &save); tok; tok = strtok_r(NULL, " \t\r\n", &save)) {
+        if (!strcmp(tok, "-lsaccelfboff") || !strcmp(tok, "-lsgopfboff") || !strcmp(tok, "lsgopfb=0")) {
+            return true;
+        }
+    }
+    return false;
+}
 static bool nvmtl_process_is_allowed(void)
 {
     const char *me = getprogname();
@@ -891,6 +907,28 @@ static bool nvmtl_process_is_allowed(void)
       bool wsBlocked = (vend == 0x4c54)
           ? (sysctlbyname("debug.lsaccel_headless", &hv, &hn, NULL, 0) == 0 && hv != 0)
           : (vend != 0x10de || (sysctlbyname("debug.nvaccel_headless", &hv, &hn, NULL, 0) == 0 && hv));
+      if (!strcmp(me, "WindowServer") && wsBlocked && vend == 0x4c54 && !nvmtl_lisuan_bootarg_fboff()) {
+          // Single-GPU / cold-DP-AUX boot race protection: LsVkAccel starts with debug.lsaccel_headless=1
+          // until LsGopFB finishes DPE/DP AUX probing and LsVkAccel::armDisplayPipe() clears it to 0.
+          // Poll briefly (up to 3 s) before refusing WindowServer, and never strand a single-GPU system
+          // (no other Metal GPU present) without a Metal device.
+          const bool otherGpu = nvmtl_other_metal_gpu();
+          int waited_ms = 0;
+          for (int step = 0; step < 60; step++) {
+              usleep(50000);
+              waited_ms += 50;
+              hv = 0; hn = sizeof hv;
+              if (sysctlbyname("debug.lsaccel_headless", &hv, &hn, NULL, 0) != 0 || hv == 0) {
+                  wsBlocked = false;
+                  syslog(LOG_NOTICE, "NVMTL: WindowServer: LsAccel display pipe armed after %d ms", waited_ms);
+                  break;
+              }
+          }
+          if (wsBlocked && !otherGpu) {
+              wsBlocked = false;
+              syslog(LOG_WARNING, "NVMTL: WindowServer: debug.lsaccel_headless still 1 after %d ms with no other Metal GPU - allowing Lisuan 7G100", waited_ms);
+          }
+      }
       if (!strcmp(me, "WindowServer") && wsBlocked) {
           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
     if (getenv("NVMTL_ENABLE")) return true;
