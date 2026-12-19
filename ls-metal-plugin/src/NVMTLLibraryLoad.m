@@ -138,7 +138,10 @@ static int nvmtl_xlate_ready(void) {
         Dl_info info; NSString *bundled = nil;
         if (dladdr((const void *)&nvmtl_xlate_ready, &info) && info.dli_fname)
             bundled = [[@(info.dli_fname) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"libnvmtl_translate.dylib"];
-        const char *xpath = bundled && access(bundled.fileSystemRepresentation,R_OK)==0 ? bundled.fileSystemRepresentation : NVMTL_XLATE_LIB;
+        const char *envx = getenv("NVMTL_XLATE_LIB");
+        const char *xpath = (envx && access(envx, R_OK) == 0 && nvmtl_code_path_allowed(envx)) ? envx
+            : (bundled && access(bundled.fileSystemRepresentation, R_OK) == 0) ? bundled.fileSystemRepresentation
+            : NVMTL_XLATE_LIB;
         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
         strlcpy(gXlateBuildTag, gXlateTag, sizeof gXlateBuildTag);
@@ -2370,9 +2373,9 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
     @synchronized (fn) {
         if (fn->_airNames) return fn->_airNames;
         NSMutableDictionary *args = [NSMutableDictionary new], *members = [NSMutableDictionary new], *types = [NSMutableDictionary new];
-        NSMutableDictionary *plain = [NSMutableDictionary new];
+        NSMutableDictionary *plain = [NSMutableDictionary new], *access = [NSMutableDictionary new];
         NSMutableDictionary *paramArgs = [NSMutableDictionary new], *paramTypes = [NSMutableDictionary new];
-        fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain,
+        fn->_airNames = @{ @"args": args, @"members": members, @"types": types, @"plain": plain, @"access": access,
                            @"param_args": paramArgs, @"param_types": paramTypes };
         NSString *ll = fn->_air, *fname = fn->_fname;
         if (!ll.length || !fname.length) return fn->_airNames;
@@ -2416,6 +2419,9 @@ NSDictionary *nvmtl_air_names(NVMTLFunction *fn)
             NSString *k = [NSString stringWithFormat:@"%@:%ld", kind, (long)loc];
             if (name) args[k] = name;
             if (tn) types[k] = tn;
+            if ([line rangeOfString:@"!\"air.read_write\""].location != NSNotFound) access[k] = @"read_write";
+            else if ([line rangeOfString:@"!\"air.write\""].location != NSNotFound) access[k] = @"write";
+            else if ([line rangeOfString:@"!\"air.read\""].location != NSNotFound) access[k] = @"read";
             if ([kind isEqualToString:@"buffer"]) {
                 NSString *st = nvmtl_air_node_after(line, @"air.struct_type_info", 0, NULL);
                 if (st) nvmtl_air_walk_struct(nodes, st, [NSString stringWithFormat:@"%ld", (long)loc], members, types, [NSMutableSet new]);
@@ -2442,15 +2448,18 @@ static uint32_t nvmtl_gl_uniform_index(id function)
     NSDictionary *names = nvmtl_air_names(fn);
     uint32_t found = UINT32_MAX;
     for (NSString *key in names[@"args"]) {
-        if (![key hasPrefix:@"buffer:"] || ![names[@"args"][key] isEqual:expected]
+        NSString *argName = names[@"args"][key];
+        if (![key hasPrefix:@"buffer:"]
+            || (![argName isEqual:expected] && ![argName isEqual:@"ANGLE_userUniforms"])
             || ![names[@"access"][key] isEqual:@"read"]) continue;
         NSUInteger slot = [[key substringFromIndex:7] integerValue];
-        if (slot >= 32 || found != UINT32_MAX) return UINT32_MAX;
+        if (slot >= 32 || found != UINT32_MAX) { found = UINT32_MAX; break; }
         for (NSDictionary *binding in nvmtl_function_reflection(fn)[@"bindings"])
             if ([binding[@"kind"] isEqual:@"Buffer"] && [binding[@"metal_index"] unsignedIntegerValue] == slot
                 && [binding[@"address_space"] isEqual:@2] && [binding[@"access"] isEqual:@"ReadOnly"])
                 found = (uint32_t)slot;
     }
+    objc_setAssociatedObject(fn, &kNVMTLGLUniformIndex, @(found), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return found;
 }
 static void nvmtl_gl_uniform_inherit(id function, id source)

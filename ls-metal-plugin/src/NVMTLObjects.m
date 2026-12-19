@@ -4448,7 +4448,7 @@ static inline BOOL nvmtl_bind_sampler_pipeline_fast(__unsafe_unretained NVMTLRen
         self->_lastRetainedPs = selected;
     }
     if (__builtin_expect(selected->_p.fetch_copy != 0u && self->_begun, 0) && ![self nvmtlFetchCopy:&selected->_p]) return NO;
-    if (__builtin_expect(selected->_p.gl_uniform_alt != NULL || self->_cb->_c.graphics_pipeline != selected->_p.pipe, 0))
+    if (__builtin_expect(selected->_p.gl_uniform_alt == NULL && self->_cb->_c.graphics_pipeline != selected->_p.pipe, 0))
         nvmtl_vk_cmd_bind_pipeline(&self->_cb->_c, &selected->_p);
     {
         __unsafe_unretained NVMTLFunction *vf = ps->_vertFn;
@@ -6548,7 +6548,7 @@ static void nvmtl_enc78_census(void) {
             v[E78C_VARHIT], v[E78C_VARMISS], v[E78C_CONC], g_e78_off < 0 ? 0 : g_e78_off);
 }
 void nvmtl_vk_cmd_barrier_c2c(nvk_cmdbuf *c);
-@interface NVMTLCommandBuffer () { @public NVMTLBuffer *_e78Ring; size_t _e78RingOff; } @end
+@interface NVMTLCommandBuffer () { @public NVMTLBuffer *_e78Ring; size_t _e78RingOff, _e78RingUsed; } @end
 @interface NVMTLCommandBuffer () { @public BOOL _g79Owed, _g79C2C; NSMutableArray *_g79Sig, *_g79Promised; } @end
 enum { NVMTL_G79_DUPIDX = 32, NVMTL_G79_DUPMAX = 64 };
 @interface NVMTLCommandBuffer () { @public __unsafe_unretained NVMTLBuffer *_g79BRing[NVMTL_G79_DUPIDX]; size_t _g79BOff[NVMTL_G79_DUPIDX];
@@ -6617,14 +6617,24 @@ static void nvmtl_g79_flush(NVMTLCommandBuffer *cb) {
     BOOL _g79Bar;
 }
 @end
-enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
+enum { NVMTL_E78_RING = 64 * 1024, NVMTL_E78_RING_CAP = 4 * 1024 * 1024, NVMTL_E78_RING_ALIGN = 256, NVMTL_E78_RING_MAX = 16 * 1024 };
 static void *nvmtl_bytes_ring_ptr(__unsafe_unretained NVMTLCommandBuffer *cb, NSUInteger len, size_t *off) {
     size_t need = len < 16 ? 16 : len;
     if (!cb || need > NVMTL_E78_RING_MAX || !nvmtl_enc78_on(NVMTL_E78_H4)) return NULL;
     size_t at = (cb->_e78RingOff + NVMTL_E78_RING_ALIGN - 1) & ~(size_t)(NVMTL_E78_RING_ALIGN - 1);
     if (!cb->_e78Ring || at + need > cb->_e78Ring->_b.size) {
-        /* First chunk stays 64 KiB (small CBs like WindowServer); overflow chunks step up to 256 KiB (4x fewer BO allocs in high-draw WebGL). */
-        const size_t chunkSize = cb->_e78Ring ? (256 * 1024) : NVMTL_E78_RING;
+        /* First chunk uses queue's adaptive high-water hint (64 KiB default for WindowServer/daemons,
+         * ramping up to 4 MiB on high-draw WebGL queues so all draws share 1 pooled VkBuffer and 1 descriptor set).
+         * Overflow chunks step up geometrically (64 KiB -> 256 KiB -> 1 MiB -> 4 MiB, within NVMTL_POOL_MAX). */
+        size_t chunkSize;
+        if (cb->_e78Ring) {
+            cb->_e78RingUsed += cb->_e78RingOff;
+            chunkSize = cb->_e78Ring->_b.size * 4;
+            if (chunkSize > NVMTL_E78_RING_CAP) chunkSize = NVMTL_E78_RING_CAP;
+        } else {
+            size_t hint = cb->_queue ? atomic_load_explicit(&cb->_queue->_e78RingHint, memory_order_relaxed) : 0;
+            chunkSize = (hint >= NVMTL_E78_RING && hint <= NVMTL_E78_RING_CAP) ? hint : NVMTL_E78_RING;
+        }
         NVMTLBuffer *r = [NVMTLBuffer new];
         if (nvmtl_vk_buffer_create(chunkSize, 1, &r->_b) || !r->_b.map) {
             static int said; if (!said++) nvlog("denc: setBytes ring chunk create failed - per-call buffers instead");

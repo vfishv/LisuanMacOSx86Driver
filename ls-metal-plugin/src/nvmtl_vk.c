@@ -46,7 +46,7 @@
 static int g_sampler_anisotropy, g_sampler_mirror_clamp;
 static int g_scalar_layout;
 static uint32_t g_cbuf_limit, g_cbuf_dynamic_limit, g_cbuf_stage_limit;
-static VkDeviceSize g_cbuf_alignment;
+static VkDeviceSize g_cbuf_alignment, g_cbuf_align_mask;
 static int g_cbuf_stats;
 enum { CBUF_NONE, CBUF_USED, CBUF_NO_VARIANT, CBUF_NO_TABLE, CBUF_MISSING_BUFFER,
        CBUF_OFFSET, CBUF_ALIGNMENT, CBUF_SHORT_RANGE, CBUF_RESULT_COUNT };
@@ -1403,9 +1403,10 @@ static int nvmtl_vk_initialize(void)
     nvlog("vk: pdev %u physical device(s) through this ICD (VkResult %d)", n, (int)er);
     VkPhysicalDevice pds[8]; if (n > 8) n = 8; pvkEnumeratePhysicalDevices(g_inst, &n, pds); g_pdev = pds[0];
     VkPhysicalDeviceProperties pp; pvkGetPhysicalDeviceProperties(g_pdev, &pp);
-    if (pp.vendorID == 0x10de) {
+    if (pp.vendorID == 0x10de || pp.vendorID == 0x4c54) {
         g_cbuf_limit = pp.limits.maxUniformBufferRange < 65536u ? pp.limits.maxUniformBufferRange : 65536u;
         g_cbuf_alignment = pp.limits.minUniformBufferOffsetAlignment;
+        g_cbuf_align_mask = (g_cbuf_alignment && (g_cbuf_alignment & (g_cbuf_alignment - 1)) == 0) ? (g_cbuf_alignment - 1) : 0;
         g_cbuf_dynamic_limit = pp.limits.maxDescriptorSetUniformBuffersDynamic;
         g_cbuf_stage_limit = pp.limits.maxPerStageDescriptorUniformBuffers;
     }
@@ -1647,6 +1648,7 @@ static int nvmtl_vk_initialize(void)
         v12.samplerMirrorClampToEdge = q12.samplerMirrorClampToEdge;
         g_sampler_mirror_clamp = q12.samplerMirrorClampToEdge == VK_TRUE;
         v12.scalarBlockLayout = q12.scalarBlockLayout; g_scalar_layout = q12.scalarBlockLayout == VK_TRUE;
+        v12.uniformBufferStandardLayout = q12.uniformBufferStandardLayout;
         v12.shaderOutputLayer = q12.shaderOutputLayer; v12.shaderOutputViewportIndex = q12.shaderOutputViewportIndex;
         nvlog("vk: par1 shaderOutputLayer %d, shaderOutputViewportIndex %d", q12.shaderOutputLayer, q12.shaderOutputViewportIndex);
         const char *off = getenv("NVMTL_NO_BINDLESS");
@@ -4122,20 +4124,22 @@ static int nvmtl_uniform_cbuf_on(void)
         && g_cbuf_dynamic_limit >= 4 && g_cbuf_stage_limit >= 4
         && xlate_promote_uniform && nvmtl_table_ubo();
 }
-static nvk_pipeline *nvmtl_uniform_cbuf_pick(nvk_cmdbuf *c, nvk_pipeline *base)
+static inline nvk_pipeline *nvmtl_uniform_cbuf_pick(nvk_cmdbuf *c, nvk_pipeline *base)
 {
     nvk_pipeline *p = base ? base->gl_uniform_alt : NULL;
     if (!p || !c->table) return base;
     const nvmtl_bindtable *t = c->table;
     for (unsigned stage = 0; stage < 2; stage++) {
-        if (!p->gl_uniform_slot[stage]) continue;
-        const nvmtl_slot *s = &t->s[stage][p->gl_uniform_slot[stage] - 1];
-        if (s->kind != NVMTL_SLOT_BUF || !s->h || s->off > UINT32_MAX
-            || s->off % g_cbuf_alignment || s->off > s->size
-            || p->gl_uniform_range[stage] > s->size - s->off) return base;
+        const uint32_t sl_idx = p->gl_uniform_slot[stage];
+        if (!sl_idx) continue;
+        const nvmtl_slot *s = &t->s[stage][sl_idx - 1];
+        const size_t misaligned = g_cbuf_align_mask ? (s->off & g_cbuf_align_mask) : (s->off % g_cbuf_alignment);
+        if (__builtin_expect(s->kind != NVMTL_SLOT_BUF || !s->h || s->off > UINT32_MAX
+            || misaligned || s->off > s->size
+            || p->gl_uniform_range[stage] > s->size - s->off, 0)) return base;
     }
     static _Atomic int logged;
-    if (!atomic_load_explicit(&logged, memory_order_relaxed)
+    if (__builtin_expect(!atomic_load_explicit(&logged, memory_order_relaxed), 0)
         && !atomic_exchange_explicit(&logged, 1, memory_order_relaxed))
         syslog(LOG_NOTICE, "NullMoth: uniform-cbuf: first GL draw uses constant buffers (v%u/%u B, f%u/%u B)",
                p->gl_uniform_slot[0], p->gl_uniform_range[0], p->gl_uniform_slot[1], p->gl_uniform_range[1]);
@@ -6138,10 +6142,11 @@ static void nvmtl_bind_graphics_sets(nvk_cmdbuf *c, VkPipelineLayout layout, uin
 
 void nvmtl_vk_cmd_bind_set(nvk_cmdbuf *c, nvk_pipeline *p)
 {
-    if (__builtin_expect(p->gl_uniform_alt != NULL, 0)) {
+    if (p->gl_uniform_alt != NULL) {
         nvk_pipeline *selected = nvmtl_uniform_cbuf_pick(c, p);
-        c->gl_uniform_result = g_cbuf_stats ? nvmtl_uniform_cbuf_result(c, p, selected) : CBUF_NONE;
-        nvmtl_vk_cmd_bind_pipeline(c, selected);
+        c->gl_uniform_result = __builtin_expect(g_cbuf_stats != 0, 0) ? nvmtl_uniform_cbuf_result(c, p, selected) : CBUF_NONE;
+        if (__builtin_expect(c->graphics_pipeline != selected->pipe, 0))
+            nvmtl_vk_cmd_bind_pipeline(c, selected);
         p = selected;
     } else {
         c->gl_uniform_result = CBUF_NONE;

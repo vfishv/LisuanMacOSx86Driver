@@ -1051,7 +1051,16 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part);
     // buffers it filled, and any resources still listed on it. Apple's command buffers do the same. An app's
     // autorelease pool can keep thousands of finished command buffers alive during a long loop (Geekbench 7 does),
     // and holding these until the command buffer itself died filled VRAM until allocations were refused.
-    [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; memset(_g79BRing, 0, sizeof _g79BRing);
+    if (_queue && (_e78RingUsed || _e78RingOff)) {
+        size_t tot = _e78RingUsed + _e78RingOff;
+        size_t want = 64u * 1024u;
+        if (tot > 1024u * 1024u) want = 4u * 1024u * 1024u;
+        else if (tot > 256u * 1024u) want = 1024u * 1024u;
+        else if (tot > 64u * 1024u) want = 256u * 1024u;
+        size_t cur = atomic_load_explicit(&_queue->_e78RingHint, memory_order_relaxed);
+        if (want > cur) atomic_store_explicit(&_queue->_e78RingHint, want, memory_order_relaxed);
+    }
+    [_scratch removeAllObjects]; _e78Ring = nil; _e78RingOff = 0; _e78RingUsed = 0; memset(_g79BRing, 0, sizeof _g79BRing);
     [(NVMTLResSet *)_resources removeAllObjects]; [_roHostBuffers removeAllObjects]; [_stTwins removeAllObjects];
     // Applications may retain completed command buffers. Pending overwrite
     // bookkeeping must not keep their IOSurfaces and VRAM alive indefinitely.
@@ -1641,7 +1650,7 @@ static void nvmtl_ahead_kick(void) {
 static void nvmtl_pump_buffers(void) {
     static dispatch_once_t once; static dispatch_queue_t worker;
     const BOOL async = nvmtl_async_commit_on();
-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
+    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0)); });
     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;
