@@ -3467,7 +3467,8 @@ void ls_auto_boost_reset(ls_auto_boost_state *st) {
     memset(st, 0, sizeof(*st));
 }
 
-int ls_auto_boost_step(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t wall_ns, uint32_t ring_busy) {
+int ls_auto_boost_step_therm(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t wall_ns,
+                             uint32_t ring_busy, uint32_t temp_c, uint32_t max_temp_c) {
     if (!st) return 0;
     if (!st->inited || wall_ns <= st->prev_wall_ns || total_gpu_ns < st->prev_gpu_ns) {
         st->prev_gpu_ns  = total_gpu_ns;
@@ -3484,9 +3485,36 @@ int ls_auto_boost_step(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t 
 
     /* Ignore huge wall-clock jumps (e.g. timer restart or S3 resume) */
     if (dt_wall > 2000000000ULL) {
-        st->busy_ticks = 0u;
-        st->idle_ticks = 0u;
+        st->busy_ticks      = 0u;
+        st->idle_ticks      = 0u;
+        st->therm_throttled = 0u;
         return 0;
+    }
+
+    /* 1.3.62 Thermal guardrail with 7 C hysteresis (prevents sustained-load thermal wall / GPC/2 cliff) */
+    if (max_temp_c >= 50u && temp_c > 0u) {
+        uint32_t resume_c = (max_temp_c > 7u) ? (max_temp_c - 7u) : 45u;
+        if (!st->therm_throttled && temp_c >= max_temp_c) {
+            st->therm_throttled = 1u;
+            st->busy_ticks      = 0u;
+            st->idle_ticks      = 0u;
+            if (st->active) {
+                st->active = 0u;
+                return -2;
+            }
+            return 0;
+        }
+        if (st->therm_throttled) {
+            if (temp_c <= resume_c) {
+                st->therm_throttled = 0u;
+            } else {
+                st->busy_ticks = 0u;
+                st->idle_ticks = 0u;
+                return 0;
+            }
+        }
+    } else if (max_temp_c == 0u) {
+        st->therm_throttled = 0u;
     }
 
     uint32_t util_pct = (dt_wall > 0ULL) ? (uint32_t)((dt_gpu * 100ULL) / dt_wall) : 0u;
@@ -3518,6 +3546,10 @@ int ls_auto_boost_step(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t 
         }
     }
     return 0;
+}
+
+int ls_auto_boost_step(ls_auto_boost_state *st, uint64_t total_gpu_ns, uint64_t wall_ns, uint32_t ring_busy) {
+    return ls_auto_boost_step_therm(st, total_gpu_ns, wall_ns, ring_busy, 0u, 0u);
 }
 
 void ls_render_note_vpu_submit(ls_render_dev *d, uint64_t owner_id, uint64_t duration_ns) {

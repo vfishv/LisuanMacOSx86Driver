@@ -499,6 +499,19 @@ void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
     if (out) memcpy(out, &tmp, sizeof(tmp));
 }
 
+/* Lightweight single-mailbox current max die temperature (deg C) across 6 sensors */
+int ls_gf_get_hw_max_temp_c(uint8_t *mmio, uint32_t *max_temp_c_out) {
+    if (!mmio || !max_temp_c_out) return -22;
+    if (mbox_query_wait(mmio, 0x80002u) != 0) return -1;
+    uint32_t mx = 0u;
+    for (int i = 0; i < 6; i++) {
+        uint32_t tc = r32(mmio, 0x22e008u + (uint32_t)i * 4u) >> 10;
+        if (tc > mx && tc < 150u) mx = tc;
+    }
+    *max_temp_c_out = mx;
+    return 0;
+}
+
 /* LSGKMD.sys 30.0.2260.896:
  *   fsgk_send_mail_box_req @ 0x14000faec..0x14000fc70
  *   board boost cap query  @ 0x140010d68..0x140010df6 & 0x140014e29..0x140014e75

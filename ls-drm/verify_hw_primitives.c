@@ -1044,6 +1044,28 @@ int main(void) {
             check_bytes("ls_gf_hw_get_gce_2d_detile_cmds (invalid arg rejection)", exp_bad, sizeof exp_bad, bad, sizeof bad);
         }
 
+        /* 1.3.62 ls_gf_get_hw_max_temp_c: single-mailbox 0x80002 max die temp across 6 sensors */
+        {
+            ls_gf_therm ref_t;
+            memset(&ref_t, 0, sizeof ref_t);
+            g_nlog_ref = g_nlog_c = 0; g_fake_read_seq = 1; g_rec_c = 1;
+            ls_gf_get_hw_therm(fake_mmio, &ref_t);
+            uint32_t exp_mx = 0u;
+            for (int i = 0; i < 6; i++) {
+                if (ref_t.therm[i] > exp_mx && ref_t.therm[i] < 150u) exp_mx = ref_t.therm[i];
+            }
+            uint32_t got_mx = 999u;
+            g_fake_read_seq = 1; g_rec_c = 1;
+            int rc_ok = ls_gf_get_hw_max_temp_c(fake_mmio, &got_mx);
+            int exp_ok = 0;
+            check_bytes("ls_gf_get_hw_max_temp_c (rc==0)", &exp_ok, sizeof exp_ok, &rc_ok, sizeof rc_ok);
+            check_bytes("ls_gf_get_hw_max_temp_c (matches max of ls_gf_get_hw_therm)", &exp_mx, sizeof exp_mx, &got_mx, sizeof got_mx);
+
+            int rc_null = ls_gf_get_hw_max_temp_c(NULL, &got_mx);
+            int exp_null = -22;
+            check_bytes("ls_gf_get_hw_max_temp_c (NULL arg rejection)", &exp_null, sizeof exp_null, &rc_null, sizeof rc_null);
+        }
+
         free(fake_mmio);
         g_mmio_base = saved_base;
     }

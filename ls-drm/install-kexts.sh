@@ -105,7 +105,14 @@ ELIDE_ARGS=()
 if [ "$(/usr/bin/uname -r | /usr/bin/awk -F. '{print $1}')" -ge 25 ]; then
     ELIDE_ARGS+=(--elide-identifier com.apple.driver.AppleCentauriManager --elide-identifier com.apple.driver.AppleSunrise)
 fi
+OS_BUILD=$(/usr/bin/sw_vers -buildVersion 2>/dev/null || true)
+KDK_ARGS=()
+if [ -n "$OS_BUILD" ] && ! /bin/ls -d "/Library/Developer/KDKs/"*"_${OS_BUILD}.kdk" >/dev/null 2>&1; then
+    echo "  提示：未安装匹配 ${OS_BUILD} 的 KDK，AuxKC 直接链接当前系统 kernel + BootKC + SysKC（附加 --allow-missing-kdk）"
+    KDK_ARGS+=(--allow-missing-kdk)
+fi
 /usr/bin/kmutil create -n aux --no-variant-extension -z --force \
+    ${KDK_ARGS[@]+"${KDK_ARGS[@]}"} \
     ${ELIDE_ARGS[@]+"${ELIDE_ARGS[@]}"} \
     -k "$KERNEL" -B "$BOOTKC" -S "$SYSKC" \
     -r /Library/Extensions -A "$TMPKC"

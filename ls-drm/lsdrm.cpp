@@ -289,6 +289,9 @@ static int       gAutoBoostEnabled    = 0; /* RW sysctl debug.lsdrm_auto_boost (
 static int       gAutoBoostBootOff    = 0; /* set by boot-arg -lsnoautoboost or -lsboostoff */
 static volatile SInt32 gBoostHwActive = 0; /* RO sysctl debug.lsdrm_boost_active (0=1836MHz, 1=1998MHz manual or auto) */
 static uint32_t  gAutoBoostSwitches   = 0; /* RO sysctl debug.lsdrm_auto_boost_switches (cumulative auto ON/OFF transitions) */
+static uint32_t  gBoostMaxTempC       = 75u; /* RW sysctl debug.lsdrm_boost_max_temp_c (1.3.62: 0=off or 55..95 C thermal ceiling, 7 C hysteresis) */
+static uint32_t  gBoostThermThrottles = 0; /* RO sysctl debug.lsdrm_boost_therm_throttles (cumulative thermal auto-boost releases) */
+static uint32_t  gComputeTimeoutMs    = 5000u; /* RW sysctl debug.lsdrm_compute_timeout_ms (1.3.62: 5000..60000 ms non-WS watchdog; WS locked at 5000) */
 static int       gBanEnabled          = 1; /* RW sysctl debug.lsdrm_ban_enable (1.3.28 default ON; -lsnoban locks OFF) */
 static int       gBanBootOff          = 0; /* set by boot-arg -lsnoban */
 static uint32_t  gBanThreshold        = 1; /* RW sysctl debug.lsdrm_ban_threshold (1..16, default 1 hang -> ban) */
@@ -1032,6 +1035,24 @@ static int lsdrm_wait_fence(volatile uint64_t *fv, uint64_t target, uint32_t max
     return ETIMEDOUT;
 }
 
+/* 1.3.62 Compute-context independent watchdog cap: WindowServer stays strictly locked at 5000 ms
+ * so SkyLight never hits macOS's 40 s watchdog; non-WS compute contexts honor debug.lsdrm_compute_timeout_ms. */
+static inline bool lsdrm_is_ws_caller() {
+    return (gWsPid > 0 && proc_selfpid() == gWsPid);
+}
+
+static inline uint32_t lsdrm_effective_wait_cap_ms(bool isWs) {
+    if (isWs) return 5000u;
+    uint32_t cap = gComputeTimeoutMs;
+    if (cap < 5000u)  cap = 5000u;
+    if (cap > 60000u) cap = 60000u;
+    return cap;
+}
+
+static inline uint64_t lsdrm_hang_reset_threshold_ms(uint32_t capMs) {
+    return (capMs > 500u) ? (uint64_t)(capMs - 500u) : 4500ULL;
+}
+
 /* Deadline-aware lock-free adaptive GPU fence wait (absolute uptime ns; UINT64_MAX capped by infCapMs).
  * Respects short/sub-ms deadlines without overshooting, while keeping 0% CPU spin >spinUs. */
 static int lsdrm_wait_fence_deadline(volatile uint64_t *fv, uint64_t target,
@@ -1561,11 +1582,13 @@ static int lsdrm_handle_syncobj_ioctl(int s, unsigned nr, u_long cmd, caddr_t da
         if (eval == LS_SYNCOBJ_EVAL_WAIT_FENCE) {
             if (!bar0) { err = ENXIO; break; }
             volatile uint64_t *fv = (volatile uint64_t *)(bar0 + fenceOff);
-            int wr = lsdrm_wait_fence_deadline(fv, waitFence, deadlineNs, 5000u, &gSlots[s].gone, &startReset);
+            const uint32_t waitCapMs = lsdrm_effective_wait_cap_ms(lsdrm_is_ws_caller());
+            const uint64_t resetThreshMs = lsdrm_hang_reset_threshold_ms(waitCapMs);
+            int wr = lsdrm_wait_fence_deadline(fv, waitFence, deadlineNs, waitCapMs, &gSlots[s].gone, &startReset);
             if (wr == ENXIO || wr == ENODEV) { err = wr; break; }
             if (wr == ETIMEDOUT) {
                 uint64_t waitedMs = (k_now_ns() - startNs) / 1000000ULL;
-                if ((deadlineNs == UINT64_MAX || waitedMs >= 4500ULL) &&
+                if ((deadlineNs == UINT64_MAX || waitedMs >= resetThreshMs) &&
                     gAutoResetOnHang && !gSlots[s].suspended && !didReset) {
                     didReset = true;
                     lsdrm_do_soft_reset(s, "syncobj_wait_timeout", true, startReset);
@@ -2260,7 +2283,8 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             if (!bar0) return ENXIO;
             uint32_t startReset = gResetCount;
             volatile uint64_t *fv = (volatile uint64_t *)(bar0 + syncOff);
-            int wr = lsdrm_wait_fence(fv, wi->fence_value, 5000u, &sl.gone, &startReset);
+            const uint32_t waitCapMs = lsdrm_effective_wait_cap_ms(lsdrm_is_ws_caller());
+            int wr = lsdrm_wait_fence(fv, wi->fence_value, waitCapMs, &sl.gone, &startReset);
             if (wr == 0) lsdrm_try_poll_gpu_time(s);
             if (wr == 0 || wr == ENXIO) return wr;
             if (gAutoResetOnHang && !sl.suspended) {
@@ -2293,7 +2317,10 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             lsdrm_set_current_owner_locked(sl.rdev);
             rc = ls_render_gf_ioctl(sl.rdev, gfCmd, ioData);
             if (rc != -EAGAIN) break;
-            if (bpBudgetEnd == 0ULL) bpBudgetEnd = k_now_ns() + 5000000000ULL;
+            if (bpBudgetEnd == 0ULL) {
+                const uint32_t bpCapMs = lsdrm_effective_wait_cap_ms(lsdrm_is_ws_caller());
+                bpBudgetEnd = k_now_ns() + (uint64_t)bpCapMs * 1000000ULL;
+            }
             uint64_t waitFence = ls_render_get_pending_wait_fence(sl.rdev);
             uint64_t fenceOff  = ls_render_get_fence_vram_off(sl.rdev);
             const uint8_t *bar0 = sl.bar0Map ? (const uint8_t *)sl.bar0Map->getVirtualAddress() : nullptr;
@@ -2537,10 +2564,13 @@ class LsDRMDevice : public IOService {
     /* 1.3.51 Auto dynamic MCU Boost governor on dedicated IOWorkLoop (never blocks MSI/DPE fWorkLoop).
      * Lock order: fBoostWorkLoop gate -> gMailboxLock -> gLock (NEVER call timer methods under gLock/gMailboxLock!). */
     static constexpr uint32_t     kAutoBoostTickMs = 100u;
+    static constexpr uint32_t     kThermPollTicks  = 10u; /* 1 Hz lightweight 0x80002 probe while loaded/throttled */
     IOWorkLoop                   *fBoostWorkLoop = nullptr;
     IOTimerEventSource           *fBoostTimer = nullptr;
     ls_auto_boost_state           fAutoBoostSt = {};
     volatile SInt32               fAutoBoostResetPending = 0;
+    uint32_t                      fThermPollCountdown = 0u;
+    uint32_t                      fLastMaxTempC = 0u;
 
     void onAutoBoostTimer(IOTimerEventSource *sender);
     static void togglePciMsiCb(void *ctx, int enable);
@@ -2621,10 +2651,14 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
         gAutoBoostEnabled == 0 || gBoostLockEnabled != 0 ||
         fSlot < 0 || fSlot >= kMaxDevices || !gLock || !gMailboxLock) {
         ls_auto_boost_reset(&fAutoBoostSt);
+        fThermPollCountdown = 0u;
+        fLastMaxTempC = 0u;
         return;
     }
     if (OSCompareAndSwap(1, 0, &fAutoBoostResetPending)) {
         ls_auto_boost_reset(&fAutoBoostSt);
+        fThermPollCountdown = 0u;
+        fLastMaxTempC = 0u;
     }
 
     uint64_t gpuNs = 0ULL;
@@ -2646,10 +2680,43 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
 
     if (!alive) {
         ls_auto_boost_reset(&fAutoBoostSt);
+        fThermPollCountdown = 0u;
+        fLastMaxTempC = 0u;
         return;
     }
 
-    int act = ls_auto_boost_step(&fAutoBoostSt, gpuNs, k_now_ns(), busy);
+    /* 1.3.62 Thermal guardrail: poll 0x80002 die max temp at 1 Hz ONLY while active, throttled, or busy */
+    const uint32_t maxTempCap = gBoostMaxTempC;
+    if (maxTempCap >= 50u && (fAutoBoostSt.active != 0u || fAutoBoostSt.therm_throttled != 0u || busy != 0u)) {
+        if (fThermPollCountdown == 0u) {
+            IOLockLock(gMailboxLock);
+            uint8_t *tmmio = nullptr;
+            IOLockLock(gLock);
+            {
+                LsDRMSlot &sl = gSlots[fSlot];
+                if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended &&
+                    sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                    tmmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                }
+            }
+            IOLockUnlock(gLock);
+            if (tmmio) {
+                uint32_t tc = 0u;
+                if (ls_gf_get_hw_max_temp_c(tmmio, &tc) == 0 && tc > 0u) {
+                    fLastMaxTempC = tc;
+                }
+            }
+            IOLockUnlock(gMailboxLock);
+            fThermPollCountdown = kThermPollTicks;
+        } else {
+            fThermPollCountdown--;
+        }
+    } else if (maxTempCap == 0u) {
+        fThermPollCountdown = 0u;
+        fLastMaxTempC = 0u;
+    }
+
+    int act = ls_auto_boost_step_therm(&fAutoBoostSt, gpuNs, k_now_ns(), busy, fLastMaxTempC, maxTempCap);
     if (act != 0) {
         IOLockLock(gMailboxLock);
         uint8_t *mmio = nullptr;
@@ -2669,8 +2736,14 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
             IOSleep(10);
             gBoostHwActive = (act > 0) ? 1 : 0;
             OSIncrementAtomic((volatile SInt32 *)&gAutoBoostSwitches);
-            LSDRM_LOG("auto MCU boost -> %s (arg0=%u, switches=%u)",
-                      (act > 0) ? "ON" : "OFF", (act > 0) ? 3u : 0u, gAutoBoostSwitches);
+            if (act == -2) {
+                OSIncrementAtomic((volatile SInt32 *)&gBoostThermThrottles);
+                LSDRM_LOG("auto MCU boost -> THERMAL THROTTLE OFF (max_temp=%uC >= %uC, throttles=%u)",
+                          fLastMaxTempC, maxTempCap, gBoostThermThrottles);
+            } else {
+                LSDRM_LOG("auto MCU boost -> %s (arg0=%u, switches=%u)",
+                          (act > 0) ? "ON" : "OFF", (act > 0) ? 3u : 0u, gAutoBoostSwitches);
+            }
         } else {
             fAutoBoostSt.active = (act > 0) ? 0u : 1u;
         }
@@ -6010,6 +6083,34 @@ static int lsdrm_sysctl_auto_boost SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_boost_max_temp SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (int)gBoostMaxTempC;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val <= 0) {
+        gBoostMaxTempC = 0u;
+    } else {
+        if (val < 55) val = 55;
+        if (val > 95) val = 95;
+        gBoostMaxTempC = (uint32_t)val;
+    }
+    LSDRM_LOG("debug.lsdrm_boost_max_temp_c set to %u", gBoostMaxTempC);
+    return 0;
+}
+
+static int lsdrm_sysctl_compute_timeout SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (int)gComputeTimeoutMs;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 5000)  val = 5000;
+    if (val > 60000) val = 60000;
+    gComputeTimeoutMs = (uint32_t)val;
+    LSDRM_LOG("debug.lsdrm_compute_timeout_ms set to %u (WS locked at 5000)", gComputeTimeoutMs);
+    return 0;
+}
+
 static int lsdrm_sysctl_ban_enable SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     int val = (gBanBootOff != 0) ? 0 : gBanEnabled;
@@ -6699,8 +6800,11 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sensors,     CTLTYPE_OPAQUE | CTLFLAG_RD | C
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost_cap,          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost_cap, "I", "7G100 hardware MCU Boost support (0=unsupported/-lsboostoff, 1=supported per dev==0x5006 & MCU 0x00080241)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,              CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_auto_boost,         CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_auto_boost, "I", "7G100 Auto Dynamic MCU Boost (default 0=OFF; 1=auto 1998MHz on load >=50% 200ms / idle <25% 2.5s; lsautoboost=1 / -lsnoautoboost)");
-SYSCTL_INT (_debug, OID_AUTO, lsdrm_boost_active,       CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gBoostHwActive, 0, "7G100 current active hardware MCU Boost state (0=1836MHz, 1=1998MHz via manual or auto)");
-SYSCTL_UINT(_debug, OID_AUTO, lsdrm_auto_boost_switches,CTLFLAG_RD | CTLFLAG_LOCKED, &gAutoBoostSwitches,    0, "7G100 cumulative auto dynamic MCU Boost ON/OFF transitions");
+SYSCTL_INT (_debug, OID_AUTO, lsdrm_boost_active,          CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gBoostHwActive,   0, "7G100 current active hardware MCU Boost state (0=1836MHz, 1=1998MHz via manual or auto)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_auto_boost_switches,   CTLFLAG_RD | CTLFLAG_LOCKED, &gAutoBoostSwitches,      0, "7G100 cumulative auto dynamic MCU Boost ON/OFF transitions");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost_max_temp_c,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost_max_temp, "I", "7G100 Auto-Boost thermal ceiling in deg C (0=off, 55..95, default 75, 7 C hysteresis)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_boost_therm_throttles, CTLFLAG_RD | CTLFLAG_LOCKED, &gBoostThermThrottles,    0, "7G100 cumulative Auto-Boost thermal throttle releases");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_compute_timeout_ms,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_compute_timeout, "I", "Non-WindowServer compute fence watchdog timeout in ms (5000..60000, default 5000; WindowServer locked at 5000)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_enable,    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_ban_enable, "I", "Quarantine guilty non-WindowServer VM on GPU hang reset (0/1, default 1, -lsnoban overrides)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_ban_threshold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_ban_threshold, "I", "GPU hang strikes before banning a non-WindowServer VM (1..16, default 1)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_banned_vms,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 26, lsdrm_sysctl_stat, "IU", "LsDRM cumulative non-WindowServer VMs banned after GPU hangs");
@@ -6966,6 +7070,9 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_boost);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost_active);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_boost_switches);
+        sysctl_register_oid(&sysctl__debug_lsdrm_boost_max_temp_c);
+        sysctl_register_oid(&sysctl__debug_lsdrm_boost_therm_throttles);
+        sysctl_register_oid(&sysctl__debug_lsdrm_compute_timeout_ms);
         sysctl_register_oid(&sysctl__debug_lsdrm_ban_enable);
         sysctl_register_oid(&sysctl__debug_lsdrm_ban_threshold);
         sysctl_register_oid(&sysctl__debug_lsdrm_banned_vms);
@@ -7012,8 +7119,8 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.61 FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.62 ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -7113,6 +7220,9 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_boost);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_active);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_boost_switches);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_max_temp_c);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_therm_throttles);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_compute_timeout_ms);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ban_enable);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_ban_threshold);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_banned_vms);
@@ -7169,4 +7279,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.59", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.62", lsdrm_kmod_start, lsdrm_kmod_stop) }

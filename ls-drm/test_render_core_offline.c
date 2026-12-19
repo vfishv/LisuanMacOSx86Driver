@@ -3974,6 +3974,51 @@ int main(void) {
         if (!okah) fails++;
     }
 
+    /* CHECK AI: 1.3.62 Auto dynamic MCU Boost thermal guardrail (75 C ceiling, 7 C hysteresis -> 68 C resume) */
+    {
+        int okai = 1;
+        ls_auto_boost_state ab;
+        ls_auto_boost_reset(&ab);
+        uint64_t t_ns = 2000000000ULL;
+        uint64_t g_ns = 0ULL;
+
+        /* 1. Seed + engage Boost under 80% load at 60 C */
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 60u, 75u) != 0 || ab.active != 0u) okai = 0;
+        t_ns += 100000000ULL; g_ns += 80000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 60u, 75u) != 0 || ab.active != 0u) okai = 0;
+        t_ns += 100000000ULL; g_ns += 80000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 65u, 75u) != 1 || ab.active != 1u || ab.therm_throttled != 0u) okai = 0;
+
+        /* 2. At 74 C (below ceiling) -> stays active */
+        t_ns += 100000000ULL; g_ns += 80000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 74u, 75u) != 0 || ab.active != 1u || ab.therm_throttled != 0u) okai = 0;
+
+        /* 3. Hits 75 C ceiling -> immediate thermal release (-2) and latches therm_throttled=1 */
+        t_ns += 100000000ULL; g_ns += 80000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 75u, 75u) != -2 || ab.active != 0u || ab.therm_throttled != 1u) okai = 0;
+
+        /* 4. Hysteresis hold at 72 C and 69 C under 90% load -> MUST NOT re-engage */
+        for (int i = 0; i < 4; i++) {
+            t_ns += 100000000ULL; g_ns += 90000000ULL;
+            uint32_t tc = (i < 2) ? 72u : 69u;
+            if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, tc, 75u) != 0 || ab.active != 0u || ab.therm_throttled != 1u) okai = 0;
+        }
+
+        /* 5. Cools to 68 C (75 - 7) -> clears therm_throttled and re-engages after 2 busy ticks (+1) */
+        t_ns += 100000000ULL; g_ns += 90000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 68u, 75u) != 0 || ab.therm_throttled != 0u || ab.active != 0u) okai = 0;
+        t_ns += 100000000ULL; g_ns += 90000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 68u, 75u) != 1 || ab.active != 1u) okai = 0;
+
+        /* 6. Ceiling disabled (max_temp_c=0) -> stays active even at 80 C */
+        t_ns += 100000000ULL; g_ns += 90000000ULL;
+        if (ls_auto_boost_step_therm(&ab, g_ns, t_ns, 1u, 80u, 0u) != 0 || ab.active != 1u || ab.therm_throttled != 0u) okai = 0;
+
+        printf("  [CHECK AI] 1.3.62 Auto-Boost thermal guardrail (75C drop -2 / 69..74C hold / 68C resume / 0=off): %s\n",
+               okai ? "PASS" : "FAIL");
+        if (!okai) fails++;
+    }
+
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
     printf("  BOs=%u, VRAM_used=%.2f MiB, active_VMs=%u, PT_L1=%u, PT_L2=%u (64K=%u), PT_free=%u, mapped_4KB_pages=%u, huge_bos=%u (active=%u), ctxs=%u, syncs=%u\n",
            d1.bo_count, (double)d1.vram_used_bytes / (1024.0 * 1024.0),
