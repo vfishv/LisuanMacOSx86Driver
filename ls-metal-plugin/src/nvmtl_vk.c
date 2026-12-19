@@ -1289,20 +1289,33 @@ static int nvmtl_vk_initialize(void)
     // not write it ("Failed to create ... for shader cache (Permission denied) --- disabling": NAK recompiled every
     // start). One this process cannot use is dropped, and the rules below choose again.
     { const char *mc = getenv("MESA_SHADER_CACHE_DIR");
-      if (mc && *mc && access(mc, W_OK) != 0 && mkdir(mc, 0700) != 0) {
+      if (mc && *mc && !nvmtl_dir_writable([NSString stringWithUTF8String:mc])) {
           nvlog("vk: %s inherited MESA_SHADER_CACHE_DIR=%s, which it cannot write - choosing its own", getprogname(), mc);
           unsetenv("MESA_SHADER_CACHE_DIR"); } }
     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
         const char *home = getenv("HOME");
-        if (!home || access(home, W_OK) != 0) {
-            char ucd[PATH_MAX], dir[PATH_MAX];
+        BOOL ok = NO;
+        if (home && *home) {
+            NSString *def = [[[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@".cache"] stringByAppendingPathComponent:@"mesa_shader_cache"];
+            ok = nvmtl_dir_writable(def);
+        }
+        if (!ok) {
+            NSMutableArray<NSString *> *cand = [NSMutableArray array];
+            char ucd[PATH_MAX];
             const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
-            if (n > 0 && n <= sizeof ucd && snprintf(dir, sizeof dir, "%snvmtl-mesa", ucd) < (int)sizeof dir) {
-                mkdir(dir, 0700);
-                if (access(dir, W_OK) == 0) { setenv("MESA_SHADER_CACHE_DIR", dir, 1);
-                    nvlog("vk: %s has no writable HOME (%s) - Mesa shader disk cache at %s", getprogname(), home ?: "unset", dir); }
-                else nvlog("vk: %s: no writable Mesa cache dir (%s) - NAK recompiles every start", getprogname(), dir);
+            if (n > 0 && n <= sizeof ucd) {
+                [cand addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl-mesa"]];
+                [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl-mesa"]];
             }
+            NSString *tmp = NSTemporaryDirectory();
+            // Chromium's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to the folders above
+            [cand addObject:[[tmp stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl-mesa"]];
+            [cand addObject:[tmp stringByAppendingPathComponent:@"nvmtl-mesa"]];
+            NSString *chosen = nil;
+            for (NSString *d in cand) if (nvmtl_dir_writable(d)) { chosen = d; break; }
+            if (chosen) { setenv("MESA_SHADER_CACHE_DIR", chosen.UTF8String, 1);
+                nvlog("vk: %s: default Mesa cache dir is not writable - Mesa shader disk cache at %s", getprogname(), chosen.UTF8String); }
+            else nvlog("vk: %s: no writable Mesa cache dir - NAK recompiles every start", getprogname());
         }
     }
     /* GCN 3/4 (Tonga, Fiji, Polaris) have a 16-bit ALU, but RADV reports shaderFloat16 there only with this option (one of
@@ -2310,6 +2323,40 @@ static uint64_t ipark_drain(void)
     if (total_ev) {
         atomic_fetch_add(&g_ipark_drained, total_ev);
         nvlog("image park: VRAM wall - drained %llu parked images (%llu MB)", (unsigned long long)total_ev, (unsigned long long)(freed >> 20));
+    }
+    return freed;
+}
+/* Drain only GPU-idle parked images (parked_seq <= g_cmd_finished_seq).
+ * Safe to invoke during queue-submit OOM recovery without risking UAF on in-flight CBs. */
+static uint64_t ipark_drain_idle(void)
+{
+    const uint64_t done_seq = __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE);
+    nvk_image ev[NVMTL_IMGPARK_BATCH];
+    uint64_t total_ev = 0, freed = 0;
+    for (;;) {
+        unsigned nev = 0, dst_i = 0;
+        pthread_mutex_lock(&g_ipark_lock);
+        for (unsigned k = 0; k < g_ipark_n; k++) {
+            if (nev < NVMTL_IMGPARK_BATCH && g_ipark[k].parked_seq <= done_seq) {
+                g_ipark_bytes -= g_ipark[k].img.alloc;
+                freed += g_ipark[k].img.alloc;
+                ev[nev++] = g_ipark[k].img;
+            } else {
+                if (dst_i != k) g_ipark[dst_i] = g_ipark[k];
+                dst_i++;
+            }
+        }
+        g_ipark_n = dst_i;
+        if (!g_ipark_n) g_ipark_bytes = 0;
+        pthread_mutex_unlock(&g_ipark_lock);
+        if (!nev) break;
+        for (unsigned k = 0; k < nev; k++) ipark_free_one(&ev[k]);
+        total_ev += nev;
+    }
+    if (total_ev) {
+        atomic_fetch_add(&g_ipark_drained, total_ev);
+        nvlog("image park: submit OOM - drained %llu idle parked images (%llu MB)",
+              (unsigned long long)total_ev, (unsigned long long)(freed >> 20));
     }
     return freed;
 }
@@ -9876,6 +9923,49 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     const uint64_t sE = nvmtl_perf_now();
     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_state == 1) {
+        /* Transient VRAM pressure / fragmentation during kernel BO restore (-ENOMEM):
+         * reclaim expired grace images, GPU-idle parked images, and unused Empty/Volatile
+         * textures (all zero-submit pure VRAM frees; safe under nvmtl_submit_mutex), then
+         * retry with bounded backoff before failing the command buffer. */
+        static const useconds_t kOomBackoffUs[5] = { 20000u, 40000u, 80000u, 160000u, 320000u };
+        for (int attempt = 0; attempt < 5 && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_state == 1; attempt++) {
+            nvmtl_image_grace_reap();
+            const uint64_t freed_ip = ipark_drain_idle();
+            uint64_t freed_p1 = 0;
+            if (nvmtl_reclaim_hook && !t_in_reclaim) {
+                t_in_reclaim = 1;
+                freed_p1 = nvmtl_reclaim_hook(64ull << 20);
+                t_in_reclaim = 0;
+            }
+            if (freed_ip == 0 && freed_p1 == 0) usleep(kOomBackoffUs[attempt]);
+            else usleep(1000u);
+            result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
+            nvlog("vk: queue submit OOM retry %d/5 (freed ipark=%lluMB purge=%lluMB) -> %d",
+                  attempt + 1, (unsigned long long)(freed_ip >> 20),
+                  (unsigned long long)(freed_p1 >> 20), result);
+        }
+    }
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        /* VRAM remained exhausted across bounded retries, NOT a GPU hang/device-loss.
+         * Retire only this command buffer cleanly and keep g_state == 1 so Metal apps
+         * recover on subsequent frames instead of permanently losing the backend. */
+        pthread_mutex_unlock(&nvmtl_submit_mutex);
+        pt[4] = nvmtl_perf_now();
+        nvmtl_fence_release(fence);
+        if (pre->begun) {
+            if (pre->cb.cb) nvmtl_hz_forget((VkCommandBuffer)pre->cb.cb);
+            pre->cb.wseq = NVMTL_WSEQ_BLIND;
+            nvmtl_cmd_retire(&pre->cb);
+            nvmtl_pre_drop(pre);
+            pre->begun = 0;
+        }
+        if (c->cb) nvmtl_hz_forget((VkCommandBuffer)c->cb);
+        c->wseq = NVMTL_WSEQ_BLIND;
+        nvmtl_cmd_retire(c);
+        nvlog("vk: queue submit OOM persisted after 5 retries — failing this CB only (backend stays alive)");
+        return -1;
+    }
     /* Keep the software sequence in the same order as actual queue submissions.
        A later submit must never acquire an earlier lifetime sequence.
        A bundled prologue CB (pre->cb) executes in the same vkQueueSubmit as c->cb,
@@ -10679,11 +10769,15 @@ static int nvmtl_hp_share_on(void)
 }
 static void nvmtl_hp_expire(void)
 {
-    unsigned char gone[NVMTL_IC_SLOTS][NVMTL_IC_PAYLOAD];
-    pthread_mutex_lock(&g_hp_lock);
-    const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, NVMTL_IC_SLOTS);
-    pthread_mutex_unlock(&g_hp_lock);
-    for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
+    unsigned char gone[NVMTL_IC_EXPIRE_BATCH][NVMTL_IC_PAYLOAD];
+    for (;;) {
+        pthread_mutex_lock(&g_hp_lock);
+        const int n = nvmtl_ic_expire(&g_hp_ic, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), 2000000000ull, 0, gone, NVMTL_IC_EXPIRE_BATCH);
+        pthread_mutex_unlock(&g_hp_lock);
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) { nvk_buffer b; memcpy(&b, gone[i], sizeof b); nvmtl_vk_buffer_destroy(&b); }
+        if (n < NVMTL_IC_EXPIRE_BATCH) break;
+    }
 }
 /* 1 and *tmp filled when a lease serves these pages; 0 when the caller imports them itself. */
 static int nvmtl_hp_lease(void *base, size_t bytes, nvk_buffer *tmp)

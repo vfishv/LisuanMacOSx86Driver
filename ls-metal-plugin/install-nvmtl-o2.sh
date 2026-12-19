@@ -36,6 +36,39 @@ chown root:wheel "$DST"
 chmod 755 "$DST"
 codesign -f -s - "$DST" 2>/dev/null || true
 
+AIRDIS_SRC="$ROOT/ls-metal-plugin/build/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis"
+AIRDIS_DST="/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/nvmtl-air-dis"
+if [ -f "$AIRDIS_SRC" ]; then
+    rm -f "$AIRDIS_DST"
+    cp "$AIRDIS_SRC" "$AIRDIS_DST"
+    chown root:wheel "$AIRDIS_DST"
+    chmod 755 "$AIRDIS_DST"
+    codesign -f -s - "$AIRDIS_DST" 2>/dev/null || true
+fi
+
+AIRRT_SRC="$ROOT/ls-metal-plugin/build/NVMTLDriver.bundle/Contents/MacOS/air-runtime"
+AIRRT_DST="/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/air-runtime"
+AIRRT_INFO="未更新（沿用现有）"
+if [ -f "$AIRRT_SRC/libLLVM.dylib" ] && [ -f "$AIRRT_SRC/libzstd.1.dylib" ]; then
+    if python3 "$ROOT/ls-metal-plugin/check_air_runtime.py" "$AIRRT_SRC/libLLVM.dylib" >/dev/null 2>&1; then
+        if [ -d "$AIRRT_DST" ]; then
+            cp -Rp "$AIRRT_DST" "${AIRRT_DST}.bak-${STAMP}"
+            echo "旧版 air-runtime 已备份：${AIRRT_DST}.bak-${STAMP}"
+        fi
+        mkdir -p "$AIRRT_DST"
+        rm -f "$AIRRT_DST"/libz3.*.dylib "$AIRRT_DST/libLLVM.dylib" "$AIRRT_DST/libzstd.1.dylib"
+        cp "$AIRRT_SRC/libLLVM.dylib" "$AIRRT_DST/libLLVM.dylib"
+        cp "$AIRRT_SRC/libzstd.1.dylib" "$AIRRT_DST/libzstd.1.dylib"
+        chown -R root:wheel "$AIRRT_DST"
+        chmod 755 "$AIRRT_DST/libLLVM.dylib" "$AIRRT_DST/libzstd.1.dylib"
+        codesign -f -s - "$AIRRT_DST/libzstd.1.dylib" "$AIRRT_DST/libLLVM.dylib" 2>/dev/null || true
+        AIRRT_SZ=$(du -sh "$AIRRT_DST" | awk '{print $1}')
+        AIRRT_INFO="${AIRRT_DST} (精简符号隔离 LLVM 21.1.8, 0 weak-def-coalesce, 总计 ${AIRRT_SZ})"
+    else
+        echo "警告：$AIRRT_SRC/libLLVM.dylib 未通过符号隔离门禁，保留现有 air-runtime" >&2
+    fi
+fi
+
 XLATE_SRC="$ROOT/ls-vk-bridge/xlate-target/release/libnvmtl_translate.dylib"
 XLATE_DST="/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib"
 if [ -f "$XLATE_SRC" ]; then
@@ -162,6 +195,7 @@ rm -f /tmp/nvmtl.log /private/tmp/nvmtl.log
 
 echo "=== 优化版 Metal/Vulkan/VPU 用户态组件已部署（免重启）==="
 echo "  NVMTLDriver       ：${DST} (UUID=${UUID})"
+echo "  air-runtime       ：${AIRRT_INFO}"
 echo "  libnvmtl_translate：${XLATE_DST} (UUID=${XLATE_UUID:-N/A})"
 echo "  libvulkan_lisuan  ：${VK_DST} (UUID=${VK_UUID:-N/A}, IOKit-first 零泄漏)"
 echo "  liblsvt_h264      ：${VPU_DST} (UUID=${VPU_UUID:-N/A}, VC9000D/E VideoToolbox)"

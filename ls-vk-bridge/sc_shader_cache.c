@@ -362,9 +362,17 @@ void ls_sccache_init(const char *libsc_path,
         if (!dir_ok) {
             const char *tmpd = getenv("TMPDIR");
             if (tmpd && tmpd[0]) {
-                char cand[PATH_MAX];
-                snprintf(cand, sizeof cand, "%s/lisuan-vk-sc", tmpd);
+                char tclean[PATH_MAX], cand[PATH_MAX];
+                snprintf(tclean, sizeof tclean, "%s", tmpd);
+                size_t tlen = strlen(tclean);
+                while (tlen > 1u && tclean[tlen - 1u] == '/') tclean[--tlen] = '\0';
+                /* Chromium's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to $TMPDIR itself. */
+                snprintf(cand, sizeof cand, "%s/TemporaryItems/lisuan-vk-sc", tclean);
                 dir_ok = try_prepare_dir(cand, g_cache_dir);
+                if (!dir_ok) {
+                    snprintf(cand, sizeof cand, "%s/lisuan-vk-sc", tclean);
+                    dir_ok = try_prepare_dir(cand, g_cache_dir);
+                }
             }
         }
         if (!dir_ok) g_cache_dir[0] = '\0';
