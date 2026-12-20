@@ -26,9 +26,9 @@
 > 以下为精简能力总览；完整技术细节、寄存器/实机压测数据与排障记录见 [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) 与 [macOS 26优化待办.md](macOS%2026优化待办.md)。
 
 ### 显示输出
-- ✅ **单卡 / 双卡混刷双屏 & 热插拔 / 无闪 DPMS**（`LsGopFB 1.2.27` / `LsAccel 1.1.22`）：支持纯单卡独立冷启，也支持双卡下由其他显卡（如 AMD）主屏冷启后将显示器改插回 7G100 自动 DPE 冷启热插拔点亮（`-lsnogopoff`）；支持 **4K@120Hz（HBR3 + DSC）+ 2K@60Hz** 混刷扩展、空闲 Head 0/1 热插拔、息屏 HPD 唤醒，以及 `1.2.27` 普通息屏 DPMS 与系统 S3 分离（`34 ms` 双屏无闪纯 DPMS 亮屏，零误触 S3 冷复位与 Underflow）。
+- ✅ **单卡 / 双卡混刷双屏 & 热插拔 / 无闪 DPMS**（`LsGopFB 1.2.29` / `LsAccel 1.1.22`）：支持纯单卡独立冷启，也支持双卡下由其他显卡（如 AMD）主屏冷启后将显示器改插回 7G100 自动 DPE 冷启热插拔点亮（`-lsnogopoff`）；支持 **4K@120Hz（HBR3 + DSC）+ 2K@60Hz** 混刷扩展、空闲 Head 0/1 热插拔、息屏 HPD 唤醒，以及 `1.2.27` 普通息屏 DPMS 与系统 S3 分离（`34 ms` 双屏无闪纯 DPMS 亮屏，零误触 S3 冷复位与 Underflow）。
 - ✅ **DP VRR、HDR10 与 VESA Full Range 色彩**（`LsGopFB 1.2.16+`）：支持 **DP Adaptive-Sync / FreeSync VRR**（48–120 Hz 孪生模式，`-lsvrroff`）、**DP HDR10 静态元数据**（系统设置原生 HDR 开关，`-lshdroff`）、10-bit 硬件扫描（`X2R10G10B10`）、**DP VESA Full Range**（根治画面发白，`debug.lsgopfb_dp_range=0/1`）及 256×30-bit 硬件 Gamma LUT（恒等/HDR 自动无损旁路）。
-- ✅ **原生硬件光标、DPE 真中断与无撕裂翻页**（`LsGopFB 1.2.27` / `LsDRM 1.3.40+`）：原生硬件光标平面（`DISP_CURSOR_PLANE`）、100% 硬件 DMA Blit + VSync 边沿原子硬 Flip（`1.2.22` 修复光标更新清零翻页触发位并串行化翻页/光标寄存器），开机默认启用 **Vector 1 DPE 真硬件 VSync / HPD 中断**（`-lsnodpeirq`，`1.2.27` 改为边沿触发 `IRQ_HPD` 根治唤醒后每 5 秒 `CP irq unhandles` 轮询刷屏）。
+- ✅ **原生硬件光标、DPE 真中断与无撕裂翻页**（`LsGopFB 1.2.29` / `LsDRM 1.3.40+`）：原生硬件光标平面（`DISP_CURSOR_PLANE`）、100% 硬件 DMA Blit + VSync 边沿原子硬 Flip（`1.2.22` 修复光标更新清零翻页触发位并串行化翻页/光标寄存器），开机默认启用 **Vector 1 DPE 真硬件 VSync / HPD 中断**（`-lsnodpeirq`，`1.2.27` 改为边沿触发 `IRQ_HPD` 根治唤醒后每 5 秒 `CP irq unhandles` 轮询刷屏）。
 
 ### 渲染与性能优化
 - ✅ **Metal 3 / Metal 4 / Vulkan 1.3 / OpenCL & MetalFX**（`NVMTLDriver` + `libnvmtl_translate v3.2` + `libvulkan_lisuan`）：全栈硬件加速，**Geekbench 7 Metal `12010`** / OpenCL 全通；支持 **Metal 4** 热路径优化（Compute 推表 `3.8–4.1×`、Render 推表 `14.5–16.1×`、`Suspending/Resuming`、`test_metal4` 20/20 PASS）与 Apple 原生 **MetalFX**（`MTLFXSpatialScaler` / `MTLFXTemporalScaler` / `MTL4FXSpatialScaler`）；白名单零排除（`nvmtl-allow.txt` 仅 `*`，支持只读共享着色器缓存预热）。
@@ -41,8 +41,8 @@
 - ✅ **本地 AI 推理（Vulkan LLM）**：提供 [lisuan_ai.md](lisuan_ai.md) 与 `llama.cpp` / Ollama 原生 Vulkan 后端补丁（修复 `Q8_0` 算子与 `mul_mm` 溢出，可用显存 `~9.7 GiB`，实机 `100% GPU` 推理）。
 
 ### 显存、稳定性与中断/节能
-- ✅ **12 GiB GDDR6 零泄漏管理、大页表池 & 满载自动换出/换入**（`LsDRM 1.3.56`）：128 并发 VM、每进程动态 65,536 BO、262K O(1) Umap、退出 100% 零泄漏；`1.3.54` 新增 **Ring1 GCE 跨进程冷 BO 自动换出与按需换入**（含压缩纹理，`-lsevictoff`），14 GiB 超显存双进程实测 0 误差；`1.3.55` 升级 **64 MiB 页表池 + O(1) L2 哈希 + 4K SysMem VA 紧排**（彻底根除多应用重载下的 L2 页表耗尽）。
-- ✅ **全应用沙箱直连、双卡崩溃隔离与故障熔断**（`LsDRM 1.3.56` + `LsGopFB 1.2.25` + `LsAccel 1.1.20` + `libvulkan_lisuan`）：`IOAccelerator` 沙箱代理、日志限速与无锁显示管线 `pageoff`；完整 Ring0 流控 / 真实 `drm_syncobj` / `os_wait_from_cpu` 挂死修补、92 步 GPU Hang 软复位 + VPU 自动重建与 **Guilty VM 隔离**；`1.3.56` 新增**内核故障熔断器**（PCIe 掉线 / 连续复位失败 / 30 秒复位风暴自动离线隔离并零 MMIO 摘除 7G100 显示，`-lsnofaultbreaker`）并关闭 `libvulkan_gf.so` 运行期断言自杀（`g_pil_runtime_assert_enabled=0`，根治双卡下 `WindowServer` `SIGABRT` 崩回登录界面），**已实机验通超显存换出、`2.36s` 死循环软复位与 5 连 Hang 熔断无缝切副卡不死机**。
+- ✅ **12 GiB GDDR6 零泄漏管理、大页表池 & 满载自动换出/换入**（`LsDRM 1.3.62`）：128 并发 VM、每进程动态 65,536 BO、262K O(1) Umap、退出 100% 零泄漏；`1.3.54` 新增 **Ring1 GCE 跨进程冷 BO 自动换出与按需换入**（含压缩纹理，`-lsevictoff`），14 GiB 超显存双进程实测 0 误差；`1.3.55` 升级 **64 MiB 页表池 + O(1) L2 哈希 + 4K SysMem VA 紧排**（彻底根除多应用重载下的 L2 页表耗尽）；`1.3.62` 新增 **16 MiB `WindowServer` 专属 BAR0 预留**、**独立计算看门狗**与**温控保护动态 Auto-Boost**。
+- ✅ **全应用沙箱直连、双卡崩溃隔离与故障熔断**（`LsDRM 1.3.62` + `LsGopFB 1.2.29` + `LsAccel 1.1.22` + `libvulkan_lisuan`）：`IOAccelerator` 沙箱代理、日志限速与无锁显示管线 `pageoff`；完整 Ring0 流控 / 真实 `drm_syncobj` / `os_wait_from_cpu` 挂死修补、92 步 GPU Hang 软复位 + VPU 自动重建与 **Guilty VM 隔离**；`1.3.56` 新增**内核故障熔断器**（PCIe 掉线 / 连续复位失败 / 30 秒复位风暴自动离线隔离并零 MMIO 摘除 7G100 显示，`-lsnofaultbreaker`）并关闭 `libvulkan_gf.so` 运行期断言自杀（`g_pil_runtime_assert_enabled=0`，根治双卡下 `WindowServer` `SIGABRT` 崩回登录界面），**已实机验通超显存换出、`2.36s` 死循环软复位与 5 连 Hang 熔断无缝切副卡不死机**。
 - ✅ **双向量 PCIe MSI、A1 时钟门控与静默日志**（`LsDRM 1.3.32+` / 全栈四 kext）：Vector 0 围栏中断快路径 + Vector 1 MHB 故障/热告警/DPE 中断（`-lsnomiscirq`）、默认开启 **A1 硬件时钟门控**（`-lscgoff`），以及四份 kext 日常日志默认静默（`-lsverbose` / `debug.ls*_verbose=0/1`）。
 
 ### 视频硬件编解码（VideoToolbox）
@@ -53,8 +53,8 @@
 - ✅ **DP / HDMI 原生硬件音频（PCI `4c54:5010`，`LsAudio 1.0.5` + `LsGopFB 1.2.16+`）**：独立原生 `IOAudioFamily` 驱动（零 Lilu / AppleALC 补丁，与板载声卡共存），支持按需热插拔动态发布（空 DP 口自动隐藏，`-lsaudioallpins` / `-lsaudiooff`）、44.1–192 kHz 16/24-bit LPCM、原生音量/静音、纯 MSI 中断，以及 `1.0.5` 边沿 MSI 排空与运行期 DMA/中断两级自恢复看门狗。
 
 ### 电源管理与硬件监控
-- ✅ **整机 ACPI S3 睡眠 / 唤醒全栈支持**（`LsDRM 1.3.47+` + `LsGopFB 1.2.21+` + `LsAudio 1.0.4+`）：休眠由 Ring1 GCE DMA 保存 80 MiB CF 表与全部活跃显存，默认启用可换页压缩模式（`debug.lsdrm_s3_pageable=1`，适配 16/32/64 GiB 机型，`-lss3wired` 可切高速 wired 直写）；唤醒恢复 ReBAR / BAR0..5、双屏 4K@120 + 2K@60 零花屏亮屏及 DP 音频（macOS 15 与 26 均已实机验通）。
-- ✅ **活动监视器逐进程 GPU、`LisuanMonitor.app` 与双卡一键停用/动态超频**（`LsDRM 1.3.56` + `LsGopFB 1.2.25` + `LsAccel 1.1.20` + `LisuanMonitor 1.0.5`）：原生支持活动监视器 GPU 标签页整卡与**逐进程 `% GPU` / `GPU 时间`**（`-lsprocstatsoff`）；`LisuanMonitor.app` 实时展示 6 路温度、功耗、电压、7 路频率与占用率，内置手动 Boost Lock 与滞回**自动动态 MCU Boost**（1836 ↔ 1998 MHz，默认关，`lsautoboost=1` / `-lsboostoff`），并在**双卡模式下自动提供带防黑屏保护的「停用 / 启用 7G100」开关**（`< 1 ms` 软断开 7G100 显示、降频待机并将新应用 Metal/Vulkan/VPU 切至副卡，随时一键恢复）。
+- ✅ **整机 ACPI S3 睡眠 / 唤醒全栈支持**（`LsDRM 1.3.62` + `LsGopFB 1.2.29` + `LsAudio 1.0.5`）：休眠由 Ring1 GCE DMA 保存 80 MiB CF 表与全部活跃显存，默认启用可换页压缩模式（`debug.lsdrm_s3_pageable=1`，适配 16/32/64 GiB 机型，`-lss3wired` 可切高速 wired 直写）；`LsGopFB 1.2.28/1.2.29` 将真 S3 唤醒卸载出 `gIOPMWorkLoop` 并在 `setPowerState(1)` 立即返回 `kIOPMAckImplied`（配合 `fS3WakeEpoch` 代次保护与 `fInS3` MMIO 拦截），彻底解除 `IOPMStrictTreeOrder` 下阻塞同级 `LsDRM` 导致的 20 秒唤醒死锁与黑屏；唤醒恢复 ReBAR / BAR0..5、双屏 4K@120 + 2K@60 零花屏亮屏及 DP 音频（macOS 15 与 26 均已实机验通）。
+- ✅ **活动监视器逐进程 GPU、`LisuanMonitor.app` 与双卡一键停用/动态超频**（`LsDRM 1.3.62` + `LsGopFB 1.2.29` + `LsAccel 1.1.22` + `LisuanMonitor 1.0.11`）：原生支持活动监视器 GPU 标签页整卡与**逐进程 `% GPU` / `GPU 时间`**（`-lsprocstatsoff`）；`LisuanMonitor.app` 实时展示 6 路温度、功耗、电压、7 路频率、BAR0 预留与占用率（支持深色/浅色/跟随系统主题），内置手动 Boost Lock 与滞回**自动动态 MCU Boost**（1836 ↔ 1998 MHz，默认关，`lsautoboost=1` / `-lsboostoff`），并在**双卡模式下自动提供带防黑屏保护的「停用 / 启用 7G100」开关**（`< 1 ms` 软断开 7G100 显示、降频待机并将新应用 Metal/Vulkan/VPU 切至副卡，随时一键恢复）。
 
 ### 后续计划
 - ⏳ **用户态 Ring1 GCE 异步拷贝队列（`QF[1]`）**：将大纹理上传与 Metal 3/4 Blit 卸载至独立硬件拷贝环，与 3D Ring0 真正硬件并行。
@@ -76,11 +76,11 @@
 |  libvulkan_lisuan.dylib (ls-vk-bridge)           |                |
 |  -> ELF Host: libvulkan_gf.so + libSC.so         | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.20)         |   LsAudio.kext (1.0.5)          |
+|   LsAccel.kext (1.1.22)         |   LsAudio.kext (1.0.5)          |
 |   IOAccelerator 代理/遥测/同步  |   热插拔 + S3 + 恢复 DP 音频    |
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.56)                      |
-| (1.2.25)       |  MMU/PT(64M) · DCC/CF · Ring0+1(GCE) · MSI2      |
+| LsGopFB.kext   |         LsDRM.kext (1.3.62)                      |
+| (1.2.29)       |  MMU/PT(64M) · DCC/CF · Ring0+1(GCE) · MSI2      |
 | VRR/HDR/HAU/S3 |  Clock Gating · Boost · Evict · FaultBreaker · S3|
 +----------------+--------------------------------------------------+
 |     Lisuan LX 7G100 创始版 Hardware (PCI 4c54:5006 & 4c54:5010)   |

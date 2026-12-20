@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.27 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.29 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -256,7 +256,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.27", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.29", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -354,6 +354,12 @@ class LsGopFB : public IOFramebuffer {
     bool              fS3DdmOk = true;        /* Head 0 only: result of this S3 wake's HW bringup */
     uint32_t          fS3ResumedGen = 0u;     /* Head 0 only (under fS3ResumeLock): last LsDRM wakeGen DDM hw_init completed */
     uint32_t          fLastS3WakeGen = 0u;    /* Per-head: last LsDRM S3 wakeGen observed by this head (1.2.27) */
+    thread_call_t     fS3WakeCall = nullptr;  /* 1.2.28/1.2.29: per-head async S3 wake worker (runs off gIOPMWorkLoop) */
+    volatile bool     fS3WakePending = false; /* 1.2.29: true while async S3 wake worker is scheduled/running */
+    volatile uint32_t fS3WakeEpoch = 0u;      /* 1.2.29: bumped on S3 suspend/power-off/stop to abort stale wake workers */
+    uint32_t          fS3WakeScheduledEpoch = 0u; /* 1.2.29: epoch captured when scheduling fS3WakeCall */
+    uint32_t          fS3WakeTargetGen = 0u;  /* 1.2.28: LsDRM wakeGen hint captured in setPowerState(1) */
+    bool              fS3WakeForceDrmWait = false; /* 1.2.28: true when LsDRM was not yet ready during 1ms probe */
     IOCommandGate    *fWakeGate = nullptr;    /* Attached to IOFramebuffer workloop for familyDidWakeGated() */
     IONotifier       *fSleepTap = nullptr;    /* Tracks kIOFBNotifyWillSleep(false) count for IOGraphicsAccelerator2 */
     volatile SInt32   fWillSleepOff = 0;
@@ -643,6 +649,7 @@ public:
     IOReturn setVrrEnabled(bool on) {
         if (fVrrBootOff) return on ? kIOReturnNotPermitted : kIOReturnSuccess;
         if (on && !vrrCapable()) return kIOReturnUnsupported;
+        if (fInS3) return kIOReturnNotReady;
         if (!fDdm || !fConnected || fPortIdx >= LS_DDM_MAX_PORTS) {
             fVrrOn      = false;
             fVrrLinsert = 0u;
@@ -681,6 +688,7 @@ public:
     /* 1.2.14 Live DP HDR10 toggle for head 0 (sysctl debug.lsgopfb_hdr=1/0) */
     IOReturn setHdrEnabled(bool on) {
         if (fHdrBootOff) return on ? kIOReturnNotPermitted : kIOReturnSuccess;
+        if (fInS3) return kIOReturnNotReady;
         if (!fDdm || !fModesetEnabled || !fConnected || fPortIdx >= LS_DDM_MAX_PORTS) {
             fHdrActive = false;
             fHdrForced = false;
@@ -1047,7 +1055,7 @@ private:
     }
 
     IOReturn waitFlipReady() const {
-        if (fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
+        if (fInS3 || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
             return kIOReturnSuccess;
         /* Reg_Plns_Mmio_1 bit 0 (Epl0_Sw_Flip_Trig) stays 1 while pending and auto-clears to 0
          * when hardware latches the new buffer at the VSync rising edge (disp_crtc.c:552-562). */
@@ -1057,17 +1065,17 @@ private:
             IODelay(50);
         }
         for (int ms = 0; ms < 25 && (mmioR32(fPlnsOff + 0x04u) & 1u); ms++) {
-            if (fStopping || fFaultOffline || gLsGopDisabled != 0 || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
+            if (fStopping || fInS3 || fFaultOffline || gLsGopDisabled != 0 || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
             IOSleep(1);
         }
-        if (!fFaultOffline && gLsGopDisabled == 0 && (mmioR32(fPlnsOff + 0x04u) & 1u)) {
+        if (!fInS3 && !fFaultOffline && gLsGopDisabled == 0 && (mmioR32(fPlnsOff + 0x04u) & 1u)) {
             OSAddAtomic64(1, &gCntFlipWaitTimeouts);
         }
         return kIOReturnSuccess;
     }
 
     IOReturn flipToOffset(uint64_t vramOff) {
-        if (fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
+        if (fInS3 || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
         if (vramOff != fBar0Off && vramOff != fBackOff) return kIOReturnBadArgument;
         /* Serialize shared SR_2F + Reg_Plns_Mmio_1 RMW with interrupt-context hardware cursor updates. */
         if (fCursorLock) {
@@ -1719,8 +1727,14 @@ private:
         thread_call_enter_delayed(fVblTimer, d);
     }
 
-    /* 1.2.20 / 1.2.27 Phase 1 S3 sleep/wake helpers (NVRMFB nvrm-fb.cpp:5551-5642 + Linux lisuan_drv.c:1075-1156) */
+    /* 1.2.20 / 1.2.27 / 1.2.29 Phase 1 S3 sleep/wake helpers (NVRMFB nvrm-fb.cpp:5532-5642 + Linux lisuan_drv.c:1075-1156) */
     void enterS3Suspend(const char *reason) {
+        if (fStateLock) IOLockLock(fStateLock);
+        fS3WakeEpoch++;
+        if (fS3WakeCall && thread_call_cancel(fS3WakeCall)) {
+            fS3WakePending = false;
+        }
+        if (fStateLock) IOLockUnlock(fStateLock);
         if (fInS3) return;
         fInS3          = true;
         fS3Slept       = true;
@@ -1825,8 +1839,12 @@ private:
             return;
         }
         uint32_t gen = 0u;
+        /* 1.2.28: Use 1 ms non-blocking probe on gIOPMWorkLoop (never block 5000 ms on the
+         * single PM thread where LsDRMDevice::setPowerState(1) may be queued behind us!).
+         * When LsDRM is already ready (normal DPMS wake or post-LsDRM S3), returns in <5 us;
+         * when LsDRM has not resumed yet (fS3HwState==0), returns kIOReturnNotReady in 1 ms. */
         IOReturn wr = drm->callPlatformFunction(LS_DRM_S3_WAIT_READY_FN, false,
-                                                (void *)(uintptr_t)5000u,
+                                                (void *)(uintptr_t)1u,
                                                 &gen, nullptr, nullptr);
         drm->release();
         if (wakeGenOut)    *wakeGenOut    = gen;
@@ -1834,13 +1852,14 @@ private:
         if (drmReadyOut)   *drmReadyOut   = (wr == kIOReturnSuccess);
     }
 
-    bool ensureS3HardwareResumed(uint32_t triggerWakeGen = 0u) {
-        if (fIsSecondary) return gHead0Fb ? gHead0Fb->ensureS3HardwareResumed(triggerWakeGen) : false;
+    bool ensureS3HardwareResumed(uint32_t triggerWakeGen = 0u, bool forceDrmWait = false, uint32_t *resumedGenOut = nullptr) {
+        if (fIsSecondary) return gHead0Fb ? gHead0Fb->ensureS3HardwareResumed(triggerWakeGen, forceDrmWait, resumedGenOut) : false;
         if (!fS3ResumeLock) return true;
         IOLockLock(fS3ResumeLock);
         const bool needGenResume = (triggerWakeGen != 0u && triggerWakeGen != fS3ResumedGen);
-        if (!fS3DdmPending && !needGenResume) {
+        if (!fS3DdmPending && !needGenResume && !forceDrmWait) {
             bool ok = fS3DdmOk;
+            if (resumedGenOut) *resumedGenOut = fS3ResumedGen;
             IOLockUnlock(fS3ResumeLock);
             return ok;
         }
@@ -1851,10 +1870,27 @@ private:
         bool drmReady = false;
         if (!fDrmService) tryBindDpeSink();
         if (fDrmService) {
-            IOReturn wr = fDrmService->callPlatformFunction(LS_DRM_S3_WAIT_READY_FN, false,
-                                                            (void *)(uintptr_t)5000u,
-                                                            &wakeGen, nullptr, nullptr);
-            drmReady = (wr == kIOReturnSuccess);
+            /* 1.2.29: Runs off gIOPMWorkLoop on fS3WakeCall thread (after kIOPMAckImplied unblocked
+             * sibling LsDRMDevice::setPowerState(1) under IOPMStrictTreeOrder=Yes). Wait up to
+             * 2 x 10s (LsDRM 1.3.62 cap=10s/call) for huge High-VRAM restores while failing fast
+             * if LsDRM aborts early (fS3HwState=-1). */
+            IOReturn wr = kIOReturnNotReady;
+            for (int attempt = 0; attempt < 2 && !fStopping; attempt++) {
+                uint64_t a0 = 0ULL, a1 = 0ULL, aDurNs = 0ULL;
+                clock_get_uptime(&a0);
+                wr = fDrmService->callPlatformFunction(LS_DRM_S3_WAIT_READY_FN, false,
+                                                       (void *)(uintptr_t)10000u,
+                                                       &wakeGen, nullptr, nullptr);
+                clock_get_uptime(&a1);
+                absolutetime_to_nanoseconds(a1 - a0, &aDurNs);
+                if (wr == kIOReturnSuccess) {
+                    drmReady = true;
+                    break;
+                }
+                if ((aDurNs / 1000000ULL) < 9000ULL) {
+                    break; /* LsDRM explicitly aborted (fS3HwState < 0); don't burn another 10s */
+                }
+            }
             if (!drmReady) {
                 IOLog("LsGopFB: S3 wake WARNING: LsDRM wait returned 0x%x (gen=%u)\n", (unsigned)wr, wakeGen);
             }
@@ -1875,6 +1911,14 @@ private:
             }
         }
 
+        /* 1.2.28: If a sibling head already completed ls_ddm_resume_hw() for this fresh wakeGen
+         * while both heads entered asynchronously with forceDrmWait=true, reuse its result! */
+        if (!fS3DdmPending && drmReady && wakeGen != 0u && wakeGen == fS3ResumedGen && fS3DdmOk) {
+            if (resumedGenOut) *resumedGenOut = fS3ResumedGen;
+            IOLockUnlock(fS3ResumeLock);
+            return true;
+        }
+
         uint16_t vid   = fPci ? fPci->configRead16(kIOPCIConfigVendorID) : 0u;
         uint32_t dmc   = (vid == kLisuanVendor && fMmio) ? mmioR32(0x22cc28u) : 0u;
         uint32_t fbCfg = (vid == kLisuanVendor && fMmio) ? mmioR32(0x22cc2cu) : 0u;
@@ -1893,6 +1937,7 @@ private:
         } else if (triggerWakeGen != 0u) {
             fS3ResumedGen = triggerWakeGen;
         }
+        if (resumedGenOut) *resumedGenOut = fS3ResumedGen;
 
         uint64_t t1Abs = 0ULL, durNs = 0ULL;
         clock_get_uptime(&t1Abs);
@@ -1902,6 +1947,80 @@ private:
               fS3DdmBootOff ? 1 : 0, ok ? 1 : 0);
         IOLockUnlock(fS3ResumeLock);
         return ok;
+    }
+
+    void completeS3Wake(uint32_t targetGen, bool forceDrmWait, uint32_t wakeEpoch, bool hasEpoch) {
+        uint32_t resumedGen = targetGen;
+        const bool hwOk = gHead0Fb
+            ? gHead0Fb->ensureS3HardwareResumed(targetGen, forceDrmWait, &resumedGen)
+            : true;
+        if (hasEpoch) {
+            bool aborted = false;
+            if (fStateLock) IOLockLock(fStateLock);
+            if (fStopping || wakeEpoch != fS3WakeEpoch) {
+                if (fS3WakeScheduledEpoch == wakeEpoch) fS3WakePending = false;
+                aborted = true;
+            }
+            if (fStateLock) IOLockUnlock(fStateLock);
+            if (aborted) {
+                IOLog("LsGopFB: head %u (DP_%c): S3 wake aborted (stopping=%d epoch=%u cur=%u)\n",
+                      fHeadIndex, portChar(fPortIdx), fStopping ? 1 : 0, wakeEpoch, fS3WakeEpoch);
+                return;
+            }
+        }
+        if (resumedGen != 0u) {
+            fLastS3WakeGen = resumedGen;
+        }
+        fInS3 = false;
+        __sync_synchronize();
+        if (hwOk) {
+            /* 1.2.28: Serialize cross-head DDM modeset + HW cursor restore (fDdm has no internal lock).
+             * Lock order: fS3ResumeLock -> fStateLock (never held across notifyDrmFbResumed or familyDidWake). */
+            IOLock *ddmLock = gHead0Fb ? gHead0Fb->fS3ResumeLock : nullptr;
+            if (ddmLock) IOLockLock(ddmLock);
+            applyPowerState(true, /*forceS3Modeset=*/true);
+            restoreHwCursorAfterS3();
+            if (ddmLock) IOLockUnlock(ddmLock);
+        }
+        rearmVblTimer();
+        if (!fIsSecondary && hwOk) {
+            rearmHpdPoller();
+            notifyDrmFbResumed();
+        }
+        fS3Slept = false;
+        if (!pagingState) {
+            familyDidWake();
+        } else {
+            handleEvent(kIOFBNotifyDidPowerOn);
+        }
+        IOLog("LsGopFB: head %u (DP_%c): S3 wake complete (hwOk=%d powered=%d paging=%d gen=%u async=%d)\n",
+              fHeadIndex, portChar(fPortIdx), hwOk ? 1 : 0, fPoweredOn ? 1 : 0,
+              pagingState ? 1 : 0, fLastS3WakeGen, hasEpoch ? 1 : 0);
+        if (hasEpoch) {
+            if (fStateLock) IOLockLock(fStateLock);
+            if (fS3WakeScheduledEpoch == wakeEpoch) fS3WakePending = false;
+            if (fStateLock) IOLockUnlock(fStateLock);
+        }
+    }
+
+    static void s3WakeFire(thread_call_param_t p0, thread_call_param_t) {
+        LsGopFB *me = (LsGopFB *)p0;
+        if (!me) return;
+        uint32_t targetGen = 0u;
+        bool forceDrmWait  = false;
+        uint32_t myEpoch   = 0u;
+        bool skip          = false;
+        if (me->fStateLock) IOLockLock(me->fStateLock);
+        targetGen    = me->fS3WakeTargetGen;
+        forceDrmWait = me->fS3WakeForceDrmWait;
+        myEpoch      = me->fS3WakeScheduledEpoch;
+        if (me->fStopping || myEpoch != me->fS3WakeEpoch) {
+            if (me->fS3WakeScheduledEpoch == myEpoch) me->fS3WakePending = false;
+            skip = true;
+        }
+        if (me->fStateLock) IOLockUnlock(me->fStateLock);
+        if (skip) return;
+        me->completeS3Wake(targetGen, forceDrmWait, myEpoch, /*hasEpoch=*/true);
     }
 
     void notifyDrmFbResumed() {
@@ -2294,8 +2413,9 @@ public:
             }
             fSleepTap = addFramebufferNotification(&LsGopFB::sleepTap, this, nullptr);
             armVbl();
+            fS3WakeCall = thread_call_allocate(s3WakeFire, this);
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.27 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.29 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -2456,7 +2576,7 @@ public:
         if (fMmio && fConnected && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            LSFB_LOG("v1.2.27 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
+            LSFB_LOG("v1.2.29 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
                   portChar(fPortIdx), gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
@@ -2478,7 +2598,7 @@ public:
                 applyVsyncOnFlip(gLsGopVsyncFlip != 0);
                 updateTimingLocked(fModes[0]);
             }
-            IOLog("LsGopFB: v1.2.27 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
+            IOLog("LsGopFB: v1.2.29 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
                   portChar(fPortIdx), fModes[0].hdisplay, fModes[0].vdisplay, fModes[0].vrefresh, rc);
         }
 
@@ -2546,12 +2666,13 @@ public:
             fSysctlInstalled = true;
         }
         armVbl();
+        fS3WakeCall = thread_call_allocate(s3WakeFire, this);
         registerPowerDriver(this, kPowerStates, 2);
         syncAudioPort(true);
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.27 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.29 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  portChar(fPortIdx), fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  (unsigned long long)(hwVramBytes >> 20), hwFbCfg, hwMhbNum,
                  fFromUefiGop ? 1 : 0, fConnected ? 1 : 0,
@@ -2601,8 +2722,17 @@ public:
 
     void stop(IOService *provider) override {
         fStopping = true;
+        if (fStateLock) IOLockLock(fStateLock);
+        fS3WakeEpoch++;
+        if (fStateLock) IOLockUnlock(fStateLock);
         if (!fIsSecondary) {
             unbindDpeSink();
+        }
+        if (fS3WakeCall) {
+            thread_call_cancel(fS3WakeCall);
+            while (!thread_call_free(fS3WakeCall)) { thread_call_cancel(fS3WakeCall); IOSleep(5); }
+            fS3WakeCall = nullptr;
+            fS3WakePending = false;
         }
         if (fHpdTimer) {
             thread_call_cancel(fHpdTimer);
@@ -2758,6 +2888,7 @@ public:
         const IOIndex maxDepth = modeSupports10Bit(m) ? 1 : 0;
         if (depth < 0 || depth > maxDepth)
             return kIOReturnUnsupportedMode;
+        if (fInS3) return kIOReturnNotReady;
         if (!fConnected || fPortIdx >= LS_DDM_MAX_PORTS || fFaultOffline || gLsGopDisabled != 0) {
             return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
         }
@@ -3298,29 +3429,36 @@ public:
             const bool drmSawS3 = drmPresent && (!drmReady || wakeGen != fLastS3WakeGen);
             const bool isRealS3 = fS3Slept || (fWillSleepOff > 0) || drmSawS3;
             if (isRealS3) {
-                const bool hwOk = gHead0Fb ? gHead0Fb->ensureS3HardwareResumed(drmSawS3 ? wakeGen : 0u) : true;
-                if (drmPresent && drmReady) {
-                    fLastS3WakeGen = wakeGen;
+                const uint32_t targetGen = drmSawS3 ? wakeGen : 0u;
+                const bool forceDrmWait  = drmPresent && !drmReady;
+                if (fS3WakeCall) {
+                    /* 1.2.29: Under PEGP@0, IOFramebuffer sets IOPMStrictTreeOrder=Yes, so XNU IOPM
+                     * serializes sibling power-up (head 0 -> head 1 -> LsDRMDevice) and waits for
+                     * setPowerState(1) ack on each child before invoking the next sibling. Returning
+                     * an async timeout in 1.2.28 starved sibling LsDRMDevice for 20s (2x10s timeout).
+                     * Match NVRMFB (nvrm-fb.cpp:5532-5583): return kIOPMAckImplied immediately so
+                     * LsDRMDevice::setPowerState(1) runs at t+2ms, while fInS3=true + pagingState=false
+                     * keep MMIO & WindowServer gated until fS3WakeCall finishes LsDRM + DDM + modeset. */
+                    bool shouldSchedule = false;
+                    uint32_t schedEpoch = 0u;
+                    if (fStateLock) IOLockLock(fStateLock);
+                    if (!fS3WakePending || fS3WakeScheduledEpoch != fS3WakeEpoch) {
+                        fS3WakeTargetGen      = targetGen;
+                        fS3WakeForceDrmWait   = forceDrmWait;
+                        fS3WakeScheduledEpoch = fS3WakeEpoch;
+                        schedEpoch            = fS3WakeEpoch;
+                        fS3WakePending        = true;
+                        shouldSchedule        = true;
+                    }
+                    if (fStateLock) IOLockUnlock(fStateLock);
+                    if (shouldSchedule) {
+                        IOLog("LsGopFB: head %u (DP_%c): S3 wake scheduled async (ack-immediate, drmPresent=%d drmReady=%d gen=%u lastGen=%u epoch=%u)\n",
+                              fHeadIndex, portChar(fPortIdx), drmPresent ? 1 : 0, drmReady ? 1 : 0, wakeGen, fLastS3WakeGen, schedEpoch);
+                        thread_call_enter(fS3WakeCall);
+                    }
+                    return kIOPMAckImplied;
                 }
-                fInS3 = false;
-                __sync_synchronize();
-                if (hwOk) {
-                    applyPowerState(true, /*forceS3Modeset=*/true);
-                    restoreHwCursorAfterS3();
-                }
-                rearmVblTimer();
-                if (!fIsSecondary) {
-                    rearmHpdPoller();
-                    if (hwOk) notifyDrmFbResumed();
-                }
-                fS3Slept = false;
-                if (!pagingState) {
-                    familyDidWake();
-                } else {
-                    handleEvent(kIOFBNotifyDidPowerOn);
-                }
-                IOLog("LsGopFB: head %u (DP_%c): S3 wake complete (hwOk=%d powered=%d paging=%d gen=%u)\n",
-                      fHeadIndex, portChar(fPortIdx), hwOk ? 1 : 0, fPoweredOn ? 1 : 0, pagingState ? 1 : 0, fLastS3WakeGen);
+                completeS3Wake(targetGen, forceDrmWait, 0u, /*hasEpoch=*/false);
             } else {
                 fInS3 = false;
                 __sync_synchronize();
@@ -3328,9 +3466,15 @@ public:
                 handleEvent(kIOFBNotifyDidPowerOn);
             }
         } else {
-            /* 1.2.27: Separate real System S3 (kIOFBNotifyWillSleep) from plain Display Sleep (DPMS).
+            /* 1.2.27/1.2.29: Separate real System S3 (kIOFBNotifyWillSleep) from plain Display Sleep (DPMS).
              * Plain Display Sleep keeps PCI in D0, preserves CRTC/VRAM/timers, and avoids
              * display_device_hw_init() + full modeset + Cs/Epl_Underflow on display wake. */
+            if (fStateLock) IOLockLock(fStateLock);
+            fS3WakeEpoch++;
+            if (fS3WakeCall && thread_call_cancel(fS3WakeCall)) {
+                fS3WakePending = false;
+            }
+            if (fStateLock) IOLockUnlock(fStateLock);
             const bool isS3 = fInS3 || (fWillSleepOff > 0);
             if (isS3) {
                 enterS3Suspend("setPowerState");
