@@ -55,6 +55,8 @@
 #define LS_PT_MAX_FREE          16384
 
 #define LS_MAX_VRAM_SPANS       16384
+#define LS_VRAM_TOP_THRESH      (16ULL << 20) /* 1.3.63: >=16 MiB BOs, WS BOs & shared_surfs allocate Top-Down Best-Fit */
+#define LS_MAX_VRAM_SG_EXTENTS  128u          /* 1.3.63: max 64 KiB Scatter-Gather physical extents per High-VRAM BO */
 #define LS_MAX_VM_VA_SPANS      16384
 #define LS_MAX_CF_SPANS         4096u
 #define LS_CF_COMPRESS_SHIFT    9u     /* E_COMPRESS_RATE = 9 (lisuan_device.h:27, 512:1 metadata) */
@@ -108,12 +110,17 @@ void ls_render_bind_ops(const ls_hw_ops *ops) {
     }
 }
 
-/* ---- Free-list VRAM allocator inside CPU-visible BAR0 ---- */
+/* ---- Free-list VRAM allocator inside CPU-visible BAR0 & High VRAM ---- */
 typedef struct vram_span {
     uint64_t off;
     uint64_t size;
     int      free;
 } vram_span;
+
+typedef struct ls_vram_extent {
+    uint64_t off;
+    uint64_t size;
+} ls_vram_extent;
 
 typedef struct ls_cf_defer_entry {
     uint32_t cell_start;
@@ -136,6 +143,7 @@ typedef struct ls_bo {
     uint8_t  vm_idx;
     uint8_t  mapped_64k;   /* 1 = mapped via MEM_TYPE_64KB (L1 bit5=0x20, 6-bit L2 index) */
     uint16_t shared_slot; /* 0 = private BO; 1..LS_MAX_SHARED_SURFS = index+1 into shared_surfs[] */
+    uint16_t vram_nextents;/* 1.3.63: 0 = single contiguous extent at vram_off; >=2 = vram_extents[] */
     uint32_t compress_fmt;  /* 0 = uncompressed; 0xFF = deferred; >0 = HW DCC/CF format */
     uint32_t cf_cell_start; /* starting cell index in CF/CL pool when cf_has_node != 0 */
     uint32_t cf_cell_count; /* number of CF cells owned by this BO */
@@ -143,6 +151,7 @@ typedef struct ls_bo {
     uint8_t  is_tiled;      /* from LS_GF_GEM_CREATE */
     uint8_t  is_evicted;    /* 1.3.53: 1 = High VRAM freed, contents in evict_sys_handle, PTEs unmapped, gpu_va held */
     uint32_t va_align;      /* 1.3.55: GPUVA alignment (4 KiB for small SysMem BOs, >=64 KiB for VRAM/VPU; lisuan_gem.c:225-234) */
+    ls_vram_extent *vram_extents; /* 1.3.63: dynamically allocated [vram_nextents] when vram_nextents >= 2 */
     void    *sys_handle;
     void    *sys_cpu_ptr;
     void    *evict_sys_handle;
@@ -162,10 +171,12 @@ typedef struct ls_shared_surf {
     uint8_t  is_tiled;      /* 1 = 2D Tiled uncompressed (TILE_NONECOMPRESS); 0 = Linear */
     uint8_t  bpp;           /* bytes per pixel (1, 2, 4, 8, 16) when is_tiled */
     uint16_t pru_gce_fmt;   /* 7G100 map_rt_fmt_to_pru_gce_fmt() code when is_tiled */
+    uint16_t vram_nextents; /* 1.3.63: 0 = single contiguous extent; >=2 = 64K SG extents (2D Tiled only) */
     uint32_t width;         /* surface width in pixels */
     uint32_t height;        /* surface height in pixels */
     uint32_t row_pitch;     /* linear IOSurface bytesPerRow (256B aligned) */
     uint64_t last_writer_fence; /* 1.3.49 producer VM's Ring0 fence at last SURF_DIRTY */
+    ls_vram_extent *vram_extents;
 } ls_shared_surf;
 
 typedef struct ls_ctx {
@@ -309,6 +320,14 @@ struct ls_render_dev {
     uint64_t      evict_bytes;
     uint64_t      evict_restore_bytes;
     uint64_t      evict_active_bytes;
+
+    /* 1.3.63 High-VRAM Dual-Ended Best-Fit + 64 KiB Multi-Extent Scatter-Gather state */
+    int           vram_bestfit_enabled;
+    int           vram_sg_enabled;
+    uint32_t      sg_bos;
+    uint32_t      sg_active;
+    uint32_t      sg_extents;
+    ls_vram_extent sg_scratch[LS_MAX_VRAM_SG_EXTENTS];
 
     /* Hardware compression table (CF/CL) reserved below MHB gap_size (lisuan_device.c:450-459,607, lisuan_vm.c:662-763) */
     uint64_t      cf_gap_size;
@@ -513,8 +532,16 @@ static inline uint64_t core_now_abs(const ls_render_dev *d) {
 }
 
 static uint64_t align_up(uint64_t v, uint64_t a) {
-    if (a <= 1) return v;
-    return (v + a - 1ULL) & ~(a - 1ULL);
+    if (a <= 1ULL) return v;
+    if ((a & (a - 1ULL)) == 0ULL) return (v + a - 1ULL) & ~(a - 1ULL);
+    uint64_t rem = v % a;
+    return rem ? (v + (a - rem)) : v;
+}
+
+static uint64_t align_down(uint64_t v, uint64_t a) {
+    if (a <= 1ULL) return v;
+    if ((a & (a - 1ULL)) == 0ULL) return v & ~(a - 1ULL);
+    return v - (v % a);
 }
 
 /* ---- O(1) intrusive hash helpers for syncs[] and shared_surfs[] ---- */
@@ -767,39 +794,107 @@ static void shared_surf_free_slot(ls_render_dev *d, int16_t slot) {
 }
 
 /* ---- Generic VRAM/VA free-only sorted extent allocator (O(free holes), no cap on live BOs) ---- */
-static int span_alloc(vram_span *spans, uint32_t *nspans, uint32_t max_spans, uint64_t *used,
-                      uint64_t size, uint64_t align, uint64_t *off_out) {
+enum {
+    LS_SPAN_FIRST_FIT_LOW = 0,
+    LS_SPAN_BEST_FIT_LOW  = 1,
+    LS_SPAN_BEST_FIT_HIGH = 2
+};
+
+static int span_carve_at(vram_span *spans, uint32_t *nspans, uint32_t max_spans,
+                         uint64_t *used, uint32_t idx, uint64_t a_off, uint64_t size) {
+    if (idx >= *nspans) return -EINVAL;
+    uint64_t s_off = spans[idx].off;
+    uint64_t s_end = s_off + spans[idx].size;
+    if (a_off < s_off || a_off > s_end || (s_end - a_off) < size) return -EINVAL;
+
+    uint64_t lead  = a_off - s_off;
+    uint64_t trail = (s_end - a_off) - size;
+    if (lead && trail) {
+        if (*nspans >= max_spans) return -ENOMEM;
+        memmove(&spans[idx + 2u], &spans[idx + 1u], (*nspans - idx - 1u) * sizeof(vram_span));
+        spans[idx]      = (vram_span){ s_off, lead, 1 };
+        spans[idx + 1u] = (vram_span){ a_off + size, trail, 1 };
+        (*nspans)++;
+    } else if (lead) {
+        spans[idx] = (vram_span){ s_off, lead, 1 };
+    } else if (trail) {
+        spans[idx] = (vram_span){ a_off + size, trail, 1 };
+    } else {
+        memmove(&spans[idx], &spans[idx + 1u], (*nspans - idx - 1u) * sizeof(vram_span));
+        (*nspans)--;
+    }
+    *used += size;
+    return 0;
+}
+
+static int span_alloc_policy(vram_span *spans, uint32_t *nspans, uint32_t max_spans, uint64_t *used,
+                             uint64_t size, uint64_t align, int policy, uint64_t *off_out) {
     if (size < LS_PAGE_SIZE) size = LS_PAGE_SIZE;
     if (align < LS_PAGE_SIZE) align = LS_PAGE_SIZE;
     size = align_up(size, LS_PAGE_SIZE);
 
-    for (uint32_t i = 0; i < *nspans; i++) {
-        uint64_t s_off = spans[i].off;
-        uint64_t s_end = s_off + spans[i].size;
-        uint64_t a_off = align_up(s_off, align);
-        if (a_off + size > s_end) continue;
-
-        uint64_t lead  = a_off - s_off;
-        uint64_t trail = s_end - (a_off + size);
-        if (lead && trail) {
-            if (*nspans >= max_spans) return -ENOMEM;
-            memmove(&spans[i + 2], &spans[i + 1], (*nspans - i - 1) * sizeof(vram_span));
-            spans[i]     = (vram_span){ s_off, lead, 1 };
-            spans[i + 1] = (vram_span){ a_off + size, trail, 1 };
-            (*nspans)++;
-        } else if (lead) {
-            spans[i] = (vram_span){ s_off, lead, 1 };
-        } else if (trail) {
-            spans[i] = (vram_span){ a_off + size, trail, 1 };
-        } else {
-            memmove(&spans[i], &spans[i + 1], (*nspans - i - 1) * sizeof(vram_span));
-            (*nspans)--;
+    if (policy == LS_SPAN_FIRST_FIT_LOW) {
+        for (uint32_t i = 0; i < *nspans; i++) {
+            uint64_t s_off = spans[i].off;
+            uint64_t s_sz  = spans[i].size;
+            if (s_sz < size) continue;
+            uint64_t s_end = s_off + s_sz;
+            uint64_t a_off = align_up(s_off, align);
+            if (a_off < s_off || a_off > s_end || (s_end - a_off) < size) continue;
+            if (a_off > s_off && (s_end - a_off) > size && *nspans >= max_spans) continue;
+            if (span_carve_at(spans, nspans, max_spans, used, i, a_off, size) != 0) continue;
+            *off_out = a_off;
+            return 0;
         }
-        *used += size;
-        *off_out = a_off;
-        return 0;
+        return -ENOMEM;
     }
-    return -ENOMEM;
+
+    uint32_t best_i  = *nspans;
+    uint64_t best_sz = ~0ULL;
+    uint64_t best_a  = 0ULL;
+    if (policy == LS_SPAN_BEST_FIT_HIGH) {
+        for (uint32_t r = *nspans; r > 0u; r--) {
+            uint32_t i     = r - 1u;
+            uint64_t s_off = spans[i].off;
+            uint64_t s_sz  = spans[i].size;
+            if (s_sz < size) continue;
+            uint64_t s_end = s_off + s_sz;
+            uint64_t a_off = align_down(s_end - size, align);
+            if (a_off < s_off) continue;
+            if (a_off > s_off && (s_end - a_off) > size && *nspans >= max_spans) continue;
+            if (s_sz < best_sz) {
+                best_sz = s_sz;
+                best_i  = i;
+                best_a  = a_off;
+                if (s_sz == size) break; /* exact fit at highest address */
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < *nspans; i++) {
+            uint64_t s_off = spans[i].off;
+            uint64_t s_sz  = spans[i].size;
+            if (s_sz < size) continue;
+            uint64_t s_end = s_off + s_sz;
+            uint64_t a_off = align_up(s_off, align);
+            if (a_off < s_off || a_off > s_end || (s_end - a_off) < size) continue;
+            if (a_off > s_off && (s_end - a_off) > size && *nspans >= max_spans) continue;
+            if (s_sz < best_sz) {
+                best_sz = s_sz;
+                best_i  = i;
+                best_a  = a_off;
+                if (s_sz == size) break; /* exact fit at lowest address */
+            }
+        }
+    }
+    if (best_i >= *nspans) return -ENOMEM;
+    int rc = span_carve_at(spans, nspans, max_spans, used, best_i, best_a, size);
+    if (rc == 0) *off_out = best_a;
+    return rc;
+}
+
+static int span_alloc(vram_span *spans, uint32_t *nspans, uint32_t max_spans, uint64_t *used,
+                      uint64_t size, uint64_t align, uint64_t *off_out) {
+    return span_alloc_policy(spans, nspans, max_spans, used, size, align, LS_SPAN_FIRST_FIT_LOW, off_out);
 }
 
 static void span_free(vram_span *spans, uint32_t *nspans, uint32_t max_spans,
@@ -841,16 +936,260 @@ static void span_free(vram_span *spans, uint32_t *nspans, uint32_t max_spans,
 }
 
 static int vram_alloc(ls_render_dev *d, uint64_t size, uint64_t align, uint64_t *off_out) {
-    return span_alloc(d->spans, &d->nspans, LS_MAX_VRAM_SPANS, &d->vram_used, size, align, off_out);
+    int pol = (d && d->vram_bestfit_enabled) ? LS_SPAN_BEST_FIT_LOW : LS_SPAN_FIRST_FIT_LOW;
+    return span_alloc_policy(d->spans, &d->nspans, LS_MAX_VRAM_SPANS, &d->vram_used, size, align, pol, off_out);
 }
 static void vram_free(ls_render_dev *d, uint64_t off, uint64_t size) {
     span_free(d->spans, &d->nspans, LS_MAX_VRAM_SPANS, &d->vram_used, off, size);
 }
-static int invis_vram_alloc(ls_render_dev *d, uint64_t size, uint64_t align, uint64_t *off_out) {
-    return span_alloc(d->invis_spans, &d->invis_nspans, LS_MAX_VRAM_SPANS, &d->invis_vram_used, size, align, off_out);
+static int invis_vram_alloc_dir(ls_render_dev *d, uint64_t size, uint64_t align, int prefer_high, uint64_t *off_out) {
+    int pol = LS_SPAN_FIRST_FIT_LOW;
+    if (d && d->vram_bestfit_enabled) {
+        pol = prefer_high ? LS_SPAN_BEST_FIT_HIGH : LS_SPAN_BEST_FIT_LOW;
+    }
+    return span_alloc_policy(d->invis_spans, &d->invis_nspans, LS_MAX_VRAM_SPANS, &d->invis_vram_used,
+                             size, align, pol, off_out);
 }
 static void invis_vram_free(ls_render_dev *d, uint64_t off, uint64_t size) {
     span_free(d->invis_spans, &d->invis_nspans, LS_MAX_VRAM_SPANS, &d->invis_vram_used, off, size);
+}
+
+static uint64_t invis_vram_max_free_bytes(const ls_render_dev *d) {
+    if (!d || d->invis_vram_size == 0ULL) return 0ULL;
+    uint64_t mx = 0ULL;
+    for (uint32_t i = 0; i < d->invis_nspans; i++) {
+        if (d->invis_spans[i].free && d->invis_spans[i].size > mx) {
+            mx = d->invis_spans[i].size;
+        }
+    }
+    return mx;
+}
+
+/* 1.3.63 Scheme C: check if top-128 largest 64 KiB-aligned High-VRAM fragments sum to >= size within reserve.
+ * Uses d->sg_scratch (under gLock) so zero large arrays are placed on XNU's 16 KiB kernel stack. */
+static int invis_sg_can_fit(ls_render_dev *d, uint64_t size, uint64_t reserve) {
+    if (!d || !d->vram_sg_enabled || d->invis_vram_size == 0ULL) return 0;
+    if (size < (2ULL * LS_HUGE_PAGE_SIZE) || (size & (LS_HUGE_PAGE_SIZE - 1ULL)) != 0ULL) return 0;
+    if (reserve > 0ULL && (size + reserve > d->invis_vram_size ||
+                           d->invis_vram_used + size + reserve > d->invis_vram_size)) {
+        return 0;
+    }
+    uint16_t top_cnt = 0u;
+    uint16_t min_idx = 0u;
+    uint64_t sum     = 0ULL;
+    for (uint32_t i = 0; i < d->invis_nspans; i++) {
+        if (!d->invis_spans[i].free) continue;
+        uint64_t s_off = d->invis_spans[i].off;
+        uint64_t s_end = s_off + d->invis_spans[i].size;
+        uint64_t a_off = align_up(s_off, LS_HUGE_PAGE_SIZE);
+        uint64_t a_end = align_down(s_end, LS_HUGE_PAGE_SIZE);
+        if (a_end <= a_off) continue;
+        uint64_t usz = a_end - a_off;
+        if (a_off > s_off && a_end < s_end && d->invis_nspans >= LS_MAX_VRAM_SPANS) continue;
+        if (top_cnt < LS_MAX_VRAM_SG_EXTENTS) {
+            d->sg_scratch[top_cnt].size = usz;
+            if (top_cnt == 0u || usz < d->sg_scratch[min_idx].size) min_idx = top_cnt;
+            top_cnt++;
+            sum += usz;
+            if (sum >= size) return 1;
+        } else if (usz > d->sg_scratch[min_idx].size) {
+            sum += usz - d->sg_scratch[min_idx].size;
+            d->sg_scratch[min_idx].size = usz;
+            if (sum >= size) return 1;
+            min_idx = 0u;
+            for (uint16_t k = 1u; k < LS_MAX_VRAM_SG_EXTENTS; k++) {
+                if (d->sg_scratch[k].size < d->sg_scratch[min_idx].size) min_idx = k;
+            }
+        }
+    }
+    return 0;
+}
+
+/* 1.3.63 Scheme C: stitch up to LS_MAX_VRAM_SG_EXTENTS 64 KiB-aligned High-VRAM chunks (largest-first)
+ * into an ascending-address extent list. Atomic rollback leaves invis_spans untouched on any failure. */
+static int invis_vram_alloc_sg(ls_render_dev *d, uint64_t size, uint64_t reserve,
+                               uint64_t *single_off_out, ls_vram_extent **exts_out, uint16_t *nextents_out) {
+    if (!d || !d->vram_sg_enabled || d->invis_vram_size == 0ULL ||
+        !single_off_out || !exts_out || !nextents_out) {
+        return -EINVAL;
+    }
+    *single_off_out = 0ULL;
+    *exts_out       = NULL;
+    *nextents_out   = 0u;
+    if (!invis_sg_can_fit(d, size, reserve)) return -ENOMEM;
+
+    uint64_t rem = size;
+    uint16_t cnt = 0u;
+    while (rem > 0ULL && cnt < LS_MAX_VRAM_SG_EXTENTS) {
+        uint32_t best_i   = d->invis_nspans;
+        uint64_t best_usz = 0ULL;
+        uint64_t best_end = 0ULL;
+        for (uint32_t i = 0; i < d->invis_nspans; i++) {
+            if (!d->invis_spans[i].free) continue;
+            uint64_t s_off = d->invis_spans[i].off;
+            uint64_t s_end = s_off + d->invis_spans[i].size;
+            uint64_t a_off = align_up(s_off, LS_HUGE_PAGE_SIZE);
+            uint64_t a_end = align_down(s_end, LS_HUGE_PAGE_SIZE);
+            if (a_end <= a_off) continue;
+            uint64_t usz    = a_end - a_off;
+            uint64_t take_i = (usz > rem) ? rem : usz;
+            uint64_t c_off  = a_end - take_i;
+            if (c_off > s_off && a_end < s_end && d->invis_nspans >= LS_MAX_VRAM_SPANS) continue;
+            if (usz > best_usz) {
+                best_usz = usz;
+                best_i   = i;
+                best_end = a_end;
+            }
+        }
+        if (best_i >= d->invis_nspans || best_usz < LS_HUGE_PAGE_SIZE) break;
+        uint64_t take      = (best_usz > rem) ? rem : best_usz;
+        uint64_t carve_off = best_end - take;
+        if (span_carve_at(d->invis_spans, &d->invis_nspans, LS_MAX_VRAM_SPANS,
+                          &d->invis_vram_used, best_i, carve_off, take) != 0) {
+            break;
+        }
+        d->sg_scratch[cnt].off  = carve_off;
+        d->sg_scratch[cnt].size = take;
+        cnt++;
+        rem -= take;
+    }
+    if (rem != 0ULL || cnt == 0u) {
+        for (uint16_t k = 0u; k < cnt; k++) {
+            invis_vram_free(d, d->sg_scratch[k].off, d->sg_scratch[k].size);
+        }
+        return -ENOMEM;
+    }
+
+    /* Sort ascending by physical offset and coalesce any adjacent extents */
+    for (uint16_t i = 1u; i < cnt; i++) {
+        ls_vram_extent key = d->sg_scratch[i];
+        uint16_t j = i;
+        while (j > 0u && d->sg_scratch[j - 1u].off > key.off) {
+            d->sg_scratch[j] = d->sg_scratch[j - 1u];
+            j--;
+        }
+        d->sg_scratch[j] = key;
+    }
+    uint16_t mcnt = 0u;
+    for (uint16_t i = 0u; i < cnt; i++) {
+        if (mcnt > 0u &&
+            d->sg_scratch[mcnt - 1u].off + d->sg_scratch[mcnt - 1u].size == d->sg_scratch[i].off) {
+            d->sg_scratch[mcnt - 1u].size += d->sg_scratch[i].size;
+        } else {
+            d->sg_scratch[mcnt++] = d->sg_scratch[i];
+        }
+    }
+    if (mcnt == 1u) {
+        *single_off_out = d->sg_scratch[0].off;
+        return 0;
+    }
+    ls_vram_extent *arr = (ls_vram_extent *)g_core_ops.zalloc((size_t)mcnt * sizeof(ls_vram_extent));
+    if (!arr) {
+        for (uint16_t k = 0u; k < mcnt; k++) {
+            invis_vram_free(d, d->sg_scratch[k].off, d->sg_scratch[k].size);
+        }
+        return -ENOMEM;
+    }
+    memcpy(arr, d->sg_scratch, (size_t)mcnt * sizeof(ls_vram_extent));
+    *single_off_out = arr[0].off;
+    *exts_out       = arr;
+    *nextents_out   = mcnt;
+    return 0;
+}
+
+static const ls_vram_extent *bo_get_extents(const ls_render_dev *d, const ls_bo *b,
+                                            uint16_t *nextents_out, uint64_t *base_off_out) {
+    if (nextents_out) *nextents_out = 0u;
+    if (base_off_out) *base_off_out = b ? b->vram_off : 0ULL;
+    if (!b) return NULL;
+    if (d && d->shared_surfs && b->shared_slot > 0u && b->shared_slot <= LS_MAX_SHARED_SURFS) {
+        const ls_shared_surf *ss = &d->shared_surfs[b->shared_slot - 1u];
+        if (base_off_out) *base_off_out = ss->vram_off;
+        if (ss->vram_nextents >= 2u && ss->vram_extents) {
+            if (nextents_out) *nextents_out = ss->vram_nextents;
+            return ss->vram_extents;
+        }
+        return NULL;
+    }
+    if (b->vram_nextents >= 2u && b->vram_extents) {
+        if (nextents_out) *nextents_out = b->vram_nextents;
+        return b->vram_extents;
+    }
+    return NULL;
+}
+
+static void bo_attach_invis_vram(ls_render_dev *d, ls_bo *b,
+                                 uint64_t off, ls_vram_extent *exts, uint16_t nextents) {
+    b->vram_off      = off;
+    b->vram_extents  = (nextents >= 2u) ? exts : NULL;
+    b->vram_nextents = (nextents >= 2u && exts) ? nextents : 0u;
+    b->is_invis      = 1;
+    if (b->vram_nextents >= 2u && d) {
+        d->sg_bos++;
+        d->sg_active++;
+        d->sg_extents += (uint32_t)b->vram_nextents;
+    }
+}
+
+static void bo_free_invis_vram(ls_render_dev *d, ls_bo *b) {
+    if (!d || !b) return;
+    if (b->vram_nextents >= 2u && b->vram_extents) {
+        for (uint16_t k = 0u; k < b->vram_nextents; k++) {
+            invis_vram_free(d, b->vram_extents[k].off, b->vram_extents[k].size);
+        }
+        if (d->sg_active > 0u) d->sg_active--;
+        d->sg_extents = (d->sg_extents >= (uint32_t)b->vram_nextents)
+                      ? (d->sg_extents - (uint32_t)b->vram_nextents) : 0u;
+        g_core_ops.zfree(b->vram_extents);
+    } else if (b->size > 0ULL) {
+        invis_vram_free(d, b->vram_off, b->size);
+    }
+    b->vram_extents  = NULL;
+    b->vram_nextents = 0u;
+    b->vram_off      = 0ULL;
+}
+
+static void invis_raw_free(ls_render_dev *d, uint64_t off, uint64_t size,
+                           ls_vram_extent *exts, uint16_t nextents) {
+    if (!d) return;
+    if (nextents >= 2u && exts) {
+        for (uint16_t k = 0u; k < nextents; k++) {
+            invis_vram_free(d, exts[k].off, exts[k].size);
+        }
+        g_core_ops.zfree(exts);
+    } else if (size > 0ULL) {
+        invis_vram_free(d, off, size);
+    }
+}
+
+static void ss_attach_invis_vram(ls_render_dev *d, ls_shared_surf *ss,
+                                 uint64_t off, ls_vram_extent *exts, uint16_t nextents) {
+    ss->vram_off      = off;
+    ss->vram_extents  = (nextents >= 2u) ? exts : NULL;
+    ss->vram_nextents = (nextents >= 2u && exts) ? nextents : 0u;
+    if (ss->vram_nextents >= 2u && d) {
+        d->sg_bos++;
+        d->sg_active++;
+        d->sg_extents += (uint32_t)ss->vram_nextents;
+    }
+}
+
+static void ss_free_invis_vram(ls_render_dev *d, ls_shared_surf *ss) {
+    if (!d || !ss) return;
+    if (ss->vram_nextents >= 2u && ss->vram_extents) {
+        for (uint16_t k = 0u; k < ss->vram_nextents; k++) {
+            invis_vram_free(d, ss->vram_extents[k].off, ss->vram_extents[k].size);
+        }
+        if (d->sg_active > 0u) d->sg_active--;
+        d->sg_extents = (d->sg_extents >= (uint32_t)ss->vram_nextents)
+                      ? (d->sg_extents - (uint32_t)ss->vram_nextents) : 0u;
+        g_core_ops.zfree(ss->vram_extents);
+    } else if (ss->size > 0ULL) {
+        invis_vram_free(d, ss->vram_off, ss->size);
+    }
+    ss->vram_extents  = NULL;
+    ss->vram_nextents = 0u;
+    ss->vram_off      = 0ULL;
 }
 static int va_alloc_vm(ls_vm *vm, uint64_t size, uint64_t align, uint64_t *va_out) {
     return span_alloc(vm->va_spans, &vm->va_nspans, LS_MAX_VM_VA_SPANS, &vm->va_used, size, align, va_out);
@@ -1307,16 +1646,33 @@ static inline void notify_va_inv(ls_render_dev *d, uint64_t owner_id,
 
 static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
                            uint64_t gpu_va, const ls_bo *b, uint64_t size, int is_64k, int unmap) {
+    uint16_t ext_cnt = 0u;
+    uint64_t base_vram_off = 0ULL;
+    const ls_vram_extent *exts = (!b->is_sysmem) ? bo_get_extents(d, b, &ext_cnt, &base_vram_off) : NULL;
+    if (!unmap && exts) {
+        uint64_t ext_sum = 0ULL;
+        for (uint16_t k = 0u; k < ext_cnt; k++) {
+            if (exts[k].size == 0ULL ||
+                ((exts[k].off | exts[k].size) & (LS_HUGE_PAGE_SIZE - 1ULL)) != 0ULL) {
+                return -EINVAL;
+            }
+            ext_sum += exts[k].size;
+        }
+        if (ext_sum < size) return -EINVAL;
+    }
+
     if (is_64k) {
         if (b->is_sysmem || size < LS_HUGE_PAGE_SIZE ||
             (gpu_va & (LS_HUGE_PAGE_SIZE - 1ULL)) != 0ULL ||
-            (b->vram_off & (LS_HUGE_PAGE_SIZE - 1ULL)) != 0ULL ||
+            (base_vram_off & (LS_HUGE_PAGE_SIZE - 1ULL)) != 0ULL ||
             (size & (LS_HUGE_PAGE_SIZE - 1ULL)) != 0ULL) {
             return -EINVAL;
         }
-        uint64_t npages = size >> LS_HUGE_PAGE_SHIFT;
+        uint64_t npages  = size >> LS_HUGE_PAGE_SHIFT;
         uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
-        ls_pt_l2 *pt2 = NULL;
+        uint16_t ext_i   = 0u;
+        uint64_t ext_pos = 0ULL;
+        ls_pt_l2 *pt2    = NULL;
         for (uint64_t p = 0; p < npages; p++) {
             uint64_t va = gpu_va + (p << LS_HUGE_PAGE_SHIFT);
             uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
@@ -1346,12 +1702,21 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
             uint32_t pte = 0;
             if (!unmap) {
                 /* Exact 64 KiB VRAM L2 encoding from lisuan_vm_cpu.c:108,202-210 & lisuan_vm_gpu.c:233,317-325 */
-                uint64_t pfn64 = (b->vram_off + (p << LS_HUGE_PAGE_SHIFT)) >> LS_HUGE_PAGE_SHIFT;
+                uint64_t phys_byte = exts ? (exts[ext_i].off + ext_pos)
+                                          : (base_vram_off + (p << LS_HUGE_PAGE_SHIFT));
+                uint64_t pfn64 = phys_byte >> LS_HUGE_PAGE_SHIFT;
                 uint32_t pa_enc = (uint32_t)((pfn64 << 2) & 0x7FFFFFCu);
                 ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* vram */, 0 /* snoop */, pa_enc);
                 if (!(old_pte & 1u)) {
                     d->mapped_pages += 16u;
                     if (pt2->live_ptes < 64u) pt2->live_ptes++;
+                }
+                if (exts) {
+                    ext_pos += LS_HUGE_PAGE_SIZE;
+                    if (ext_pos >= exts[ext_i].size && (uint32_t)(ext_i + 1u) < (uint32_t)ext_cnt) {
+                        ext_i++;
+                        ext_pos = 0ULL;
+                    }
                 }
             } else {
                 if (old_pte & 1u) {
@@ -1371,9 +1736,11 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
         return 0;
     }
 
-    uint64_t npages = (size + LS_PAGE_SIZE - 1ULL) / LS_PAGE_SIZE;
+    uint64_t npages  = (size + LS_PAGE_SIZE - 1ULL) / LS_PAGE_SIZE;
     uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
-    ls_pt_l2 *pt2 = NULL;
+    uint16_t ext_i   = 0u;
+    uint64_t ext_pos = 0ULL;
+    ls_pt_l2 *pt2    = NULL;
     for (uint64_t p = 0; p < npages; p++) {
         uint64_t va = gpu_va + p * LS_PAGE_SIZE;
         uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
@@ -1414,9 +1781,18 @@ static int pt_map_bo_range(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx,
                                              (uint32_t)(pfn & 0xFFFFFFFu));
             } else {
                 /* Exact VRAM L2 shift from lisuan_vm_cpu.c:202-210 */
-                uint64_t pfn = (b->vram_off + p * LS_PAGE_SIZE) >> LS_PAGE_SHIFT;
+                uint64_t phys_byte = exts ? (exts[ext_i].off + ext_pos)
+                                          : (base_vram_off + p * LS_PAGE_SIZE);
+                uint64_t pfn = phys_byte >> LS_PAGE_SHIFT;
                 uint32_t pa_enc = (uint32_t)((pfn << 2) & 0x7FFFFFCu);
                 ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* vram */, 0 /* snoop */, pa_enc);
+                if (exts) {
+                    ext_pos += LS_PAGE_SIZE;
+                    if (ext_pos >= exts[ext_i].size && (uint32_t)(ext_i + 1u) < (uint32_t)ext_cnt) {
+                        ext_i++;
+                        ext_pos = 0ULL;
+                    }
+                }
             }
             if (!(old_pte & 1u)) {
                 d->mapped_pages++;
@@ -1479,6 +1855,62 @@ int ls_render_walk_pt_owner(const ls_render_dev *d, uint64_t owner_id, uint64_t 
 int ls_render_walk_pt(const ls_render_dev *d, uint64_t gpu_va, uint64_t *vram_pa_out, uint32_t *pte_out) {
     if (!d) return -EINVAL;
     return ls_render_walk_pt_owner(d, d->cur_owner_id, gpu_va, vram_pa_out, pte_out);
+}
+
+/* 1.3.63 SURF_PUBLISH physical-contiguity verifier (protects Stage 5B Ring1 bypass linear scanout):
+ *   1. If an owning ls_bo exists in vm->bos[], rejects SysMem, evicted, cross-BO ranges, and ANY
+ *      multi-extent Scatter-Gather BO (vram_nextents != 0) immediately (eliminating 3-point false positives);
+ *   2. Walks L0->L1->L2 PTEs at start, midpoint, and end to verify non-sysmem VRAM contiguity. */
+int ls_render_va_is_contiguous_vram(const ls_render_dev *d, uint64_t owner_id,
+                                    uint64_t gpu_va, uint64_t bytes, uint64_t *pa0_out) {
+    if (pa0_out) *pa0_out = 0ULL;
+    if (!d || !d->env.vram_cpu_base || bytes == 0ULL || (gpu_va & (LS_PAGE_SIZE - 1ULL)) != 0ULL)
+        return -EINVAL;
+    uint64_t aligned_bytes = (bytes + 4095ULL) & ~4095ULL;
+    if (aligned_bytes < bytes || gpu_va + aligned_bytes < gpu_va) return -EINVAL;
+
+    const ls_vm *vm = vm_find_const(d, owner_id, NULL);
+    if (!vm) return -ENOENT;
+
+    const ls_bo *owner_bo = NULL;
+    uint64_t owner_base_off = 0ULL;
+    if (vm->bos) {
+        for (uint32_t i = 0u; i < vm->bo_cap; i++) {
+            const ls_bo *b = &vm->bos[i];
+            if (!b->used || b->gpu_va == 0ULL || b->mapped_size == 0ULL) continue;
+            if (gpu_va >= b->gpu_va && (gpu_va - b->gpu_va) < b->mapped_size) {
+                owner_bo = b;
+                break;
+            }
+        }
+    }
+    if (owner_bo) {
+        if (owner_bo->is_sysmem || owner_bo->is_evicted) return -EINVAL;
+        uint16_t ext_cnt = 0u;
+        if (bo_get_extents(d, owner_bo, &ext_cnt, &owner_base_off) != NULL || ext_cnt != 0u) {
+            return -EINVAL;
+        }
+        uint64_t sub_off = gpu_va - owner_bo->gpu_va;
+        uint64_t bo_cov  = align_up(owner_bo->size, LS_PAGE_SIZE);
+        if (sub_off > bo_cov || aligned_bytes > bo_cov - sub_off) return -EINVAL;
+    }
+
+    uint64_t pa0 = 0ULL, pa_mid = 0ULL, pa_end = 0ULL;
+    uint32_t pte0 = 0u, pte_mid = 0u, pte_end = 0u;
+    uint64_t mid_off = (aligned_bytes / 2ULL) & ~4095ULL;
+    uint64_t end_off = aligned_bytes - 4096ULL;
+    if (ls_render_walk_pt_owner(d, owner_id, gpu_va, &pa0, &pte0) != 0 ||
+        ls_render_walk_pt_owner(d, owner_id, gpu_va + mid_off, &pa_mid, &pte_mid) != 0 ||
+        ls_render_walk_pt_owner(d, owner_id, gpu_va + end_off, &pa_end, &pte_end) != 0 ||
+        (pte0 & 0x4u) != 0u || (pte_mid & 0x4u) != 0u || (pte_end & 0x4u) != 0u ||
+        pa_mid != pa0 + mid_off || pa_end != pa0 + end_off) {
+        return -EINVAL;
+    }
+    if (owner_bo && pa0 != owner_base_off + (gpu_va - owner_bo->gpu_va)) {
+        return -EINVAL;
+    }
+    if (pa0_out) *pa0_out = pa0;
+    return 0;
 }
 
 int ls_render_owner_procid(const ls_render_dev *d, uint64_t owner_id) {
@@ -2131,23 +2563,34 @@ static int invis_vram_can_fit(const ls_render_dev *d, uint64_t size, uint64_t al
     return 0;
 }
 
-static int evict_dma_bo_locked(ls_render_dev *d, uint64_t vram_off, void *sys_handle,
-                               uint64_t size, int vram_to_sys) {
-    if (!d || !sys_handle || size == 0ULL) return -EINVAL;
-    uint64_t off = 0ULL;
-    while (off < size) {
-        uint64_t chunk = size - off;
-        if (chunk > LS_S3_DMA_MAX_CHUNK) chunk = LS_S3_DMA_MAX_CHUNK;
-        int pre_flush  = (vram_to_sys && off == 0ULL) ? 1 : 0;
-        int post_flush = (!vram_to_sys && (off + chunk >= size)) ? 1 : 0;
-        ls_evict_pa_ctx ctx;
-        ctx.d          = d;
-        ctx.sys_handle = sys_handle;
-        ctx.base_page  = off >> LS_PAGE_SHIFT;
-        int rc = ls_render_s3_dma_chunk(d, vram_off + off, chunk, vram_to_sys,
-                                        pre_flush, post_flush, evict_sysmem_page_pa_cb, &ctx);
-        if (rc != 0) return rc;
-        off += chunk;
+static int evict_dma_bo_extents_locked(ls_render_dev *d, uint64_t single_off,
+                                       const ls_vram_extent *exts, uint16_t nextents,
+                                       void *sys_handle, uint64_t total_size, int vram_to_sys) {
+    if (!d || !sys_handle || total_size == 0ULL) return -EINVAL;
+    ls_vram_extent one = { single_off, total_size };
+    const ls_vram_extent *list = (nextents >= 2u && exts) ? exts : &one;
+    uint16_t cnt = (nextents >= 2u && exts) ? nextents : 1u;
+
+    uint64_t cum_bytes = 0ULL;
+    for (uint16_t e = 0u; e < cnt; e++) {
+        uint64_t e_off  = list[e].off;
+        uint64_t e_size = list[e].size;
+        uint64_t off    = 0ULL;
+        while (off < e_size) {
+            uint64_t chunk = e_size - off;
+            if (chunk > LS_S3_DMA_MAX_CHUNK) chunk = LS_S3_DMA_MAX_CHUNK;
+            int pre_flush  = (vram_to_sys && e == 0u && off == 0ULL) ? 1 : 0;
+            int post_flush = (!vram_to_sys && (uint32_t)(e + 1u) == (uint32_t)cnt && (off + chunk >= e_size)) ? 1 : 0;
+            ls_evict_pa_ctx ctx;
+            ctx.d          = d;
+            ctx.sys_handle = sys_handle;
+            ctx.base_page  = (cum_bytes + off) >> LS_PAGE_SHIFT;
+            int rc = ls_render_s3_dma_chunk(d, e_off + off, chunk, vram_to_sys,
+                                            pre_flush, post_flush, evict_sysmem_page_pa_cb, &ctx);
+            if (rc != 0) return rc;
+            off += chunk;
+        }
+        cum_bytes += e_size;
     }
     return 0;
 }
@@ -2188,7 +2631,8 @@ static int evict_one_bo_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, ls_b
         d->evict_fails++;
         return -ENOMEM;
     }
-    int rc = evict_dma_bo_locked(d, b->vram_off, sh, b->size, 1 /* vram_to_sys */);
+    int rc = evict_dma_bo_extents_locked(d, b->vram_off, b->vram_extents, b->vram_nextents,
+                                         sh, b->size, 1 /* vram_to_sys */);
     if (rc != 0) {
         d->env.sysmem_free_fn(sh);
         d->evict_fails++;
@@ -2202,8 +2646,7 @@ static int evict_one_bo_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, ls_b
         vm->va_unmap_gen++;
         if (b->mapped_64k && d->huge_active > 0u) d->huge_active--;
     }
-    invis_vram_free(d, b->vram_off, b->size);
-    b->vram_off         = 0ULL;
+    bo_free_invis_vram(d, b);
     b->is_evicted       = 1u;
     b->evict_sys_handle = sh;
     vm->evicted_bo_count++;
@@ -2213,11 +2656,14 @@ static int evict_one_bo_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, ls_b
     return 0;
 }
 
-static int evict_cold_vram_locked(ls_render_dev *d, uint64_t need_size, uint64_t need_align,
-                                  uint64_t exclude_owner_id, uint64_t reserve) {
+static int evict_cold_vram_locked_ex(ls_render_dev *d, uint64_t need_size, uint64_t need_align,
+                                     uint64_t exclude_owner_id, uint64_t reserve, int allow_sg) {
     if (!d || !d->evict_enabled || !d->hw_inited || !d->gce_inited || d->invis_vram_size == 0ULL) return 0;
     if (!d->env.sysmem_alloc_fn || !d->env.sysmem_free_fn || !d->env.sysmem_page_pa_fn) return 0;
-    if (invis_vram_can_fit(d, need_size, need_align, reserve)) return 1;
+    if (invis_vram_can_fit(d, need_size, need_align, reserve) ||
+        (allow_sg && invis_sg_can_fit(d, need_size, reserve))) {
+        return 1;
+    }
 
     uint64_t hw_f  = ls_hw_fence_now(d);
     uint64_t hw_f1 = ls_gce_fence_now(d);
@@ -2249,11 +2695,15 @@ static int evict_cold_vram_locked(ls_render_dev *d, uint64_t need_size, uint64_t
         if (best_vm_idx >= LS_MAX_VMS || !best_bo) break;
         if (evict_one_bo_locked(d, &d->vms[best_vm_idx], best_vm_idx, best_bo) != 0) break;
         evicted_any = 1;
-        if (invis_vram_can_fit(d, need_size, need_align, reserve)) return 1;
+        if (invis_vram_can_fit(d, need_size, need_align, reserve) ||
+            (allow_sg && invis_sg_can_fit(d, need_size, reserve))) {
+            return 1;
+        }
         hw_f  = ls_hw_fence_now(d);
         hw_f1 = ls_gce_fence_now(d);
     }
-    return evicted_any && invis_vram_can_fit(d, need_size, need_align, reserve);
+    return evicted_any && (invis_vram_can_fit(d, need_size, need_align, reserve) ||
+                           (allow_sg && invis_sg_can_fit(d, need_size, reserve)));
 }
 
 static int restore_bo_from_sysmem_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm_idx, ls_bo *b) {
@@ -2263,23 +2713,37 @@ static int restore_bo_from_sysmem_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm
         return -EFAULT;
     }
 
+    int is_ws_r = (d->ws_owner_id != 0ULL && vm->owner_id == d->ws_owner_id) ||
+                  is_windowserver_name(vm->proc_name);
+    int prefer_high = is_ws_r || (b->size >= LS_VRAM_TOP_THRESH);
     uint64_t align   = b->mapped_64k ? LS_HUGE_PAGE_SIZE : LS_PAGE_SIZE;
-    uint64_t new_off = 0ULL;
-    int got_invis    = 0;
-    int got_bar0     = 0;
+    int can_sg       = (!is_ws_r && d->vram_sg_enabled &&
+                        b->size >= (2ULL * LS_HUGE_PAGE_SIZE) &&
+                        (b->size & (LS_HUGE_PAGE_SIZE - 1ULL)) == 0ULL);
+    uint64_t new_off        = 0ULL;
+    ls_vram_extent *sg_exts = NULL;
+    uint16_t sg_nextents    = 0u;
+    int got_invis           = 0;
+    int got_bar0            = 0;
 
-    if (invis_vram_alloc(d, b->size, align, &new_off) == 0) {
+    if (invis_vram_alloc_dir(d, b->size, align, prefer_high, &new_off) == 0) {
+        got_invis = 1;
+    } else if (can_sg && invis_vram_alloc_sg(d, b->size, 0ULL, &new_off, &sg_exts, &sg_nextents) == 0) {
         got_invis = 1;
     } else {
         /* Evict other idle VMs first (never this VM itself) */
-        evict_cold_vram_locked(d, b->size, align, vm->owner_id, 0ULL);
-        if (invis_vram_alloc(d, b->size, align, &new_off) == 0) {
+        evict_cold_vram_locked_ex(d, b->size, align, vm->owner_id, 0ULL, can_sg);
+        if (invis_vram_alloc_dir(d, b->size, align, prefer_high, &new_off) == 0) {
+            got_invis = 1;
+        } else if (can_sg && invis_vram_alloc_sg(d, b->size, 0ULL, &new_off, &sg_exts, &sg_nextents) == 0) {
             got_invis = 1;
         } else if (d->last_fence > ls_hw_fence_now(d)) {
             /* Brief drain of in-flight Ring0 frames so another process's BOs become evictable */
             wait_ring0_fence(d, d->last_fence);
-            evict_cold_vram_locked(d, b->size, align, vm->owner_id, 0ULL);
-            if (invis_vram_alloc(d, b->size, align, &new_off) == 0) {
+            evict_cold_vram_locked_ex(d, b->size, align, vm->owner_id, 0ULL, can_sg);
+            if (invis_vram_alloc_dir(d, b->size, align, prefer_high, &new_off) == 0) {
+                got_invis = 1;
+            } else if (can_sg && invis_vram_alloc_sg(d, b->size, 0ULL, &new_off, &sg_exts, &sg_nextents) == 0) {
                 got_invis = 1;
             }
         }
@@ -2318,8 +2782,6 @@ static int restore_bo_from_sysmem_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm
             return 0;
         }
         /* 64K or CF-attached BO fallback: try BAR0 with 8 MiB bypass reserve (+ 16 MiB WindowServer reserve for non-WS) */
-        int is_ws_r = (d->cur_owner_id != 0ULL && d->ws_owner_id != 0ULL && d->cur_owner_id == d->ws_owner_id) ||
-                      is_windowserver_name(vm->proc_name);
         uint64_t bar0_pool = (d->env.visual_vram_size > d->pt_arena_end)
                            ? (d->env.visual_vram_size - d->pt_arena_end) : 0ULL;
         uint64_t bar0_res  = (bar0_pool > (16ULL << 20)) ? (8ULL << 20) : 0ULL;
@@ -2333,21 +2795,28 @@ static int restore_bo_from_sysmem_locked(ls_render_dev *d, ls_vm *vm, uint8_t vm
         }
     }
 
-    int rc = evict_dma_bo_locked(d, new_off, b->evict_sys_handle, b->size, 0 /* sys_to_vram */);
+    int rc = evict_dma_bo_extents_locked(d, new_off, sg_exts, sg_nextents,
+                                         b->evict_sys_handle, b->size, 0 /* sys_to_vram */);
     if (rc != 0) {
-        if (got_invis) invis_vram_free(d, new_off, b->size);
+        if (got_invis) invis_raw_free(d, new_off, b->size, sg_exts, sg_nextents);
         else if (got_bar0) vram_free(d, new_off, b->size);
         d->evict_fails++;
         return rc;
     }
 
-    b->vram_off = new_off;
-    b->is_invis = got_invis ? 1 : 0;
+    if (got_invis) {
+        bo_attach_invis_vram(d, b, new_off, sg_exts, sg_nextents);
+    } else {
+        b->vram_off      = new_off;
+        b->vram_extents  = NULL;
+        b->vram_nextents = 0u;
+        b->is_invis      = 0;
+    }
     if (b->gpu_va && b->mapped_size) {
         uint64_t map_bytes = b->mapped_64k ? b->size : align_up(b->size, LS_PAGE_SIZE);
         int mrc = pt_map_bo_range(d, vm, vm_idx, b->gpu_va, b, map_bytes, b->mapped_64k ? 1 : 0, 0 /* map */);
         if (mrc != 0) {
-            if (got_invis) invis_vram_free(d, new_off, b->size);
+            if (got_invis) bo_free_invis_vram(d, b);
             else if (got_bar0) vram_free(d, new_off, b->size);
             b->vram_off = 0ULL;
             b->is_invis = 1;
@@ -2437,18 +2906,44 @@ static ls_bo *alloc_bo_slot(ls_render_dev *d, uint64_t size, uint64_t align, int
         b->sys_handle  = sh;
         b->sys_cpu_ptr = cpu_ptr;
     } else if (!is_bypass && want_dom == 2 && d->invis_vram_size > 0) {
-        uint64_t off = 0;
+        /* 1.3.63 Scheme B + C:
+         *   - WindowServer (is_ws==1) private BOs stay strictly single-extent Top-Down contiguous
+         *     so Stage 5B linear zero-copy scanout (SURF_PUBLISH + Ring1 bypass blit) never fragments.
+         *   - Non-WS private BOs allocate Top-Down (>=16 MiB) / Bottom-Up (<16 MiB) Best-Fit first,
+         *     then stitch already-free 64 KiB fragments via Scatter-Gather (zero PCIe eviction!),
+         *     and only evict cold idle VMs if total usable 64 KiB High VRAM is insufficient. */
+        uint64_t off      = 0ULL;
         uint64_t req_align = align ? align : LS_PAGE_SIZE;
-        uint64_t reserve = is_ws ? 0ULL : d->evict_reserve_bytes;
-        if (!invis_vram_can_fit(d, size, req_align, reserve) && d->evict_enabled) {
-            evict_cold_vram_locked(d, size, req_align, d->cur_owner_id, reserve);
-        }
+        uint64_t reserve   = is_ws ? 0ULL : d->evict_reserve_bytes;
+        int prefer_high    = is_ws || (size >= LS_VRAM_TOP_THRESH);
+        int can_sg         = (!is_ws && d->vram_sg_enabled &&
+                              size >= (2ULL * LS_HUGE_PAGE_SIZE) &&
+                              (size & (LS_HUGE_PAGE_SIZE - 1ULL)) == 0ULL);
+        ls_vram_extent *sg_exts = NULL;
+        uint16_t sg_nextents    = 0u;
         int within_reserve = (reserve == 0ULL) ||
                              (size + reserve <= d->invis_vram_size &&
                               d->invis_vram_used + size + reserve <= d->invis_vram_size);
-        if (within_reserve && invis_vram_alloc(d, size, req_align, &off) == 0) {
-            b->vram_off = off;
-            b->is_invis = 1;
+        int got_invis = 0;
+        if (within_reserve && invis_vram_alloc_dir(d, size, req_align, prefer_high, &off) == 0) {
+            got_invis = 1;
+        } else if (within_reserve && can_sg &&
+                   invis_vram_alloc_sg(d, size, reserve, &off, &sg_exts, &sg_nextents) == 0) {
+            got_invis = 1;
+        } else if (d->evict_enabled) {
+            evict_cold_vram_locked_ex(d, size, req_align, d->cur_owner_id, reserve, can_sg);
+            within_reserve = (reserve == 0ULL) ||
+                             (size + reserve <= d->invis_vram_size &&
+                              d->invis_vram_used + size + reserve <= d->invis_vram_size);
+            if (within_reserve && invis_vram_alloc_dir(d, size, req_align, prefer_high, &off) == 0) {
+                got_invis = 1;
+            } else if (within_reserve && can_sg &&
+                       invis_vram_alloc_sg(d, size, reserve, &off, &sg_exts, &sg_nextents) == 0) {
+                got_invis = 1;
+            }
+        }
+        if (got_invis) {
+            bo_attach_invis_vram(d, b, off, sg_exts, sg_nextents);
         } else if (bar0_ok_for_user && vram_alloc(d, size, req_align, &off) == 0) {
             b->vram_off = off;
             memset(d->env.vram_cpu_base + off, 0, (size_t)size);
@@ -2663,6 +3158,8 @@ ls_render_dev *ls_render_create(const ls_render_env *env) {
     d->ban_threshold      = 1u;
     d->evict_enabled      = 1; /* 1.3.53: Ring1 GCE inter-VM cold-BO eviction ON by default (-lsevictoff & RW sysctl) */
     d->evict_reserve_bytes = (d->invis_vram_size > (512ULL << 20)) ? (256ULL << 20) : 0ULL;
+    d->vram_bestfit_enabled = 1; /* 1.3.63: Scheme B Top-Down/Bottom-Up + Best-Fit ON by default (-lsbestfitoff & RW sysctl) */
+    d->vram_sg_enabled      = 1; /* 1.3.63: Scheme C 64 KiB Multi-Extent Scatter-Gather ON by default (-lsvramsgoff & RW sysctl) */
     for (int pid = 0; pid <= LS_HW_PROCID_MAX; pid++) {
         d->hw_pid_vm[pid]        = -1;
         d->hw_pid_fence[pid]     = 0;
@@ -2692,6 +3189,12 @@ void ls_render_destroy(ls_render_dev *d) {
         d->shared_surf_buckets = NULL;
     }
     if (d->shared_surfs) {
+        for (uint32_t k = 0u; k < LS_MAX_SHARED_SURFS; k++) {
+            if (d->shared_surfs[k].vram_extents) {
+                g_core_ops.zfree(d->shared_surfs[k].vram_extents);
+                d->shared_surfs[k].vram_extents = NULL;
+            }
+        }
         g_core_ops.zfree(d->shared_surfs);
         d->shared_surfs = NULL;
     }
@@ -2714,6 +3217,11 @@ void ls_render_destroy(ls_render_dev *d) {
     for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
         if (d->vms[i].bos) {
             for (uint32_t j = 0; j < d->vms[i].bo_cap; j++) {
+                if (d->vms[i].bos[j].vram_extents) {
+                    g_core_ops.zfree(d->vms[i].bos[j].vram_extents);
+                    d->vms[i].bos[j].vram_extents  = NULL;
+                    d->vms[i].bos[j].vram_nextents = 0u;
+                }
                 if (d->vms[i].bos[j].used && d->vms[i].bos[j].is_sysmem &&
                     d->vms[i].bos[j].sys_handle && d->env.sysmem_free_fn) {
                     d->env.sysmem_free_fn(d->vms[i].bos[j].sys_handle);
@@ -2890,6 +3398,7 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
         ls_gem_create_uapi *ci = (ls_gem_create_uapi *)data;
         d->pending_cf_fence     = 0ULL;
         d->pending_cf_fence_off = 0ULL;
+        if (ci->sizeInByte > (64ULL << 30) || ci->align > (1ULL << 30)) return -ENOMEM;
         uint32_t dom0 = ci->preferredDomain & 0x1fu;
         /* dom_visual_vram=1 -> BAR0 (0), dom_invisual_vram=2 -> high VRAM (2), dom_system=3/4 -> sysmem (1).
          * Note: preferredDomain packs 6-bit fallback domains (e.g. 0x42 = dom0:2, dom1:1); never force 0x40 into BAR0! */
@@ -3618,7 +4127,7 @@ static void shared_surf_release_ref(ls_render_dev *d, ls_shared_surf *ss) {
             }
         }
         shared_surf_hash_remove(d, slot);
-        invis_vram_free(d, ss->vram_off, ss->size);
+        ss_free_invis_vram(d, ss);
         ss->kernel_pinned = 0;
         shared_surf_free_slot(d, slot);
         if (d->shared_surf_count > 0u) d->shared_surf_count--;
@@ -3653,6 +4162,11 @@ static void gem_close_bo_in_vm(ls_render_dev *d, ls_vm *vm, uint32_t handle) {
     }
     b->is_tiled = 0u;
     if (b->is_evicted) {
+        if (b->vram_extents) {
+            g_core_ops.zfree(b->vram_extents);
+            b->vram_extents  = NULL;
+            b->vram_nextents = 0u;
+        }
         if (b->evict_sys_handle && d->env.sysmem_free_fn) d->env.sysmem_free_fn(b->evict_sys_handle);
         b->evict_sys_handle = NULL;
         b->is_evicted       = 0u;
@@ -3665,7 +4179,7 @@ static void gem_close_bo_in_vm(ls_render_dev *d, ls_vm *vm, uint32_t handle) {
     } else if (b->is_sysmem) {
         if (b->sys_handle && d->env.sysmem_free_fn) d->env.sysmem_free_fn(b->sys_handle);
     } else if (b->is_invis) {
-        invis_vram_free(d, b->vram_off, b->size);
+        bo_free_invis_vram(d, b);
     } else {
         vram_free(d, b->vram_off, b->size);
     }
@@ -3874,6 +4388,16 @@ void ls_render_set_evict_config(ls_render_dev *d, int enabled, uint32_t reserve_
         req = d->invis_vram_size / 2ULL;
     }
     d->evict_reserve_bytes = req;
+}
+
+void ls_render_set_vram_bestfit(ls_render_dev *d, int enabled) {
+    if (!d) return;
+    d->vram_bestfit_enabled = enabled ? 1 : 0;
+}
+
+void ls_render_set_vram_sg(ls_render_dev *d, int enabled) {
+    if (!d) return;
+    d->vram_sg_enabled = enabled ? 1 : 0;
 }
 
 void ls_render_set_ban_config(ls_render_dev *d, int enabled, uint32_t threshold) {
@@ -4222,6 +4746,10 @@ int ls_render_lookup_mmap(ls_render_dev *d, uint64_t cookie, uint64_t *vram_off_
     ls_bo *b = find_bo(d, h);
     if (!b) return -ENOENT;
     if (b->is_evicted) return -EACCES;
+    uint16_t ext_cnt = 0u;
+    if (!b->is_sysmem && (bo_get_extents(d, b, &ext_cnt, NULL) != NULL || ext_cnt != 0u)) {
+        return -EINVAL;
+    }
     if (vram_off_out)   *vram_off_out   = b->vram_off;
     if (size_out)       *size_out       = b->size;
     if (is_sysmem_out)  *is_sysmem_out  = b->is_sysmem;
@@ -4329,6 +4857,13 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
         out->shared_surf_bytes         = ss_bytes;
         out->shared_surf_orphan_bytes  = orphan_bytes;
     }
+    out->vram_bestfit_enabled = (uint32_t)(d->vram_bestfit_enabled ? 1u : 0u);
+    out->vram_sg_enabled      = (uint32_t)(d->vram_sg_enabled ? 1u : 0u);
+    out->sg_bos               = d->sg_bos;
+    out->sg_active            = d->sg_active;
+    out->sg_extents           = d->sg_extents;
+    out->sg_pad               = 0u;
+    out->invis_max_free_bytes = invis_vram_max_free_bytes(d);
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
@@ -4434,6 +4969,10 @@ uint32_t ls_render_read_stat(const ls_render_dev *d, int stat_id) {
         return (uint32_t)(bytes >> 20);
     }
     case LS_STAT_ORPHAN_UNPINS:     return d->shared_surf_orphan_unpins;
+    case LS_STAT_SG_BOS:            return d->sg_bos;
+    case LS_STAT_SG_ACTIVE:         return d->sg_active;
+    case LS_STAT_SG_EXTENTS:        return d->sg_extents;
+    case LS_STAT_INVIS_MAX_FREE_MB: return (uint32_t)(invis_vram_max_free_bytes(d) >> 20);
     default:                        return 0u;
     }
 }
@@ -5000,12 +5539,15 @@ int ls_render_blit_tiled_shared_submit(ls_render_dev *d, uint32_t surf_id, uint6
         return sp_rc;
     }
 
-    /* Map 2D Tiled shared VRAM source -> LS_PAGEOFF_SRC_VA */
+    /* Map 2D Tiled shared VRAM source -> LS_PAGEOFF_SRC_VA (supports single-extent & 64K SG extents) */
     uint64_t src_npages = (ss_size + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
     uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+    const ls_vram_extent *ss_exts = (ss_copy.vram_nextents >= 2u) ? ss_copy.vram_extents : NULL;
+    uint16_t ext_i = 0u;
+    uint64_t ext_pos = 0ULL;
     ls_pt_l2 *pt2 = NULL;
     for (uint64_t p = 0; p < src_npages; p++) {
-        uint64_t pa = ss_copy.vram_off + p * LS_PAGE_SIZE;
+        uint64_t pa = ss_exts ? (ss_exts[ext_i].off + ext_pos) : (ss_copy.vram_off + p * LS_PAGE_SIZE);
         uint64_t va = LS_PAGEOFF_SRC_VA + p * LS_PAGE_SIZE;
         uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
         uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
@@ -5020,6 +5562,13 @@ int ls_render_blit_tiled_shared_submit(ls_render_dev *d, uint32_t surf_id, uint6
         uint32_t pa_enc = (uint32_t)(((pa >> LS_PAGE_SHIFT) << 2) & 0x7FFFFFCu);
         ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
         vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+        if (ss_exts) {
+            ext_pos += LS_PAGE_SIZE;
+            if (ext_pos >= ss_exts[ext_i].size && (uint32_t)(ext_i + 1u) < (uint32_t)ss_copy.vram_nextents) {
+                ext_i++;
+                ext_pos = 0ULL;
+            }
+        }
     }
 
     /* Map linear BAR0 scanout VRAM destination -> LS_PAGEOFF_DST_VA */
@@ -5134,6 +5683,8 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
     int ss_idx = shared_surf_find_slot(d, surface_id, plane);
     int newly_created = 0;
     uint64_t vram_off = 0, ss_size = 0;
+    ls_vram_extent *sg_exts = NULL;
+    uint16_t sg_nextents    = 0u;
     if (ss_idx >= 0) {
         const ls_shared_surf *ss = &d->shared_surfs[ss_idx];
         if (aligned_sz > ss->size) return -EINVAL;
@@ -5150,14 +5701,26 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
         if (existing_only) return -ENOENT;
         int16_t free_ss = shared_surf_alloc_slot(d);
         if (free_ss < 0) return -ENOMEM;
-        if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) {
-            if (d->evict_enabled) {
-                evict_cold_vram_locked(d, aligned_sz, 65536ULL, d->cur_owner_id, 0ULL);
+        /* 1.3.63: shared surfaces allocate Top-Down Best-Fit; 2D Tiled shared surfaces (want_tiled==1)
+         * may stitch 64 KiB Scatter-Gather extents when fragmented, while Linear shared surfaces stay
+         * strictly single-extent contiguous for Ring1 bypass raw-blit (lsdrm.cpp:3520). */
+        int allow_sg = (want_tiled != 0u && d->vram_sg_enabled && aligned_sz >= (2ULL * LS_HUGE_PAGE_SIZE));
+        int got_ss   = 0;
+        if (invis_vram_alloc_dir(d, aligned_sz, 65536ULL, 1 /* Top-Down */, &vram_off) == 0) {
+            got_ss = 1;
+        } else if (allow_sg && invis_vram_alloc_sg(d, aligned_sz, 0ULL, &vram_off, &sg_exts, &sg_nextents) == 0) {
+            got_ss = 1;
+        } else if (d->evict_enabled) {
+            evict_cold_vram_locked_ex(d, aligned_sz, 65536ULL, d->cur_owner_id, 0ULL, allow_sg);
+            if (invis_vram_alloc_dir(d, aligned_sz, 65536ULL, 1 /* Top-Down */, &vram_off) == 0) {
+                got_ss = 1;
+            } else if (allow_sg && invis_vram_alloc_sg(d, aligned_sz, 0ULL, &vram_off, &sg_exts, &sg_nextents) == 0) {
+                got_ss = 1;
             }
-            if (invis_vram_alloc(d, aligned_sz, 65536ULL, &vram_off) != 0) {
-                shared_surf_free_slot(d, free_ss);
-                return -ENOMEM;
-            }
+        }
+        if (!got_ss) {
+            shared_surf_free_slot(d, free_ss);
+            return -ENOMEM;
         }
         ss_idx        = (int)free_ss;
         ss_size       = aligned_sz;
@@ -5168,7 +5731,7 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
     ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
     if (!vm || (!vm->bos && vm_grow_bos(vm) != 0)) {
         if (newly_created) {
-            invis_vram_free(d, vram_off, ss_size);
+            invis_raw_free(d, vram_off, ss_size, sg_exts, sg_nextents);
             shared_surf_free_slot(d, (int16_t)ss_idx);
         }
         return -ENOMEM;
@@ -5188,7 +5751,7 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
         uint32_t old_cap = vm->bo_cap;
         if (vm_grow_bos(vm) != 0) {
             if (newly_created) {
-                invis_vram_free(d, vram_off, ss_size);
+                invis_raw_free(d, vram_off, ss_size, sg_exts, sg_nextents);
                 shared_surf_free_slot(d, (int16_t)ss_idx);
             }
             return -ENOMEM;
@@ -5202,8 +5765,8 @@ int ls_render_surf_open_ex(ls_render_dev *d, uint32_t surface_id, uint32_t plane
         ss->used          = 1;
         ss->surface_id    = surface_id;
         ss->plane         = plane;
-        ss->vram_off      = vram_off;
         ss->size          = ss_size;
+        ss_attach_invis_vram(d, ss, vram_off, sg_exts, sg_nextents);
         ss->kernel_pinned = kernel_pin ? 1u : 0u;
         ss->refcount      = 1u + (kernel_pin ? 1u : 0u);
         ss->is_tiled      = want_tiled;
@@ -5420,12 +5983,15 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
             return sp_rc;
         }
 
-        /* Map full 2D Tiled VRAM backing -> LS_PAGEOFF_SRC_VA */
+        /* Map full 2D Tiled VRAM backing -> LS_PAGEOFF_SRC_VA (supports single-extent & 64K SG extents) */
         uint64_t src_npages = (ss_size + LS_PAGE_SIZE - 1ULL) >> LS_PAGE_SHIFT;
         uint16_t prev_l0 = 0xFFFFu, prev_l1 = 0xFFFFu;
+        const ls_vram_extent *ss_exts = (ss_copy.vram_nextents >= 2u) ? ss_copy.vram_extents : NULL;
+        uint16_t ext_i = 0u;
+        uint64_t ext_pos = 0ULL;
         ls_pt_l2 *pt2 = NULL;
         for (uint64_t p = 0; p < src_npages; p++) {
-            uint64_t pa = src_vram_off + p * LS_PAGE_SIZE;
+            uint64_t pa = ss_exts ? (ss_exts[ext_i].off + ext_pos) : (src_vram_off + p * LS_PAGE_SIZE);
             uint64_t va = LS_PAGEOFF_SRC_VA + p * LS_PAGE_SIZE;
             uint16_t l0 = (uint16_t)((va >> 32) & 0xffu);
             uint16_t l1 = (uint16_t)((va >> 22) & 0x3ffu);
@@ -5440,6 +6006,13 @@ int ls_render_pageoff_submit(ls_render_dev *d, uint32_t surf_id, uint32_t plane,
             uint32_t pa_enc = (uint32_t)(((pa >> LS_PAGE_SHIFT) << 2) & 0x7FFFFFCu);
             ls_gf_hw_init_tlb_level2_pte(&pte, 1, 0, 0 /* VRAM */, 0 /* no snoop */, pa_enc);
             vram_u32_ptr(d, pt2->vram_off)[l2] = pte;
+            if (ss_exts) {
+                ext_pos += LS_PAGE_SIZE;
+                if (ext_pos >= ss_exts[ext_i].size && (uint32_t)(ext_i + 1u) < (uint32_t)ss_copy.vram_nextents) {
+                    ext_i++;
+                    ext_pos = 0ULL;
+                }
+            }
         }
 
         /* Map linear destination host SysMem pages -> LS_PAGEOFF_DST_VA */

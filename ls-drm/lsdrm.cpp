@@ -74,8 +74,8 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261210";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.56)";
+static const char kDriverDate[] = "20261223";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.63)";
 #ifndef LS_GOPFB_FAULT_OFFLINE_FN
 #define LS_GOPFB_FAULT_OFFLINE_FN "LsGopFBFaultOffline"
 #endif
@@ -298,6 +298,10 @@ static uint32_t  gBanThreshold        = 1; /* RW sysctl debug.lsdrm_ban_threshol
 static int       gEvictEnabled        = 1; /* RW sysctl debug.lsdrm_evict_en (1.3.53 default ON; -lsevictoff locks OFF) */
 static int       gEvictBootOff        = 0; /* set by boot-arg -lsevictoff */
 static uint32_t  gEvictReserveMb      = 256u; /* RW sysctl debug.lsdrm_evict_reserve_mb (High VRAM reserve for WindowServer/surfshare) */
+static int       gVramBestFitEnabled  = 1; /* RW sysctl debug.lsdrm_vram_bestfit (1.3.63 Scheme B default ON; -lsbestfitoff locks OFF) */
+static int       gVramBestFitBootOff  = 0; /* set by boot-arg -lsbestfitoff */
+static int       gVramSgEnabled       = 1; /* RW sysctl debug.lsdrm_vram_sg (1.3.63 Scheme C 64K SG default ON; -lsvramsgoff locks OFF) */
+static int       gVramSgBootOff       = 0; /* set by boot-arg -lsvramsgoff */
 static int64_t   gCfProbeAddr         = -1; /* RW sysctl debug.lsdrm_cf_probe_addr (-1=auto cf_vram_off, >=0 exact VRAM off) */
 static int       gCfProbeGl2          = 0;  /* RW sysctl debug.lsdrm_cf_probe_gl2 (0=direct GCE DRAM, 1=pre-GL2-flush 0xb7851004) */
 static int64_t   gMmioDumpAddr        = 0x18000; /* RW sysctl debug.lsdrm_mmio_addr (4B-aligned BAR2 RO dump offset) */
@@ -731,6 +735,8 @@ static int ensureRenderInitedLocked(LsDRMSlot &sl) {
     ls_render_set_ban_config(sl.rdev, (gBanBootOff == 0) ? gBanEnabled : 0, gBanThreshold);
     ls_render_set_cg_enable(sl.rdev, (gCgBootOff == 0) ? gCgEnabled : 0);
     ls_render_set_evict_config(sl.rdev, (gEvictBootOff == 0) ? gEvictEnabled : 0, gEvictReserveMb);
+    ls_render_set_vram_bestfit(sl.rdev, (gVramBestFitBootOff == 0) ? gVramBestFitEnabled : 0);
+    ls_render_set_vram_sg(sl.rdev, (gVramSgBootOff == 0) ? gVramSgEnabled : 0);
     ls_render_set_va_inv_cb(sl.rdev, lsdrm_on_va_invalidate_locked, &sl);
     int rc = ls_render_hw_init(sl.rdev);
     if (rc != 0) {
@@ -2104,16 +2110,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
         }
         if (!ptCacheHit) {
             gPubCacheMisses++;
-            uint64_t alignedBytes = (req->bytes + 4095ULL) & ~4095ULL;
-            uint64_t paMid = 0, paEnd = 0;
-            uint32_t pte0 = 0, pteMid = 0, pteEnd = 0;
-            uint64_t midOff = (alignedBytes / 2ULL) & ~4095ULL;
-            uint64_t endOff = alignedBytes - 4096ULL;
-            if (ls_render_walk_pt_owner(sl.rdev, oid, req->gpu_va, &pa0, &pte0) != 0 ||
-                ls_render_walk_pt_owner(sl.rdev, oid, req->gpu_va + midOff, &paMid, &pteMid) != 0 ||
-                ls_render_walk_pt_owner(sl.rdev, oid, req->gpu_va + endOff, &paEnd, &pteEnd) != 0 ||
-                (pte0 & 0x4u) != 0u || (pteMid & 0x4u) != 0u || (pteEnd & 0x4u) != 0u ||
-                paMid != pa0 + midOff || paEnd != pa0 + endOff) {
+            if (ls_render_va_is_contiguous_vram(sl.rdev, oid, req->gpu_va, req->bytes, &pa0) != 0) {
                 IOLockUnlock(gLock);
                 return EINVAL;
             }
@@ -3895,6 +3892,16 @@ bool LsDRMDevice::start(IOService *provider) {
         gEvictBootOff = 1;
         gEvictEnabled = 0;
         LSDRM_LOG("Ring1 GCE inter-VM cold-BO eviction locked OFF by -lsevictoff boot-arg");
+    }
+    if (PE_parse_boot_argn("-lsbestfitoff", nullptr, 0)) {
+        gVramBestFitBootOff = 1;
+        gVramBestFitEnabled = 0;
+        LSDRM_LOG("Scheme B Top-Down/Bottom-Up Best-Fit VRAM allocator locked OFF by -lsbestfitoff boot-arg");
+    }
+    if (PE_parse_boot_argn("-lsvramsgoff", nullptr, 0)) {
+        gVramSgBootOff = 1;
+        gVramSgEnabled = 0;
+        LSDRM_LOG("Scheme C 64K multi-extent Scatter-Gather High VRAM locked OFF by -lsvramsgoff boot-arg");
     }
     if (PE_parse_boot_argn("-lsnoirq", nullptr, 0)) {
         gIrqBootOff     = 1;
@@ -6272,6 +6279,46 @@ static int lsdrm_sysctl_evict_reserve_mb SYSCTL_HANDLER_ARGS {
     return 0;
 }
 
+static int lsdrm_sysctl_vram_bestfit SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gVramBestFitBootOff != 0) ? 0 : gVramBestFitEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gVramBestFitBootOff != 0 && val != 0) return EPERM;
+    gVramBestFitEnabled = (val != 0) ? 1 : 0;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_vram_bestfit(gSlots[i].rdev, gVramBestFitEnabled);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("debug.lsdrm_vram_bestfit set to %d", gVramBestFitEnabled);
+    return 0;
+}
+
+static int lsdrm_sysctl_vram_sg SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gVramSgBootOff != 0) ? 0 : gVramSgEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gVramSgBootOff != 0 && val != 0) return EPERM;
+    gVramSgEnabled = (val != 0) ? 1 : 0;
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone && gSlots[i].rdev) {
+                ls_render_set_vram_sg(gSlots[i].rdev, gVramSgEnabled);
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    LSDRM_LOG("debug.lsdrm_vram_sg set to %d", gVramSgEnabled);
+    return 0;
+}
+
 static int lsdrm_sysctl_orphan_hi_mb SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     int val = (int)gOrphanReclaimHiMb;
@@ -7013,6 +7060,12 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_fault_trips,   CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_reason,  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_reason, "A", "Reason for last 7G100 fatal-fault circuit breaker trip");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_clear,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_clear, "I", "Write 1 to clear 7G100 fault circuit breaker offline state");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_verbose,       CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, &gLsDrmVerbose, 0, "LsDRM verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_vram_bestfit,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_vram_bestfit, "I",  "Enable 1.3.63 Scheme B Top-Down/Bottom-Up Best-Fit VRAM allocator (1=default ON; -lsbestfitoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_vram_sg,           CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_vram_sg,      "I",  "Enable 1.3.63 Scheme C 64K multi-extent Scatter-Gather High VRAM (1=default ON; -lsvramsgoff locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_bos,            CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 38, lsdrm_sysctl_stat,         "IU", "LsDRM cumulative High-VRAM BOs/shared_surfs allocated via 64K Scatter-Gather");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_active,         CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 39, lsdrm_sysctl_stat,         "IU", "LsDRM currently active High-VRAM BOs/shared_surfs backed by 64K Scatter-Gather");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_extents,        CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 40, lsdrm_sysctl_stat,         "IU", "LsDRM live physical High-VRAM extents owned by active 64K Scatter-Gather BOs");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_invis_max_free_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 41, lsdrm_sysctl_stat,         "IU", "LsDRM largest single contiguous free span in High VRAM (MiB)");
 
 static bool gSysctlRegistered = false;
 
@@ -7196,10 +7249,16 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_fault_reason);
         sysctl_register_oid(&sysctl__debug_lsdrm_fault_clear);
         sysctl_register_oid(&sysctl__debug_lsdrm_verbose);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vram_bestfit);
+        sysctl_register_oid(&sysctl__debug_lsdrm_vram_sg);
+        sysctl_register_oid(&sysctl__debug_lsdrm_sg_bos);
+        sysctl_register_oid(&sysctl__debug_lsdrm_sg_active);
+        sysctl_register_oid(&sysctl__debug_lsdrm_sg_extents);
+        sysctl_register_oid(&sysctl__debug_lsdrm_invis_max_free_mb);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.62 ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.63 VramBestFit=%d(-lsbestfitoff=%d)+VramSG64K=%d(-lsvramsgoff=%d)+WSScanoutContigGuard + ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gVramBestFitEnabled, gVramBestFitBootOff, gVramSgEnabled, gVramSgBootOff, gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -7346,6 +7405,12 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_reason);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_clear);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_verbose);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vram_bestfit);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_vram_sg);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_sg_bos);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_sg_active);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_sg_extents);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_invis_max_free_mb);
         gSysctlRegistered = false;
     }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
@@ -7358,4 +7423,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.62", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.63", lsdrm_kmod_start, lsdrm_kmod_stop) }

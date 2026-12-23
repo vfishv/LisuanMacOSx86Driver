@@ -238,6 +238,12 @@ void     ls_render_set_irq_active(ls_render_dev *dev, int active);
 void     ls_render_set_cg_enable(ls_render_dev *dev, int enabled);
 /* 1.3.53 Ring1 GCE inter-VM cold-BO eviction toggle & High-VRAM reserve headroom for WindowServer/surfshare */
 void     ls_render_set_evict_config(ls_render_dev *dev, int enabled, uint32_t reserve_mb);
+/* 1.3.63 High-VRAM Dual-Ended (Top-Down/Bottom-Up) Best-Fit + 64 KiB Multi-Extent Scatter-Gather
+ * (lisuan_gem.c:225-234,1710 DRM_MM_INSERT_LOW/HIGH + lisuan_vm_cpu.c:61,108,202-210 MEM_TYPE_64KB L2 PTEs) */
+void     ls_render_set_vram_bestfit(ls_render_dev *dev, int enabled);
+void     ls_render_set_vram_sg(ls_render_dev *dev, int enabled);
+int      ls_render_va_is_contiguous_vram(const ls_render_dev *dev, uint64_t owner_id,
+                                         uint64_t gpu_va, uint64_t bytes, uint64_t *pa0_out);
 int      ls_render_take_pending_cf_fence(ls_render_dev *dev, uint64_t *fence_out, uint64_t *fence_vram_off_out);
 
 /* 1.3.22/1.3.23 Read-only CF/DCC hardware probe (Ring1 GCE 1:1 bypass read -> 4 KiB BAR0 scratch page)
@@ -358,6 +364,9 @@ typedef struct ls_render_diag {
     uint64_t evict_bytes, evict_restore_bytes, evict_active_bytes;
     uint32_t shared_surf_orphan_cnt, shared_surf_orphan_unpins;
     uint64_t shared_surf_bytes, shared_surf_orphan_bytes;
+    uint32_t vram_bestfit_enabled, vram_sg_enabled;
+    uint32_t sg_bos, sg_active, sg_extents, sg_pad;
+    uint64_t invis_max_free_bytes;
 } ls_render_diag;
 
 /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */
@@ -419,7 +428,11 @@ enum {
     LS_STAT_SHARED_ORPHAN_CNT  = 35,
     LS_STAT_SHARED_ORPHAN_MB   = 36,
     LS_STAT_ORPHAN_UNPINS      = 37,
-    LS_STAT_MAX                = 38
+    LS_STAT_SG_BOS             = 38,
+    LS_STAT_SG_ACTIVE          = 39,
+    LS_STAT_SG_EXTENTS         = 40,
+    LS_STAT_INVIS_MAX_FREE_MB  = 41,
+    LS_STAT_MAX                = 42
 };
 uint32_t ls_render_read_stat(const ls_render_dev *dev, int stat_id);
 uint32_t ls_render_is_busy(const ls_render_dev *dev);

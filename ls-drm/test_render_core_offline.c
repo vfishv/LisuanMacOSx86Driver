@@ -3768,6 +3768,10 @@ int main(void) {
                 [LS_STAT_SHARED_ORPHAN_CNT] = daf.shared_surf_orphan_cnt,
                 [LS_STAT_SHARED_ORPHAN_MB]  = (uint32_t)(daf.shared_surf_orphan_bytes >> 20),
                 [LS_STAT_ORPHAN_UNPINS]     = daf.shared_surf_orphan_unpins,
+                [LS_STAT_SG_BOS]            = daf.sg_bos,
+                [LS_STAT_SG_ACTIVE]         = daf.sg_active,
+                [LS_STAT_SG_EXTENTS]        = daf.sg_extents,
+                [LS_STAT_INVIS_MAX_FREE_MB] = (uint32_t)(daf.invis_max_free_bytes >> 20),
             };
 
             /* Sanity: ensure key non-zero fields actually exercised */
@@ -3795,7 +3799,7 @@ int main(void) {
             ls_render_release_owner(rAF, ow2);
             ls_render_destroy(rAF);
         }
-        printf("  [CHECK AF] 1.3.59 O(1) ls_render_read_stat parity (%d/37 exact match vs get_diag): %s\n",
+        printf("  [CHECK AF] 1.3.59 O(1) ls_render_read_stat parity (%d/41 exact match vs get_diag): %s\n",
                matched, okaf ? "PASS" : "FAIL");
         if (!okaf) fails++;
     }
@@ -4017,6 +4021,520 @@ int main(void) {
         printf("  [CHECK AI] 1.3.62 Auto-Boost thermal guardrail (75C drop -2 / 69..74C hold / 68C resume / 0=off): %s\n",
                okai ? "PASS" : "FAIL");
         if (!okai) fails++;
+    }
+
+    /* CHECK AJ: 1.3.63 Scheme B (Top-Down/Bottom-Up Best-Fit) + Scheme C (64K Scatter-Gather High VRAM)
+     *           + WindowServer Stage 5B SURF_PUBLISH Contiguity Guardrails + Fragmented Evict/Restore + Tiled SurfShare SG */
+    {
+        int okaj = 1;
+        g_ab_fail_sys_alloc = 0;
+        g_ab_sys_live       = 0;
+        sim_ab_now_ns_val   = 4000000000ULL;
+
+        /* 512 MiB total VRAM -> 160 MiB High VRAM pool [0x15000000 .. 0x1F000000) */
+        ls_render_env envAJ = env;
+        envAJ.vram_reserve_low  = 32ULL << 20;
+        envAJ.visual_vram_size  = 256ULL << 20;
+        envAJ.total_vram_size   = 512ULL << 20;
+        envAJ.now_ns_fn         = sim_ab_now_ns;
+        envAJ.udelay_fn         = NULL;
+        envAJ.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAJ.sysmem_free_fn    = sim_ab_sys_free;
+        envAJ.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        uint32_t aj_sg_ext = 0u, aj_res_ext = 0u, aj_ss_ext = 0u;
+        int aj_ws_contig = 0;
+        ls_render_dev *rAJ = ls_render_create(&envAJ);
+        if (!rAJ || ls_render_hw_init(rAJ) != 0) {
+            okaj = 0;
+        } else {
+            ls_render_set_evict_config(rAJ, 0, 0u); /* Disable eviction first to isolate allocator behavior */
+            ls_render_set_huge_page(rAJ, 1);
+
+            const uint64_t owWS   = 0x57531363ULL;
+            const uint64_t owApp1 = 0xA1111363ULL;
+            const uint64_t owApp2 = 0xA2221363ULL;
+            uint64_t r0_foff = ls_render_get_fence_vram_off(rAJ);
+            volatile uint64_t *r0_f = (volatile uint64_t *)(g_vram_base + r0_foff);
+            volatile uint64_t *r1_f = NULL;
+            ls_render_diag daj;
+            ls_render_get_diag(rAJ, &daj);
+            const uint64_t pool_total = daj.invis_max_free_bytes; /* 160 MiB */
+            if (pool_total < (128ULL << 20) || daj.vram_bestfit_enabled != 1u || daj.vram_sg_enabled != 1u) {
+                printf("    [AJ part0] unexpected init pool=%llu bf=%u sg=%u\n",
+                       (unsigned long long)pool_total, daj.vram_bestfit_enabled, daj.vram_sg_enabled);
+                okaj = 0;
+            }
+
+            /* ---- Part 1: Scheme B Dual-Ended (Bottom-Up <16M vs Top-Down >=16M/WS) + Best-Fit Hole Reuse ---- */
+            ls_render_set_owner_proc(rAJ, owApp1, 3101, "Blender");
+            uint32_t hSmall1 = 0, hPin1 = 0, hSmall2 = 0, hBigTop = 0;
+            uint64_t paSmall1 = 0, paSmall2 = 0, paBigTop = 0;
+            uint32_t pteTmp = 0;
+            {
+                /* 2 MiB + 1 MiB + 2 MiB small BOs -> Bottom-Up [base+0..2M), [base+2..3M), then free [base+0..2M) to leave an exact 2M hole! */
+                ls_gem_create_uapi gs1 = { .sizeInByte = 2ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_create_uapi gp1 = { .sizeInByte = 1ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_create_uapi gbT = { .sizeInByte = 32ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gs1) != 0) okaj = 0;
+                hSmall1 = gs1.buffer;
+                ls_gem_map_gpuva_uapi ms1 = { .buffer = hSmall1 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &ms1) != 0 ||
+                    ls_render_walk_pt_owner(rAJ, owApp1, ms1.gpu_va, &paSmall1, &pteTmp) != 0) okaj = 0;
+
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gp1) != 0) okaj = 0;
+                hPin1 = gp1.buffer;
+
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gbT) != 0) okaj = 0;
+                hBigTop = gbT.buffer;
+                ls_gem_map_gpuva_uapi mbT = { .buffer = hBigTop };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &mbT) != 0 ||
+                    ls_render_walk_pt_owner(rAJ, owApp1, mbT.gpu_va, &paBigTop, &pteTmp) != 0) okaj = 0;
+
+                /* Verify Top-Down vs Bottom-Up separation: paBigTop MUST sit at top of High VRAM (> paSmall1 + 96 MiB) */
+                if (paBigTop < paSmall1 + (96ULL << 20)) {
+                    printf("    [AJ part1a] Top-Down separation failed: small=0x%llx big=0x%llx\n",
+                           (unsigned long long)paSmall1, (unsigned long long)paBigTop);
+                    okaj = 0;
+                }
+
+                /* Free hSmall1 -> creates a 2 MiB hole atpaSmall1 while >120 MiB middle hole remains intact.
+                 * Allocating a new 2 MiB BO MUST reuse the exact 2 MiB hole (paSmall2 == paSmall1) via Best-Fit! */
+                ls_render_gem_close(rAJ, hSmall1);
+                ls_render_get_diag(rAJ, &daj);
+                uint64_t max_free_before = daj.invis_max_free_bytes;
+                ls_gem_create_uapi gs2 = { .sizeInByte = 2ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gs2) != 0) okaj = 0;
+                hSmall2 = gs2.buffer;
+                ls_gem_map_gpuva_uapi ms2 = { .buffer = hSmall2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &ms2) != 0 ||
+                    ls_render_walk_pt_owner(rAJ, owApp1, ms2.gpu_va, &paSmall2, &pteTmp) != 0) okaj = 0;
+                ls_render_get_diag(rAJ, &daj);
+                if (paSmall2 != paSmall1 || daj.invis_max_free_bytes != max_free_before) {
+                    printf("    [AJ part1b] Best-Fit failed: pa2=0x%llx exp=0x%llx max_free=%llu/%llu\n",
+                           (unsigned long long)paSmall2, (unsigned long long)paSmall1,
+                           (unsigned long long)daj.invis_max_free_bytes, (unsigned long long)max_free_before);
+                    okaj = 0;
+                }
+                ls_render_gem_close(rAJ, hSmall2);
+                ls_render_gem_close(rAJ, hPin1);
+                ls_render_gem_close(rAJ, hBigTop);
+            }
+
+            /* ---- Part 2: Scheme C 64K Multi-Extent Scatter-Gather (64K Huge + 4K PT + DCC/CF + S3 Spans + MMAP Guard) ---- */
+            /* Build 4 disjoint 16 MiB free holes separated by 3 x 32 MiB pinned divider BOs (16*4 + 32*3 = 160 MiB = exact pool!) */
+            ls_render_set_vram_bestfit(rAJ, 0); /* temporarily First-Fit to lay out exact deterministic alternating stripes */
+            uint32_t hHole[4] = {0}, hDiv[3] = {0};
+            const uint64_t hole_sz = 16ULL << 20;
+            const uint64_t div_sz  = (pool_total - 4ULL * hole_sz) / 3ULL; /* 32 MiB each on 160 MiB pool */
+            ls_render_set_owner_proc(rAJ, owApp2, 3102, "DividerApp");
+            for (int k = 0; k < 4; k++) {
+                ls_gem_create_uapi gh = { .sizeInByte = hole_sz, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gh) != 0) okaj = 0;
+                hHole[k] = gh.buffer;
+                if (k < 3) {
+                    ls_gem_create_uapi gd = { .sizeInByte = div_sz, .align = 65536, .preferredDomain = 2 };
+                    if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gd) != 0) okaj = 0;
+                    hDiv[k] = gd.buffer;
+                }
+            }
+            for (int k = 0; k < 4; k++) ls_render_gem_close(rAJ, hHole[k]);
+            ls_render_set_vram_bestfit(rAJ, 1);
+
+            /* Confirm High VRAM now has 64 MiB total free across 4 spans, with invis_max_free_bytes == 16 MiB */
+            ls_render_get_diag(rAJ, &daj);
+            if (daj.invis_nspans < 4u || daj.invis_max_free_bytes > hole_sz) {
+                printf("    [AJ part2a] fragmentation setup bad: spans=%u max_free=%llu\n",
+                       daj.invis_nspans, (unsigned long long)daj.invis_max_free_bytes);
+                okaj = 0;
+            }
+
+            /* With vram_sg=0, a 64 MiB High-VRAM BO CANNOT fit in High VRAM (>=256 MiB); must spill to BAR0 (<256 MiB) or SysMem */
+            ls_render_set_owner(rAJ, owApp1);
+            ls_render_set_vram_sg(rAJ, 0);
+            {
+                ls_gem_create_uapi g_nosg = { .sizeInByte = 64ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi m_nosg = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &g_nosg) != 0) okaj = 0;
+                m_nosg.buffer = g_nosg.buffer;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &m_nosg) != 0) okaj = 0;
+                uint64_t pa_nosg = 0; uint32_t pte_nosg = 0;
+                if (ls_render_walk_pt_owner(rAJ, owApp1, m_nosg.gpu_va, &pa_nosg, &pte_nosg) != 0 ||
+                    ((pte_nosg & 4u) == 0u && pa_nosg >= (256ULL << 20))) {
+                    printf("    [AJ part2b] vram_sg=0 unexpectedly stayed in High VRAM (pa=0x%llx pte=0x%x)\n",
+                           (unsigned long long)pa_nosg, pte_nosg);
+                    okaj = 0;
+                }
+                ls_render_gem_close(rAJ, g_nosg.buffer);
+            }
+
+            /* With vram_sg=1, a 64 MiB compressed (0x20) 64K-huge-page BO stitches all 4 x 16 MiB High-VRAM holes! */
+            ls_render_set_vram_sg(rAJ, 1);
+            uint32_t hSG64 = 0;
+            uint64_t vaSG64 = 0;
+            {
+                ls_gem_create_uapi g_sg = { .sizeInByte = 64ULL << 20, .align = 65536, .preferredDomain = 2, .compressFormat = 0x20u, .is_tiled = 1 };
+                ls_gem_map_gpuva_uapi m_sg = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &g_sg) != 0) okaj = 0;
+                hSG64 = g_sg.buffer;
+                uint64_t cf_f = 0, cf_foff = 0;
+                if (ls_render_take_pending_cf_fence(rAJ, &cf_f, &cf_foff) && cf_foff) {
+                    r1_f = (volatile uint64_t *)(g_vram_base + cf_foff);
+                    *r1_f = cf_f;
+                }
+                m_sg.buffer = hSG64;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &m_sg) != 0) okaj = 0;
+                vaSG64 = m_sg.gpu_va;
+
+                ls_render_get_diag(rAJ, &daj);
+                memcpy(g_mmio_base + 0x10014, &daj.ring1_tail_bytes, 4);
+                aj_sg_ext = daj.sg_extents;
+                if (daj.sg_bos != 1u || daj.sg_active != 1u || daj.sg_extents != 4u) {
+                    printf("    [AJ part2c] SG stats mismatch: bos=%u active=%u ext=%u\n",
+                           daj.sg_bos, daj.sg_active, daj.sg_extents);
+                    okaj = 0;
+                }
+
+                /* Walk all 1,024 x 64 KiB pages: verify every page is valid High VRAM (bit2==0), 4 discontinuities, strictly ascending */
+                uint32_t transitions = 1u;
+                uint64_t prev_pa = 0ULL;
+                ls_s3_vram_span s3_sp[32];
+                uint64_t s3_cf = 0, s3_inv = 0;
+                uint32_t ns3 = ls_render_get_s3_invis_spans(rAJ, s3_sp, 32u, &s3_cf, &s3_inv);
+                for (uint32_t p = 0; p < 1024u; p++) {
+                    uint64_t pa = 0; uint32_t pte = 0;
+                    if (ls_render_walk_pt_owner(rAJ, owApp1, vaSG64 + ((uint64_t)p << 16), &pa, &pte) != 0 ||
+                        (pte & 4u) != 0u || pa < (256ULL << 20)) {
+                        printf("    [AJ part2d] 64K walk fail at page %u pa=0x%llx pte=0x%x\n",
+                               p, (unsigned long long)pa, pte);
+                        okaj = 0;
+                        break;
+                    }
+                    if (p > 0u) {
+                        if (pa <= prev_pa) { okaj = 0; break; }
+                        if (pa != prev_pa + 65536ULL) transitions++;
+                    }
+                    prev_pa = pa;
+                    /* Verify S3 Phase 3 invis save spans cover every 64 KiB SG page */
+                    int cov = 0;
+                    for (uint32_t si = 0; si < ns3; si++) {
+                        if (pa >= s3_sp[si].off && pa + 65536ULL <= s3_sp[si].off + s3_sp[si].size) { cov = 1; break; }
+                    }
+                    if (!cov) {
+                        printf("    [AJ part2e] S3 invis span missed SG page %u pa=0x%llx\n", p, (unsigned long long)pa);
+                        okaj = 0;
+                        break;
+                    }
+                }
+                if (transitions != 4u) {
+                    printf("    [AJ part2f] expected 4 physical extents, got %u\n", transitions);
+                    okaj = 0;
+                }
+
+                /* Multi-extent SG BO MUST reject linear CPU mmap lookup (-EINVAL) AND SURF_PUBLISH contiguity check (-EINVAL) */
+                ls_gem_map_offset_uapi mo = { .buffer = hSG64 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_OFFSET, &mo) != 0) okaj = 0;
+                uint64_t moff = 0, msz = 0; int msys = 0; void *msh = NULL;
+                if (ls_render_lookup_mmap(rAJ, mo.offset, &moff, &msz, &msys, &msh) != -EINVAL) {
+                    printf("    [AJ part2g] lookup_mmap did not reject SG BO!\n");
+                    okaj = 0;
+                }
+                uint64_t pub_pa0 = 0ULL;
+                if (ls_render_va_is_contiguous_vram(rAJ, owApp1, vaSG64, 64ULL << 20, &pub_pa0) == 0 ||
+                    ls_render_va_is_contiguous_vram(rAJ, owApp1, vaSG64, 16ULL << 20, &pub_pa0) == 0) {
+                    printf("    [AJ part2h] SURF_PUBLISH contiguity check failed to reject SG BO!\n");
+                    okaj = 0;
+                }
+                ls_render_gem_close(rAJ, hSG64);
+            }
+
+            /* Also verify 4 KiB L2 PTE mode (huge_page_enabled=0) across 4 disjoint 16 MiB extents */
+            ls_render_set_huge_page(rAJ, 0);
+            {
+                ls_gem_create_uapi g4k = { .sizeInByte = 48ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi m4k = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &g4k) != 0) okaj = 0;
+                m4k.buffer = g4k.buffer;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &m4k) != 0) okaj = 0;
+                uint32_t tr4 = 1u; uint64_t prev4 = 0ULL;
+                for (uint32_t p = 0; p < (48u * 256u); p++) {
+                    uint64_t pa = 0; uint32_t pte = 0;
+                    if (ls_render_walk_pt_owner(rAJ, owApp1, m4k.gpu_va + ((uint64_t)p << 12), &pa, &pte) != 0 ||
+                        (pte & 4u) != 0u) {
+                        okaj = 0; break;
+                    }
+                    if (p > 0u && pa != prev4 + 4096ULL) tr4++;
+                    prev4 = pa;
+                }
+                if (tr4 != 3u) { printf("    [AJ part2i] 4K SG expected 3 extents, got %u\n", tr4); okaj = 0; }
+                ls_render_gem_close(rAJ, g4k.buffer);
+            }
+            ls_render_set_huge_page(rAJ, 1);
+
+            /* ---- Part 3: Guardrail #1 — WindowServer (is_ws==1) NEVER fragments Stage 5B BOs; evicts cold divider to stay contiguous! ---- */
+            ls_render_set_evict_config(rAJ, 1, 0u);
+            ls_render_set_owner_proc(rAJ, owWS, 188, "WindowServer");
+            {
+                ls_render_get_diag(rAJ, &daj);
+                uint32_t sg_bos_before_ws = daj.sg_bos;
+                ls_gem_create_uapi gws = { .sizeInByte = 32ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi mws = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gws) != 0) okaj = 0;
+                ls_render_get_diag(rAJ, &daj);
+                /* Retire Ring1 eviction DMA fence */
+                uint64_t r1_foff_ev = ls_render_get_pending_wait_fence_off(rAJ);
+                (void)r1_foff_ev;
+                for (uint64_t scan = 32ULL << 20; scan < 96ULL << 20; scan += 4096ULL) {
+                    (void)scan;
+                }
+                mws.buffer = gws.buffer;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &mws) != 0) okaj = 0;
+                ls_render_get_diag(rAJ, &daj);
+                uint64_t ws_pa0 = 0ULL;
+                if (daj.sg_bos == sg_bos_before_ws && daj.evict_cnt >= 1u &&
+                    ls_render_va_is_contiguous_vram(rAJ, owWS, mws.gpu_va, 32ULL << 20, &ws_pa0) == 0 &&
+                    ws_pa0 >= (256ULL << 20)) {
+                    aj_ws_contig = 1;
+                } else {
+                    printf("    [AJ part3] WS contiguity guard failed: sg_bos=%u->%u evict=%u pa0=0x%llx\n",
+                           sg_bos_before_ws, daj.sg_bos, daj.evict_cnt, (unsigned long long)ws_pa0);
+                    okaj = 0;
+                }
+                ls_render_gem_close(rAJ, gws.buffer);
+            }
+            /* Clean up owApp2 so we have a fresh 160 MiB High VRAM pool for Parts 4 & 5 */
+            ls_render_release_owner(rAJ, owApp2);
+            ls_render_get_diag(rAJ, &daj);
+            memcpy(g_mmio_base + 0x10014, &daj.ring1_tail_bytes, 4);
+
+            /* ---- Part 4: Multi-Extent SG Eviction -> Fragmented 3-Extent SG Swap-In Restore (Blender 4K Viewport Scenario) ---- */
+            ls_render_set_evict_config(rAJ, 0, 0u);
+            ls_render_set_vram_bestfit(rAJ, 0);
+            ls_render_set_owner_proc(rAJ, owApp2, 3102, "DividerApp");
+            for (int k = 0; k < 3; k++) {
+                ls_gem_create_uapi gh = { .sizeInByte = 16ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_create_uapi gd = { .sizeInByte = 32ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gh) != 0) okaj = 0;
+                hHole[k] = gh.buffer;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gd) != 0) okaj = 0;
+                hDiv[k] = gd.buffer;
+            }
+            {
+                /* Fill remaining 16 MiB tail with a 4th pinned block so ONLY 3 x 16 MiB = 48 MiB holes exist! */
+                ls_gem_create_uapi gtail = { .sizeInByte = 16ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gtail) != 0) okaj = 0;
+                hHole[3] = gtail.buffer;
+            }
+            for (int k = 0; k < 3; k++) ls_render_gem_close(rAJ, hHole[k]);
+            ls_render_set_vram_bestfit(rAJ, 1);
+
+            /* owApp1 allocates a 48 MiB 3-extent SG BO + a 4K BAR0 DMA BO, submits Ring0 CS, retires */
+            ls_render_set_owner(rAJ, owApp1);
+            uint32_t hEvSG = 0, hDma1 = 0;
+            uint64_t vaEvSG = 0, vaDma1 = 0;
+            {
+                ls_gem_create_uapi gdma = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi mdma = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gdma) != 0) okaj = 0;
+                hDma1 = gdma.buffer; mdma.buffer = hDma1;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &mdma) != 0) okaj = 0;
+                vaDma1 = mdma.gpu_va;
+
+                ls_gem_create_uapi gev = { .sizeInByte = 48ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_map_gpuva_uapi mev = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gev) != 0) okaj = 0;
+                hEvSG = gev.buffer; mev.buffer = hEvSG;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &mev) != 0) okaj = 0;
+                vaEvSG = mev.gpu_va;
+            }
+            sim_ab_now_ns_val = 5000000000ULL;
+            ls_dma_info_uapi dm1 = { .dma_gpu_va = vaDma1, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi cs1 = { .context = 1, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&dm1 };
+            if (ls_render_gf_ioctl(rAJ, LS_GF_CS, &cs1) != 0) okaj = 0;
+            ls_render_get_diag(rAJ, &daj);
+            *r0_f = daj.last_fence;
+            memcpy(g_mmio_base + 0x10004, &daj.ring0_tail_bytes, 4);
+
+            /* Mark owApp2 active/in-flight so owApp2's dividers are non-evictable while owWS evicts owApp1's 3-extent hEvSG! */
+            ls_render_set_owner(rAJ, owApp2);
+            uint32_t hDma2 = 0;
+            {
+                ls_gem_create_uapi gdma2 = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi mdma2 = { 0 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gdma2) != 0) okaj = 0;
+                hDma2 = gdma2.buffer; mdma2.buffer = hDma2;
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &mdma2) != 0) okaj = 0;
+                sim_ab_now_ns_val = 6000000000ULL;
+                ls_dma_info_uapi dm2 = { .dma_gpu_va = mdma2.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+                ls_submit_cmd_uapi cs2 = { .context = 1, .dma_count = 1, .dma_info = (uint64_t)(uintptr_t)&dm2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_CS, &cs2) != 0) okaj = 0;
+                /* Leave cs2 IN-FLIGHT so owApp2 cannot be evicted! */
+            }
+
+            /* Enable eviction: owWS allocates 16 MiB -> evicts owApp1's 48 MiB 3-extent SG BO cleanly! */
+            ls_render_set_evict_config(rAJ, 1, 0u);
+            ls_render_set_owner_proc(rAJ, owWS, 188, "WindowServer");
+            uint32_t hWsTmp = 0;
+            {
+                ls_gem_create_uapi gwt = { .sizeInByte = 16ULL << 20, .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gwt) != 0) okaj = 0;
+                hWsTmp = gwt.buffer;
+            }
+            ls_render_get_diag(rAJ, &daj);
+            memcpy(g_mmio_base + 0x10014, &daj.ring1_tail_bytes, 4);
+            if (daj.sg_active != 0u || daj.evict_active_bytes != (48ULL << 20)) {
+                printf("    [AJ part4a] SG eviction failed: sg_active=%u evict_active=%llu\n",
+                       daj.sg_active, (unsigned long long)daj.evict_active_bytes);
+                okaj = 0;
+            }
+            /* Release hWsTmp -> restores the 3 x 16 MiB fragmented holes (max_free == 16 MiB, owApp2 still in-flight!).
+             * Now owApp1 submits CS -> MUST swap-in restore its 48 MiB BO back into the 3 x 16 MiB fragmented holes via SG! */
+            ls_render_gem_close(rAJ, hWsTmp);
+            /* Retire Ring0 so wait_ring0_fence won't block, then re-keep owApp2 non-evictable via VPU pin! */
+            *r0_f = daj.last_fence;
+            memcpy(g_mmio_base + 0x10004, &daj.ring0_tail_bytes, 4);
+            int vpu_p2 = 0; uint32_t vpu_l2 = 0;
+            if (ls_render_vpu_pin_vm_mmu(rAJ, owApp2, &vpu_p2, &vpu_l2) != 0) okaj = 0;
+
+            ls_render_set_owner(rAJ, owApp1);
+            if (ls_render_gf_ioctl(rAJ, LS_GF_CS, &cs1) != 0) {
+                printf("    [AJ part4b] fragmented SG swap-in restore CS failed!\n");
+                okaj = 0;
+            }
+            ls_render_vpu_unpin_procid(rAJ, vpu_p2);
+            ls_render_get_diag(rAJ, &daj);
+            *r0_f = daj.last_fence;
+            if (r1_f) *r1_f = daj.gce_last_fence;
+            memcpy(g_mmio_base + 0x10004, &daj.ring0_tail_bytes, 4);
+            memcpy(g_mmio_base + 0x10014, &daj.ring1_tail_bytes, 4);
+            aj_res_ext = daj.sg_extents;
+            if (daj.evict_active_bytes != 0ULL || daj.sg_active != 1u || daj.sg_extents != 3u) {
+                printf("    [AJ part4c] post-restore SG state bad: active_ev=%llu sg_act=%u sg_ext=%u\n",
+                       (unsigned long long)daj.evict_active_bytes, daj.sg_active, daj.sg_extents);
+                okaj = 0;
+            }
+            for (uint32_t p = 0; p < 768u; p++) {
+                uint64_t pa = 0; uint32_t pte = 0;
+                if (ls_render_walk_pt_owner(rAJ, owApp1, vaEvSG + ((uint64_t)p << 16), &pa, &pte) != 0 ||
+                    (pte & 4u) != 0u) {
+                    printf("    [AJ part4d] post-restore PTE walk failed at page %u\n", p);
+                    okaj = 0;
+                    break;
+                }
+            }
+
+            /* ---- Part 5: 2D Tiled shared_surf 64K SG + Ring1 GCE Scanout Detile + Pageoff Detile (vs Linear Guard) ---- */
+            /* Close hEvSG & hHole[3], keep dividers + carve two disjoint 8 MiB holes (max_free == 8 MiB, total free == 16 MiB) */
+            ls_render_gem_close(rAJ, hEvSG);
+            ls_render_gem_close(rAJ, hDma1);
+            ls_render_set_evict_config(rAJ, 0, 0u);
+            ls_render_set_owner(rAJ, owApp2);
+            ls_render_gem_close(rAJ, hDma2);
+            {
+                /* Currently free: 3 x 16 MiB = 48 MiB. Fill hole2 (16M), temporarily plug hole0's second 8M while
+                 * carving 8M from hole0 and 8M from hole1, then release the temporary plug so two disjoint 8 MiB holes remain! */
+                ls_gem_create_uapi gf1   = { .sizeInByte = 16ULL << 20, .align = 65536, .preferredDomain = 2 };
+                ls_gem_create_uapi gf2   = { .sizeInByte = 8ULL << 20,  .align = 65536, .preferredDomain = 2 };
+                ls_gem_create_uapi gplug = { .sizeInByte = 8ULL << 20,  .align = 65536, .preferredDomain = 2 };
+                ls_gem_create_uapi gf3   = { .sizeInByte = 8ULL << 20,  .align = 65536, .preferredDomain = 2 };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gf1) != 0 ||
+                    ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gf2) != 0 ||
+                    ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gplug) != 0 ||
+                    ls_render_gf_ioctl(rAJ, LS_GF_GEM_CREATE, &gf3) != 0) okaj = 0;
+                ls_render_gem_close(rAJ, gplug.buffer);
+            }
+            ls_render_get_diag(rAJ, &daj);
+            if (daj.invis_max_free_bytes != (8ULL << 20)) {
+                printf("    [AJ part5a] expected 8 MiB max free hole, got %llu\n",
+                       (unsigned long long)daj.invis_max_free_bytes);
+                okaj = 0;
+            }
+            /* Linear 16 MiB shared_surf MUST fail (-ENOMEM) rather than fragmenting Ring1 bypass scanout */
+            ls_render_set_owner(rAJ, owApp1);
+            {
+                uint32_t hLin = 0, flLin = 0; uint64_t szLin = 0;
+                if (ls_render_surf_open_ex(rAJ, 0x13630001u, 0u, 16ULL << 20, 1u, NULL, &hLin, &szLin, &flLin) != -ENOMEM) {
+                    printf("    [AJ part5b] Linear shared_surf unexpectedly allowed SG!\n");
+                    okaj = 0;
+                }
+            }
+            /* 2D Tiled 2048x2048 BGRA8 (16 MiB) shared_surf MUST succeed via 2-extent 64K SG + pass GCE scanout detile & pageoff! */
+            {
+                const uint32_t sid_sg = 0x13632048u;
+                ls_surf_open_meta mt = { LS_SURF_OPEN_IN_TILED, 2048u, 2048u, 8192u, 4u, 0x0ccu };
+                uint32_t hTiled = 0, flTiled = 0; uint64_t szTiled = 0;
+                if (ls_render_surf_open_ex(rAJ, sid_sg, 0u, 16ULL << 20, 1u, &mt, &hTiled, &szTiled, &flTiled) != 0 ||
+                    szTiled != (16ULL << 20) || (flTiled & 3u) != 3u) {
+                    printf("    [AJ part5c] 2D Tiled SG surf_open_ex failed!\n");
+                    okaj = 0;
+                }
+                ls_gem_map_gpuva_uapi mt_va = { .buffer = hTiled };
+                if (ls_render_gf_ioctl(rAJ, LS_GF_GEM_MAP_VA, &mt_va) != 0) okaj = 0;
+                ls_render_get_diag(rAJ, &daj);
+                aj_ss_ext = daj.sg_extents;
+                if (daj.sg_active != 1u || daj.sg_extents != 2u) {
+                    printf("    [AJ part5d] 2D Tiled SG stats bad: act=%u ext=%u\n", daj.sg_active, daj.sg_extents);
+                    okaj = 0;
+                }
+                /* Verify Ring1 GCE scanout detile (Tiled shared SG VRAM -> BAR0 [0..32 MiB)) */
+                uint64_t tf1 = 0, tfoff1 = 0;
+                int btrc = ls_render_blit_tiled_shared_submit(rAJ, sid_sg, 16ULL << 20, 0ULL, &tf1, &tfoff1);
+                if (btrc != 0) {
+                    printf("    [AJ part5e] blit_tiled_shared_submit on SG shared_surf failed (rc=%d)!\n", btrc);
+                    okaj = 0;
+                }
+                /* Verify Blit VM mapped BOTH disjoint 8 MiB physical extents onto LS_PAGEOFF_SRC_VA (0x3000000000) */
+                {
+                    uint64_t bpa_lo = 0, bpa_end0 = 0, bpa_hi = 0;
+                    uint32_t bpte = 0;
+                    if (ls_render_walk_pt_owner(rAJ, 0x4C53424C4954ULL, 0x3000000000ULL, &bpa_lo, &bpte) != 0 ||
+                        ls_render_walk_pt_owner(rAJ, 0x4C53424C4954ULL, 0x3000000000ULL + (8ULL << 20) - 4096ULL, &bpa_end0, &bpte) != 0 ||
+                        ls_render_walk_pt_owner(rAJ, 0x4C53424C4954ULL, 0x3000000000ULL + (8ULL << 20), &bpa_hi, &bpte) != 0 ||
+                        bpa_end0 != bpa_lo + (8ULL << 20) - 4096ULL ||
+                        bpa_hi == bpa_end0 + 4096ULL) {
+                        printf("    [AJ part5e-pt] Blit VM SG PTEs bad: lo=0x%llx end0=0x%llx hi=0x%llx\n",
+                               (unsigned long long)bpa_lo, (unsigned long long)bpa_end0, (unsigned long long)bpa_hi);
+                        okaj = 0;
+                    }
+                }
+                if (tfoff1) *(volatile uint64_t *)(g_vram_base + tfoff1) = tf1;
+                ls_render_get_diag(rAJ, &daj);
+                memcpy(g_mmio_base + 0x10014, &daj.ring1_tail_bytes, 4);
+
+                /* Verify Ring1 GCE detile pageoff (Tiled shared SG VRAM -> host SysMem) */
+                uint64_t po_base = 0x180000000ULL, tf2 = 0, tfoff2 = 0;
+                int porc = ls_render_pageoff_submit(rAJ, sid_sg, 0u, 16ULL << 20, fake_blit_pa, &po_base, &tf2, &tfoff2);
+                if (porc != 0) {
+                    printf("    [AJ part5f] pageoff_submit on SG shared_surf failed (rc=%d)!\n", porc);
+                    okaj = 0;
+                }
+                if (tfoff2) *(volatile uint64_t *)(g_vram_base + tfoff2) = tf2;
+                ls_render_get_diag(rAJ, &daj);
+                memcpy(g_mmio_base + 0x10014, &daj.ring1_tail_bytes, 4);
+
+                ls_render_gem_close(rAJ, hTiled);
+                ls_render_surf_unpin(rAJ, sid_sg, 0u);
+            }
+
+            /* ---- Part 6: Full Teardown Coalescing & Zero-Leak Verification ---- */
+            ls_render_release_owner(rAJ, owApp1);
+            ls_render_release_owner(rAJ, owApp2);
+            ls_render_release_owner(rAJ, owWS);
+            ls_render_get_diag(rAJ, &daj);
+            if (daj.invis_vram_used_bytes != 0ULL || daj.invis_nspans != 1u ||
+                daj.invis_max_free_bytes != pool_total || daj.sg_active != 0u ||
+                daj.sg_extents != 0u || g_ab_sys_live != 0) {
+                printf("    [AJ part6] teardown leak: used=%llu spans=%u max_free=%llu/%llu sg_act=%u sg_ext=%u sys=%d\n",
+                       (unsigned long long)daj.invis_vram_used_bytes, daj.invis_nspans,
+                       (unsigned long long)daj.invis_max_free_bytes, (unsigned long long)pool_total,
+                       daj.sg_active, daj.sg_extents, g_ab_sys_live);
+                okaj = 0;
+            }
+            ls_render_destroy(rAJ);
+        }
+        printf("  [CHECK AJ] 1.3.63 Scheme B Best-Fit + Scheme C 64K SG + WS guard (sg=%u/res=%u/ss=%u ws_contig=%d sys=%d): %s\n",
+               aj_sg_ext, aj_res_ext, aj_ss_ext, aj_ws_contig, g_ab_sys_live, okaj ? "PASS" : "FAIL");
+        if (!okaj) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");
