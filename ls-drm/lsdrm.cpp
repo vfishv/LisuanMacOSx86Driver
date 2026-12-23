@@ -2700,14 +2700,17 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
                 }
             }
             IOLockUnlock(gLock);
+            int thermRc = 0;
             if (tmmio) {
                 uint32_t tc = 0u;
-                if (ls_gf_get_hw_max_temp_c(tmmio, &tc) == 0 && tc > 0u) {
+                thermRc = ls_gf_get_hw_max_temp_c(tmmio, &tc);
+                if (thermRc == 0 && tc > 0u) {
                     fLastMaxTempC = tc;
                 }
             }
             IOLockUnlock(gMailboxLock);
-            fThermPollCountdown = kThermPollTicks;
+            /* Back off 5 s on MCU mailbox timeout instead of stalling 350 ms every second. */
+            fThermPollCountdown = (thermRc == -1) ? (kThermPollTicks * 5u) : kThermPollTicks;
         } else {
             fThermPollCountdown--;
         }
@@ -3374,18 +3377,19 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         IOLockUnlock(gLock);
         if (!active) return kIOReturnNotReady;
 
-        /* Throttle MCU mailbox queries to once every 2 seconds (never block 25 Hz callers).
-         * Lock ordering matches lsdrm_sysctl_sensors / lsdrm_do_soft_reset: gMailboxLock -> gLock. */
-        static uint64_t sTelMcuLastNs = 0;
+        /* Throttle MCU mailbox queries to once every 2 seconds (5 s backoff on timeout,
+         * never block 25 Hz callers). Lock ordering matches lsdrm_sysctl_sensors /
+         * lsdrm_do_soft_reset: gMailboxLock -> gLock. */
+        static uint64_t sTelMcuNextNs = 0;
         static uint32_t sTelTempC     = 0;
         static uint32_t sTelFanRpm    = 0;
         static uint32_t sTelMcuMask   = 0;
 
         if (canMailbox && gMailboxLock) {
             const uint64_t nowNs = k_now_ns();
-            if ((sTelMcuLastNs == 0ULL || nowNs - sTelMcuLastNs >= 2000000000ULL) &&
+            if ((sTelMcuNextNs == 0ULL || nowNs >= sTelMcuNextNs) &&
                 IOLockTryLock(gMailboxLock)) {
-                if (sTelMcuLastNs == 0ULL || nowNs - sTelMcuLastNs >= 2000000000ULL) {
+                if (sTelMcuNextNs == 0ULL || nowNs >= sTelMcuNextNs) {
                     uint8_t *mmio = nullptr;
                     IOLockLock(gLock);
                     LsDRMSlot &sl = gSlots[fSlot];
@@ -3397,28 +3401,41 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
 
                     if (mmio) {
                         ls_gf_therm thr {};
-                        ls_gf_get_hw_therm(mmio, &thr);
-                        if (thr.therm[0] > 0u && thr.therm[0] < 130u) {
+                        int rcThr = ls_gf_query_hw_therm(mmio, &thr);
+                        uint32_t newMask = 0u;
+                        uint32_t newTemp = 0u;
+                        uint32_t newFan  = 0u;
+                        if (rcThr == 0) {
+                            bool badDiode = false;
                             uint32_t tSum = 0, tCnt = 0;
                             for (int k = 0; k < 6; k++) {
-                                if (thr.therm[k] > 0u && thr.therm[k] < 130u) {
+                                if (thr.therm[k] > 124u) {
+                                    badDiode = true;
+                                    break;
+                                }
+                                if (thr.therm[k] >= 1u) {
                                     tSum += thr.therm[k];
                                     tCnt++;
                                 }
                             }
-                            if (tCnt > 0u) {
-                                sTelTempC = (tSum + tCnt / 2u) / tCnt;
-                                sTelMcuMask |= LS_DRM_TEL_VALID_TEMP;
+                            if (!badDiode && tCnt > 0u) {
+                                newTemp = (tSum + tCnt / 2u) / tCnt;
+                                newMask |= LS_DRM_TEL_VALID_TEMP;
                             }
                         }
 
-                        uint32_t rpm = 0;
-                        ls_gf_get_hw_therm_fan_speed(mmio, &rpm);
-                        if (rpm > 0u && rpm < 15000u) {
-                            sTelFanRpm = rpm;
-                            sTelMcuMask |= LS_DRM_TEL_VALID_FAN;
+                        if (rcThr != -1) {
+                            uint32_t rpm = 0;
+                            int rcFan = ls_gf_query_hw_therm_fan_speed(mmio, &rpm);
+                            if (rcFan == 0 && rpm <= 15000u) {
+                                newFan = rpm;
+                                newMask |= LS_DRM_TEL_VALID_FAN;
+                            }
                         }
-                        sTelMcuLastNs = nowNs;
+                        sTelTempC     = newTemp;
+                        sTelFanRpm    = newFan;
+                        sTelMcuMask   = newMask;
+                        sTelMcuNextNs = k_now_ns() + ((rcThr == -1) ? 5000000000ULL : 2000000000ULL);
                     }
                 }
                 IOLockUnlock(gMailboxLock);
@@ -5717,6 +5734,17 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
     return sysctl_handle_int(oidp, &val, 0, req);
 }
 
+/* Physical-range check for 6 die thermal diodes (matches Linux lsdrm_hwmon.c 930d32d):
+ * rejects stale MCU mailbox SRAM (e.g. 0x20112 >> 10 == 128 C) while allowing valid partial diodes. */
+static bool lsdrm_therm_is_valid(const ls_gf_therm &thr) {
+    uint32_t validCnt = 0u;
+    for (int k = 0; k < 6; k++) {
+        if (thr.therm[k] > 124u) return false;
+        if (thr.therm[k] >= 1u) validCnt++;
+    }
+    return validCnt > 0u;
+}
+
 /* MCU Mailbox + VRAM/Pool telemetry snapshot (gf_debugfs.c:638-751, misc.dis:0x7c0..0xed0) */
 static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
@@ -5769,67 +5797,115 @@ static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
 
             if (allowMailbox) {
                 static ls_drm_sensors_v1 sCache {};
-                ls_gf_therm thr {};
-                ls_gf_get_hw_therm(mmio, &thr);
-                if (thr.therm[0] > 0u && thr.therm[0] < 130u) {
-                    for (int k = 0; k < 6; k++) {
-                        sCache.therm[k]     = thr.therm[k];
-                        sCache.therm_max[k] = thr.therm_max_recorded[k];
+                static bool sCacheInit = false;
+                static uint64_t sNextPollNs = 0ULL;
+
+                const uint64_t nowNs = k_now_ns();
+                if (!sCacheInit || nowNs >= sNextPollNs) {
+                    ls_gf_therm thr {};
+                    ls_gf_voltage vol {};
+                    ls_gf_module_clk clk {};
+                    uint32_t rpm = 0u;
+                    int rcThr = ls_gf_query_hw_therm(mmio, &thr);
+                    int rcFan = -1, rcVol = -1, rcClk = -1;
+
+                    /* If the first MCU telemetry query timed out (rc == -1), short-circuit
+                     * remaining 0x*2 queries instead of blocking for 4x 350 ms under gMailboxLock. */
+                    if (rcThr != -1) {
+                        rcFan = ls_gf_query_hw_therm_fan_speed(mmio, &rpm);
+                        rcVol = ls_gf_query_hw_voltage(mmio, &vol);
+                        rcClk = ls_gf_query_hw_clk(mmio, &clk);
                     }
-                    sCache.hit_high_temp = thr.hit_high_temp_range;
-                    sCache.valid_mask |= LS_SENSOR_VALID_THERM;
+
+                    ls_drm_sensors_v1 nextCache {};
+                    bool anyOk = false;
+
+                    if (rcThr == 0 && lsdrm_therm_is_valid(thr)) {
+                        for (int k = 0; k < 6; k++) {
+                            nextCache.therm[k]     = thr.therm[k];
+                            nextCache.therm_max[k] = (thr.therm_max_recorded[k] <= 124u)
+                                                   ? thr.therm_max_recorded[k] : 0u;
+                        }
+                        nextCache.hit_high_temp = thr.hit_high_temp_range;
+                        nextCache.valid_mask   |= LS_SENSOR_VALID_THERM;
+                        anyOk = true;
+                    }
+
+                    if (rcFan == 0 && rpm <= 15000u) {
+                        nextCache.fan_rpm     = rpm;
+                        nextCache.valid_mask |= LS_SENSOR_VALID_FAN;
+                        anyOk = true;
+                    }
+
+                    const bool volOk = (rcVol == 0) &&
+                        vol.engine_voltage <= 2500u && vol.soc_voltage <= 2500u &&
+                        (vol.engine_voltage >= 100u || vol.soc_voltage >= 100u);
+                    const bool pwrOk = (rcVol == 0) &&
+                        vol.total_power <= 600u && vol.engine_power <= 600u && vol.mem_power <= 600u &&
+                        (vol.total_power > 0u || vol.engine_power > 0u || vol.mem_power > 0u);
+                    if (volOk) {
+                        nextCache.engine_voltage_mv = vol.engine_voltage;
+                        nextCache.soc_voltage_mv    = vol.soc_voltage;
+                        nextCache.valid_mask       |= LS_SENSOR_VALID_VOLTAGE;
+                        anyOk = true;
+                    }
+                    if (pwrOk) {
+                        nextCache.total_power_w  = vol.total_power;
+                        nextCache.engine_power_w = vol.engine_power;
+                        nextCache.mem_power_w    = vol.mem_power;
+                        nextCache.valid_mask    |= LS_SENSOR_VALID_POWER;
+                        anyOk = true;
+                    }
+
+                    const bool clkOk = (rcClk == 0) &&
+                        clk.cgm_clk <= 5000u && clk.gl2_clk <= 5000u &&
+                        clk.gpc_clk <= 5000u && clk.mhb_clk <= 5000u &&
+                        clk.vdd0_clk <= 5000u && clk.vdd1_clk <= 5000u &&
+                        clk.vem_clk <= 5000u &&
+                        (clk.gpc_clk > 0u || clk.cgm_clk > 0u || clk.mhb_clk > 0u);
+                    if (clkOk) {
+                        nextCache.cgm_clk_mhz  = clk.cgm_clk;
+                        nextCache.gl2_clk_mhz  = clk.gl2_clk;
+                        nextCache.gpc_clk_mhz  = clk.gpc_clk;
+                        nextCache.vdd0_clk_mhz = clk.vdd0_clk;
+                        nextCache.vdd1_clk_mhz = clk.vdd1_clk;
+                        nextCache.vem_clk_mhz  = clk.vem_clk;
+                        nextCache.mhb_clk_mhz  = clk.mhb_clk;
+                        nextCache.valid_mask  |= LS_SENSOR_VALID_CLK;
+                        anyOk = true;
+                    }
+
+                    const bool mcuStalled = (!anyOk && rcThr == -1);
+                    if (mcuStalled) {
+                        nextCache.valid_mask |= LS_SENSOR_FLAG_MCU_TIMEOUT;
+                    }
+                    sCache      = nextCache;
+                    sCacheInit  = true;
+                    sNextPollNs = k_now_ns() + (mcuStalled ? 5000000000ULL : 250000000ULL);
                 }
+
                 if (sCache.valid_mask & LS_SENSOR_VALID_THERM) {
                     for (int k = 0; k < 6; k++) {
                         s.therm[k]     = sCache.therm[k];
                         s.therm_max[k] = sCache.therm_max[k];
                     }
                     s.hit_high_temp = sCache.hit_high_temp;
-                    s.valid_mask |= LS_SENSOR_VALID_THERM;
-                }
-
-                uint32_t rpm = 0;
-                ls_gf_get_hw_therm_fan_speed(mmio, &rpm);
-                if (rpm > 0u && rpm < 15000u) {
-                    sCache.fan_rpm = rpm;
-                    sCache.valid_mask |= LS_SENSOR_VALID_FAN;
+                    s.valid_mask   |= LS_SENSOR_VALID_THERM;
                 }
                 if (sCache.valid_mask & LS_SENSOR_VALID_FAN) {
-                    s.fan_rpm = sCache.fan_rpm;
+                    s.fan_rpm     = sCache.fan_rpm;
                     s.valid_mask |= LS_SENSOR_VALID_FAN;
                 }
-
-                ls_gf_voltage vol {};
-                ls_gf_get_hw_voltage(mmio, &vol);
-                if (vol.engine_voltage > 100u && vol.engine_voltage < 3000u &&
-                    vol.total_power < 1500u) {
-                    sCache.engine_voltage_mv = vol.engine_voltage;
-                    sCache.soc_voltage_mv    = vol.soc_voltage;
-                    sCache.total_power_w     = vol.total_power;
-                    sCache.engine_power_w    = vol.engine_power;
-                    sCache.mem_power_w       = vol.mem_power;
-                    sCache.valid_mask |= LS_SENSOR_VALID_POWER;
-                }
-                if (sCache.valid_mask & LS_SENSOR_VALID_POWER) {
+                if (sCache.valid_mask & LS_SENSOR_VALID_VOLTAGE) {
                     s.engine_voltage_mv = sCache.engine_voltage_mv;
                     s.soc_voltage_mv    = sCache.soc_voltage_mv;
-                    s.total_power_w     = sCache.total_power_w;
-                    s.engine_power_w    = sCache.engine_power_w;
-                    s.mem_power_w       = sCache.mem_power_w;
-                    s.valid_mask |= LS_SENSOR_VALID_POWER;
+                    s.valid_mask       |= LS_SENSOR_VALID_VOLTAGE;
                 }
-
-                ls_gf_module_clk clk {};
-                ls_gf_get_hw_clk(mmio, &clk);
-                if (clk.gpc_clk > 50u && clk.gpc_clk < 5000u) {
-                    sCache.cgm_clk_mhz  = clk.cgm_clk;
-                    sCache.gl2_clk_mhz  = clk.gl2_clk;
-                    sCache.gpc_clk_mhz  = clk.gpc_clk;
-                    sCache.vdd0_clk_mhz = clk.vdd0_clk;
-                    sCache.vdd1_clk_mhz = clk.vdd1_clk;
-                    sCache.vem_clk_mhz  = clk.vem_clk;
-                    sCache.mhb_clk_mhz  = clk.mhb_clk;
-                    sCache.valid_mask |= LS_SENSOR_VALID_CLK;
+                if (sCache.valid_mask & LS_SENSOR_VALID_POWER) {
+                    s.total_power_w  = sCache.total_power_w;
+                    s.engine_power_w = sCache.engine_power_w;
+                    s.mem_power_w    = sCache.mem_power_w;
+                    s.valid_mask    |= LS_SENSOR_VALID_POWER;
                 }
                 if (sCache.valid_mask & LS_SENSOR_VALID_CLK) {
                     s.cgm_clk_mhz  = sCache.cgm_clk_mhz;
@@ -5839,7 +5915,10 @@ static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
                     s.vdd1_clk_mhz = sCache.vdd1_clk_mhz;
                     s.vem_clk_mhz  = sCache.vem_clk_mhz;
                     s.mhb_clk_mhz  = sCache.mhb_clk_mhz;
-                    s.valid_mask |= LS_SENSOR_VALID_CLK;
+                    s.valid_mask  |= LS_SENSOR_VALID_CLK;
+                }
+                if (sCache.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) {
+                    s.valid_mask |= LS_SENSOR_FLAG_MCU_TIMEOUT;
                 }
             }
         }

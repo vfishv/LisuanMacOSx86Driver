@@ -66,6 +66,7 @@ static uint64_t g_ws_diag_last_flush = 0;
 static uint64_t g_ws_diag_scanout_ok = 0;
 static uint64_t g_ws_diag_vram_skip = 0;
 static uint64_t g_ws_diag_surfin_skip = 0;
+static uint64_t g_ws_diag_surfin_seed_skip = 0;
 static uint32_t g_ws_diag_count = 0;
 static uint32_t g_ws_diag_in_count = 0;
 static nvmtl_ws_diag_slot g_ws_diag_slots[NVMTL_WS_DIAG_SLOTS];
@@ -86,6 +87,7 @@ static int nvmtl_ws_diag_active(void) {
             g_ws_diag_scanout_ok = 0;
             g_ws_diag_vram_skip = 0;
             g_ws_diag_surfin_skip = 0;
+            g_ws_diag_surfin_seed_skip = 0;
             g_ws_diag_count = 0;
             g_ws_diag_in_count = 0;
             g_ws_diag_last_flush = now;
@@ -115,8 +117,8 @@ static void nvmtl_ws_diag_flush_locked(uint64_t now) {
                 (double)s->total_copy_us / 1000.0,
                 s->hits ? ((double)s->total_copy_us / 1000.0 / (double)s->hits) : 0.0);
     }
-    fprintf(fp, "# WindowServer SurfaceIn Diagnostic (vram_skip=%llu, buckets=%u)\n",
-            (unsigned long long)g_ws_diag_surfin_skip, g_ws_diag_in_count);
+    fprintf(fp, "# WindowServer SurfaceIn Diagnostic (vram_skip=%llu, seed_skip=%llu, buckets=%u)\n",
+            (unsigned long long)g_ws_diag_surfin_skip, (unsigned long long)g_ws_diag_surfin_seed_skip, g_ws_diag_in_count);
     for (uint32_t i = 0; i < g_ws_diag_in_count; i++) {
         const nvmtl_ws_surfin_slot *s = &g_ws_diag_in_slots[i];
         fprintf(fp, "  [in %2u] %ux%u bpp=%u pl=%u vramOn=%u row=%zu tight=%zu(eq=%u) sid=%u hits=%llu bytes=%.1fMB lock=%.1fms(avg=%.2fms) upload=%.1fms(avg=%.2fms)\n",
@@ -186,6 +188,13 @@ static void nvmtl_ws_diag_note_surfin_skip(void) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_ws_diag_lock);
     g_ws_diag_surfin_skip++;
+    nvmtl_ws_diag_flush_locked(now);
+    os_unfair_lock_unlock(&g_ws_diag_lock);
+}
+static void nvmtl_ws_diag_note_surfin_seed_skip(void) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_ws_diag_lock);
+    g_ws_diag_surfin_seed_skip++;
     nvmtl_ws_diag_flush_locked(now);
     os_unfair_lock_unlock(&g_ws_diag_lock);
 }
@@ -994,10 +1003,12 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part);
     // nvmtl_vk_submit_begin. Close the parts to new ahead submissions first, then drain any in-progress
     // ahead submission on remaining parts so its fence and gsub_inflight slot are always reaped cleanly.
     NSArray *retireParts = nil;
+    NSArray *unsealedSigs = nil;
     @synchronized ([NVMTLCommandBuffer class]) {
         _partsRetiring = YES;
         if (_nextPart < _parts.count)
             retireParts = [_parts subarrayWithRange:NSMakeRange(_nextPart, _parts.count - _nextPart)];
+        if (_g79Sig.count) { unsealedSigs = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
     }
     for (id obj in retireParts) {
         if ([obj isKindOfClass:[NVMTLSubmissionPart class]])
@@ -1067,6 +1078,42 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part);
     [_surfOverwrites removeAllObjects]; _surfOverwrites = nil;
     if (!error) nvmtl_res2_cb_done(self);
     [self nvmtlReleaseCapacity];
+    // On real Apple Metal, a command buffer that completes with an error still advances any encoded
+    // MTLSharedEvent signals so CPU pollers (e.g. Blender MTLStorageBuf::read() spinning on
+    // signaledValue during Box Select) and downstream waiters never deadlock forever when a submit
+    // fails under transient VRAM pressure (ENOMEM) or device loss.
+    if (error) {
+        for (id obj in retireParts) {
+            if (![obj isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+            NVMTLSubmissionPart *p = (NVMTLSubmissionPart *)obj;
+            if (p->signalEvent && [p->signalEvent respondsToSelector:@selector(setSignaledValue:)]) {
+                uint64_t cur = [p->signalEvent respondsToSelector:@selector(signaledValue)]
+                    ? ((uint64_t(*)(id,SEL))objc_msgSend)(p->signalEvent, @selector(signaledValue)) : 0;
+                if (p->value > cur)
+                    ((void(*)(id,SEL,uint64_t))objc_msgSend)(p->signalEvent, @selector(setSignaledValue:), p->value);
+            }
+            for (NSArray *s in p->signals) {
+                id ev = s[0];
+                uint64_t sv = [s[1] unsignedLongLongValue];
+                if (ev && [ev respondsToSelector:@selector(setSignaledValue:)]) {
+                    uint64_t cur = [ev respondsToSelector:@selector(signaledValue)]
+                        ? ((uint64_t(*)(id,SEL))objc_msgSend)(ev, @selector(signaledValue)) : 0;
+                    if (sv > cur)
+                        ((void(*)(id,SEL,uint64_t))objc_msgSend)(ev, @selector(setSignaledValue:), sv);
+                }
+            }
+        }
+        for (NSArray *s in unsealedSigs) {
+            id ev = s[0];
+            uint64_t sv = [s[1] unsignedLongLongValue];
+            if (ev && [ev respondsToSelector:@selector(setSignaledValue:)]) {
+                uint64_t cur = [ev respondsToSelector:@selector(signaledValue)]
+                    ? ((uint64_t(*)(id,SEL))objc_msgSend)(ev, @selector(signaledValue)) : 0;
+                if (sv > cur)
+                    ((void(*)(id,SEL,uint64_t))objc_msgSend)(ev, @selector(setSignaledValue:), sv);
+            }
+        }
+    }
 }
 - (void)nvmtlFinishCallbacks {
     if (nvmtl_cbt_on() && _cbtSeq)

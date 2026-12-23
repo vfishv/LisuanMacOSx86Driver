@@ -12,12 +12,14 @@ extern "C" {
 
 #define LS_DRM_SENSORS_ABI_VERSION 1u
 
-#define LS_SENSOR_VALID_THERM   (1u << 0)
-#define LS_SENSOR_VALID_FAN     (1u << 1)
-#define LS_SENSOR_VALID_POWER   (1u << 2)
-#define LS_SENSOR_VALID_CLK     (1u << 3)
-#define LS_SENSOR_VALID_FM      (1u << 4)
-#define LS_SENSOR_VALID_POOL    (1u << 5)
+#define LS_SENSOR_VALID_THERM      (1u << 0)
+#define LS_SENSOR_VALID_FAN        (1u << 1)
+#define LS_SENSOR_VALID_POWER      (1u << 2)
+#define LS_SENSOR_VALID_CLK        (1u << 3)
+#define LS_SENSOR_VALID_FM         (1u << 4)
+#define LS_SENSOR_VALID_POOL       (1u << 5)
+#define LS_SENSOR_VALID_VOLTAGE    (1u << 6) /* valid engine/soc voltage (mV), even if power==0W */
+#define LS_SENSOR_FLAG_MCU_TIMEOUT (1u << 7) /* MCU 0x*2 sensor mailbox timed out (in backoff) */
 
 typedef struct ls_drm_sensors_v1 {
     uint32_t version;              /* LS_DRM_SENSORS_ABI_VERSION (1) */

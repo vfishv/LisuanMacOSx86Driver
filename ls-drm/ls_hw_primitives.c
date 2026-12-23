@@ -386,11 +386,13 @@ static int mbox_query_wait(uint8_t *mmio, uint32_t cmd) {
     w32(mmio, 0x22e004u, 0xffu);
     w32(mmio, 0x22e080u, 0x1u);
     uint32_t tries = 0x15eu; /* 350 ms max, matching misc.dis */
-    while (r32(mmio, 0x22e004u) != 0u) {
+    for (;;) {
+        uint32_t st = r32(mmio, 0x22e004u) & 0xffu;
+        if (st == 0u) return 0;
+        if (st == 1u) return -2; /* fast-fail on MCU reject (status == 1) */
         if (g_ops.msleep) g_ops.msleep(1u);
         if (--tries == 0u) return -1;
     }
-    return 0;
 }
 
 /* misc.dis:0x0e80 */
@@ -430,13 +432,14 @@ int ls_gf_parse_fm_version(uint8_t *mmio, uint8_t *major, uint8_t *minor, uint8_
 }
 
 /* misc.dis:0x07c0 */
-void ls_gf_get_hw_clk(uint8_t *mmio, ls_gf_module_clk *out) {
-    if (!mmio) return;
+int ls_gf_query_hw_clk(uint8_t *mmio, ls_gf_module_clk *out) {
+    if (!mmio) return -1;
     ls_gf_module_clk tmp;
     memset(&tmp, 0, sizeof(tmp));
-    if (mbox_query_wait(mmio, 0x80042u) != 0) {
+    int rc = mbox_query_wait(mmio, 0x80042u);
+    if (rc != 0) {
         if (out) memset(out, 0, sizeof(*out));
-        return;
+        return rc;
     }
     tmp.cgm_clk  = r32(mmio, 0x22e008u);
     tmp.gl2_clk  = r32(mmio, 0x22e014u);
@@ -446,16 +449,22 @@ void ls_gf_get_hw_clk(uint8_t *mmio, ls_gf_module_clk *out) {
     tmp.vem_clk  = r32(mmio, 0x22e044u);
     tmp.mhb_clk  = r32(mmio, 0x22e050u);
     if (out) memcpy(out, &tmp, sizeof(tmp));
+    return 0;
+}
+
+void ls_gf_get_hw_clk(uint8_t *mmio, ls_gf_module_clk *out) {
+    (void)ls_gf_query_hw_clk(mmio, out);
 }
 
 /* misc.dis:0x0920 */
-void ls_gf_get_hw_voltage(uint8_t *mmio, ls_gf_voltage *out) {
-    if (!mmio) return;
+int ls_gf_query_hw_voltage(uint8_t *mmio, ls_gf_voltage *out) {
+    if (!mmio) return -1;
     ls_gf_voltage tmp;
     memset(&tmp, 0, sizeof(tmp));
-    if (mbox_query_wait(mmio, 0x80082u) != 0) {
+    int rc = mbox_query_wait(mmio, 0x80082u);
+    if (rc != 0) {
         if (out) memset(out, 0, sizeof(*out));
-        return;
+        return rc;
     }
     tmp.engine_voltage = r32(mmio, 0x22e008u);
     tmp.soc_voltage    = r32(mmio, 0x22e00cu);
@@ -463,32 +472,47 @@ void ls_gf_get_hw_voltage(uint8_t *mmio, ls_gf_voltage *out) {
     tmp.engine_power   = r32(mmio, 0x22e014u);
     tmp.mem_power      = r32(mmio, 0x22e018u);
     if (out) memcpy(out, &tmp, sizeof(tmp));
+    return 0;
+}
+
+void ls_gf_get_hw_voltage(uint8_t *mmio, ls_gf_voltage *out) {
+    (void)ls_gf_query_hw_voltage(mmio, out);
 }
 
 /* misc.dis:0x0af0 */
-void ls_gf_get_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out) {
-    if (!mmio) return;
+int ls_gf_query_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out) {
+    if (!mmio) return -1;
     uint8_t maj = 0, min = 0, pat = 0;
     uint32_t rpm = 0;
+    int rc = -2;
     if (ls_gf_parse_fm_version(mmio, &maj, &min, &pat) == 0 && maj > 1u) {
-        if (mbox_query_wait(mmio, 0x80102u) == 0) {
+        rc = mbox_query_wait(mmio, 0x80102u);
+        if (rc == 0) {
             rpm = r32(mmio, 0x22e008u);
         }
     }
     if (speed_out) *speed_out = rpm;
+    return rc;
+}
+
+void ls_gf_get_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out) {
+    (void)ls_gf_query_hw_therm_fan_speed(mmio, speed_out);
 }
 
 /* misc.dis:0x0c80 */
-void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
-    if (!mmio) return;
+int ls_gf_query_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
+    if (!mmio) return -1;
     ls_gf_therm tmp;
     memset(&tmp, 0, sizeof(tmp));
     uint8_t maj = 0, min = 0, pat = 0;
     ls_gf_parse_fm_version(mmio, &maj, &min, &pat);
-    if (mbox_query_wait(mmio, 0x80002u) == 0) {
-        for (int i = 0; i < 6; i++) {
-            tmp.therm[i] = r32(mmio, 0x22e008u + (uint32_t)i * 4u) >> 10;
-        }
+    int rc = mbox_query_wait(mmio, 0x80002u);
+    if (rc != 0) {
+        if (out) memset(out, 0, sizeof(*out));
+        return rc;
+    }
+    for (int i = 0; i < 6; i++) {
+        tmp.therm[i] = r32(mmio, 0x22e008u + (uint32_t)i * 4u) >> 10;
     }
     if (maj > 1u && mbox_query_wait(mmio, 0x80402u) == 0) {
         for (int i = 0; i < 6; i++) {
@@ -497,16 +521,22 @@ void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
         tmp.hit_high_temp_range = r32(mmio, 0x22e020u);
     }
     if (out) memcpy(out, &tmp, sizeof(tmp));
+    return 0;
+}
+
+void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
+    (void)ls_gf_query_hw_therm(mmio, out);
 }
 
 /* Lightweight single-mailbox current max die temperature (deg C) across 6 sensors */
 int ls_gf_get_hw_max_temp_c(uint8_t *mmio, uint32_t *max_temp_c_out) {
     if (!mmio || !max_temp_c_out) return -22;
-    if (mbox_query_wait(mmio, 0x80002u) != 0) return -1;
+    int rc = mbox_query_wait(mmio, 0x80002u);
+    if (rc != 0) return rc;
     uint32_t mx = 0u;
     for (int i = 0; i < 6; i++) {
         uint32_t tc = r32(mmio, 0x22e008u + (uint32_t)i * 4u) >> 10;
-        if (tc > mx && tc < 150u) mx = tc;
+        if (tc >= 1u && tc <= 124u && tc > mx) mx = tc;
     }
     *max_temp_c_out = mx;
     return 0;

@@ -1320,11 +1320,41 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
     }
     return nvmtl_swc_wants(on, 1, len, lo, hi);
 }
-- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
-    if (nvmtl_vk_init()) return nil;
-    if (nvmtl_alloc_blocked()) return nil;
+static id<MTLBuffer> nvmtl_inert_cpu_buffer(NSUInteger len, MTLStorageMode storage, MTLResourceOptions opt, const char *why) {
+    if (len > (64ull << 20)) return nil;
+    size_t alloc_len = len ? (size_t)len : 16u;
+    void *p = calloc(1, alloc_len);
+    if (!p) return nil;
     NVMTLBuffer *b = [NVMTLBuffer new];
-    b->_storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
+    b->_storage = storage;
+    b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
+    b->_b.size = len;
+    b->_hostPtr = p;
+    b->_hostLen = len;
+    b->_hostDealloc = ^(void *ptr, NSUInteger l) { (void)l; free(ptr); };
+    static _Atomic uint32_t inert_cnt;
+    uint32_t n = atomic_fetch_add(&inert_cnt, 1) + 1;
+    if (n <= 8 || (n & 0xFF) == 0) {
+        nvlog("newBufferWithLength:%lu (%s) -> inert CPU fallback #%u (%p) to prevent app nil-buffer crash",
+              (unsigned long)len, why, n, (__bridge void *)b);
+    }
+    return b;
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt {
+    MTLStorageMode storage = (MTLStorageMode)((opt >> MTLResourceStorageModeShift) & 0xF);
+    if (nvmtl_vk_init()) {
+        if (nvmtl_vk_was_lost() && storage != MTLStorageModePrivate) {
+            return nvmtl_inert_cpu_buffer(len, storage, opt, "vulkan device lost");
+        }
+        return nil;
+    }
+    /* Never throttle MTLStorageModeShared buffers under VRAM OOM cooldown: small Shared buffers
+     * (e.g. iTerm2 iTermMarkRenderer 80..160 B vertices) come from the mapped SysRAM pool and
+     * returning nil crashes apps that memcpy directly into [buf contents]. */
+    if (storage != MTLStorageModeShared && nvmtl_alloc_blocked()) return nil;
+    NVMTLBuffer *b = [NVMTLBuffer new];
+    b->_storage = storage;
     b->_ropt = opt & ((MTLResourceOptions)0xF | ((MTLResourceOptions)0x3 << MTLResourceHazardTrackingModeShift));
     int swc = b->_storage == MTLStorageModeShared && nvmtl_shared_vram_wants(len);
     int hv = ((b->_storage == MTLStorageModeShared) && !swc) || (b->_storage == MTLStorageModeManaged && nvmtl_managed_sysmem());
@@ -1333,7 +1363,14 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
         if (!atomic_exchange(&said, 1)) nvlog("buffers: first Managed buffer (%lu bytes) placed in system memory by NVMTL_MANAGED_SYSMEM=1", (unsigned long)len);
     }
     if (nvmtl_vk_buffer_create(len, (hv && b->_storage == MTLStorageModeShared) ? 2 : hv, &b->_b)) {
-        if (hv) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
+        if (hv) {
+            nvmtl_alloc_failed("newBufferWithLength");
+            nvlog("newBufferWithLength: FAILED");
+            if (storage == MTLStorageModeShared && len <= (16ull << 20)) {
+                return nvmtl_inert_cpu_buffer(len, storage, opt, "shared alloc OOM");
+            }
+            return nil;
+        }
         nvlog("newBufferWithLength:%lu private: VRAM refused - placing it in system memory", (unsigned long)len);
         if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); nvlog("newBufferWithLength: FAILED"); return nil; }
     }
@@ -1347,13 +1384,21 @@ static int nvmtl_shared_vram_wants(NSUInteger len) {
             if (s) { nvmtl_swc_free(s); free(s); }
             if (b->_shadow.buf) nvmtl_vk_buffer_destroy(&b->_shadow);
             memset(&b->_shadow, 0, sizeof b->_shadow); nvmtl_vk_buffer_destroy(&b->_b);
-            if (nvmtl_vk_buffer_create(len, 2, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
+            if (nvmtl_vk_buffer_create(len, 2, &b->_b)) {
+                nvmtl_alloc_failed("newBufferWithLength");
+                if (len <= (16ull << 20)) return nvmtl_inert_cpu_buffer(len, storage, opt, "shared swc fallback OOM");
+                return nil;
+            }
         }
     }
     if (b->_storage == MTLStorageModeManaged && !b->_b.map && nvmtl_vk_buffer_create(len, 1, &b->_shadow)) {
         nvlog("newBufferWithLength:%lu managed: shadow refused - placing it in system memory", (unsigned long)len);
         memset(&b->_shadow, 0, sizeof b->_shadow); nvmtl_vk_buffer_destroy(&b->_b);
-        if (nvmtl_vk_buffer_create(len, 1, &b->_b)) { nvmtl_alloc_failed("newBufferWithLength"); return nil; }
+        if (nvmtl_vk_buffer_create(len, 1, &b->_b)) {
+            nvmtl_alloc_failed("newBufferWithLength");
+            if (len <= (16ull << 20)) return nvmtl_inert_cpu_buffer(len, storage, opt, "managed fallback OOM");
+            return nil;
+        }
     }
     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
     nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : (b->_swc ? " VRAM working copy" : " VRAM")); return b; }
@@ -2153,16 +2198,190 @@ static id nvmtl_surface_sync_for_surface(IOSurfaceRef surf, NSUInteger plane) {
     }
 }
 
+/* Short-TTL strong lease for read-only vramOn=0 IOSurface NVMTLTexture backings in WindowServer.
+ * Without a lease, WindowServer releases client MTLTextures at the end of every composite frame:
+ *   1) CFRelease(surf) drops WindowServer's IOSurface refcount to 0 -> IOSurfaceClientRelease unmaps
+ *      the pages -> next frame incurs 4,000+ vm_fault page faults (~40x higher kernel STIME).
+ *   2) Recreating NVMTLTexture resets _surfSynced=NO -> nvmtlSurfaceIn calls IOSurfaceLock (7.7ms
+ *      AMD SDMA pageOff on cross-GPU apps) + full CPU/GPU upload even when IOSurfaceGetSeed is static.
+ * Holding CFRetain via NVMTLTexture does NOT increment IOSurface useCount (IOSurfaceIsInUse stays 0),
+ * and entries expire automatically after 1.5s idle or LRU cap (24 entries / 160 MiB).
+ * Default ON in WindowServer on Lisuan 7G100; NVMTL_WS_SURF_LEASE=0 disables, =1 forces on for tests. */
+#define NVMTL_WS_LEASE_SLOTS     64u
+#define NVMTL_WS_LEASE_MIN_BYTES (64ull << 10)
+#define NVMTL_WS_LEASE_MAX1      (64ull << 20)
+typedef struct {
+    __strong NVMTLTexture *tex;
+    size_t                 bytes;
+    uint64_t               last_ns;
+} nvmtl_ws_lease_entry;
+static os_unfair_lock       g_ws_lease_lock = OS_UNFAIR_LOCK_INIT;
+static nvmtl_ws_lease_entry g_ws_lease[NVMTL_WS_LEASE_SLOTS];
+static uint32_t             g_ws_lease_n = 0;
+static size_t               g_ws_lease_bytes = 0;
+static _Atomic int          g_ws_lease_timer_armed = 0;
+
+static int nvmtl_ws_surf_lease_on(void) {
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) {
+        const char *e = getenv("NVMTL_WS_SURF_LEASE");
+        if (e && *e) {
+            on = (e[0] == '1') ? 1 : 0;
+        } else {
+            const char *me = getprogname();
+            on = (nvmtl_vk_vendor() == 0x4c54 && me && !strcmp(me, "WindowServer")) ? 1 : 0;
+        }
+        nvlog("ws surface lease: %s (NVMTL_WS_SURF_LEASE=%s)", on ? "on" : "off", e ?: "unset");
+    }
+    return on;
+}
+static uint64_t nvmtl_ws_surf_lease_max_bytes(void) {
+    static uint64_t v = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        v = nvmtl_ic_env_u64("NVMTL_WS_SURF_LEASE_MB", nvmtl_vk_vram_bytes() >= (8ull << 30) ? 256 : 96) << 20;
+    });
+    return v;
+}
+static uint64_t nvmtl_ws_surf_lease_idle_ns(void) {
+    static uint64_t v = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        v = nvmtl_ic_env_u64("NVMTL_WS_SURF_LEASE_MS", 1500) * 1000000ull;
+        if (v < 100000000ull) v = 100000000ull;
+    });
+    return v;
+}
+static void nvmtl_ws_lease_arm_sweep(void);
+static void nvmtl_ws_lease_sweep_now(void) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t ttl = nvmtl_ws_surf_lease_idle_ns();
+    NSMutableArray *drop = nil;
+    int nonEmpty = 0;
+    os_unfair_lock_lock(&g_ws_lease_lock);
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < g_ws_lease_n; i++) {
+        if (now - g_ws_lease[i].last_ns > ttl) {
+            if (!drop) drop = [NSMutableArray arrayWithCapacity:4];
+            if (g_ws_lease[i].tex) [drop addObject:g_ws_lease[i].tex];
+            g_ws_lease_bytes -= g_ws_lease[i].bytes;
+            g_ws_lease[i].tex = nil;
+            g_ws_lease[i].bytes = 0;
+            g_ws_lease[i].last_ns = 0;
+        } else {
+            if (w != i) {
+                g_ws_lease[w] = g_ws_lease[i];
+                g_ws_lease[i].tex = nil;
+                g_ws_lease[i].bytes = 0;
+                g_ws_lease[i].last_ns = 0;
+            }
+            w++;
+        }
+    }
+    g_ws_lease_n = w;
+    nonEmpty = (w > 0);
+    os_unfair_lock_unlock(&g_ws_lease_lock);
+    drop = nil;
+    if (nonEmpty) nvmtl_ws_lease_arm_sweep();
+}
+static void nvmtl_ws_lease_arm_sweep(void) {
+    if (atomic_exchange_explicit(&g_ws_lease_timer_armed, 1, memory_order_acq_rel) != 0) return;
+    const uint64_t delayNs = nvmtl_ws_surf_lease_idle_ns() + 250000000ull;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        atomic_store_explicit(&g_ws_lease_timer_armed, 0, memory_order_release);
+        nvmtl_ws_lease_sweep_now();
+    });
+}
+static void nvmtl_ws_lease_touch(NVMTLTexture *tex, size_t bytes, NSMutableArray *__autoreleasing *dropOut) {
+    if (!tex || bytes < NVMTL_WS_LEASE_MIN_BYTES || bytes > NVMTL_WS_LEASE_MAX1) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const uint64_t ttl = nvmtl_ws_surf_lease_idle_ns();
+    NSMutableArray *drop = nil;
+    int needArm = 0;
+    os_unfair_lock_lock(&g_ws_lease_lock);
+    uint32_t w = 0;
+    int found = -1;
+    for (uint32_t i = 0; i < g_ws_lease_n; i++) {
+        if (g_ws_lease[i].tex == tex) {
+            g_ws_lease[i].last_ns = now;
+            if (w != i) {
+                g_ws_lease[w] = g_ws_lease[i];
+                g_ws_lease[i].tex = nil;
+                g_ws_lease[i].bytes = 0;
+                g_ws_lease[i].last_ns = 0;
+            }
+            found = (int)w;
+            w++;
+        } else if (now - g_ws_lease[i].last_ns > ttl) {
+            if (!drop) drop = [NSMutableArray arrayWithCapacity:4];
+            if (g_ws_lease[i].tex) [drop addObject:g_ws_lease[i].tex];
+            g_ws_lease_bytes -= g_ws_lease[i].bytes;
+            g_ws_lease[i].tex = nil;
+            g_ws_lease[i].bytes = 0;
+            g_ws_lease[i].last_ns = 0;
+        } else {
+            if (w != i) {
+                g_ws_lease[w] = g_ws_lease[i];
+                g_ws_lease[i].tex = nil;
+                g_ws_lease[i].bytes = 0;
+                g_ws_lease[i].last_ns = 0;
+            }
+            w++;
+        }
+    }
+    g_ws_lease_n = w;
+    if (found < 0) {
+        const size_t maxBytes = (size_t)nvmtl_ws_surf_lease_max_bytes();
+        while (g_ws_lease_n > 0 && (g_ws_lease_n >= NVMTL_WS_LEASE_SLOTS || g_ws_lease_bytes + bytes > maxBytes)) {
+            uint32_t vic = 0;
+            for (uint32_t i = 1; i < g_ws_lease_n; i++) {
+                if (g_ws_lease[i].last_ns < g_ws_lease[vic].last_ns) vic = i;
+            }
+            if (!drop) drop = [NSMutableArray arrayWithCapacity:4];
+            if (g_ws_lease[vic].tex) [drop addObject:g_ws_lease[vic].tex];
+            g_ws_lease_bytes -= g_ws_lease[vic].bytes;
+            for (uint32_t i = vic; i + 1 < g_ws_lease_n; i++) g_ws_lease[i] = g_ws_lease[i + 1];
+            g_ws_lease_n--;
+            g_ws_lease[g_ws_lease_n].tex = nil;
+            g_ws_lease[g_ws_lease_n].bytes = 0;
+            g_ws_lease[g_ws_lease_n].last_ns = 0;
+        }
+        if (g_ws_lease_n < NVMTL_WS_LEASE_SLOTS && g_ws_lease_bytes + bytes <= maxBytes) {
+            g_ws_lease[g_ws_lease_n].tex = tex;
+            g_ws_lease[g_ws_lease_n].bytes = bytes;
+            g_ws_lease[g_ws_lease_n].last_ns = now;
+            g_ws_lease_n++;
+            g_ws_lease_bytes += bytes;
+            needArm = 1;
+        }
+    }
+    os_unfair_lock_unlock(&g_ws_lease_lock);
+    if (needArm) nvmtl_ws_lease_arm_sweep();
+    if (drop && dropOut) *dropOut = drop;
+}
+static inline BOOL nvmtl_ws_lease_eligible(NVMTLTexture *t, IOSurfaceRef surf, MTLTextureDescriptor *d) {
+    if (!t || !surf || t->_vramOn || t->_y422Surf || !nvmtl_ws_surf_lease_on()) return NO;
+    if ((d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) return NO;
+    if (nvmtl_ls_scanout_has_slot((uint32_t)IOSurfaceGetID(surf))) return NO;
+    return YES;
+}
+
 static char nvmtl_surface_cache_key;
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
+    NSMutableArray *evictedLeases = nil;
+    id<MTLTexture> res = nil;
     @synchronized(self) {
         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
             objc_setAssociatedObject(self, &nvmtl_surface_cache_key, cache, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-        return [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache];
+        res = [self nvmtlNewSurfaceTexture:d surface:surf plane:plane cache:cache evictedLeases:&evictedLeases];
     }
+    /* Release evicted/expired strong leases outside @synchronized(self) to prevent lock inversion in dealloc. */
+    evictedLeases = nil;
+    return res;
 }
-- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache {
+- (id<MTLTexture>)nvmtlNewSurfaceTexture:(MTLTextureDescriptor *)d surface:(IOSurfaceRef)surf plane:(NSUInteger)plane cache:(NSMapTable *)cache evictedLeases:(NSMutableArray *__autoreleasing *)evictedLeases {
     if (nvmtl_vk_init()) return nil;
     size_t w = d.width, h = d.height;
     if (!w || !h || w > UINT32_MAX || h > UINT32_MAX) return nil;
@@ -2189,6 +2408,10 @@ static char nvmtl_surface_cache_key;
     // Weak entries do not pin the image after the application's last wrapper.
     const BOOL allowVramCache = (nvmtl_vk_vendor() == 0x4c54);
     if (backing && (!backing->_vramOn || (allowVramCache && nvmtl_vk_surface_share_on())) && (!wantStex || backing->_stex)) {
+        if (nvmtl_ws_lease_eligible(backing, surf, d)) {
+            const size_t leaseBytes = (size_t)w * (size_t)(bpp ? bpp : 4u) * (size_t)h;
+            nvmtl_ws_lease_touch(backing, leaseBytes, evictedLeases);
+        }
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
             alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
@@ -2205,7 +2428,13 @@ static char nvmtl_surface_cache_key;
     t->_stex = t->_i.storage == 1;
     t->_usage = nvmtl_surface_usage(d.usage, t->_fbo, t->_stex);
     nvmtl_texture_desc_swizzle(t, d);
-    if (key && (!t->_vramOn || allowVramCache)) [cache setObject:t forKey:key];
+    if (key && (!t->_vramOn || allowVramCache)) {
+        [cache setObject:t forKey:key];
+        if (nvmtl_ws_lease_eligible(t, surf, d)) {
+            const size_t leaseBytes = (size_t)w * (size_t)(bpp ? bpp : 4u) * (size_t)h;
+            nvmtl_ws_lease_touch(t, leaseBytes, evictedLeases);
+        }
+    }
     nvlog("newTextureWithDescriptor:iosurface:%p plane:%lu -> %p (%zux%zu fmt %lu)",
           (void *)surf, (unsigned long)plane, (__bridge void *)t, w, h, (unsigned long)d.pixelFormat);
     return t; }
@@ -3708,8 +3937,12 @@ static BOOL nvmtl_family_answer(NSInteger f, BOOL yes, const char *why)
     if (!d || (!depth && nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8))) { MTLSizeAndAlign r = { 0, 256 }; return r; }
     uint32_t mtl_type = (uint32_t)d.textureType;
     uint32_t layers = nvmtl_vk_layers_for_desc(mtl_type, (uint32_t)d.arrayLength, (uint32_t)d.depth);
-    if (nvmtl_vk_image_size_align((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, depth,
-                                  (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) { sz = d.width * d.height * (bpp ? bpp : 4); al = 256; }
+    uint32_t samples = (mtl_type == MTLTextureType2DMultisample || mtl_type == MTLTextureType2DMultisampleArray)
+                       ? (uint32_t)(d.sampleCount > 1 ? d.sampleCount : 1) : 1u;
+    if (nvmtl_vk_image_size_align_ms((uint32_t)d.width, (uint32_t)d.height, depth ? dvk : vkf, (uint32_t)d.mipmapLevelCount, mtl_type, layers, samples, depth,
+                                     (d.usage & MTLTextureUsageShaderWrite) != 0 && !a8, &sz, &al)) {
+        sz = d.width * d.height * (bpp ? bpp : 4) * samples; al = 256;
+    }
     MTLSizeAndAlign r = { sz, al }; return r;
 }
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)d

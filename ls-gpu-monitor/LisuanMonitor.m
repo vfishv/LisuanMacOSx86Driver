@@ -247,7 +247,7 @@ static NSColor *colBannerFaultBg(void) {
 }
 
 static NSColor *colorForTemp(double t) {
-    if (t <= 0)  return colMuted();
+    if (t <= 0 || t >= 125.0) return colMuted();
     if (t < 60)  return colGreen();
     if (t < 78)  return colAmber();
     return colRed();
@@ -609,10 +609,41 @@ static BOOL readSysctlU64OrU32(const char *name, uint64_t *out) {
     return NO;
 }
 
+/* Official PCI Device ID -> Lisuan product SKU mapping (LS_Universial64.inf / UMD name table) */
+static const char *lisuanOfficialModelForDeviceID(uint32_t vendorId, uint32_t deviceId) {
+    if (vendorId != 0x4c54u && vendorId != 0x1fe0u) return NULL;
+    switch (deviceId) {
+        case 0x5001u: return "Lisuan LX ULTRA";
+        case 0x5003u: return "Lisuan LX MAX";
+        case 0x5004u: return "Lisuan LX PRO";
+        case 0x5005u: return "Lisuan LX LITE";
+        case 0x5006u: return "Lisuan LX 7G100";
+        case 0x5000u:
+        case 0x5002u: return "Lisuan 7G100 Series";
+        default:      return NULL;
+    }
+}
+
+static void formatLisuanOfficialModel(uint32_t vendorId, uint32_t deviceId,
+                                      const char *fallback, char *dst, size_t dstLen) {
+    if (!dst || dstLen == 0) return;
+    const char *official = lisuanOfficialModelForDeviceID(vendorId, deviceId);
+    if (official) {
+        strlcpy(dst, official, dstLen);
+    } else if (fallback && fallback[0]) {
+        strlcpy(dst, fallback, dstLen);
+    } else if (vendorId != 0u) {
+        snprintf(dst, dstLen, "Lisuan 7G100 (%04x:%04x)", vendorId, deviceId);
+    } else {
+        strlcpy(dst, "Lisuan 7G100 Series", dstLen);
+    }
+}
+
 static void queryIOKitPCI(GpuSnapshot *snap) {
     snap->pciVendor = 0x4c54;
     snap->pciDevice = 0x5006;
-    strlcpy(snap->gpuModelName, "Lisuan 7G100 Series", sizeof(snap->gpuModelName));
+    formatLisuanOfficialModel(snap->pciVendor, snap->pciDevice, NULL,
+                              snap->gpuModelName, sizeof(snap->gpuModelName));
     strlcpy(snap->pciPath, "PCIe 4c54:5006", sizeof(snap->pciPath));
     snap->pciVramBytes = 0;
     snap->hasOtherGpu = NO;
@@ -639,12 +670,13 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
         if (dev) CFRelease(dev);
         if (cls) CFRelease(cls);
 
-        if (v == 0x4c54 && ((cc >> 16) & 0xffu) == 0x03u) {
+        if ((v == 0x4c54 || v == 0x1fe0) && ((cc >> 16) & 0xffu) == 0x03u) {
             snap->pciVendor = v;
             snap->pciDevice = d;
             char mname[128] = {0};
             readCFModelString(obj, mname, sizeof(mname));
-            if (mname[0]) strlcpy(snap->gpuModelName, mname, sizeof(snap->gpuModelName));
+            formatLisuanOfficialModel(v, d, mname, snap->gpuModelName, sizeof(snap->gpuModelName));
+            snprintf(snap->pciPath, sizeof(snap->pciPath), "PCIe %04x:%04x", v, d);
             CFStringRef loc = IORegistryEntryCreateCFProperty(obj, CFSTR("pcidebug"), kCFAllocatorDefault, 0);
             if (loc && CFGetTypeID(loc) == CFStringGetTypeID()) {
                 CFStringGetCString(loc, snap->pciPath, sizeof(snap->pciPath), kCFStringEncodingUTF8);
@@ -690,6 +722,7 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
 @interface SparklineView : NSView
 @property (nonatomic, strong) NSColor *strokeColor;
 @property (nonatomic, assign) double maxValue;
+- (void)clear;
 - (void)pushValue:(double)val;
 - (void)pushValue:(double)val redraw:(BOOL)redraw;
 @end
@@ -707,6 +740,11 @@ static void queryIOKitPCI(GpuSnapshot *snap) {
         memset(_vals, 0, sizeof(_vals));
     }
     return self;
+}
+- (void)clear {
+    _count = 0;
+    memset(_vals, 0, sizeof(_vals));
+    [self setNeedsDisplay:YES];
 }
 - (void)pushValue:(double)val {
     [self pushValue:val redraw:YES];
@@ -1393,7 +1431,9 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     CGFloat        _statusFixedWidth;
     BOOL           _statusUsingFixedWidth;
     NSString      *_lastStatusTitle;
+    NSString      *_lastModelMenuTitle;
     NSString      *_lastHealthTitle;
+    NSMenuItem    *_modelMenuItem;
     NSMenuItem    *_healthMenuItem;
     NSMenuItem    *_floatItem;
     NSMenuItem    *_themeItems[3];
@@ -1435,6 +1475,7 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     BOOL           _btnPrevWinVisible;
 
     /* Header */
+    NSTextField   *_hdrTitle;
     NSTextField   *_hdrSub;
     NSTextField   *_hdrBadge;
     NSTextField   *_bannerLbl;
@@ -1451,8 +1492,10 @@ static void setLabelIfChanged(NSTextField *lbl, NSString *text) {
     NSTextField   *_tempVal, *_tempSub;
     SparklineView *_tempSpark;
 
+    NSTextField   *_pwrCardTitle;
     NSTextField   *_pwrVal, *_pwrSub;
     SparklineView *_pwrSpark;
+    BOOL           _pwrSparkVoltageMode;
 
     /* 6-channel Thermal Strip */
     NSTextField   *_tCur[6];
@@ -1619,8 +1662,9 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     if (_vramVal)   _vramVal.textColor = colPurple();
     if (_vramBar)   _vramBar.barColor = colPurple();
     if (_vramSpark) _vramSpark.strokeColor = colPurple();
-    if (_pwrVal)    _pwrVal.textColor = colAmber();
-    if (_pwrSpark)  _pwrSpark.strokeColor = colAmber();
+    NSColor *pwrCol = _pwrSparkVoltageMode ? colPurple() : colAmber();
+    if (_pwrVal)    _pwrVal.textColor = pwrCol;
+    if (_pwrSpark)  _pwrSpark.strokeColor = pwrCol;
     if (_clkVal[0]) _clkVal[0].textColor = colCyan();
     for (int i = 1; i < 7; i++) {
         if (_clkVal[i]) _clkVal[i].textColor = colText();
@@ -1899,6 +1943,10 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     _lastStatusTitle = @"7G100 …";
 
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"LisuanMonitor"];
+    _modelMenuItem = [[NSMenuItem alloc] initWithTitle:@"Lisuan LX 7G100 (PCI 4c54:5006)" action:nil keyEquivalent:@""];
+    _modelMenuItem.enabled = NO;
+    _lastModelMenuTitle = _modelMenuItem.title;
+    [menu addItem:_modelMenuItem];
     _healthMenuItem = [[NSMenuItem alloc] initWithTitle:@"健康: 采集中…" action:nil keyEquivalent:@""];
     _healthMenuItem.enabled = NO;
     _lastHealthTitle = _healthMenuItem.title;
@@ -2555,11 +2603,19 @@ static void markSubtreeNeedsDisplay(NSView *v) {
      snap->gpuFaulted ? "FAULTED_OFFLINE" : (snap->gpuDisabled ? "SOFT_DISABLED" : "ACTIVE"),
      snap->gpuFaulted ? 1 : 0, snap->faultReason, snap->faultTrips, snap->gpuDisabled ? 1 : 0];
     if (snap->hasSensors) {
-        uint32_t avg = (snap->s.therm[0] + snap->s.therm[1] + snap->s.therm[2] +
-                        snap->s.therm[3] + snap->s.therm[4] + snap->s.therm[5]) / 6u;
-        [out appendFormat:@"  Firmware     : %s\n", snap->s.fm_version];
-        [out appendFormat:@"  Thermal      : Avg %u C [T0=%u T1=%u T2=%u T3=%u T4=%u T5=%u] Max=%u/%u/%u/%u/%u/%u\n",
-         avg, snap->s.therm[0], snap->s.therm[1], snap->s.therm[2],
+        BOOL mcuTmo = ((snap->s.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) != 0u);
+        uint32_t tSum = 0u, tCnt = 0u;
+        BOOL badDiode = NO;
+        for (int k = 0; k < 6; k++) {
+            uint32_t t = snap->s.therm[k];
+            if (t >= 125u) { badDiode = YES; break; }
+            if (t >= 1u) { tSum += t; tCnt++; }
+        }
+        uint32_t avg = (!mcuTmo && !badDiode && tCnt > 0u) ? ((tSum + tCnt / 2u) / tCnt) : 0u;
+        [out appendFormat:@"  Firmware     : %s%s\n", snap->s.fm_version, mcuTmo ? "  [MCU_TIMEOUT]" : ""];
+        [out appendFormat:@"  Thermal      : Avg %u C (valid=%u/6) [T0=%u T1=%u T2=%u T3=%u T4=%u T5=%u] Max=%u/%u/%u/%u/%u/%u\n",
+         avg, (!mcuTmo && !badDiode) ? tCnt : 0u,
+         snap->s.therm[0], snap->s.therm[1], snap->s.therm[2],
          snap->s.therm[3], snap->s.therm[4], snap->s.therm[5],
          snap->s.therm_max[0], snap->s.therm_max[1], snap->s.therm_max[2],
          snap->s.therm_max[3], snap->s.therm_max[4], snap->s.therm_max[5]];
@@ -2745,8 +2801,8 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     CGFloat y = H - 54.0;
 
     /* ---- Header ---- */
-    [self addThemedLabel:root frame:NSMakeRect(20, y + 18, 190, 24) text:@"Lisuan LX 7G100" size:19 weight:NSFontWeightBold muted:NO align:NSTextAlignmentLeft mono:NO];
-    _hdrSub = [self addThemedLabel:root frame:NSMakeRect(20, y - 2, 420, 18) text:@"48 CU (3072 FP32) · -- GiB GDDR6 · PCIe 4c54:5006" size:11.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:NO];
+    _hdrTitle = [self addThemedLabel:root frame:NSMakeRect(20, y + 18, 196, 24) text:@"Lisuan LX 7G100" size:19 weight:NSFontWeightBold muted:NO align:NSTextAlignmentLeft mono:NO];
+    _hdrSub = [self addThemedLabel:root frame:NSMakeRect(20, y - 2, 435, 18) text:@"PCI 4c54:5006 · 48 CU · -- GiB GDDR6" size:11.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:NO];
 
     _gpuToggleBtn = [[NSButton alloc] initWithFrame:NSMakeRect(W - 460, y + 19, 126, 22)];
     _gpuToggleBtn.bordered = NO;
@@ -2848,7 +2904,7 @@ static void markSubtreeNeedsDisplay(NSView *v) {
 
     /* Card 4: Power & Fan */
     CardView *c4 = [[CardView alloc] initWithFrame:NSMakeRect(20 + (cw + gap) * 3, y, cw, ch)];
-    [self addThemedLabel:c4 frame:NSMakeRect(12, ch - 24, cw - 24, 16) text:@"功耗 & 风扇" size:11 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
+    _pwrCardTitle = [self addThemedLabel:c4 frame:NSMakeRect(12, ch - 24, cw - 24, 16) text:@"功耗 & 风扇" size:11 weight:NSFontWeightSemibold muted:YES align:NSTextAlignmentLeft mono:NO];
     _pwrVal = makeLabel(NSMakeRect(12, ch - 56, cw - 24, 28), @"-- W", 22, NSFontWeightBold, colAmber(), NSTextAlignmentLeft, YES);
     _pwrSub = [self addThemedLabel:c4 frame:NSMakeRect(12, ch - 74, cw - 24, 15) text:@"风扇: -- RPM" size:10.5 weight:NSFontWeightRegular muted:YES align:NSTextAlignmentLeft mono:YES];
     _pwrSpark = [[SparklineView alloc] initWithFrame:NSMakeRect(10, 10, cw - 20, 40) color:colAmber() maxValue:250.0];
@@ -3019,19 +3075,64 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     double usedMiB = usedBytes / (1024.0 * 1024.0);
     double usedGiB = usedBytes / (1024.0 * 1024.0 * 1024.0);
 
+    BOOL mcuTimeout = NO;
+    if (snap.hasSensors) {
+        if (snap.s.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) {
+            mcuTimeout = YES;
+        } else if (!snap.gpuFaulted && !snap.gpuDisabled &&
+                   (snap.s.valid_mask & LS_SENSOR_VALID_FM) &&
+                   !(snap.s.valid_mask & (LS_SENSOR_VALID_THERM | LS_SENSOR_VALID_FAN |
+                                          LS_SENSOR_VALID_POWER | LS_SENSOR_VALID_VOLTAGE |
+                                          LS_SENSOR_VALID_CLK))) {
+            /* Backwards-compat with older LsDRM.kext: FM readable but all 0x*2 MCU domains empty */
+            mcuTimeout = YES;
+        }
+    }
+
     double avgTemp = 0.0;
-    uint32_t maxCur = 0, maxRec = 0;
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+    uint32_t maxCur = 0, maxRec = 0, validTempCnt = 0;
+    BOOL hasValidTherm = NO;
+    if (snap.hasSensors && !mcuTimeout && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
         uint32_t sum = 0;
+        BOOL badDiode = NO;
         for (int i = 0; i < 6; i++) {
             uint32_t t = snap.s.therm[i];
             uint32_t m = snap.s.therm_max[i];
-            sum += t;
-            if (t > maxCur) maxCur = t;
-            if (m > maxRec) maxRec = m;
+            if (t >= 125u) {
+                badDiode = YES;
+                break;
+            }
+            if (t >= 1u) {
+                sum += t;
+                validTempCnt++;
+                if (t > maxCur) maxCur = t;
+            }
+            if (m >= 1u && m <= 124u && m > maxRec) maxRec = m;
         }
-        avgTemp = (double)sum / 6.0;
+        if (!badDiode && validTempCnt > 0u) {
+            avgTemp = (double)sum / (double)validTempCnt;
+            hasValidTherm = YES;
+        }
     }
+
+    uint32_t engMv = snap.s.engine_voltage_mv;
+    uint32_t socMv = snap.s.soc_voltage_mv;
+    uint32_t totW  = snap.s.total_power_w;
+    uint32_t engW  = snap.s.engine_power_w;
+    uint32_t memW  = snap.s.mem_power_w;
+    BOOL hasVoltMask = snap.hasSensors && !mcuTimeout &&
+                       ((snap.s.valid_mask & (LS_SENSOR_VALID_VOLTAGE | LS_SENSOR_VALID_POWER)) != 0u);
+    BOOL evOk  = hasVoltMask && (engMv >= 100u && engMv <= 2500u);
+    BOOL svOk  = hasVoltMask && (socMv >= 100u && socMv <= 2500u);
+    BOOL pwrOk = snap.hasSensors && !mcuTimeout &&
+                 ((snap.s.valid_mask & LS_SENSOR_VALID_POWER) != 0u) &&
+                 (totW <= 600u && engW <= 600u && memW <= 600u) &&
+                 (totW > 0u || engW > 0u || memW > 0u);
+    BOOL fanOk = snap.hasSensors && !mcuTimeout &&
+                 ((snap.s.valid_mask & LS_SENSOR_VALID_FAN) != 0u) &&
+                 (snap.s.fan_rpm <= 15000u);
+    BOOL clkOk = snap.hasSensors && !mcuTimeout &&
+                 ((snap.s.valid_mask & LS_SENSOR_VALID_CLK) != 0u);
 
     /* Health summary (only touch menu item when string actually changes) */
     uint64_t totalTimeouts = snap.syncobjTimeouts + snap.flipWaitTimeouts + snap.surfGpuTimeouts;
@@ -3039,6 +3140,19 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     BOOL hasAnyErr = (snap.mhbPf > 0 || snap.mhbClIll > 0 || snap.resetCount > 0 ||
                       totalTimeouts > 0 || snap.vpuErrResets > 0 || ufAlert || snap.gpuFaulted);
     NSString *ufField = snap.hasUnderflow ? extractUnderflowField(snap.underflowDetail) : @"--";
+
+    uint32_t vid = snap.pciVendor ? snap.pciVendor : 0x4c54u;
+    uint32_t did = (snap.hasSensors && snap.s.device_id) ? snap.s.device_id : snap.pciDevice;
+    char officialModel[128] = {0};
+    formatLisuanOfficialModel(vid, did, snap.gpuModelName, officialModel, sizeof(officialModel));
+    NSString *modelStr = [NSString stringWithUTF8String:officialModel];
+    if (_modelMenuItem) {
+        NSString *newModelTitle = [NSString stringWithFormat:@"%@  (PCI %04x:%04x)", modelStr, vid, did];
+        if (![_lastModelMenuTitle isEqualToString:newModelTitle]) {
+            _lastModelMenuTitle = newModelTitle;
+            _modelMenuItem.title = newModelTitle;
+        }
+    }
 
     if (_healthMenuItem) {
         NSString *newHealth = nil;
@@ -3068,7 +3182,7 @@ static void markSubtreeNeedsDisplay(NSView *v) {
         newStatusTitle = @"7G100 ⚠离线";
     } else if (snap.gpuDisabled) {
         newStatusTitle = @"7G100 ⏸已停用";
-    } else if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+    } else if (hasValidTherm) {
         wantFixedWidth = YES;
         newStatusTitle = [NSString stringWithFormat:@"7G100%s %2.0f°C · %2.0f%% · %.1fG",
                           ((snap.hasBoost || snap.hasAutoBoost) && snap.boostActive) ? "⚡" : "",
@@ -3091,11 +3205,25 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     if (snap.hasUtil) [_utilSpark pushValue:snap.gpuUtilPct redraw:winVisible];
     _vramSpark.maxValue = totalGiB * 1024.0;
     [_vramSpark pushValue:usedMiB redraw:winVisible];
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+    if (hasValidTherm) {
         [_tempSpark pushValue:avgTemp redraw:winVisible];
     }
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POWER)) {
-        [_pwrSpark pushValue:(double)snap.s.total_power_w redraw:winVisible];
+    if (pwrOk) {
+        if (_pwrSparkVoltageMode) {
+            [_pwrSpark clear];
+            _pwrSparkVoltageMode = NO;
+        }
+        _pwrSpark.maxValue = 250.0;
+        _pwrSpark.strokeColor = colAmber();
+        [_pwrSpark pushValue:(double)totW redraw:winVisible];
+    } else if (evOk || svOk) {
+        if (!_pwrSparkVoltageMode) {
+            [_pwrSpark clear];
+            _pwrSparkVoltageMode = YES;
+        }
+        _pwrSpark.maxValue = 1200.0;
+        _pwrSpark.strokeColor = colPurple();
+        [_pwrSpark pushValue:(double)(evOk ? engMv : socMv) redraw:winVisible];
     }
 
     [self updateBoostButtons:&snap winVisible:winVisible];
@@ -3121,6 +3249,12 @@ static void markSubtreeNeedsDisplay(NSView *v) {
         setLabelIfChanged(_bannerLbl, [NSString stringWithFormat:
             @"⏸ 7G100 已停用（显示已断开，时钟待机，新应用改用 %@）— 点击「启用 7G100」随时恢复",
             otherName]);
+    } else if (mcuTimeout) {
+        _bannerBox.hidden = NO;
+        _bannerBox.layer.backgroundColor = colBannerWarnBg().CGColor;
+        _bannerBox.layer.borderColor = [colAmber() colorWithAlphaComponent:0.55].CGColor;
+        _bannerLbl.textColor = colAmber();
+        setLabelIfChanged(_bannerLbl, @"⚠ 7G100 MCU 传感器邮箱响应超时 — 利用率、显存与显示合成正常；断电冷启可恢复温度 / 风扇 / 功耗 / 频率");
     } else if (!snap.hasSensors) {
         _bannerBox.hidden = NO;
         _bannerBox.layer.backgroundColor = colBannerWarnBg().CGColor;
@@ -3132,11 +3266,19 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     }
 
     /* Header */
+    setLabelIfChanged(_hdrTitle, modelStr);
+    NSString *winTitle = [NSString stringWithFormat:@"%@ (%04x:%04x) — GPU 实时监控", modelStr, vid, did];
+    if (![_win.title isEqualToString:winTitle]) _win.title = winTitle;
+
     NSString *pciStr = snap.hasSensors && snap.s.pci_unique[0]
                      ? [NSString stringWithUTF8String:snap.s.pci_unique]
                      : [NSString stringWithUTF8String:snap.pciPath];
     uint32_t mhb = (snap.hasSensors && snap.s.mhb_num) ? snap.s.mhb_num : 6;
-    setLabelIfChanged(_hdrSub, [NSString stringWithFormat:@"48 CU (3072 FP32) · %u×MHB · %.0f GiB GDDR6 · %@", mhb, totalGiB, pciStr]);
+    NSString *pciIdTag = [NSString stringWithFormat:@"%04x:%04x", vid, did];
+    NSString *subText = (pciStr.length > 0 && ![pciStr containsString:pciIdTag])
+                      ? [NSString stringWithFormat:@"PCI %@ · 48 CU · %u×MHB · %.0f GiB GDDR6 · %@", pciIdTag, mhb, totalGiB, pciStr]
+                      : [NSString stringWithFormat:@"PCI %@ · 48 CU · %u×MHB · %.0f GiB GDDR6", pciIdTag, mhb, totalGiB];
+    setLabelIfChanged(_hdrSub, subText);
 
     if (snap.gpuFaulted) {
         setLabelIfChanged(_hdrBadge, @"● 已熔断离线");
@@ -3184,23 +3326,37 @@ static void markSubtreeNeedsDisplay(NSView *v) {
     }
 
     /* 3. Temperatures (6 sensors) */
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+    if (hasValidTherm) {
         for (int i = 0; i < 6; i++) {
             uint32_t t = snap.s.therm[i];
             uint32_t m = snap.s.therm_max[i];
-            NSColor *tc = colorForTemp((double)t);
-            setLabelIfChanged(_tCur[i], [NSString stringWithFormat:@"%u°C", t]);
-            _tCur[i].textColor = tc;
-            setLabelIfChanged(_tMax[i], [NSString stringWithFormat:@"Max %u°", m]);
+            if (t >= 1u && t <= 124u) {
+                NSColor *tc = colorForTemp((double)t);
+                setLabelIfChanged(_tCur[i], [NSString stringWithFormat:@"%u°C", t]);
+                _tCur[i].textColor = tc;
+            } else {
+                setLabelIfChanged(_tCur[i], @"--°C");
+                _tCur[i].textColor = colMuted();
+            }
+            if (m >= 1u && m <= 124u) {
+                setLabelIfChanged(_tMax[i], [NSString stringWithFormat:@"Max %u°", m]);
+            } else {
+                setLabelIfChanged(_tMax[i], @"Max --°");
+            }
         }
         NSColor *ac = colorForTemp(avgTemp);
         setLabelIfChanged(_tempVal, [NSString stringWithFormat:@"%.1f °C", avgTemp]);
         _tempVal.textColor = ac;
-        setLabelIfChanged(_tempSub, [NSString stringWithFormat:@"热点 %u°C · 峰值 %u°C", maxCur, maxRec]);
+        if (maxRec > 0u) {
+            setLabelIfChanged(_tempSub, [NSString stringWithFormat:@"热点 %u°C · 峰值 %u°C", maxCur, maxRec]);
+        } else {
+            setLabelIfChanged(_tempSub, [NSString stringWithFormat:@"热点 %u°C · %u/6 通道", maxCur, validTempCnt]);
+        }
         _tempSpark.strokeColor = ac;
     } else {
         setLabelIfChanged(_tempVal, @"-- °C");
-        setLabelIfChanged(_tempSub, @"需 LsDRM 1.2.7");
+        _tempVal.textColor = colMuted();
+        setLabelIfChanged(_tempSub, mcuTimeout ? @"MCU 邮箱超时 (冷启恢复)" : @"需 LsDRM 1.2.7");
         for (int i = 0; i < 6; i++) {
             setLabelIfChanged(_tCur[i], @"--°C");
             _tCur[i].textColor = colMuted();
@@ -3208,28 +3364,59 @@ static void markSubtreeNeedsDisplay(NSView *v) {
         }
     }
 
-    /* 4. Power & Fan */
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_POWER)) {
-        setLabelIfChanged(_pwrVal, [NSString stringWithFormat:@"%u W", snap.s.total_power_w]);
-        setLabelIfChanged(_pwrDetail[0], [NSString stringWithFormat:@"%u / %u / %u W",
-                                          snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w]);
-        setLabelIfChanged(_pwrDetail[1], [NSString stringWithFormat:@"%u / %u mV",
-                                          snap.s.engine_voltage_mv, snap.s.soc_voltage_mv]);
+    /* 4. Power & Fan (promote live engine/SoC voltage when MCU power reads 0 W) */
+    if (pwrOk) {
+        setLabelIfChanged(_pwrCardTitle, @"功耗 & 风扇");
+        setLabelIfChanged(_pwrVal, [NSString stringWithFormat:@"%u W", totW]);
+        _pwrVal.textColor = colAmber();
+        setLabelIfChanged(_pwrDetail[0], [NSString stringWithFormat:@"%u / %u / %u W", totW, engW, memW]);
+        if (evOk || svOk) {
+            setLabelIfChanged(_pwrDetail[1], [NSString stringWithFormat:@"%u / %u mV", engMv, socMv]);
+        } else {
+            setLabelIfChanged(_pwrDetail[1], @"--");
+        }
+        if (fanOk) {
+            setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"风扇: %u RPM", snap.s.fan_rpm]);
+        } else {
+            setLabelIfChanged(_pwrSub, @"风扇: -- RPM");
+        }
+    } else if (evOk || svOk) {
+        setLabelIfChanged(_pwrCardTitle, evOk ? @"核心电压 · 功耗未上报" : @"SoC 电压 · 功耗未上报");
+        setLabelIfChanged(_pwrVal, [NSString stringWithFormat:@"%u mV", evOk ? engMv : socMv]);
+        _pwrVal.textColor = colPurple();
+        setLabelIfChanged(_pwrDetail[0], @"未上报 (冷启恢复)");
+        setLabelIfChanged(_pwrDetail[1], [NSString stringWithFormat:@"%u / %u mV", engMv, socMv]);
+        if (evOk && svOk && fanOk) {
+            setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"SoC %u mV · %u RPM", socMv, snap.s.fan_rpm]);
+        } else if (evOk && svOk) {
+            setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"SoC %u mV · 冷启恢复功耗", socMv]);
+        } else if (fanOk) {
+            setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"冷启恢复功耗 · %u RPM", snap.s.fan_rpm]);
+        } else {
+            setLabelIfChanged(_pwrSub, @"功耗未上报 (冷启恢复)");
+        }
     } else {
+        setLabelIfChanged(_pwrCardTitle, @"功耗 & 风扇");
         setLabelIfChanged(_pwrVal, @"-- W");
-        setLabelIfChanged(_pwrDetail[0], @"--");
-        setLabelIfChanged(_pwrDetail[1], @"--");
+        _pwrVal.textColor = mcuTimeout ? colMuted() : colAmber();
+        setLabelIfChanged(_pwrDetail[0], mcuTimeout ? @"MCU 超时" : @"--");
+        setLabelIfChanged(_pwrDetail[1], mcuTimeout ? @"MCU 超时" : @"--");
+        if (mcuTimeout) {
+            setLabelIfChanged(_pwrSub, @"MCU 邮箱超时 (冷启恢复)");
+        } else if (fanOk) {
+            setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"风扇: %u RPM", snap.s.fan_rpm]);
+        } else {
+            setLabelIfChanged(_pwrSub, @"风扇: -- RPM");
+        }
     }
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_FAN)) {
-        setLabelIfChanged(_pwrSub, [NSString stringWithFormat:@"风扇: %u RPM", snap.s.fan_rpm]);
+    if (fanOk) {
         setLabelIfChanged(_pwrDetail[2], [NSString stringWithFormat:@"%u RPM", snap.s.fan_rpm]);
     } else {
-        setLabelIfChanged(_pwrSub, @"风扇: -- RPM");
-        setLabelIfChanged(_pwrDetail[2], @"--");
+        setLabelIfChanged(_pwrDetail[2], mcuTimeout ? @"MCU 超时" : @"--");
     }
 
     /* 5. Clocks */
-    if (snap.hasSensors && (snap.s.valid_mask & LS_SENSOR_VALID_CLK)) {
+    if (clkOk) {
         uint32_t clks[7] = {
             snap.s.gpc_clk_mhz, snap.s.cgm_clk_mhz, snap.s.gl2_clk_mhz,
             snap.s.mhb_clk_mhz, snap.s.vem_clk_mhz, snap.s.vdd0_clk_mhz, snap.s.vdd1_clk_mhz
@@ -3436,16 +3623,46 @@ static int runCliOnce(void) {
                    (unsigned long long)snap.accelFramesOk);
         }
         if (snap.hasSensors) {
-            uint32_t avg = (snap.s.therm[0]+snap.s.therm[1]+snap.s.therm[2]+snap.s.therm[3]+snap.s.therm[4]+snap.s.therm[5])/6;
-            printf("Firmware     : %s\n", snap.s.fm_version);
-            printf("Temperature  : Avg %u C  [T0=%u T1=%u T2=%u T3=%u T4=%u T5=%u] (Max: %u/%u/%u/%u/%u/%u)\n",
-                   avg, snap.s.therm[0], snap.s.therm[1], snap.s.therm[2], snap.s.therm[3], snap.s.therm[4], snap.s.therm[5],
-                   snap.s.therm_max[0], snap.s.therm_max[1], snap.s.therm_max[2], snap.s.therm_max[3], snap.s.therm_max[4], snap.s.therm_max[5]);
-            printf("Fan Speed    : %u RPM\n", snap.s.fan_rpm);
-            printf("Power        : Total %u W (Engine %u W, Mem %u W)\n",
-                   snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w);
-            printf("Voltage      : Engine %u mV, SoC %u mV\n",
-                   snap.s.engine_voltage_mv, snap.s.soc_voltage_mv);
+            BOOL mcuTmo = ((snap.s.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) != 0u);
+            uint32_t tSum = 0u, tCnt = 0u;
+            BOOL badDiode = NO;
+            for (int k = 0; k < 6; k++) {
+                uint32_t t = snap.s.therm[k];
+                if (t >= 125u) { badDiode = YES; break; }
+                if (t >= 1u) { tSum += t; tCnt++; }
+            }
+            uint32_t avg = (!mcuTmo && !badDiode && tCnt > 0u) ? ((tSum + tCnt / 2u) / tCnt) : 0u;
+            printf("Firmware     : %s%s\n", snap.s.fm_version, mcuTmo ? "  [MCU_TIMEOUT]" : "");
+            if (!mcuTmo && !badDiode && tCnt > 0u && (snap.s.valid_mask & LS_SENSOR_VALID_THERM)) {
+                printf("Temperature  : Avg %u C  [T0=%u T1=%u T2=%u T3=%u T4=%u T5=%u] (Max: %u/%u/%u/%u/%u/%u)\n",
+                       avg, snap.s.therm[0], snap.s.therm[1], snap.s.therm[2], snap.s.therm[3], snap.s.therm[4], snap.s.therm[5],
+                       snap.s.therm_max[0], snap.s.therm_max[1], snap.s.therm_max[2], snap.s.therm_max[3], snap.s.therm_max[4], snap.s.therm_max[5]);
+            } else {
+                printf("Temperature  : %s\n", mcuTmo ? "MCU_TIMEOUT" : "N/A");
+            }
+            if (!mcuTmo && (snap.s.valid_mask & LS_SENSOR_VALID_FAN) && snap.s.fan_rpm <= 15000u) {
+                printf("Fan Speed    : %u RPM\n", snap.s.fan_rpm);
+            } else {
+                printf("Fan Speed    : %s\n", mcuTmo ? "MCU_TIMEOUT" : "N/A");
+            }
+            BOOL pwrOkCli = !mcuTmo && ((snap.s.valid_mask & LS_SENSOR_VALID_POWER) != 0u) &&
+                            (snap.s.total_power_w <= 600u && snap.s.engine_power_w <= 600u && snap.s.mem_power_w <= 600u) &&
+                            (snap.s.total_power_w > 0u || snap.s.engine_power_w > 0u || snap.s.mem_power_w > 0u);
+            if (pwrOkCli) {
+                printf("Power        : Total %u W (Engine %u W, Mem %u W)\n",
+                       snap.s.total_power_w, snap.s.engine_power_w, snap.s.mem_power_w);
+            } else {
+                printf("Power        : %s\n", mcuTmo ? "MCU_TIMEOUT" : "N/A (0 W; cold-boot to recover)");
+            }
+            BOOL voltOkCli = !mcuTmo && ((snap.s.valid_mask & (LS_SENSOR_VALID_VOLTAGE | LS_SENSOR_VALID_POWER)) != 0u) &&
+                             (snap.s.engine_voltage_mv <= 2500u && snap.s.soc_voltage_mv <= 2500u) &&
+                             (snap.s.engine_voltage_mv >= 100u || snap.s.soc_voltage_mv >= 100u);
+            if (voltOkCli) {
+                printf("Voltage      : Engine %u mV, SoC %u mV\n",
+                       snap.s.engine_voltage_mv, snap.s.soc_voltage_mv);
+            } else {
+                printf("Voltage      : %s\n", mcuTmo ? "MCU_TIMEOUT" : "N/A");
+            }
             const char *boostCli = "";
             if (!snap.boostSupported) {
                 boostCli = " [Boost=N/A]";

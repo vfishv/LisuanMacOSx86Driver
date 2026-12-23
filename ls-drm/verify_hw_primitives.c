@@ -1052,7 +1052,7 @@ int main(void) {
             ls_gf_get_hw_therm(fake_mmio, &ref_t);
             uint32_t exp_mx = 0u;
             for (int i = 0; i < 6; i++) {
-                if (ref_t.therm[i] > exp_mx && ref_t.therm[i] < 150u) exp_mx = ref_t.therm[i];
+                if (ref_t.therm[i] >= 1u && ref_t.therm[i] <= 124u && ref_t.therm[i] > exp_mx) exp_mx = ref_t.therm[i];
             }
             uint32_t got_mx = 999u;
             g_fake_read_seq = 1; g_rec_c = 1;
@@ -1064,6 +1064,39 @@ int main(void) {
             int rc_null = ls_gf_get_hw_max_temp_c(NULL, &got_mx);
             int exp_null = -22;
             check_bytes("ls_gf_get_hw_max_temp_c (NULL arg rejection)", &exp_null, sizeof exp_null, &rc_null, sizeof rc_null);
+
+            /* MCU status=1 fast-reject across checked 0x*2 mailbox queries (4 MMIO ops, rc=-2, zero sleep) */
+            static const mmio_ev exp_thr_rej[4] = {
+                { 1, 0x22e000u, 0x00080002u },
+                { 1, 0x22e004u, 0x000000ffu },
+                { 1, 0x22e080u, 0x00000001u },
+                { 0, 0x22e004u, 0x00000001u },
+            };
+            ls_gf_therm thr_rej;
+            memset(&thr_rej, 0xaa, sizeof thr_rej);
+            g_fake_mbox_status = 1u; g_fake_read_seq = 0u;
+            g_nlog_ref = 4; memcpy(g_log_ref, exp_thr_rej, sizeof exp_thr_rej);
+            g_nlog_c = 0; g_rec_c = 1;
+            int rc_tr = ls_gf_query_hw_therm(fake_mmio, &thr_rej);
+            check_mmio("ls_gf_query_hw_therm (status=1 fast-reject MMIO trace)");
+            int exp_rej_rc = -2;
+            check_bytes("ls_gf_query_hw_therm (status=1 -> rc=-2)", &exp_rej_rc, sizeof exp_rej_rc, &rc_tr, sizeof rc_tr);
+            ls_gf_therm zero_thr;
+            memset(&zero_thr, 0, sizeof zero_thr);
+            check_bytes("ls_gf_query_hw_therm (zeroed on reject)", &zero_thr, sizeof zero_thr, &thr_rej, sizeof thr_rej);
+
+            ls_gf_voltage vol_rej;
+            ls_gf_module_clk clk_rej;
+            uint32_t fan_rej = 777u;
+            int rej_rcs[4] = {
+                ls_gf_query_hw_voltage(fake_mmio, &vol_rej),
+                ls_gf_query_hw_clk(fake_mmio, &clk_rej),
+                ls_gf_query_hw_therm_fan_speed(fake_mmio, &fan_rej),
+                ls_gf_get_hw_max_temp_c(fake_mmio, &got_mx),
+            };
+            g_fake_mbox_status = 0u;
+            int exp_rej4[4] = { -2, -2, -2, -2 };
+            check_bytes("ls_gf_query_hw_{voltage,clk,fan,max_temp} (status=1 -> -2)", exp_rej4, sizeof exp_rej4, rej_rcs, sizeof rej_rcs);
         }
 
         free(fake_mmio);

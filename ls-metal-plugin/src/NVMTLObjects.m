@@ -853,8 +853,13 @@ static void nvmtl_managed_flush(void) {
     NSMutableArray *todo = [NSMutableArray new];
     os_unfair_lock_lock(&gManagedLock);
     for (NVMTLBuffer *b in gManagedDirty.allObjects) {
-        if (b->_dirtyHi > b->_dirtyLo) [todo addObject:@[b, @(b->_dirtyLo), @(b->_dirtyHi)]];
-        b->_dirtyLo = b->_dirtyHi = 0;
+        uint32_t cnt = b->_dirtyCnt;
+        if (cnt > NVMTL_MAX_DIRTY_RANGES) cnt = NVMTL_MAX_DIRTY_RANGES;
+        for (uint32_t k = 0; k < cnt; k++) {
+            if (b->_dirty[k].hi > b->_dirty[k].lo)
+                [todo addObject:@[b, @(b->_dirty[k].lo), @(b->_dirty[k].hi)]];
+        }
+        b->_dirtyCnt = 0;
     }
     [gManagedDirty removeAllObjects]; atomic_store(&gManagedAny, 0);
     os_unfair_lock_unlock(&gManagedLock);
@@ -880,10 +885,55 @@ static void nvmtl_managed_flush(void) {
 }
 static void nvmtl_presubmit(void);
 static void nvmtl_managed_mark(NVMTLBuffer *b, NSUInteger lo, NSUInteger hi) {
+    if (hi <= lo) return;
     os_unfair_lock_lock(&gManagedLock);
     if (!gManagedDirty) gManagedDirty = [NSHashTable weakObjectsHashTable];
-    if (b->_dirtyHi <= b->_dirtyLo) { b->_dirtyLo = lo; b->_dirtyHi = hi; }
-    else { b->_dirtyLo = MIN(b->_dirtyLo, lo); b->_dirtyHi = MAX(b->_dirtyHi, hi); }
+    // Track up to NVMTL_MAX_DIRTY_RANGES sorted disjoint spans (merging spans within 4 KB)
+    // so ring-buffered Managed uploads (e.g. MoltenVK dynamic buffers at disjoint offsets)
+    // copy only the touched KB instead of coalescing into a 10 MB bounding-box upload!
+    uint32_t cnt = b->_dirtyCnt;
+    uint32_t ins = 0;
+    while (ins < cnt && b->_dirty[ins].hi + NVMTL_DIRTY_MERGE_GAP < lo) ins++;
+    uint32_t end = ins;
+    while (end < cnt && b->_dirty[end].lo <= hi + NVMTL_DIRTY_MERGE_GAP) {
+        if (b->_dirty[end].lo < lo) lo = b->_dirty[end].lo;
+        if (b->_dirty[end].hi > hi) hi = b->_dirty[end].hi;
+        end++;
+    }
+    if (end > ins) {
+        b->_dirty[ins].lo = lo;
+        b->_dirty[ins].hi = hi;
+        uint32_t drop = end - ins - 1;
+        if (drop) {
+            memmove(&b->_dirty[ins + 1], &b->_dirty[end], (cnt - end) * sizeof(b->_dirty[0]));
+            cnt -= drop;
+        }
+    } else {
+        if (cnt == NVMTL_MAX_DIRTY_RANGES) {
+            // Evict the smallest gap among adjacent spans so we never collapse the whole buffer
+            uint32_t best = 0;
+            NSUInteger bestGap = NSUIntegerMax;
+            for (uint32_t k = 0; k + 1 < cnt; k++) {
+                NSUInteger g = b->_dirty[k + 1].lo - b->_dirty[k].hi;
+                if (g < bestGap) { bestGap = g; best = k; }
+            }
+            b->_dirty[best].hi = b->_dirty[best + 1].hi;
+            memmove(&b->_dirty[best + 1], &b->_dirty[best + 2], (cnt - best - 2) * sizeof(b->_dirty[0]));
+            cnt--;
+            if (lo >= b->_dirty[best].lo && hi <= b->_dirty[best].hi) {
+                b->_dirtyCnt = cnt;
+                goto mark_done;
+            }
+            ins = 0;
+            while (ins < cnt && b->_dirty[ins].hi < lo) ins++;
+        }
+        memmove(&b->_dirty[ins + 1], &b->_dirty[ins], (cnt - ins) * sizeof(b->_dirty[0]));
+        b->_dirty[ins].lo = lo;
+        b->_dirty[ins].hi = hi;
+        cnt++;
+    }
+    b->_dirtyCnt = cnt;
+mark_done:
     @autoreleasepool { [gManagedDirty addObject:b]; } atomic_store(&gManagedAny, 1);
     nvmtl_pre_submit_hook = nvmtl_presubmit;
     os_unfair_lock_unlock(&gManagedLock);
@@ -1431,12 +1481,28 @@ static void nvmtl_surface_cpu_dump(NVMTLTexture *rt) {
       monitor, and a dump that silently never fires is the worst possible failure for a diagnostic. So the
       private paths are an OVERRIDE and the documented default stands. */
 static const char *nvmtl_dump_request_path(void) {
-    const char *p = getenv("NVMTL_PRIVATE_CAPTURE_REQUEST");
-    return (p && *p) ? p : "/tmp/nvmtl-dump-request";
+    static const char *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *p = getenv("NVMTL_PRIVATE_CAPTURE_REQUEST");
+        cached = (p && *p) ? strdup(p) : "/tmp/nvmtl-dump-request";
+    });
+    return cached;
+}
+static int nvmtl_dump_request_active(void) {
+    static _Atomic uint64_t next_ns = 0;
+    static _Atomic int on = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (__builtin_expect(now >= atomic_load_explicit(&next_ns, memory_order_relaxed), 0)) {
+        atomic_store_explicit(&next_ns, now + 250000000ull, memory_order_relaxed);
+        const int v = (access(nvmtl_dump_request_path(), F_OK) == 0) ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+        return v;
+    }
+    return atomic_load_explicit(&on, memory_order_relaxed);
 }
 static void nvmtl_frame_dump(const char *tag, const void *base, size_t row, uint32_t w, uint32_t h) {
-    const char *request = nvmtl_dump_request_path();
-    if ((uint64_t)w * h < 1024 || access(request, F_OK)) return;
+    if ((uint64_t)w * h < 1024 || !nvmtl_dump_request_active()) return;
     static struct { char tag[24]; uint32_t w, h; uint64_t last; } slot[32]; static int nslot;
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); int k, go = 0;
     @synchronized([NSObject class]) {
@@ -1569,8 +1635,12 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
-    if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8) ||
-        nvmtl_vk_image_view_create_range_swz([t nvi], vkf, a8, 0, 0, 0, 0, (uint32_t)d.textureType, s4, &t->_swzView)) {
+    if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) {
+        t->_swzView = NULL;
+        nvlog("texture swizzle FAILED: no swizzled view for format %lu - samples keep the identity mapping", (unsigned long)d.pixelFormat); return; }
+    { NVMTLTexture *root = t->_parent ? t->_parent : t;
+      if (root->_rbSwap) { if (vkf == 58u) vkf = 64u; else if (vkf == 64u) vkf = 58u; } }
+    if (nvmtl_vk_image_view_create_range_swz([t nvi], vkf, a8, 0, 0, 0, 0, (uint32_t)d.textureType, s4, &t->_swzView)) {
         t->_swzView = NULL;
         nvlog("texture swizzle FAILED: no swizzled view for format %lu - samples keep the identity mapping", (unsigned long)d.pixelFormat); return; }
     { static int said; if (said++ < 8) nvlog("texture swizzle: format %lu samples r,g,b,a <- %u,%u,%u,%u", (unsigned long)d.pixelFormat, s4[0], s4[1], s4[2], s4[3]); }
@@ -1709,6 +1779,7 @@ static uint64_t nvmtl_host_pages_cookie(IOSurfaceRef s)
 }
 static int nvmtl_ws_diag_active(void);
 static void nvmtl_ws_diag_note_surfin_skip(void);
+static void nvmtl_ws_diag_note_surfin_seed_skip(void);
 static void nvmtl_ws_diag_note_surfin(NVMTLTexture *r, size_t row, uint64_t lock_us, uint64_t upload_us);
 - (void)nvmtlSurfaceIn {
     if (_y422Surf) { [self nvmtlY422SurfaceIn]; return; }
@@ -1725,7 +1796,10 @@ static void nvmtl_ws_diag_note_surfin(NVMTLTexture *r, size_t row, uint64_t lock
     }
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
     if (r->_surfSynced && curSeed == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen) &&
-        curZcGen == r->_zcGen) return;
+        curZcGen == r->_zcGen) {
+        if (nvmtl_ws_diag_active()) nvmtl_ws_diag_note_surfin_seed_skip();
+        return;
+    }
     if (r->_surfSynced && !r->_vramOn && vgen == r->_surfGen && nvmtl_plane_seed_on()) {
         // the seed moved, but only through our own surface-outs of other planes: this plane's image is still current
         const uint32_t now = IOSurfaceGetSeed(r->_surf);
@@ -2253,6 +2327,8 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vk = 0, bpp = 0; *a8 = 0;
     if (!t->_fmt || nvmtl_pixfmt_public(t->_fmt, &vk, &bpp, a8)) { *a8 = 0; return 0; }
+    NVMTLTexture *root = t->_parent ? t->_parent : t;
+    if (root->_rbSwap) { if (vk == 58u) vk = 64u; else if (vk == 64u) vk = 58u; }
     return vk;
 }
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)f {
@@ -2325,8 +2401,12 @@ static uint32_t nvmtl_tex_attach_vkfmt(NVMTLTexture *t, int *a8) {
     extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
     uint32_t vkf = 0, bpp = 0; int a8 = 0; void *nv = NULL;
     const uint8_t s4[4] = { (uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha };
-    if (nvmtl_pixfmt_public(f, &vkf, &bpp, &a8) ||
-        nvmtl_vk_image_view_create_range_swz([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &nv)) {
+    if (nvmtl_pixfmt_public(f, &vkf, &bpp, &a8)) {
+        nvlog("newTextureView:swizzle: par1 the swizzled view could not be built (format %lu) — the view keeps the identity mapping", (unsigned long)f);
+        return v; }
+    { NVMTLTexture *root = _parent ? _parent : self;
+      if (root->_rbSwap) { if (vkf == 58u) vkf = 64u; else if (vkf == 64u) vkf = 58u; } }
+    if (nvmtl_vk_image_view_create_range_swz([v nvi], vkf, a8, v->_baseLevel, v->_mips, v->_baseSlice, v->_viewSlices, v->_viewType, s4, &nv)) {
         nvlog("newTextureView:swizzle: par1 the swizzled view could not be built (format %lu) — the view keeps the identity mapping", (unsigned long)f);
         return v; }
     if (v->_ownView) nvmtl_vk_image_view_destroy(v->_ownView);
@@ -6142,23 +6222,39 @@ void nvmtl_heap_back(NVMTLHeap *h, NSUInteger size, int shared) {
     t->_usage = d.usage;
     uint32_t dvk = 0, dasp = 0;
     if (nvmtl_depthfmt_public(d.pixelFormat, &dvk, &dasp) == 0) {
-        if (nvmtl_vk_depth_create_ex_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, &_hm, off, &t->_i)) { nvlog("heap depth texture FAILED (format %lu offset %lu)", (unsigned long)d.pixelFormat, (unsigned long)off); return nil; }
+        const uint32_t dtt = (uint32_t)d.textureType;
+        const uint32_t dms = (dtt == MTLTextureType2DMultisample || dtt == MTLTextureType2DMultisampleArray)
+                             ? (uint32_t)(d.sampleCount > 1 ? d.sampleCount : 1) : 1u;
+        const uint32_t dlayers = nvmtl_vk_layers_for_desc(dtt, (uint32_t)d.arrayLength, 1u);
+        const uint32_t dmips = (uint32_t)(d.mipmapLevelCount ? d.mipmapLevelCount : 1);
+        if (nvmtl_vk_depth_create_full_placed((uint32_t)d.width, (uint32_t)d.height, dvk, dasp, dms, dtt, dlayers, dmips, &_hm, off, &t->_i)) {
+            nvlog("heap depth texture FAILED (format %lu type %u samples %u offset %lu)", (unsigned long)d.pixelFormat, dtt, dms, (unsigned long)off);
+            return nil;
+        }
         t->_q = nvmtl_device_queue(); t->_heap = self; t->_heapOffset = off;
         nvmtl_heap_register(self, t);
-        nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off, (__bridge void *)t);
+        nvlog("heap newTextureWithDescriptor: %lux%lu DEPTH %ux type %u layers %u offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, dms, dtt, dlayers, (unsigned long)off, (__bridge void *)t);
         return t;
     }
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
     const BOOL rbSwapPl = nvmtl_bgr10_storage_remap(d, &vkf);
     int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
-    if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
-                                            (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &_hm, off, &t->_i)) {
+    if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
+        if (d.mipmapLevelCount != 1 || d.depth != 1 ||
+            nvmtl_vk_image_create_ms_full_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, (uint32_t)d.sampleCount,
+                                                 (uint32_t)d.textureType, (uint32_t)(d.arrayLength ? d.arrayLength : 1), &_hm, off, &t->_i)) {
+            nvlog("heap newTextureWithDescriptor: %lux%lu %lu-sample offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.sampleCount, (unsigned long)off);
+            return nil;
+        }
+    } else if (nvmtl_vk_image_create_typed_placed((uint32_t)d.width, (uint32_t)d.height, vkf, bpp, a8, (uint32_t)d.mipmapLevelCount, wantStex,
+                                                  (uint32_t)d.textureType, nvmtl_vk_layers_for_desc((uint32_t)d.textureType, (uint32_t)d.arrayLength, (uint32_t)d.depth), &_hm, off, &t->_i)) {
         nvlog("heap newTextureWithDescriptor: %lux%lu offset:%lu FAILED", (unsigned long)d.width, (unsigned long)d.height, (unsigned long)off); return nil; }
     t->_q = nvmtl_device_queue(); t->_stex = t->_i.storage == 1; t->_rbSwap = rbSwapPl; t->_heap = self; t->_heapOffset = off;
     nvmtl_heap_register(self, t);
     nvmtl_texture_desc_swizzle(t, d);
-    nvlog("heap newTextureWithDescriptor: %lux%lu%s offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (unsigned long)off, (__bridge void *)t);
+    nvlog("heap newTextureWithDescriptor: %lux%lu%s%s offset:%lu -> %p", (unsigned long)d.width, (unsigned long)d.height,
+          t->_i.samples > 1 ? " MSAA" : "", t->_stex ? " +storage" : "", (unsigned long)off, (__bridge void *)t);
     return t;
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)s { return nvmtl_purge(&_purge, s); }

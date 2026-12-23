@@ -132,6 +132,10 @@ void ls_gf_map_cf_buffer(uint8_t *mmio);
 /* ---- From gf_hw_misc.o (MCU Mailbox Telemetry / Sensors: misc.dis:0x7c0..0xed0) ---- */
 void ls_gf_get_hw_fm_version(uint8_t *mmio, char buf[32]);
 int  ls_gf_parse_fm_version(uint8_t *mmio, uint8_t *major, uint8_t *minor, uint8_t *patch);
+int  ls_gf_query_hw_clk(uint8_t *mmio, ls_gf_module_clk *out);
+int  ls_gf_query_hw_voltage(uint8_t *mmio, ls_gf_voltage *out);
+int  ls_gf_query_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out);
+int  ls_gf_query_hw_therm(uint8_t *mmio, ls_gf_therm *out);
 void ls_gf_get_hw_clk(uint8_t *mmio, ls_gf_module_clk *out);
 void ls_gf_get_hw_voltage(uint8_t *mmio, ls_gf_voltage *out);
 void ls_gf_get_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out);
