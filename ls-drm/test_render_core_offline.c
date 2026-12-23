@@ -519,6 +519,101 @@ static uint64_t fake_blit_pa(void *ctx, uint64_t p) {
 static uint64_t g_y_now_ns = 1000000000ULL;
 static uint64_t test_y_now_ns(void) { return g_y_now_ns; }
 
+/* ---- 1.3.64 CHECK AK helpers: unified 8-bit/32-bit MMIO timeline + simulated CRTC/Ring0 ---- */
+typedef struct { uint32_t kind, off, val; } ak_ev_t; /* 0=r32, 1=w32, 2=r8, 3=w8, 4=post_mhb */
+static ak_ev_t g_ak_ev[4096];
+static size_t  g_ak_nev = 0;
+static uint8_t g_ak_tick_mask = 0;
+static int     g_ak_in_reset_vbl = 0;
+static int     g_ak_vbl_phase = 0;
+static int     g_ak_r0_mode = 0; /* 0=consume 192B on 2nd poll, 1=wedged 0, 2=PCIe 0xffffffff */
+static int     g_ak_r0_polls = 0;
+static int     g_ak_post_mhb_ok = 0;
+
+static void ak_rec(uint32_t kind, uint32_t off, uint32_t val) {
+    if (g_ak_nev < 4096) g_ak_ev[g_ak_nev++] = (ak_ev_t){ kind, off, val };
+}
+static uint32_t ak_r32(const volatile uint8_t *addr) {
+    uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
+    uint32_t v = 0;
+    if (off == 0x22cd60u) g_ak_in_reset_vbl = 1;
+    if (off == 0x90b0u && g_ak_in_reset_vbl) {
+        if (g_ak_vbl_phase == 0)      v = 0x08000100u;
+        else if (g_ak_vbl_phase == 1) v = 0x00000101u;
+        else                          v = 0x08000102u;
+        g_ak_vbl_phase++;
+        memcpy(g_mmio_base + off, &v, 4);
+    } else if (off == 0x10004u) {
+        if (g_ak_r0_mode == 2) {
+            v = 0xffffffffu;
+        } else {
+            uint32_t tail = 0;
+            memcpy(&tail, g_mmio_base + 0x10008u, 4);
+            if (g_ak_r0_mode == 0 && tail >= 192u && ++g_ak_r0_polls >= 2) {
+                memcpy(g_mmio_base + 0x10004u, &tail, 4);
+            }
+            memcpy(&v, g_mmio_base + off, 4);
+        }
+    } else if (off + 4 <= SIM_MMIO_SIZE) {
+        memcpy(&v, g_mmio_base + off, 4);
+    }
+    ak_rec(0u, off, v);
+    return v;
+}
+static void ak_w32(volatile uint8_t *addr, uint32_t val) {
+    uint32_t off = (uint32_t)((uint8_t *)addr - g_mmio_base);
+    if (off == 0x22d010u) g_ak_in_reset_vbl = 0;
+    if (off == 0x10008u)  g_ak_r0_polls = 0;
+    if (off + 4 <= SIM_MMIO_SIZE) memcpy(g_mmio_base + off, &val, 4);
+    ak_rec(1u, off, val);
+}
+static uint8_t ak_r8(const volatile uint8_t *addr) {
+    uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
+    uint8_t v = (off < SIM_MMIO_SIZE) ? g_mmio_base[off] : 0u;
+    ak_rec(2u, off, (uint32_t)v);
+    return v;
+}
+static void ak_w8(volatile uint8_t *addr, uint8_t val) {
+    uint32_t off = (uint32_t)((uint8_t *)addr - g_mmio_base);
+    if (off < SIM_MMIO_SIZE) g_mmio_base[off] = val;
+    ak_rec(3u, off, (uint32_t)val);
+}
+static void ak_udelay(uint32_t us) {
+    if (us == 40u) {
+        for (uint32_t ci = 0u; ci < 4u; ci++) {
+            if (g_ak_tick_mask & (1u << ci)) {
+                uint32_t off = 0x90b0u + (ci << 12);
+                uint32_t cur = 0;
+                memcpy(&cur, g_mmio_base + off, 4);
+                cur = (cur & ~0x01ffffffu) | ((cur + 16u) & 0x01ffffffu);
+                memcpy(g_mmio_base + off, &cur, 4);
+            }
+        }
+    }
+}
+static void ak_msleep(uint32_t ms) { (void)ms; }
+static void ak_post_mhb_cb(void *ctx) {
+    (void)ctx;
+    uint32_t irq_en = 0, mhb_st = 0;
+    memcpy(&irq_en, g_mmio_base + 0x22c028u, 4);
+    memcpy(&mhb_st, g_mmio_base + 0x180b4u, 4);
+    uint8_t sr38_3 = g_mmio_base[0x5638u];
+    uint8_t sr32_3 = g_mmio_base[0x5632u];
+    if (irq_en == 0u && mhb_st == 0u && (sr38_3 & 0x06u) == 0u && (sr32_3 & 0x03u) == 0u) {
+        g_ak_post_mhb_ok = 1;
+    }
+    ak_rec(4u, 0u, 0u);
+    /* Simulate safe post-MHB MSI arm (Phb+DPE+MHB+Mailbox, strictly zero VPU bits) */
+    ak_w32(g_mmio_base + 0x22c028u, 0x00800051u);
+}
+static int ak_find_ev(size_t from, uint32_t kind, uint32_t off, int match_val, uint32_t val, uint32_t mask) {
+    for (size_t i = from; i < g_ak_nev; i++) {
+        if (g_ak_ev[i].kind != kind || g_ak_ev[i].off != off) continue;
+        if (!match_val || (g_ak_ev[i].val & mask) == val) return (int)i;
+    }
+    return -1;
+}
+
 int main(void) {
     printf("=== Stage 1B Offline End-to-End Test: REAL libvulkan_gf.so -> REAL ls_render_core.c ===\n");
 
@@ -3772,6 +3867,7 @@ int main(void) {
                 [LS_STAT_SG_ACTIVE]         = daf.sg_active,
                 [LS_STAT_SG_EXTENTS]        = daf.sg_extents,
                 [LS_STAT_INVIS_MAX_FREE_MB] = (uint32_t)(daf.invis_max_free_bytes >> 20),
+                [LS_STAT_EPOCH_STALES]      = daf.epoch_stales,
             };
 
             /* Sanity: ensure key non-zero fields actually exercised */
@@ -3799,7 +3895,7 @@ int main(void) {
             ls_render_release_owner(rAF, ow2);
             ls_render_destroy(rAF);
         }
-        printf("  [CHECK AF] 1.3.59 O(1) ls_render_read_stat parity (%d/41 exact match vs get_diag): %s\n",
+        printf("  [CHECK AF] 1.3.59 O(1) ls_render_read_stat parity (%d/42 exact match vs get_diag): %s\n",
                matched, okaf ? "PASS" : "FAIL");
         if (!okaf) fails++;
     }
@@ -4535,6 +4631,337 @@ int main(void) {
         printf("  [CHECK AJ] 1.3.63 Scheme B Best-Fit + Scheme C 64K SG + WS guard (sg=%u/res=%u/ss=%u ws_contig=%d sys=%d): %s\n",
                aj_sg_ext, aj_res_ext, aj_ss_ext, aj_ws_contig, g_ab_sys_live, okaj ? "PASS" : "FAIL");
         if (!okaj) fails++;
+    }
+
+    /* ---- CHECK AK (1.3.64): Dual-CRTC VBlank/DPMS Soft-Reset + Post-MHB Order + Ring0 Liveness ---- */
+    {
+        int okak = 1;
+        ls_hw_ops ak_ops = { ak_r32, ak_w32, sim_zalloc, sim_zfree, ak_msleep, ak_udelay };
+        ls_render_bind_ops(&ak_ops);
+
+        ls_render_env envAK = env;
+        envAK.udelay_fn = ak_udelay;
+        ls_render_dev *rAK = ls_render_create(&envAK);
+        if (!rAK || ls_render_hw_init(rAK) != 0) {
+            printf("    [AK] create/hw_init failed\n");
+            okak = 0;
+        } else {
+            /* Part 1: Dual active CRTC (CRTC 0 + CRTC 3, matching real dual-display host), stale MHB PF,
+             * healthy Ring0 consumption of 192 B init_buf, and strict chronological register order. */
+            memset(g_mmio_base + 0x5010u, 0, 0x700u);
+            memset(g_mmio_base + 0x90b0u, 0, 4);
+            memset(g_mmio_base + 0xa0b0u, 0, 4);
+            memset(g_mmio_base + 0xb0b0u, 0, 4);
+            memset(g_mmio_base + 0xc0b0u, 0, 4);
+            uint32_t stale_pf = 1u, pf_r60 = 0x00100121u, pf_r64 = 0x12340000u;
+            memcpy(g_mmio_base + 0x180b4u, &stale_pf, 4);
+            memcpy(g_mmio_base + 0x18060u, &pf_r60, 4);
+            memcpy(g_mmio_base + 0x18064u, &pf_r64, 4);
+
+            g_ak_nev = 0;
+            g_ak_tick_mask = 0x09u; /* CRTC 0 + CRTC 3 live; CRTC 1 + 2 unused */
+            g_ak_in_reset_vbl = 0;
+            g_ak_vbl_phase = 0;
+            g_ak_r0_mode = 0;
+            g_ak_r0_polls = 0;
+            g_ak_post_mhb_ok = 0;
+
+            ls_reset_opts ro;
+            memset(&ro, 0, sizeof ro);
+            ro.active_crtc_hint_mask = 0x09u;
+            ro.allow_dpms_quiesce    = 1u;
+            ro.verify_ring0_liveness = 1u;
+            ro.liveness_timeout_ms   = 20u;
+            ro.post_mhb_cb           = ak_post_mhb_cb;
+            ro.mmio_r8_fn            = ak_r8;
+            ro.mmio_w8_fn            = ak_w8;
+
+            ls_reset_diag rdg;
+            int rc1 = ls_render_recover_gpu_v2(rAK, 1, 0, &ro, NULL, &rdg);
+            if (rc1 != 0 || rdg.active_crtc_mask != 0x09u || rdg.wait_vblank_crtc != 0u ||
+                rdg.dpms_off_mask != 0x08u || rdg.mhb_pf_cleared != 1u ||
+                !rdg.liveness_checked || !rdg.liveness_ok ||
+                rdg.ring0_head_after != 192u || rdg.ring0_tail_after != 192u ||
+                !g_ak_post_mhb_ok) {
+                printf("    [AK part1] mismatch rc=%d act=0x%x vbl=%u dpms=0x%x pf=%u live=%u/%u head=%u/%u cb_ok=%d\n",
+                       rc1, rdg.active_crtc_mask, rdg.wait_vblank_crtc, rdg.dpms_off_mask,
+                       rdg.mhb_pf_cleared, rdg.liveness_checked, rdg.liveness_ok,
+                       rdg.ring0_head_after, rdg.ring0_tail_after, g_ak_post_mhb_ok);
+                okak = 0;
+            }
+
+            /* Strict chronological sequence check across the unified 8-bit/32-bit MMIO log */
+            int i_sr32_off = ak_find_ev(0, 3u, 0x5632u, 1, 0x03u, 0x03u);
+            int i_sr38_off = ak_find_ev(0, 3u, 0x5638u, 1, 0x06u, 0x06u);
+            int i_vbl      = (i_sr38_off >= 0) ? ak_find_ev((size_t)i_sr38_off, 0u, 0x90b0u, 0, 0, 0) : -1;
+            int i_rst_on   = (i_vbl >= 0)      ? ak_find_ev((size_t)i_vbl,      1u, 0x22d010u, 1, 0xdc07u, 0xdc07u) : -1;
+            int i_irq_pre  = (i_rst_on >= 0)   ? ak_find_ev((size_t)i_rst_on,   1u, 0x22c028u, 1, 0x3c800051u, 0xffffffffu) : -1;
+            int i_irq_dis  = (i_irq_pre >= 0)  ? ak_find_ev((size_t)i_irq_pre,  1u, 0x22c028u, 1, 0u, 0xffffffffu) : -1;
+            int i_mhb      = (i_irq_dis >= 0)  ? ak_find_ev((size_t)i_irq_dis,  1u, 0x18034u, 0, 0, 0) : -1;
+            int i_cf       = (i_mhb >= 0)      ? ak_find_ev((size_t)i_mhb,      1u, 0x31801cu, 0, 0, 0) : -1;
+            int i_pci      = (i_cf >= 0)       ? ak_find_ev((size_t)i_cf,       1u, 0x288000u, 0, 0, 0) : -1;
+            int i_bypass   = (i_pci >= 0)      ? ak_find_ev((size_t)i_pci,      1u, 0x18020u, 0, 0, 0) : -1;
+            int i_pf_clr   = (i_bypass >= 0)   ? ak_find_ev((size_t)i_bypass,   1u, 0x180b4u, 1, 0u, 0xffffffffu) : -1;
+            int i_sr38_on  = (i_pf_clr >= 0)   ? ak_find_ev((size_t)i_pf_clr,   3u, 0x5638u, 1, 0u, 0x06u) : -1;
+            int i_sr32_on  = (i_sr38_on >= 0)  ? ak_find_ev((size_t)i_sr38_on,  3u, 0x5632u, 1, 0u, 0x03u) : -1;
+            int i_post_cb  = (i_sr32_on >= 0)  ? ak_find_ev((size_t)i_sr32_on,  4u, 0u, 0, 0, 0) : -1;
+            int i_rb0_en   = (i_post_cb >= 0)  ? ak_find_ev((size_t)i_post_cb,  1u, 0x10000u, 1, 0x20000000u, 0x20000000u) : -1;
+            int i_rb0_tail = (i_rb0_en >= 0)   ? ak_find_ev((size_t)i_rb0_en,   1u, 0x10008u, 1, 192u, 0xffffffffu) : -1;
+            if (!(i_sr32_off >= 0 && i_sr32_off < i_sr38_off && i_sr38_off < i_vbl &&
+                  i_vbl < i_rst_on && i_rst_on < i_irq_pre && i_irq_pre < i_irq_dis &&
+                  i_irq_dis < i_mhb && i_mhb < i_cf && i_cf < i_pci && i_pci < i_bypass &&
+                  i_bypass < i_pf_clr && i_pf_clr < i_sr38_on && i_sr38_on < i_sr32_on &&
+                  i_sr32_on < i_post_cb && i_post_cb < i_rb0_en && i_rb0_en < i_rb0_tail)) {
+                printf("    [AK part1-seq] bad sequence: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d\n",
+                       i_sr32_off, i_sr38_off, i_vbl, i_rst_on, i_irq_pre, i_irq_dis,
+                       i_mhb, i_cf, i_pci, i_bypass, i_pf_clr, i_sr38_on, i_sr32_on,
+                       i_post_cb, i_rb0_en, i_rb0_tail);
+                okak = 0;
+            }
+            /* Unused CRTC 1 & 2 and primary CRTC 0 must NEVER have SR_32/SR_38 written */
+            if (ak_find_ev(0, 3u, 0x5032u, 0, 0, 0) >= 0 || ak_find_ev(0, 3u, 0x5038u, 0, 0, 0) >= 0 ||
+                ak_find_ev(0, 3u, 0x5232u, 0, 0, 0) >= 0 || ak_find_ev(0, 3u, 0x5432u, 0, 0, 0) >= 0) {
+                printf("    [AK part1-iso] touched non-secondary CRTC SR_32/38!\n");
+                okak = 0;
+            }
+
+            /* Part 2a: Wedged Ring0 (head stays 0) MUST return -EIO and report liveness_ok=0 */
+            g_ak_nev = 0; g_ak_vbl_phase = 0; g_ak_in_reset_vbl = 0; g_ak_r0_mode = 1; g_ak_r0_polls = 0;
+            ro.liveness_timeout_ms = 5u;
+            int rc2a = ls_render_recover_gpu_v2(rAK, 1, 0, &ro, NULL, &rdg);
+            if (rc2a != -EIO || !rdg.liveness_checked || rdg.liveness_ok != 0u ||
+                rdg.ring0_head_after != 0u || rdg.ring0_tail_after != 192u) {
+                printf("    [AK part2a] wedged Ring0 not detected: rc=%d live=%u/%u head=%u\n",
+                       rc2a, rdg.liveness_checked, rdg.liveness_ok, rdg.ring0_head_after);
+                okak = 0;
+            }
+
+            /* Part 2b: PCIe link lost (head reads 0xffffffff) MUST fail fast (liveness_us==0) with -EIO */
+            g_ak_nev = 0; g_ak_vbl_phase = 0; g_ak_in_reset_vbl = 0; g_ak_r0_mode = 2; g_ak_r0_polls = 0;
+            int rc2b = ls_render_recover_gpu_v2(rAK, 1, 0, &ro, NULL, &rdg);
+            if (rc2b != -EIO || !rdg.liveness_checked || rdg.liveness_ok != 0u ||
+                rdg.ring0_head_after != 0xffffffffu || rdg.liveness_us != 0u) {
+                printf("    [AK part2b] PCIe-dead fast-fail bad: rc=%d head=0x%x us=%u\n",
+                       rc2b, rdg.ring0_head_after, rdg.liveness_us);
+                okak = 0;
+            }
+
+            /* Part 3a: -lsresetdpmsoff (allow_dpms_quiesce=0) keeps VBlank sync on CRTC 0 with ZERO SR_32/38 writes */
+            g_ak_nev = 0; g_ak_vbl_phase = 0; g_ak_in_reset_vbl = 0; g_ak_r0_mode = 0; g_ak_r0_polls = 0;
+            ro.allow_dpms_quiesce = 0u;
+            int rc3a = ls_render_recover_gpu_v2(rAK, 1, 0, &ro, NULL, &rdg);
+            if (rc3a != 0 || rdg.wait_vblank_crtc != 0u || rdg.dpms_off_mask != 0u ||
+                ak_find_ev(0, 3u, 0x5632u, 0, 0, 0) >= 0 || ak_find_ev(0, 3u, 0x5638u, 0, 0, 0) >= 0) {
+                printf("    [AK part3a] dpms-off toggle leaked SR writes: rc=%d vbl=%u dpms=0x%x\n",
+                       rc3a, rdg.wait_vblank_crtc, rdg.dpms_off_mask);
+                okak = 0;
+            }
+
+            /* Part 3b: Headless / all displays DPMS-off -> wait_vblank_crtc=0xff, zero DPMS writes */
+            g_ak_nev = 0; g_ak_tick_mask = 0u; g_ak_r0_mode = 0; g_ak_r0_polls = 0;
+            g_mmio_base[0x5038u] = 0x06u; g_mmio_base[0x5638u] = 0x06u;
+            ro.allow_dpms_quiesce = 1u;
+            int rc3b = ls_render_recover_gpu_v2(rAK, 1, 0, &ro, NULL, &rdg);
+            if (rc3b != 0 || rdg.active_crtc_mask != 0u || rdg.wait_vblank_crtc != 0xffu ||
+                rdg.dpms_off_mask != 0u || !rdg.liveness_ok) {
+                printf("    [AK part3b] headless reset bad: rc=%d act=0x%x vbl=%u dpms=0x%x\n",
+                       rc3b, rdg.active_crtc_mask, rdg.wait_vblank_crtc, rdg.dpms_off_mask);
+                okak = 0;
+            }
+
+            /* Part 4: S3 Resume (do_hw_reset=0) MUST NEVER touch CRTC SR_32/38 or 0x22d010 */
+            g_ak_nev = 0; g_ak_tick_mask = 0x09u;
+            g_mmio_base[0x5038u] = 0u; g_mmio_base[0x5638u] = 0u;
+            int rc4 = ls_render_recover_gpu(rAK, 0);
+            if (rc4 != 0 || ak_find_ev(0, 3u, 0x5632u, 0, 0, 0) >= 0 ||
+                ak_find_ev(0, 1u, 0x22d010u, 0, 0, 0) >= 0) {
+                printf("    [AK part4] S3 resume unexpectedly touched reset/DPMS!\n");
+                okak = 0;
+            }
+            ls_render_destroy(rAK);
+        }
+        ls_render_bind_ops(&ops);
+        printf("  [CHECK AK] 1.3.64 Soft-Reset Dual-CRTC VBlank/DPMS + Order + Ring0 Liveness: %s\n",
+               okak ? "PASS" : "FAIL");
+        if (!okak) fails++;
+    }
+
+    /* CHECK AL: 1.3.65 Atomic opt-in post-reset/S3 epoch -ESTALE gate + backpressure invariance + Bridge compat */
+    {
+        int okal = 1;
+        uint32_t al_stales = 0u;
+        ls_render_env envAL = env;
+        envAL.vram_reserve_low  = 32ULL << 20;
+        envAL.visual_vram_size  = 256ULL << 20;
+        envAL.total_vram_size   = 512ULL << 20;
+        envAL.now_ns_fn         = sim_ab_now_ns;
+        envAL.udelay_fn         = NULL;
+        envAL.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAL.sysmem_free_fn    = sim_ab_sys_free;
+        envAL.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAL = ls_render_create(&envAL);
+        if (!rAL || ls_render_hw_init(rAL) != 0) {
+            okal = 0;
+        } else {
+            const uint64_t owOpt1 = 0xA1136501ULL, owOpt2 = 0xA1136502ULL, owOpt3 = 0xA1136503ULL, owLeg = 0xA1136504ULL;
+            volatile uint64_t *r0_f = (volatile uint64_t *)(envAL.vram_cpu_base + ls_render_get_fence_vram_off(rAL));
+            ls_render_diag dal;
+            uint64_t vaOpt1 = 0, vaOpt2 = 0, vaOpt3 = 0, vaLeg = 0;
+            const uint64_t owners[4] = { owOpt1, owOpt2, owOpt3, owLeg };
+            uint64_t *vas[4] = { &vaOpt1, &vaOpt2, &vaOpt3, &vaLeg };
+            for (int k = 0; k < 4; k++) {
+                ls_render_set_owner_proc(rAL, owners[k], 3000 + k, (k == 3) ? "BridgeApp" : "NativeApp");
+                ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+                ls_gem_map_gpuva_uapi mv = { 0 };
+                if (ls_render_gf_ioctl(rAL, LS_GF_GEM_CREATE, &gc) != 0) okal = 0;
+                mv.buffer = gc.buffer;
+                if (ls_render_gf_ioctl(rAL, LS_GF_GEM_MAP_VA, &mv) != 0) okal = 0;
+                *vas[k] = mv.gpu_va;
+            }
+
+            /* Helper-like macro to retire Ring0 fence & advance HW head */
+            #define AL_RETIRE() do { \
+                ls_render_get_diag(rAL, &dal); \
+                *r0_f = dal.last_fence; \
+                memcpy(g_mmio_base + 0x10004, &dal.ring0_tail_bytes, 4); \
+            } while (0)
+
+            /* 1. Cold boot (chip_epoch_inited==0): opt-in submit WITHOUT EPOCH_ACK MUST return -ESTALE */
+            ls_render_set_owner(rAL, owOpt1);
+            ls_dma_info_uapi dm = { .dma_gpu_va = vaOpt1, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            ls_submit_cmd_uapi cs = { .context = 1, .dma_count = 1, .dma_flag = LS_CS_FLAG_EPOCH_OPTIN, .dma_info = (uint64_t)(uintptr_t)&dm };
+            int rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            ls_render_get_diag(rAL, &dal);
+            if (rc != -ESTALE || dal.epoch_stales != 1u || dal.submits != 0ULL) {
+                printf("    [AL part1a] boot non-ack not rejected: rc=%d stales=%u submits=%llu\n",
+                       rc, dal.epoch_stales, (unsigned long long)dal.submits);
+                okal = 0;
+            }
+            /* Submit WITH EPOCH_OPTIN|EPOCH_ACK succeeds, then normal EPOCH_OPTIN succeeds */
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+
+            /* owOpt2 joins while chip_epoch_inited==1 -> normal EPOCH_OPTIN succeeds */
+            ls_render_set_owner(rAL, owOpt2);
+            dm.dma_gpu_va = vaOpt2;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+
+            /* 2. Post-soft-reset (do_hw_reset=1): arms chip_epoch_inited=0 & per-VM reset_epoch_needed=1 */
+            if (ls_render_recover_gpu(rAL, 1) != 0) okal = 0;
+            AL_RETIRE();
+
+            /* owOpt1 stale EPOCH_OPTIN without ACK -> -ESTALE (#2) */
+            ls_render_set_owner(rAL, owOpt1);
+            dm.dma_gpu_va = vaOpt1;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -ESTALE) { printf("    [AL part2a] post-reset opt1 rc=%d\n", rc); okal = 0; }
+
+            /* Sticky opt-in: owOpt1 dropping dma_flag to 0 STILL gets -ESTALE (#3) */
+            cs.dma_flag = 0u;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -ESTALE) { printf("    [AL part2b] sticky opt1 flag=0 rc=%d\n", rc); okal = 0; }
+
+            /* Legacy Bridge VM (never opted in, dma_flag==0) MUST NEVER be rejected */
+            ls_render_set_owner(rAL, owLeg);
+            dm.dma_gpu_va = vaLeg;
+            cs.dma_flag = 0u;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != 0) { printf("    [AL part2c] legacy Bridge rejected: rc=%d\n", rc); okal = 0; }
+            AL_RETIRE();
+
+            /* Brand-new opt-in VM (owOpt3) submitting without ACK while !chip_epoch_inited -> -ESTALE (#4) */
+            ls_render_set_owner(rAL, owOpt3);
+            dm.dma_gpu_va = vaOpt3;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -ESTALE) { printf("    [AL part2d] fresh post-reset opt3 rc=%d\n", rc); okal = 0; }
+
+            /* owOpt1 acks with EPOCH_OPTIN|EPOCH_ACK -> succeeds & sets chip_epoch_inited=1 */
+            ls_render_set_owner(rAL, owOpt1);
+            dm.dma_gpu_va = vaOpt1;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+
+            /* owOpt2 STILL has its own reset_epoch_needed==1 -> rejected until it acks (#5) */
+            ls_render_set_owner(rAL, owOpt2);
+            dm.dma_gpu_va = vaOpt2;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -ESTALE) { printf("    [AL part2e] per-VM opt2 not rejected: rc=%d\n", rc); okal = 0; }
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+
+            /* 3. Backpressure (-EAGAIN) invariance: failed EPOCH_ACK submit MUST NOT clear epoch state */
+            if (ls_render_recover_gpu(rAL, 1) != 0) okal = 0;
+            AL_RETIRE();
+            ls_render_set_sched_config(rAL, 1, 2u); /* hw_limit=2, per-owner=1 */
+            /* Leave 2 legacy jobs in-flight so total in-flight == hw_limit (2) -> next submit gets -EAGAIN */
+            ls_render_set_owner(rAL, owLeg);
+            dm.dma_gpu_va = vaLeg;
+            cs.dma_flag = 0u;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            /* Second in-flight job from owOpt3 with EPOCH_ACK fills hw_limit=2 */
+            ls_render_set_owner(rAL, owOpt3);
+            dm.dma_gpu_va = vaOpt3;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            /* Now owOpt1 submits EPOCH_OPTIN|EPOCH_ACK -> MUST hit -EAGAIN backpressure and keep reset_epoch_needed=1 */
+            ls_render_set_owner(rAL, owOpt1);
+            dm.dma_gpu_va = vaOpt1;
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -EAGAIN) { printf("    [AL part3a] expected -EAGAIN backpressure, got %d\n", rc); okal = 0; }
+            AL_RETIRE();
+            /* Verify owOpt1 STILL requires EPOCH_ACK after -EAGAIN (#6) */
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -ESTALE) { printf("    [AL part3b] -EAGAIN prematurely cleared epoch: rc=%d\n", rc); okal = 0; }
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+
+            /* 4. S3 resume (do_hw_reset=0) ALSO re-arms epoch gate (#7) */
+            if (ls_render_recover_gpu(rAL, 0) != 0) okal = 0;
+            AL_RETIRE();
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN;
+            rc = ls_render_gf_ioctl(rAL, LS_GF_CS, &cs);
+            if (rc != -ESTALE) { printf("    [AL part4a] post-S3 not rejected: rc=%d\n", rc); okal = 0; }
+            cs.dma_flag = LS_CS_FLAG_EPOCH_OPTIN | LS_CS_FLAG_EPOCH_ACK;
+            if (ls_render_gf_ioctl(rAL, LS_GF_CS, &cs) != 0) okal = 0;
+            AL_RETIRE();
+
+            ls_render_get_diag(rAL, &dal);
+            al_stales = ls_render_read_stat(rAL, LS_STAT_EPOCH_STALES);
+            if (dal.epoch_stales != 7u || al_stales != 7u) {
+                printf("    [AL stat] expected 7 stales, got diag=%u stat=%u\n", dal.epoch_stales, al_stales);
+                okal = 0;
+            }
+            #undef AL_RETIRE
+            ls_render_release_owner(rAL, owOpt1);
+            ls_render_release_owner(rAL, owOpt2);
+            ls_render_release_owner(rAL, owOpt3);
+            ls_render_release_owner(rAL, owLeg);
+            ls_render_destroy(rAL);
+        }
+        printf("  [CHECK AL] 1.3.65 Atomic Opt-In Post-Reset/S3 Epoch -ESTALE Gate (stales=%u/7): %s\n",
+               al_stales, okal ? "PASS" : "FAIL");
+        if (!okal) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

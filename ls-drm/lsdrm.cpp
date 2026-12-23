@@ -363,6 +363,8 @@ static uint32_t  gSchedWsAppCap      = 1; /* RW sysctl debug.lsdrm_ws_app_cap (1
 static volatile SInt32 gHighPrioWaiters = 0; /* atomic live count of WindowServer / blit submits waiting to enter Ring0 */
 static volatile SInt32 gWsPid           = 0; /* cached WindowServer BSD PID for pre-lock high-priority yield */
 static int       gAutoResetOnHang    = 1; /* RW sysctl debug.lsdrm_auto_reset (0/1) */
+static int       gResetDpmsBootOff   = 0; /* set by boot-arg -lsresetdpmsoff */
+static int       gResetDpmsEnabled   = 1; /* RW sysctl debug.lsdrm_reset_dpms (1.3.64 default 1: pause secondary CRTCs during reset) */
 static uint32_t  gResetCount      = 0; /* RO sysctl debug.lsdrm_reset_count */
 static uint32_t  gWakeCount       = 0; /* RO sysctl debug.lsdrm_wake_count */
 /* 1.3.56 Dual-GPU soft-disable & fatal-fault circuit breaker (-lsnofaultbreaker disables auto-trip) */
@@ -469,11 +471,23 @@ static void lsdrm_trip_fault_locked(LsDRMSlot &sl, const char *reason, uint8_t *
     strlcpy(gFaultReason, (reason && reason[0]) ? reason : "hw_fault", sizeof(gFaultReason));
     lsdrm_disarm_slot_irq_locked(sl, pciAlive ? mmio : nullptr);
     /* 1.3.61: Saturate all active user-mapped sync BOs to UINT64_MAX (when PCIe link is alive) and
-     * retire syncobjs so user-space sync BO CPU waiters cannot spin until the 40s watchdog. */
+     * retire syncobjs so libvulkan_gf.so os_wait_from_cpu (0x1796c0) cannot spin in usleep(2) for 40s. */
     uint32_t satSyncs = sl.rdev ? ls_render_fault_offline_syncs(sl.rdev, pciAlive ? 1 : 0) : 0u;
     lsdrm_wake_fence_waiters();
     LSDRM_ERR("FAULT CIRCUIT BREAKER TRIPPED #%u (reason=%s, pci_alive=%d, sat_syncs=%u) — 7G100 quarantined offline",
               gFaultTrips, gFaultReason, pciAlive ? 1 : 0, satSyncs);
+}
+
+struct LsDrmPostMhbCtx {
+    LsDRMSlot *sl;
+    uint8_t   *mmio;
+};
+
+static void lsdrm_post_mhb_reinit_cb(void *ctx) {
+    auto *c = (LsDrmPostMhbCtx *)ctx;
+    if (!c || !c->sl) return;
+    if (c->sl->vpu) ls_vpu_reinit_hw(c->sl->vpu);
+    if (c->mmio) lsdrm_arm_slot_irq_locked(*c->sl, c->mmio);
 }
 
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
@@ -494,6 +508,7 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
     uint8_t *boostMmio = nullptr;
     LsDRMDevice *faultNotifyDev = nullptr;
     ls_guilty_info guilty {};
+    ls_reset_diag  rdiag {};
     if (!sl.used || sl.gone || sl.readOnly || sl.suspended || sl.faulted || !sl.hwInited || !sl.rdev) {
         rc = sl.faulted ? ENODEV : EAGAIN;
     } else {
@@ -508,25 +523,43 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
             rc = -ENODEV;
         } else {
             if (mmio) lsdrm_disarm_slot_irq_locked(sl, mmio);
-            rc = ls_render_recover_gpu_ex(sl.rdev, 1, banGuilty ? 1 : 0, &guilty);
+            uint8_t activeHintMask = 0u;
+            for (int ci = 0; ci < 4; ci++) {
+                if (gIrqDpeVsyncPipe[ci] != 0u) activeHintMask |= (uint8_t)(1u << ci);
+            }
+            LsDrmPostMhbCtx postCtx { &sl, mmio };
+            ls_reset_opts ropts {};
+            ropts.active_crtc_hint_mask = activeHintMask;
+            ropts.allow_dpms_quiesce    = (gResetDpmsBootOff == 0 && gResetDpmsEnabled != 0) ? 1u : 0u;
+            ropts.verify_ring0_liveness = 1u;
+            ropts.liveness_timeout_ms   = 200u;
+            ropts.post_mhb_cb           = lsdrm_post_mhb_reinit_cb;
+            ropts.post_mhb_ctx          = &postCtx;
+
+            rc = ls_render_recover_gpu_v2(sl.rdev, 1, banGuilty ? 1 : 0, &ropts, &guilty, &rdiag);
             if (rc == 0) {
                 sl.consecResetFails = 0;
                 for (int i = 0; i < kMaxScanoutSurfs; i++) {
                     bzero(sl.vramSurfs[i].ptCache, sizeof(sl.vramSurfs[i].ptCache));
                     sl.vramSurfs[i].ptNext = 0;
                 }
-                if (sl.vpu) ls_vpu_reinit_hw(sl.vpu);
                 gResetCount++;
                 lsdrm_wake_fence_waiters();
                 if (guilty.found) {
-                    LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
-                              gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0,
+                    LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, crtc=%u(act=0x%x,dpms=0x%x), ring0=%u/%u in %uus, mhb_clr=%u/%u, vpu=%d, guilty=%s[pid=%d] fence=%llu hangs=%u banned=%u exempt_ws=%u)",
+                              gResetCount, reason ? reason : "manual",
+                              (unsigned)rdiag.wait_vblank_crtc, (unsigned)rdiag.active_crtc_mask,
+                              (unsigned)rdiag.dpms_off_mask, rdiag.ring0_head_after, rdiag.ring0_tail_after,
+                              rdiag.liveness_us, rdiag.mhb_pf_cleared, rdiag.mhb_cl_cleared, sl.vpu ? 1 : 0,
                               guilty.proc_name[0] ? guilty.proc_name : "unknown", guilty.bsd_pid,
                               (unsigned long long)guilty.fence, guilty.hang_count,
                               (unsigned)guilty.banned, (unsigned)guilty.exempt_ws);
                 } else {
-                    LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, vpu=%d, guilty=none)",
-                              gResetCount, reason ? reason : "manual", sl.vpu ? 1 : 0);
+                    LSDRM_ERR("GPU soft-reset #%u complete (reason=%s, crtc=%u(act=0x%x,dpms=0x%x), ring0=%u/%u in %uus, mhb_clr=%u/%u, vpu=%d, guilty=none)",
+                              gResetCount, reason ? reason : "manual",
+                              (unsigned)rdiag.wait_vblank_crtc, (unsigned)rdiag.active_crtc_mask,
+                              (unsigned)rdiag.dpms_off_mask, rdiag.ring0_head_after, rdiag.ring0_tail_after,
+                              rdiag.liveness_us, rdiag.mhb_pf_cleared, rdiag.mhb_cl_cleared, sl.vpu ? 1 : 0);
                 }
 
                 /* Sliding 30s reset-storm guard: >= 5 resets in 30s -> quarantine offline */
@@ -543,16 +576,19 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
                     faultNotifyDev = sl.dev;
                     if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
                 } else {
-                    if (mmio) lsdrm_arm_slot_irq_locked(sl, mmio);
                     if (gBoostLockEnabled && !gBoostBootOff && sl.boostCap && !gUserDisabled && mmio) {
                         boostMmio = mmio;
                     }
                 }
             } else {
+                if (mmio) lsdrm_disarm_slot_irq_locked(sl, mmio);
                 sl.consecResetFails++;
                 pciAlive = lsdrm_slot_pci_alive(sl);
-                LSDRM_ERR("GPU soft-reset FAILED rc=%d (consec=%u pci_alive=%d reason=%s)",
-                          rc, sl.consecResetFails, pciAlive ? 1 : 0, reason ? reason : "manual");
+                LSDRM_ERR("GPU soft-reset FAILED rc=%d (consec=%u pci_alive=%d crtc=%u(act=0x%x,dpms=0x%x) ring0=%u/%u in %uus reason=%s)",
+                          rc, sl.consecResetFails, pciAlive ? 1 : 0,
+                          (unsigned)rdiag.wait_vblank_crtc, (unsigned)rdiag.active_crtc_mask,
+                          (unsigned)rdiag.dpms_off_mask, rdiag.ring0_head_after, rdiag.ring0_tail_after,
+                          rdiag.liveness_us, reason ? reason : "manual");
                 if (breakerOn && (!pciAlive || sl.consecResetFails >= 2u)) {
                     lsdrm_trip_fault_locked(sl, pciAlive ? "reset_failed" : "pcie_link_lost", mmio, pciAlive);
                     faultNotifyDev = sl.dev;
@@ -2346,7 +2382,7 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
             if (sl.faulted) { IOLockUnlock(gLock); return ENODEV; }
             if (sl.suspended) { IOLockUnlock(gLock); return EAGAIN; }
         }
-        if (rc != 0 && gfCmd == LS_GF_CS) {
+        if (rc != 0 && rc != -ESTALE && gfCmd == LS_GF_CS) {
             static uint32_t sCsErrCount = 0u;
             static uint64_t sLastCsErrNs = 0ULL;
             uint64_t nowNs = k_now_ns();
@@ -6904,8 +6940,19 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_huge_active,    CTLTYPE_INT | CTLFLAG_RD | C
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_hits, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheHits,        0, "LsDRM SURF_PUBLISH ping-pong PT cache hits");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_misses, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheMisses,    0, "LsDRM SURF_PUBLISH ping-pong PT cache misses (full 3-point PT walk)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_pub_cache_invs, CTLFLAG_RD | CTLFLAG_LOCKED, &gPubCacheInvs,        0, "LsDRM SURF_PUBLISH PT cache entries invalidated by overlapping VA unmap/remap/reset");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset, "I", "Write 1 to trigger GPU hardware soft-reset");
+static int lsdrm_sysctl_reset_dpms SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (gResetDpmsBootOff != 0) ? 0 : gResetDpmsEnabled;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gResetDpmsBootOff != 0 && val != 0) return EPERM;
+    gResetDpmsEnabled = (val != 0) ? 1 : 0;
+    return 0;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_gpu_reset,   CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_gpu_reset,  "I", "Write 1 to trigger GPU hardware soft-reset");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_auto_reset,  CTLFLAG_RW | CTLFLAG_LOCKED, &gAutoResetOnHang, 0, "Auto soft-reset GPU on fence/blit hang timeout (0/1)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_reset_dpms,  CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_reset_dpms, "I", "Pause secondary active CRTCs via SR_32/SR_38 during GPU soft-reset (1.3.64 default 1; -lsresetdpmsoff locks OFF)");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_reset_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gResetCount,      0, "LsDRM total GPU soft-resets");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_wake_count,  CTLFLAG_RD | CTLFLAG_LOCKED, &gWakeCount,       0, "LsDRM total S3 resume recoveries");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_vdec0,   CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuVdec0Id,      0, "VPU VC9000D core 0 VCMD HWID (BAR2+0x50000)");
@@ -7066,6 +7113,7 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_bos,            CTLTYPE_INT | CTLFLAG_RD 
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_active,         CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 39, lsdrm_sysctl_stat,         "IU", "LsDRM currently active High-VRAM BOs/shared_surfs backed by 64K Scatter-Gather");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_extents,        CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 40, lsdrm_sysctl_stat,         "IU", "LsDRM live physical High-VRAM extents owned by active 64K Scatter-Gather BOs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_invis_max_free_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 41, lsdrm_sysctl_stat,         "IU", "LsDRM largest single contiguous free span in High VRAM (MiB)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_epoch_stales,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 42, lsdrm_sysctl_stat,         "IU", "LsDRM 1.3.65 opt-in post-reset/S3 stale LS_GF_CS rejections (-ESTALE)");
 
 static bool gSysctlRegistered = false;
 
@@ -7075,6 +7123,10 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (PE_parse_boot_argn("-lsnofaultbreaker", nullptr, 0)) {
         gFaultBreakerBootOff = 1;
         gFaultBreakerEnabled = 0;
+    }
+    if (PE_parse_boot_argn("-lsresetdpmsoff", nullptr, 0)) {
+        gResetDpmsBootOff = 1;
+        gResetDpmsEnabled = 0;
     }
     if (PE_parse_boot_argn("-lss3wired", nullptr, 0)) {
         gS3PageableEnabled = 0;
@@ -7180,6 +7232,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_pub_cache_invs);
         sysctl_register_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_reset);
+        sysctl_register_oid(&sysctl__debug_lsdrm_reset_dpms);
         sysctl_register_oid(&sysctl__debug_lsdrm_reset_count);
         sysctl_register_oid(&sysctl__debug_lsdrm_wake_count);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_vdec0);
@@ -7255,10 +7308,11 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sg_active);
         sysctl_register_oid(&sysctl__debug_lsdrm_sg_extents);
         sysctl_register_oid(&sysctl__debug_lsdrm_invis_max_free_mb);
+        sysctl_register_oid(&sysctl__debug_lsdrm_epoch_stales);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.63 VramBestFit=%d(-lsbestfitoff=%d)+VramSG64K=%d(-lsvramsgoff=%d)+WSScanoutContigGuard + ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gVramBestFitEnabled, gVramBestFitBootOff, gVramSgEnabled, gVramSgBootOff, gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.65 EpochStaleGate + ResetVBlankDPMS+Ring0Liveness(dpms=%d,-lsresetdpmsoff=%d) + VramBestFit=%d(-lsbestfitoff=%d)+VramSG64K=%d(-lsvramsgoff=%d)+WSScanoutContigGuard + ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gResetDpmsEnabled, gResetDpmsBootOff, gVramBestFitEnabled, gVramBestFitBootOff, gVramSgEnabled, gVramSgBootOff, gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -7336,6 +7390,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_pub_cache_invs);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_gpu_reset);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_reset);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_reset_dpms);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_reset_count);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_wake_count);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_vdec0);
@@ -7411,6 +7466,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sg_active);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sg_extents);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_invis_max_free_mb);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_epoch_stales);
         gSysctlRegistered = false;
     }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
@@ -7423,4 +7479,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.63", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.65", lsdrm_kmod_start, lsdrm_kmod_stop) }

@@ -95,6 +95,11 @@ typedef struct ls_syncobj_submit_uapi {
     uint64_t points;  /* user/kernel ptr to uint64_t[syncobj_count] (optional) */
 } ls_syncobj_submit_uapi;
 
+/* 1.3.65 Opt-in atomic post-reset/S3 chip-init epoch gate flags in ls_submit_cmd_uapi.dma_flag.
+ * Clients leaving dma_flag==0 (e.g. legacy Bridge ICD) never opt in and keep identical behavior. */
+#define LS_CS_FLAG_EPOCH_OPTIN (1u << 30) /* VM opts into kernel post-reset/S3 epoch enforcement */
+#define LS_CS_FLAG_EPOCH_ACK   (1u << 31) /* Submit includes cold chip-state init for the current epoch */
+
 /* Matches lisuan_drm.h:205-219 through wait_objects (+0x00..+0x5f = 96 B; full ioctl is 144 B with dec/enc_para) */
 typedef struct ls_submit_cmd_uapi {
     uint32_t               context, dma_count, dma_flag, pad;
@@ -367,6 +372,7 @@ typedef struct ls_render_diag {
     uint32_t vram_bestfit_enabled, vram_sg_enabled;
     uint32_t sg_bos, sg_active, sg_extents, sg_pad;
     uint64_t invis_max_free_bytes;
+    uint32_t epoch_stales, epoch_pad;
 } ls_render_diag;
 
 /* 1.3.28 Guilty VM fault isolation on GPU hang soft-reset */
@@ -432,15 +438,48 @@ enum {
     LS_STAT_SG_ACTIVE          = 39,
     LS_STAT_SG_EXTENTS         = 40,
     LS_STAT_INVIS_MAX_FREE_MB  = 41,
-    LS_STAT_MAX                = 42
+    LS_STAT_EPOCH_STALES       = 42,
+    LS_STAT_MAX                = 43
 };
 uint32_t ls_render_read_stat(const ls_render_dev *dev, int stat_id);
 uint32_t ls_render_is_busy(const ls_render_dev *dev);
+/* 1.3.64 GPU soft-reset options & post-reset diagnostics
+ * Grounded in Linux gf.ko lisuan_ring.c:216-264, disp_crtc.c:169-203,
+ * lsdrm_sched.c:296-355, lsdrm_drv.c:115-135. */
+typedef struct ls_reset_opts {
+    uint8_t  active_crtc_hint_mask; /* optional bitmask (bits 0..3) from DPE VSync counters */
+    uint8_t  allow_dpms_quiesce;    /* 1 = briefly SR_32/SR_38 DPMS-off secondary active CRTCs */
+    uint8_t  verify_ring0_liveness; /* 1 = poll ring0_mmio_head >= 192 B after init_buf (-EIO if wedged) */
+    uint8_t  pad_;
+    uint32_t liveness_timeout_ms;   /* default 200 ms if 0 */
+    void   (*post_mhb_cb)(void *ctx); /* optional hook AFTER MHB/CF/PCI/bypass/DPMS-ON & BEFORE Ring0/Ring1 reinit */
+    void    *post_mhb_ctx;
+    uint8_t (*mmio_r8_fn)(const volatile uint8_t *addr);
+    void    (*mmio_w8_fn)(volatile uint8_t *addr, uint8_t val);
+} ls_reset_opts;
+
+typedef struct ls_reset_diag {
+    uint8_t  active_crtc_mask;  /* detected live scanning CRTCs (bits 0..3) */
+    uint8_t  wait_vblank_crtc;  /* CRTC index passed to ls_gf_reset_hw (0..3, or 0xff if none) */
+    uint8_t  dpms_off_mask;     /* secondary active CRTCs paused via SR_32/SR_38 during reset */
+    uint8_t  liveness_checked;  /* 1 if post-reset ring0_mmio_head poll ran */
+    uint8_t  liveness_ok;       /* 1 if ring0_mmio_head advanced to expected init_buf bytes */
+    uint8_t  pad_[3];
+    uint32_t ring0_head_after;  /* observed ring0_mmio_head after init_buf */
+    uint32_t ring0_tail_after;  /* expected ring0_tail (192 B) */
+    uint32_t liveness_us;       /* elapsed microseconds until ring0_mmio_head >= expected */
+    uint32_t mhb_pf_cleared;    /* stale MHB/PHB page-fault latches cleared post-reset */
+    uint32_t mhb_cl_cleared;    /* stale MHB Cl_illegal latches cleared post-reset */
+} ls_reset_diag;
+
 void ls_render_drain_idle(ls_render_dev *dev, uint32_t max_ms);
+int  ls_render_recover_gpu_v2(ls_render_dev *dev, int do_hw_reset, int ban_guilty,
+                              const ls_reset_opts *opts, ls_guilty_info *guilty_out,
+                              ls_reset_diag *diag_out);
 int  ls_render_recover_gpu_ex(ls_render_dev *dev, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out);
 int  ls_render_recover_gpu(ls_render_dev *dev, int do_hw_reset);
 /* 1.3.61: Saturate all active BAR0 sync BOs to UINT64_MAX (when pci_alive) and retire syncobjs on circuit-breaker trip
- * so user-space sync BO CPU waiters exit immediately instead of spinning until the 40s watchdog. */
+ * so libvulkan_gf.so os_wait_from_cpu (0x1796c0) exits immediately instead of spinning in usleep(2) for 40s watchdog. */
 uint32_t ls_render_fault_offline_syncs(ls_render_dev *dev, int pci_alive);
 
 /* 1.3.44 Phase 2 S3: enumerate live BAR0 ranges (pt_arena + allocated BAR0 BO spans) for CPU save/restore */

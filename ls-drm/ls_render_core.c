@@ -270,6 +270,8 @@ typedef struct ls_vm {
     uint32_t   hang_count;      /* 1.3.28 GPU hangs attributed to this VM */
     uint8_t    banned;          /* 1.3.28 1 = quarantined after hang_count >= ban_threshold */
     uint8_t    dirty_l0, dirty_l1, dirty_l2, dirty_bypass;
+    uint8_t    epoch_guard_optin;  /* 1.3.65 1 = VM opted into atomic post-reset/S3 epoch gate */
+    uint8_t    reset_epoch_needed; /* 1.3.65 1 = VM must submit LS_CS_FLAG_EPOCH_ACK before normal GFX */
 } ls_vm;
 
 typedef struct ls_gpu_job {
@@ -505,6 +507,10 @@ struct ls_render_dev {
 
     /* 1.3.30 Hardware clock gating (A1: 0x10768=0x01561021, 0x1076c=0x00461021; default 0 at boot) */
     int           cg_enabled;
+
+    /* 1.3.65 Atomic opt-in post-reset/S3 chip-init epoch gate (0 at boot/reset/S3 until first EPOCH_ACK) */
+    uint8_t       chip_epoch_inited;
+    uint32_t      epoch_stales;
 };
 
 static void copy_proc_name(char dst[32], const char *src) {
@@ -3787,12 +3793,34 @@ int ls_render_gf_ioctl(ls_render_dev *d, uint32_t cmd_idx, void *data) {
             uint8_t vm_idx = 0;
             ls_vm *vm = vm_get_or_alloc(d, d->cur_owner_id, &vm_idx);
             if (!vm) { rc = -ENOMEM; goto cs_done; }
+            /* 1.3.65 Atomic opt-in post-reset/S3 epoch gate:
+             * Clients setting LS_CS_FLAG_EPOCH_OPTIN must carry LS_CS_FLAG_EPOCH_ACK on their
+             * first submit after boot, GPU soft-reset, or S3 resume. Stale submits racing a reset
+             * (or waking from lsdrm.cpp backpressure sleep across a reset) are rejected with
+             * -ESTALE so Ring0 never receives a normal 3D frame on uninitialized hardware.
+             * Legacy clients (dma_flag == 0) never opt in and keep identical behavior. */
+            if (cs->dma_flag & LS_CS_FLAG_EPOCH_OPTIN) {
+                vm->epoch_guard_optin = 1u;
+            }
+            int epoch_ack_pending = 0;
+            if (vm->epoch_guard_optin && (vm->reset_epoch_needed || !d->chip_epoch_inited)) {
+                if ((cs->dma_flag & LS_CS_FLAG_EPOCH_ACK) == 0u) {
+                    d->epoch_stales++;
+                    rc = -ESTALE;
+                    goto cs_done;
+                }
+                epoch_ack_pending = 1;
+            }
             if (vm->evicted_bo_count > 0u) {
                 rc = restore_vm_evicted_bos_locked(d, vm, vm_idx);
                 if (rc != 0) goto cs_done;
             }
             rc = ring0_submit_dmas(d, vm, vm_idx, dmas, cs->dma_count);
             if (rc != 0) goto cs_done;
+            if (epoch_ack_pending) {
+                vm->reset_epoch_needed = 0u;
+                d->chip_epoch_inited   = 1u;
+            }
         }
 
         if (sig_cnt > 0u) {
@@ -4864,6 +4892,8 @@ void ls_render_get_diag(const ls_render_dev *d, ls_render_diag *out) {
     out->sg_extents           = d->sg_extents;
     out->sg_pad               = 0u;
     out->invis_max_free_bytes = invis_vram_max_free_bytes(d);
+    out->epoch_stales         = d->epoch_stales;
+    out->epoch_pad            = 0u;
 }
 
 uint32_t ls_render_is_busy(const ls_render_dev *d) {
@@ -4973,6 +5003,7 @@ uint32_t ls_render_read_stat(const ls_render_dev *d, int stat_id) {
     case LS_STAT_SG_ACTIVE:         return d->sg_active;
     case LS_STAT_SG_EXTENTS:        return d->sg_extents;
     case LS_STAT_INVIS_MAX_FREE_MB: return (uint32_t)(invis_vram_max_free_bytes(d) >> 20);
+    case LS_STAT_EPOCH_STALES:      return d->epoch_stales;
     default:                        return 0u;
     }
 }
@@ -5075,27 +5106,152 @@ static void ls_render_blame_guilty_locked(ls_render_dev *d, ls_guilty_info *guil
     if (guilty_out) *guilty_out = info;
 }
 
-int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out) {
+/* Official Linux disp_reg.h:13-16, SR_register.h:76-77/716-738, PLNS_register.h:1546-1556 */
+static const uint32_t k_ls_sr_off[4] = { 0x5010u, 0x5210u, 0x5410u, 0x5610u };
+#define LS_REG_SR_32_OFF        0x22u /* bit0=Epl0_Rst, bit1=Epl1_Rst */
+#define LS_REG_SR_38_OFF        0x28u /* bit1=Vga_Scrn_Off, bit2=Vga_Std_Scrnoff */
+#define LS_SR_32_EPL_RST_MASK   0x03u
+#define LS_SR_38_SCRN_OFF_MASK  0x06u
+#define LS_REG_PLNS_2C_BASE     0x90b0u /* + (crtc << 12), bits 24:0 = Rback_Hcounter/Rback_Vcounter */
+#define LS_PLNS_2C_HV_MASK      0x01ffffffu
+
+static uint8_t ls_default_mmio_r8(const volatile uint8_t *addr) {
+    return *addr;
+}
+static void ls_default_mmio_w8(volatile uint8_t *addr, uint8_t val) {
+    *addr = val;
+}
+
+static inline void ls_reset_udelay(const ls_render_dev *d, uint32_t us) {
+    if (d->env.udelay_fn) d->env.udelay_fn(us);
+    else if (g_core_ops.udelay) g_core_ops.udelay(us);
+}
+
+/* Exact match to Linux disp_crtc.c:184-203 (G100 A0 patch: SR_32->SR_38 on OFF, SR_38->SR_32 on ON). */
+static void ls_crtc_dpms_set(uint8_t *mmio, uint32_t crtc_idx, int enable,
+                             uint8_t (*r8)(const volatile uint8_t *),
+                             void (*w8)(volatile uint8_t *, uint8_t)) {
+    if (!mmio || crtc_idx >= 4u) return;
+    uint32_t off32 = k_ls_sr_off[crtc_idx] + LS_REG_SR_32_OFF;
+    uint32_t off38 = k_ls_sr_off[crtc_idx] + LS_REG_SR_38_OFF;
+    uint8_t sr38 = r8(mmio + off38);
+    uint8_t sr32 = r8(mmio + off32);
+    if (!enable) {
+        sr32 |= LS_SR_32_EPL_RST_MASK;
+        sr38 |= LS_SR_38_SCRN_OFF_MASK;
+        w8(mmio + off32, sr32);
+        w8(mmio + off38, sr38);
+    } else {
+        sr38 &= (uint8_t)~LS_SR_38_SCRN_OFF_MASK;
+        sr32 &= (uint8_t)~LS_SR_32_EPL_RST_MASK;
+        w8(mmio + off38, sr38);
+        w8(mmio + off32, sr32);
+    }
+}
+
+/* Read-only detection of live scanning CRTCs (0..3):
+ * Requires SR_38 screen-on ((sr38 & 0x06) == 0) AND PLNS_2C H/V scanout counter ticking over 40 us
+ * (with a 60 us retry if hint_mask suggests the pipe was recently active). Never stalls on off/unused pipes. */
+static uint8_t ls_detect_active_crtcs(const ls_render_dev *d, uint8_t hint_mask,
+                                      uint8_t (*r8)(const volatile uint8_t *)) {
+    if (!d || !d->env.mmio_base || !g_core_ops.mmio_r32) return 0u;
+    uint8_t *mmio = d->env.mmio_base;
+    uint8_t  sr38[4];
+    uint32_t hv0[4];
+    uint8_t  cand_mask = 0u;
+
+    for (uint32_t i = 0u; i < 4u; i++) {
+        sr38[i] = r8(mmio + k_ls_sr_off[i] + LS_REG_SR_38_OFF);
+        hv0[i]  = g_core_ops.mmio_r32(mmio + LS_REG_PLNS_2C_BASE + (i << 12));
+        if (sr38[i] == 0xffu || hv0[i] == 0xffffffffu) continue;
+        if ((sr38[i] & LS_SR_38_SCRN_OFF_MASK) == 0u) {
+            cand_mask |= (uint8_t)(1u << i);
+        }
+    }
+    if (cand_mask == 0u) return 0u;
+
+    ls_reset_udelay(d, 40u);
+    uint8_t active_mask = 0u;
+    uint8_t retry_mask  = 0u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        if ((cand_mask & (1u << i)) == 0u) continue;
+        uint32_t hv1 = g_core_ops.mmio_r32(mmio + LS_REG_PLNS_2C_BASE + (i << 12));
+        if (hv1 == 0xffffffffu) continue;
+        if (((hv1 ^ hv0[i]) & LS_PLNS_2C_HV_MASK) != 0u) {
+            active_mask |= (uint8_t)(1u << i);
+        } else if (hint_mask & (1u << i)) {
+            retry_mask |= (uint8_t)(1u << i);
+        }
+    }
+    if (retry_mask != 0u) {
+        ls_reset_udelay(d, 60u);
+        for (uint32_t i = 0u; i < 4u; i++) {
+            if ((retry_mask & (1u << i)) == 0u) continue;
+            uint32_t hv2 = g_core_ops.mmio_r32(mmio + LS_REG_PLNS_2C_BASE + (i << 12));
+            if (hv2 != 0xffffffffu && (((hv2 ^ hv0[i]) & LS_PLNS_2C_HV_MASK) != 0u)) {
+                active_mask |= (uint8_t)(1u << i);
+            }
+        }
+    }
+    return active_mask;
+}
+
+int ls_render_recover_gpu_v2(ls_render_dev *d, int do_hw_reset, int ban_guilty,
+                             const ls_reset_opts *opts, ls_guilty_info *guilty_out,
+                             ls_reset_diag *diag_out) {
+    ls_reset_diag diag;
+    memset(&diag, 0, sizeof diag);
+    diag.wait_vblank_crtc = 0xffu;
+
     if (guilty_out) memset(guilty_out, 0, sizeof *guilty_out);
-    if (!d || !d->hw_inited || !d->env.mmio_base || !d->env.vram_cpu_base) return 0;
+    if (!d || !d->hw_inited || !d->env.mmio_base || !d->env.vram_cpu_base) {
+        if (diag_out) *diag_out = diag;
+        return 0;
+    }
+
+    uint8_t (*r8)(const volatile uint8_t *) = (opts && opts->mmio_r8_fn) ? opts->mmio_r8_fn : ls_default_mmio_r8;
+    void    (*w8)(volatile uint8_t *, uint8_t) = (opts && opts->mmio_w8_fn) ? opts->mmio_w8_fn : ls_default_mmio_w8;
 
     if (do_hw_reset && ban_guilty) {
         ls_render_blame_guilty_locked(d, guilty_out);
     }
 
-    /* 0. Drain any in-flight Ring0 jobs cleanly before resetting (avoids stranding live fences) */
-    ls_render_drain_idle(d, 200u);
+    /* 0. Drain any in-flight Ring0 jobs cleanly before resetting (short 20 ms cap on hang timeout;
+     *    full 200 ms on manual/S3 reset). */
+    ls_render_drain_idle(d, (do_hw_reset && ban_guilty) ? 20u : 200u);
 
+    uint8_t dpms_off_mask = 0u;
     if (do_hw_reset) {
-        /* 0xff skips CRTC vblank poll so reset never hangs if display is off */
-        ls_gf_reset_hw(d->env.mmio_base, 0u, 0u, 0xffu);
+        /* 1.3.64 Match Linux lisuan_ring.c:216-232:
+         * Keep first live CRTC active for VBlank-synced reset; briefly DPMS-off any secondary live CRTCs
+         * so dual-display scanout bursts cannot collide with MHB/engine reset (0x22cd60/64, 0x22d010/14). */
+        uint8_t active_mask = ls_detect_active_crtcs(d, opts ? opts->active_crtc_hint_mask : 0u, r8);
+        uint8_t wait_crtc   = 0xffu;
+        for (uint32_t ci = 0u; ci < 4u; ci++) {
+            if ((active_mask & (1u << ci)) == 0u) continue;
+            if (wait_crtc == 0xffu) {
+                wait_crtc = (uint8_t)ci;
+            } else if (opts && opts->allow_dpms_quiesce) {
+                ls_crtc_dpms_set(d->env.mmio_base, ci, 0, r8, w8);
+                dpms_off_mask |= (uint8_t)(1u << ci);
+            }
+        }
+        diag.active_crtc_mask = active_mask;
+        diag.wait_vblank_crtc = wait_crtc;
+        diag.dpms_off_mask    = dpms_off_mask;
+
+        ls_gf_reset_hw(d->env.mmio_base, 0u, 0u, wait_crtc);
+        /* Undo ls_gf_reset_hw's premature ls_gf_interrupt_enable(0x3c800051, incl. VPU bits)
+         * until MHB/bypass/VPU/MSI reinit completes cleanly (lsdrm_drv.c:115-135). */
+        ls_gf_interrupt_disable(d->env.mmio_base, 0u);
     }
 
     uint32_t vram_mb = (uint32_t)((d->env.total_vram_size ? d->env.total_vram_size : (12ULL << 30)) >> 20);
+    uint32_t mhb_num = d->env.mhb_num ? d->env.mhb_num : 6u;
     ls_gf_hw_mhb_init(d->env.mmio_base, vram_mb,
                       d->cf_cl_base, d->cf_cl_size,
                       d->env.mhu_disable_mask,
-                      d->env.mhb_num ? (int)d->env.mhb_num : 6, false);
+                      (int)mhb_num, false);
     ls_gf_map_cf_buffer(d->env.mmio_base);
     if (!do_hw_reset || d->env.init_mhb_pci) {
         ls_gf_pci_mem_config_init(d->env.mmio_base, d->cg_enabled != 0, false);
@@ -5106,6 +5262,21 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
     ls_gf_set_mmu_bypass_end(d->env.mmio_base, (uint32_t)((d->bypass_end >> 20) - 1ULL));
     ls_gf_mmu_bypass_inv(d->env.mmio_base);
     ls_gf_set_mhb_fb_vf(d->env.mmio_base, 0, vram_mb);
+
+    if (do_hw_reset) {
+        /* Clear any stale MHB/PHB page-fault latches before restoring display & re-arming IRQs */
+        ls_gf_mhb_fault_summary mhb_sum;
+        ls_gf_handle_mhb_irq(d->env.mmio_base, 0u, 0u, mhb_num, &mhb_sum);
+        diag.mhb_pf_cleared = mhb_sum.pf_count;
+        diag.mhb_cl_cleared = mhb_sum.cl_ill_count;
+
+        /* Restore secondary active CRTCs immediately after MHB + bypass are live (lisuan_ring.c:247-250) */
+        for (uint32_t ci = 0u; ci < 4u; ci++) {
+            if (dpms_off_mask & (1u << ci)) {
+                ls_crtc_dpms_set(d->env.mmio_base, ci, 1, r8, w8);
+            }
+        }
+    }
 
     /* Unbind all hw_pid_vm slots so next submit cleanly re-binds L0 PTE + full TLB invalidate */
     for (int pid = 1; pid <= LS_HW_PROCID_MAX; pid++) {
@@ -5119,20 +5290,31 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
         d->hw_pid_vpu_pins[pid]  = 0;
         d->hw_pid_lru[pid]       = 0;
     }
+    d->chip_epoch_inited = 0u;
     for (uint8_t i = 0; i < LS_MAX_VMS; i++) {
         if (d->vms[i].used) {
             d->vms[i].dirty_l0     = 1;
             d->vms[i].dirty_l1     = 1;
             d->vms[i].dirty_l2     = 1;
             d->vms[i].dirty_bypass = 1;
+            if (d->vms[i].owner_id != LS_BLIT_OWNER_ID) {
+                d->vms[i].reset_epoch_needed = 1u;
+            }
             d->vms[i].va_unmap_gen++;
             if (d->vms[i].va_unmap_gen == 0ULL) d->vms[i].va_unmap_gen = 1ULL;
         }
     }
     notify_va_inv(d, 0ULL, 0ULL, 0ULL, 1);
 
+    /* 1.3.64 Optional post-MHB hook (VPU reinit + MSI sync/arm) BEFORE Ring0/Ring1 reinit
+     * (matches lsdrm_drv.c:125-135 & lsdrm_sched.c:308-351). */
+    if (opts && opts->post_mhb_cb) {
+        opts->post_mhb_cb(opts->post_mhb_ctx);
+    }
+
     /* Re-init GFX Ring0 & GCE Copy Ring1 (lisuan_ring.c:259-262, gf_ringbuffer.c:257-261) */
     memset(d->env.vram_cpu_base + d->ring0_vram_off, 0, LS_RING_SIZE);
+    __sync_synchronize();
     d->ring0_tail = 0;
     ls_gf_reset_tlb_seq();
     ls_gf_reset_ifence_seq();
@@ -5143,6 +5325,7 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
 
     if (d->gce_inited) {
         memset(d->env.vram_cpu_base + d->ring1_vram_off, 0, LS_RING_SIZE);
+        __sync_synchronize();
         d->ring1_tail = 0;
         ls_gf_init_rb_hw(1, d->env.mmio_base, false,
                          d->ring1_bypass_va >> LS_PAGE_SHIFT, LS_RING_SIZE,
@@ -5159,6 +5342,47 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
         uint32_t *ip = init_buf;
         ls_gf_hw_get_init_gpu_state_cmds(&ip, d->cmd_tmpl, false, false);
         ring0_push_bytes(d, (const uint8_t *)init_buf, (uint32_t)sizeof(init_buf));
+    }
+
+    /* 1.3.64 Post-reset Ring0 liveness verification: prove Ring0 actually fetched init_buf (192 B)
+     * before declaring rc=0; if Ring0 remains wedged, return -EIO so callers never falsely blame
+     * innocent apps 5 s later. */
+    if (do_hw_reset && opts && opts->verify_ring0_liveness &&
+        d->cmd_tmpl && d->ring0_mmio_head && g_core_ops.mmio_r32) {
+        uint32_t expect_tail = d->ring0_tail;
+        uint32_t max_ms      = opts->liveness_timeout_ms ? opts->liveness_timeout_ms : 200u;
+        uint32_t elapsed_us  = 0u;
+        uint32_t head        = g_core_ops.mmio_r32(d->ring0_mmio_head);
+        uint8_t  alive       = (head >= expect_tail && head < LS_RING_SIZE) ? 1u : 0u;
+        if (!alive && head != 0xffffffffu) {
+            /* Fast 50 us poll up to 2 ms (typical silicon consumes 192 B in <100 us) */
+            for (uint32_t i = 0u; i < 40u; i++) {
+                ls_reset_udelay(d, 50u);
+                elapsed_us += 50u;
+                head = g_core_ops.mmio_r32(d->ring0_mmio_head);
+                if (head == 0xffffffffu) break;
+                if (head >= expect_tail && head < LS_RING_SIZE) { alive = 1u; break; }
+            }
+            /* Slow 1 ms poll up to max_ms */
+            uint32_t rem_ms = (max_ms > 2u) ? (max_ms - 2u) : 0u;
+            for (uint32_t ms = 0u; !alive && head != 0xffffffffu && ms < rem_ms; ms++) {
+                if (g_core_ops.msleep) g_core_ops.msleep(1u);
+                else ls_reset_udelay(d, 1000u);
+                elapsed_us += 1000u;
+                head = g_core_ops.mmio_r32(d->ring0_mmio_head);
+                if (head == 0xffffffffu) break;
+                if (head >= expect_tail && head < LS_RING_SIZE) { alive = 1u; break; }
+            }
+        }
+        diag.liveness_checked = 1u;
+        diag.liveness_ok      = alive;
+        diag.ring0_head_after = head;
+        diag.ring0_tail_after = expect_tail;
+        diag.liveness_us      = elapsed_us;
+        if (!alive) {
+            if (diag_out) *diag_out = diag;
+            return -EIO;
+        }
     }
 
     /* Mark Ring0 fence caught up so subsequent waits/blits proceed cleanly */
@@ -5192,11 +5416,16 @@ int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, 
         }
     }
     __sync_synchronize();
+    if (diag_out) *diag_out = diag;
     return 0;
 }
 
+int ls_render_recover_gpu_ex(ls_render_dev *d, int do_hw_reset, int ban_guilty, ls_guilty_info *guilty_out) {
+    return ls_render_recover_gpu_v2(d, do_hw_reset, ban_guilty, NULL, guilty_out, NULL);
+}
+
 int ls_render_recover_gpu(ls_render_dev *d, int do_hw_reset) {
-    return ls_render_recover_gpu_ex(d, do_hw_reset, 0, NULL);
+    return ls_render_recover_gpu_v2(d, do_hw_reset, 0, NULL, NULL, NULL);
 }
 
 uint32_t ls_render_fault_offline_syncs(ls_render_dev *d, int pci_alive) {
