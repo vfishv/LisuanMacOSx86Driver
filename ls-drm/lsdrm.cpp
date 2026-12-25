@@ -37,6 +37,7 @@
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/ioccom.h>
+#include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -50,6 +51,7 @@
 #include "ls_vpu_vcmd.h"
 #include "ls_drm_blit_abi.h"
 #include "ls_drm_sensors_abi.h"
+#include "ls_drm_admin_abi.h"
 
 extern "C" {
 task_t current_task(void);
@@ -74,10 +76,13 @@ static constexpr uint64_t kGopReserveBytes          = 128ULL * 1024ULL * 1024ULL
 static constexpr IOOptionBits kCacheShift           = 28; /* XNU kIOMemoryBufferCacheShift */
 
 static const char kDriverName[] = "gf";
-static const char kDriverDate[] = "20261223";
-static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.63)";
+static const char kDriverDate[] = "20261224";
+static const char kDriverDesc[] = "Lisuan 7G100 macOS DRM (v1.3.72)";
 #ifndef LS_GOPFB_FAULT_OFFLINE_FN
 #define LS_GOPFB_FAULT_OFFLINE_FN "LsGopFBFaultOffline"
+#endif
+#ifndef LS_GOPFB_RESET_QUIESCE_FN
+#define LS_GOPFB_RESET_QUIESCE_FN "LsGopFBResetQuiesce"
 #endif
 
 /* Lisuan KMD constants (lisuan_device.c, lisuan_drv.c, lisuan_device.h, lisuan_context.h) */
@@ -92,6 +97,7 @@ static constexpr uint32_t kRegGpcMask               = 0x22ed00u;
 static constexpr uint32_t kRegFbCfg                 = 0x22cc2cu;
 static constexpr uint32_t kRegMhuDisableMask        = 0x0101a8u;
 static constexpr uint64_t kMinMmioLen               = 0x230000ULL;
+static constexpr uint64_t kMinSpiMmioLen            = 0x272000ULL;
 
 /* ---- Kernel ls_hw_ops callbacks for ls_hw_primitives & ls_render_core ---- */
 static uint32_t k_mmio_r32(const volatile uint8_t *addr) {
@@ -258,6 +264,13 @@ struct LsDRMSlot {
     uint32_t         preMhb34[6];
     uint32_t         preMhb140[6];
     uint32_t         preDmc1c[6];
+    /* 1.3.68 Read-only cached MCU SRAM metadata & Mailbox 0x00080241 GDDR6 MR8 info */
+    char             mcuFwVersion[32];
+    char             mcuBuildTime[32];
+    uint32_t         mcuFmMemCode;
+    uint32_t         mcuMboxWords[6];
+    int              mcuMboxRc;
+    bool             mcuMboxQueried;
 };
 
 /* Strict global lock hierarchy (zero ABBA cycles):
@@ -291,6 +304,9 @@ static volatile SInt32 gBoostHwActive = 0; /* RO sysctl debug.lsdrm_boost_active
 static uint32_t  gAutoBoostSwitches   = 0; /* RO sysctl debug.lsdrm_auto_boost_switches (cumulative auto ON/OFF transitions) */
 static uint32_t  gBoostMaxTempC       = 75u; /* RW sysctl debug.lsdrm_boost_max_temp_c (1.3.62: 0=off or 55..95 C thermal ceiling, 7 C hysteresis) */
 static uint32_t  gBoostThermThrottles = 0; /* RO sysctl debug.lsdrm_boost_therm_throttles (cumulative thermal auto-boost releases) */
+static int       gAdminBootOff        = 0; /* set by boot-arg -lsadminoff (1.3.70 M2 kill-switch) */
+static int       gFanMode             = 0; /* tracked fan policy: 0=AggrAuto, 1=QuietAuto, 2=Full100, 3=Manual */
+static uint32_t  gFanManualPct        = 50u; /* tracked manual fan speed % (20..100 default, <20 requires ALLOW_LOW) */
 static uint32_t  gComputeTimeoutMs    = 5000u; /* RW sysctl debug.lsdrm_compute_timeout_ms (1.3.62: 5000..60000 ms non-WS watchdog; WS locked at 5000) */
 static int       gBanEnabled          = 1; /* RW sysctl debug.lsdrm_ban_enable (1.3.28 default ON; -lsnoban locks OFF) */
 static int       gBanBootOff          = 0; /* set by boot-arg -lsnoban */
@@ -338,6 +354,8 @@ static uint32_t  gIrqMiscSpurious    = 0; /* RO sysctl debug.lsdrm_irq_misc_spur
 static int       gIrqMiscStorm       = 0; /* RO sysctl debug.lsdrm_irq_misc_storm (0=ok, 1=spurious, 2=rate) */
 static uint32_t  gMhbPfCount         = 0; /* RO sysctl debug.lsdrm_mhb_pf (MHB + PHB L0 page faults) */
 static uint32_t  gMhbClIllCount      = 0; /* RO sysctl debug.lsdrm_mhb_cl_ill (MHB Cl_illegal faults) */
+static ls_gf_mhb_fault_summary gLastMhbFault {}; /* 1.3.67 RO sysctl debug.lsdrm_mhb_last snapshot */
+static uint32_t  gLastMhbValid       = 0;
 static uint32_t  gIrqThermCount      = 0; /* RO sysctl debug.lsdrm_irq_therm (MCU high-temp MailBox IRQs) */
 static uint32_t  gIrqDpeCount        = 0; /* RO sysctl debug.lsdrm_irq_dpe (DPE display IRQs) */
 static uint32_t  gIrqDpeVsyncTotal   = 0; /* RO sysctl debug.lsdrm_irq_dpe_vsync (total DPE VSync IRQs) */
@@ -367,10 +385,13 @@ static int       gResetDpmsBootOff   = 0; /* set by boot-arg -lsresetdpmsoff */
 static int       gResetDpmsEnabled   = 1; /* RW sysctl debug.lsdrm_reset_dpms (1.3.64 default 1: pause secondary CRTCs during reset) */
 static uint32_t  gResetCount      = 0; /* RO sysctl debug.lsdrm_reset_count */
 static uint32_t  gWakeCount       = 0; /* RO sysctl debug.lsdrm_wake_count */
-/* 1.3.56 Dual-GPU soft-disable & fatal-fault circuit breaker (-lsnofaultbreaker disables auto-trip) */
+/* 1.3.56/1.3.67 Dual-GPU soft-disable & single-GPU-aware fatal-fault circuit breaker */
 static int       gUserDisabled        = 0; /* RW sysctl debug.lsdrm_disabled (0=active, 1=soft-disabled for dual-GPU isolation) */
 static int       gFaultBreakerBootOff = 0; /* set by boot-arg -lsnofaultbreaker */
-static int       gFaultBreakerEnabled = 1; /* RW sysctl debug.lsdrm_fault_breaker (1=default ON) */
+static int       gFaultBreakerEnabled = 1; /* RW sysctl debug.lsdrm_fault_breaker (0=off, 1=auto single-GPU safe, 2=strict) */
+static int       gSingleGpu           = 1; /* 1.3.69 RO live sysctl debug.lsdrm_single_gpu (1=no other PCI GPU driving an online IODisplay, 0=live secondary display GPU present) */
+static int       lsdrm_detect_single_gpu();
+static uint32_t  gStormEvictions      = 0; /* 1.3.67 RO sysctl debug.lsdrm_storm_evictions (single-GPU reset_storm VM evictions) */
 static int       gGpuFaulted          = 0; /* RO sysctl debug.lsdrm_faulted (1=hardware faulted offline) */
 static uint32_t  gFaultTrips          = 0; /* RO sysctl debug.lsdrm_fault_trips */
 static char      gFaultReason[64]     = "none"; /* RO sysctl debug.lsdrm_fault_reason */
@@ -463,6 +484,231 @@ static bool lsdrm_slot_pci_alive(const LsDRMSlot &sl);
 static void lsdrm_retain_device(LsDRMDevice *dev);
 static void lsdrm_release_device(LsDRMDevice *dev);
 static void lsdrm_notify_device_fault_offline(LsDRMDevice *dev);
+static void lsdrm_notify_device_reset_quiesce(LsDRMDevice *dev, bool enter);
+
+/* ---- 1.3.72 Unified Global MCU Telemetry Cache + Zero-Mailbox BAR2 SRAM Sync ----
+ * MCU FW v2.7.2 Task THERM (0x87F94..0x87FB4) only executes its periodic 6-diode ADC temperature
+ * sample and automatic fan-PWM update when xQueueReceive times out after 1000 ms of zero THERM
+ * RPC traffic. Unifying ALL kernel telemetry callers (LS_DRM_GET_TELEMETRY_FN, debug.lsdrm_sensors,
+ * and Auto-Boost thermal guard) behind one gMailboxLock-protected 2100 ms minimum Mailbox interval
+ * (plus a 2100 ms holdoff after fan-mode RPCs and passive BAR2 SRAM Q10 temperature/power sync)
+ * guarantees Task THERM always receives uninterrupted >1000 ms idle timeouts while keeping live
+ * kernel thermal/power telemetry fresh with zero Mailbox disturbance. */
+static constexpr uint64_t kMcuTelemetryMinIntervalNs    = 2100000000ULL;
+static constexpr uint64_t kMcuTelemetryTimeoutBackoffNs = 5000000000ULL;
+static constexpr uint64_t kMcuSramFastSyncIntervalNs    = 250000000ULL;
+static constexpr uint64_t kMinMcuSramTelemetryLen       = 0x090000ULL; /* BAR2 + 0x08EF84..0x08F294 */
+
+static ls_drm_sensors_v1 gMcuSensorCache {};
+static volatile uint64_t gMcuSensorNextPollNs = 0ULL;
+static volatile uint64_t gMcuSramNextSyncNs   = 0ULL;
+static volatile uint32_t gMcuTelAvgTempC      = 0u;
+static volatile uint32_t gMcuTelMaxTempC      = 0u;
+static volatile uint32_t gMcuTelFanRpm        = 0u;
+static volatile uint32_t gMcuTelValidMask     = 0u;
+
+/* Physical-range check for 6 die thermal diodes (matches Linux lsdrm_hwmon.c 930d32d):
+ * rejects stale MCU mailbox SRAM (e.g. 0x20112 >> 10 == 128 C) while allowing valid partial diodes. */
+static bool lsdrm_therm_is_valid(const ls_gf_therm &thr) {
+    uint32_t validCnt = 0u;
+    for (int k = 0; k < 6; k++) {
+        if (thr.therm[k] > 124u) return false;
+        if (thr.therm[k] >= 1u) validCnt++;
+    }
+    return validCnt > 0u;
+}
+
+static void lsdrm_holdoff_mcu_sensors_locked() {
+    const uint64_t holdUntil = k_now_ns() + kMcuTelemetryMinIntervalNs;
+    if (gMcuSensorNextPollNs < holdUntil) {
+        gMcuSensorNextPollNs = holdUntil;
+    }
+}
+
+static void lsdrm_publish_mcu_tel_scalars_locked() {
+    uint32_t mask = 0u;
+    uint32_t avgT = 0u;
+    uint32_t maxT = 0u;
+    uint32_t rpm  = 0u;
+    if (gMcuSensorCache.valid_mask & LS_SENSOR_VALID_THERM) {
+        uint32_t tSum = 0u, tCnt = 0u;
+        bool bad = false;
+        for (int k = 0; k < 6; k++) {
+            uint32_t tc = gMcuSensorCache.therm[k];
+            if (tc > 124u) { bad = true; break; }
+            if (tc >= 1u) {
+                tSum += tc;
+                tCnt++;
+                if (tc > maxT) maxT = tc;
+            }
+        }
+        if (!bad && tCnt > 0u) {
+            avgT = (tSum + tCnt / 2u) / tCnt;
+            mask |= LS_DRM_TEL_VALID_TEMP;
+        }
+    }
+    if ((gMcuSensorCache.valid_mask & LS_SENSOR_VALID_FAN) && gMcuSensorCache.fan_rpm <= 15000u) {
+        rpm   = gMcuSensorCache.fan_rpm;
+        mask |= LS_DRM_TEL_VALID_FAN;
+    }
+    gMcuTelAvgTempC  = avgT;
+    gMcuTelMaxTempC  = maxT;
+    gMcuTelFanRpm    = rpm;
+    gMcuTelValidMask = mask;
+}
+
+static void lsdrm_sync_sram_therm_power_locked(uint8_t *mmio, uint64_t bar2Len, const char *fmVerOpt) {
+    if (!mmio || bar2Len < kMinMcuSramTelemetryLen) return;
+    char fmBuf[32];
+    const char *fm = fmVerOpt;
+    if (!fm || !fm[0]) {
+        ls_gf_get_hw_fm_version(mmio, fmBuf);
+        fmBuf[sizeof(fmBuf) - 1] = '\0';
+        fm = fmBuf;
+    }
+    /* Passive zero-Mailbox MCU SRAM thermal/power offsets verified for FW v2.7.2 */
+    if (strncmp(fm, "v2.7.2", 6) != 0) return;
+
+    uint32_t curC[6] {};
+    uint32_t maxC[6] {};
+    uint32_t validCnt = 0u;
+    bool badDiode = false;
+    for (uint32_t k = 0u; k < 6u; k++) {
+        int32_t rawCur = (int32_t)k_mmio_r32(mmio + 0x08F270u + k * 4u);
+        int32_t rawMax = (int32_t)k_mmio_r32(mmio + 0x08EF84u + k * 4u);
+        if (rawCur > 0) {
+            uint32_t tc = (uint32_t)((rawCur + 512) >> 10);
+            if (tc > 124u) {
+                badDiode = true;
+                break;
+            }
+            curC[k] = tc;
+            if (tc >= 1u) validCnt++;
+        } else if (rawCur < -40960) {
+            badDiode = true;
+            break;
+        }
+        if (rawMax > 0) {
+            uint32_t tmax = (uint32_t)((rawMax + 512) >> 10);
+            maxC[k] = (tmax <= 124u) ? tmax : 0u;
+        }
+    }
+    if (!badDiode && validCnt > 0u) {
+        for (uint32_t k = 0u; k < 6u; k++) {
+            gMcuSensorCache.therm[k]     = curC[k];
+            gMcuSensorCache.therm_max[k] = maxC[k];
+        }
+        gMcuSensorCache.hit_high_temp = k_mmio_r32(mmio + 0x08EF9Cu);
+        gMcuSensorCache.valid_mask   |= LS_SENSOR_VALID_THERM;
+    }
+
+    uint32_t ptot  = k_mmio_r32(mmio + 0x08F288u);
+    uint32_t pcore = k_mmio_r32(mmio + 0x08F28Cu);
+    uint32_t pmem  = k_mmio_r32(mmio + 0x08F290u);
+    if (ptot <= 600u && pcore <= 600u && pmem <= 600u &&
+        (ptot > 0u || pcore > 0u || pmem > 0u)) {
+        gMcuSensorCache.total_power_w  = ptot;
+        gMcuSensorCache.engine_power_w = pcore;
+        gMcuSensorCache.mem_power_w    = pmem;
+        gMcuSensorCache.valid_mask    |= LS_SENSOR_VALID_POWER;
+    }
+    gMcuSramNextSyncNs = k_now_ns() + kMcuSramFastSyncIntervalNs;
+}
+
+/* Caller MUST hold gMailboxLock (and NOT gLock). */
+static void lsdrm_refresh_mcu_sensors_locked(uint8_t *mmio, uint64_t bar2Len,
+                                             const char *fmVerOpt, bool forceSram) {
+    if (!mmio) return;
+    const uint64_t nowNs = k_now_ns();
+    bool didMailbox = false;
+    if (nowNs >= gMcuSensorNextPollNs) {
+        ls_gf_therm thr {};
+        ls_gf_voltage vol {};
+        ls_gf_module_clk clk {};
+        uint32_t rpm = 0u;
+        int rcThr = ls_gf_query_hw_therm(mmio, &thr);
+        int rcFan = -1, rcVol = -1, rcClk = -1;
+
+        /* If the first MCU telemetry query timed out (rc == -1), short-circuit
+         * remaining 0x*2 queries instead of blocking for 4x 350 ms under gMailboxLock. */
+        if (rcThr != -1) {
+            rcFan = ls_gf_query_hw_therm_fan_speed(mmio, &rpm);
+            rcVol = ls_gf_query_hw_voltage(mmio, &vol);
+            rcClk = ls_gf_query_hw_clk(mmio, &clk);
+        }
+
+        ls_drm_sensors_v1 nextCache {};
+        bool anyOk = false;
+
+        if (rcThr == 0 && lsdrm_therm_is_valid(thr)) {
+            for (int k = 0; k < 6; k++) {
+                nextCache.therm[k]     = thr.therm[k];
+                nextCache.therm_max[k] = (thr.therm_max_recorded[k] <= 124u)
+                                       ? thr.therm_max_recorded[k] : 0u;
+            }
+            nextCache.hit_high_temp = thr.hit_high_temp_range;
+            nextCache.valid_mask   |= LS_SENSOR_VALID_THERM;
+            anyOk = true;
+        }
+
+        if (rcFan == 0 && rpm <= 15000u) {
+            nextCache.fan_rpm     = rpm;
+            nextCache.valid_mask |= LS_SENSOR_VALID_FAN;
+            anyOk = true;
+        }
+
+        const bool volOk = (rcVol == 0) &&
+            vol.engine_voltage <= 2500u && vol.soc_voltage <= 2500u &&
+            (vol.engine_voltage >= 100u || vol.soc_voltage >= 100u);
+        const bool pwrOk = (rcVol == 0) &&
+            vol.total_power <= 600u && vol.engine_power <= 600u && vol.mem_power <= 600u &&
+            (vol.total_power > 0u || vol.engine_power > 0u || vol.mem_power > 0u);
+        if (volOk) {
+            nextCache.engine_voltage_mv = vol.engine_voltage;
+            nextCache.soc_voltage_mv    = vol.soc_voltage;
+            nextCache.valid_mask       |= LS_SENSOR_VALID_VOLTAGE;
+            anyOk = true;
+        }
+        if (pwrOk) {
+            nextCache.total_power_w  = vol.total_power;
+            nextCache.engine_power_w = vol.engine_power;
+            nextCache.mem_power_w    = vol.mem_power;
+            nextCache.valid_mask    |= LS_SENSOR_VALID_POWER;
+            anyOk = true;
+        }
+
+        const bool clkOk = (rcClk == 0) &&
+            clk.cgm_clk <= 5000u && clk.gl2_clk <= 5000u &&
+            clk.gpc_clk <= 5000u && clk.mhb_clk <= 5000u &&
+            clk.vdd0_clk <= 5000u && clk.vdd1_clk <= 5000u &&
+            clk.vem_clk <= 5000u &&
+            (clk.gpc_clk > 0u || clk.cgm_clk > 0u || clk.mhb_clk > 0u);
+        if (clkOk) {
+            nextCache.cgm_clk_mhz  = clk.cgm_clk;
+            nextCache.gl2_clk_mhz  = clk.gl2_clk;
+            nextCache.gpc_clk_mhz  = clk.gpc_clk;
+            nextCache.vdd0_clk_mhz = clk.vdd0_clk;
+            nextCache.vdd1_clk_mhz = clk.vdd1_clk;
+            nextCache.vem_clk_mhz  = clk.vem_clk;
+            nextCache.mhb_clk_mhz  = clk.mhb_clk;
+            nextCache.valid_mask  |= LS_SENSOR_VALID_CLK;
+            anyOk = true;
+        }
+
+        const bool mcuStalled = (!anyOk && rcThr == -1);
+        if (mcuStalled) {
+            nextCache.valid_mask |= LS_SENSOR_FLAG_MCU_TIMEOUT;
+        }
+        gMcuSensorCache      = nextCache;
+        gMcuSensorNextPollNs = k_now_ns() + (mcuStalled ? kMcuTelemetryTimeoutBackoffNs : kMcuTelemetryMinIntervalNs);
+        didMailbox           = true;
+    }
+
+    if (didMailbox || forceSram || nowNs >= gMcuSramNextSyncNs) {
+        lsdrm_sync_sram_therm_power_locked(mmio, bar2Len, fmVerOpt);
+        lsdrm_publish_mcu_tel_scalars_locked();
+    }
+}
 
 static void lsdrm_trip_fault_locked(LsDRMSlot &sl, const char *reason, uint8_t *mmio, bool pciAlive) {
     sl.faulted = true;
@@ -492,6 +738,10 @@ static void lsdrm_post_mhb_reinit_cb(void *ctx) {
 
 static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, uint32_t expectedReset) {
     if (slotIdx < 0 || slotIdx >= kMaxDevices || !gMailboxLock || !gVpuDecLock || !gVpuEncLock || !gLock) return ENXIO;
+    /* 1.3.69 Refresh live single-GPU topology BEFORE taking any LsDRM lock (IORegistry walk only,
+     * zero MMIO, avoids stale boot-time topology or disabled/headless PCI GPU misclassification). */
+    const int liveSingleGpu = lsdrm_detect_single_gpu();
+    gSingleGpu = liveSingleGpu;
     IOLockLock(gMailboxLock);
     IOLockLock(gVpuDecLock);
     IOLockLock(gVpuEncLock);
@@ -507,6 +757,7 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
     int rc = 0;
     uint8_t *boostMmio = nullptr;
     LsDRMDevice *faultNotifyDev = nullptr;
+    LsDRMDevice *resetQuiesceDev = nullptr;
     ls_guilty_info guilty {};
     ls_reset_diag  rdiag {};
     if (!sl.used || sl.gone || sl.readOnly || sl.suspended || sl.faulted || !sl.hwInited || !sl.rdev) {
@@ -523,6 +774,14 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
             rc = -ENODEV;
         } else {
             if (mmio) lsdrm_disarm_slot_irq_locked(sl, mmio);
+            /* 1.3.66: Quiesce LsGopFB cursor/flip/HPD BAR2 MMIO across DPMS-off + ls_gf_reset_hw
+             * (mirrors Linux lisuan_ring.c:230-243 console_lock). Lock order: gLock -> fDpeSinkLock
+             * (released immediately) -> LsGopFB leaf fHwMmioLock. */
+            resetQuiesceDev = sl.dev;
+            if (resetQuiesceDev) {
+                lsdrm_retain_device(resetQuiesceDev);
+                lsdrm_notify_device_reset_quiesce(resetQuiesceDev, true);
+            }
             uint8_t activeHintMask = 0u;
             for (int ci = 0; ci < 4; ci++) {
                 if (gIrqDpeVsyncPipe[ci] != 0u) activeHintMask |= (uint8_t)(1u << ci);
@@ -572,9 +831,31 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
                     sl.resetBurstCount++;
                 }
                 if (breakerOn && sl.resetBurstCount >= 5u && (!reason || strcmp(reason, "sysctl") != 0)) {
-                    lsdrm_trip_fault_locked(sl, "reset_storm", mmio, true);
-                    faultNotifyDev = sl.dev;
-                    if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+                    const bool forceStrict = (gFaultBreakerEnabled >= 2);
+                    if (!forceStrict && liveSingleGpu != 0) {
+                        /* 1.3.67 Single-GPU reset_storm protection (pci_alive==1):
+                         * NEVER quarantine the sole GPU offline or detach its displays via LsGopFBFaultOffline!
+                         * Instead, session-ban ONLY the storm-triggering VM (including a corrupted WindowServer
+                         * fd) so it gets -EIO/VK_ERROR_DEVICE_LOST and respawns fresh onto the still-live displays. */
+                        int evicted = (guilty.found && sl.rdev)
+                                    ? ls_render_force_ban_owner(sl.rdev, guilty.owner_id) : 0;
+                        sl.resetBurstCount   = 0u;
+                        sl.resetBurstStartNs = 0ULL;
+                        gStormEvictions++;
+                        LSDRM_ERR("SINGLE-GPU RESET STORM GUARD #%u (pci_alive=1, guilty=%s[pid=%d] exempt_ws=%u evicted=%d) — keeping sole GPU & displays online",
+                                  gStormEvictions,
+                                  (guilty.found && guilty.proc_name[0]) ? guilty.proc_name : "none",
+                                  guilty.found ? guilty.bsd_pid : -1,
+                                  guilty.found ? (unsigned)guilty.exempt_ws : 0u,
+                                  evicted);
+                        if (gBoostLockEnabled && !gBoostBootOff && sl.boostCap && !gUserDisabled && mmio) {
+                            boostMmio = mmio;
+                        }
+                    } else {
+                        lsdrm_trip_fault_locked(sl, "reset_storm", mmio, true);
+                        faultNotifyDev = sl.dev;
+                        if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+                    }
                 } else {
                     if (gBoostLockEnabled && !gBoostBootOff && sl.boostCap && !gUserDisabled && mmio) {
                         boostMmio = mmio;
@@ -590,9 +871,20 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
                           (unsigned)rdiag.dpms_off_mask, rdiag.ring0_head_after, rdiag.ring0_tail_after,
                           rdiag.liveness_us, reason ? reason : "manual");
                 if (breakerOn && (!pciAlive || sl.consecResetFails >= 2u)) {
+                    const bool forceStrict = (gFaultBreakerEnabled >= 2);
                     lsdrm_trip_fault_locked(sl, pciAlive ? "reset_failed" : "pcie_link_lost", mmio, pciAlive);
-                    faultNotifyDev = sl.dev;
-                    if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+                    /* 1.3.72 Single-GPU reset_failed display keep-alive:
+                     * When PCIe & BAR0/BAR2 remain alive on a single-GPU host (default fault_breaker==1),
+                     * quarantine 3D/Compute/Blit submits and saturate active syncs/syncobjs, but NEVER
+                     * invoke LsGopFBFaultOffline to detach the sole physical display (prevents 41-min
+                     * black-screen WindowServer crash loop; LsAccel falls back to CPU BAR0 scanout). */
+                    if (!pciAlive || forceStrict || liveSingleGpu == 0) {
+                        faultNotifyDev = sl.dev;
+                        if (faultNotifyDev) lsdrm_retain_device(faultNotifyDev);
+                    } else {
+                        LSDRM_ERR("SINGLE-GPU RESET-FAILED DISPLAY KEEP-ALIVE (consec=%u, pci_alive=1) — 3D/Compute quarantined, keeping sole display scanout online",
+                                  sl.consecResetFails);
+                    }
                 }
             }
         }
@@ -612,7 +904,12 @@ static int lsdrm_do_soft_reset(int slotIdx, const char *reason, bool banGuilty, 
     if (faultNotifyDev) {
         lsdrm_notify_device_fault_offline(faultNotifyDev);
         lsdrm_release_device(faultNotifyDev);
-    } else if (rc == 0) {
+    }
+    if (resetQuiesceDev) {
+        lsdrm_notify_device_reset_quiesce(resetQuiesceDev, false);
+        lsdrm_release_device(resetQuiesceDev);
+    }
+    if (!faultNotifyDev && rc == 0) {
         lsdrm_sync_all_auto_boost_timers();
     }
     return rc < 0 ? -rc : rc;
@@ -1881,12 +2178,257 @@ static int lsdrm_dispatch_vpu_ioctl(int s, uint32_t gfCmd, void *data, uint64_t 
     return rc < 0 ? -rc : rc;
 }
 
-static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *directAccel = nullptr) {
+/* ---- 1.3.70 M2 Root-Only Admin Bridge (/dev/dri/cardN ioctl 0x38 + sysctls) ---- */
+static bool lsdrm_bar2_ro_range_ok(uint32_t addr, uint32_t len, uint64_t bar2Len) {
+    if (len == 0u || len > LS_DRM_ADMIN_MAX_CHUNK_BYTES) return false;
+    if ((addr & 3u) != 0u || (len & 3u) != 0u) return false;
+    uint64_t end = (uint64_t)addr + (uint64_t)len;
+    if (end > bar2Len) return false;
+    /* Whitelisted read-only windows (zero FIFO / write-sensitive / read-clear registers):
+     *   1) 0x010000..0x020000: CPIA Ring head/tail, dynamic CG (0x10768..6C), C3D busy (0x1078C), MHU/MHB cfg (0x18000..0x1DF00)
+     *   2) 0x070000..0x0B0000: 256 KiB ARM32 MCU SRAM (FW, BoardCfg, runtime globals, stacks)
+     *   3) 0x22C000..0x22F400: MSI, DMC/FB config, Mailbox, GPC mask & VF info
+     *   4) 0x271000..0x271020: SPI Master Controller status registers
+     *   5) 0x280000..0x283000: PCIe DBI, ReBAR cap/ctrl (0x280184..94), LCRC & local link error counters (0x28220C..0x282D04)
+     *   6) 0x300000..0x3C0000: 6-channel GDDR6 memory controller status, perf & thermal registers */
+    if (addr >= 0x010000u && end <= 0x020000ULL) return true;
+    if (addr >= 0x070000u && end <= 0x0B0000ULL) return true;
+    if (addr >= 0x22C000u && end <= 0x22F400ULL) return true;
+    if (addr >= 0x271000u && end <= 0x271020ULL) return true;
+    if (addr >= 0x280000u && end <= 0x283000ULL) return true;
+    if (addr >= 0x300000u && end <= 0x3C0000ULL) return true;
+    return false;
+}
+
+static int lsdrm_handle_admin_ioctl(int s, ls_drm_admin_req *req, bool isCardNode) {
+    if (!isCardNode || !kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    if (gAdminBootOff != 0) return EPERM;
+    if (!req || req->abi_version != LS_DRM_ADMIN_ABI_VERSION) return EINVAL;
+    if (s < 0 || s >= kMaxDevices || !gMailboxLock || !gLock) return ENXIO;
+
+    req->hw_rc = 0;
+
+    switch (req->op) {
+    case LS_ADMIN_OP_GET_CAPS: {
+        IOLockLock(gMailboxLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) {
+            IOLockUnlock(gLock);
+            IOLockUnlock(gMailboxLock);
+            return ENXIO;
+        }
+        bool ro   = sl.readOnly;
+        bool susp = sl.suspended;
+        bool flt  = sl.faulted;
+        uint64_t bar2Len = sl.bar2Map ? (uint64_t)sl.bar2Map->getLength() : 0ULL;
+        uint8_t *mmio    = (sl.bar2Map && bar2Len >= kMinMmioLen)
+                         ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        IOLockUnlock(gLock);
+
+        uint32_t caps = 0u;
+        uint32_t fanRaw = 0xfeu;
+        if (mmio && !flt && !susp) {
+            caps |= LS_ADMIN_CAP_BAR2_RO;
+            fanRaw = ls_gf_get_hw_fan_mode_raw(mmio);
+            if (!ro) {
+                caps |= LS_ADMIN_CAP_FAN_CTRL | LS_ADMIN_CAP_PVT18;
+                if (bar2Len >= kMinSpiMmioLen) {
+                    caps |= LS_ADMIN_CAP_SPI_RO;
+                }
+            }
+        }
+        IOLockUnlock(gMailboxLock);
+
+        req->flags    = caps;
+        req->arg0     = (uint32_t)gFanMode;
+        req->arg1     = ((fanRaw & 0xffu) << 8) | (gFanManualPct & 0xffu);
+        req->bar2_len = bar2Len;
+        return 0;
+    }
+
+    case LS_ADMIN_OP_SET_FAN: {
+        uint32_t mode = req->arg0;
+        uint32_t pct  = req->arg1;
+        if (mode > 3u || pct > 100u) return EINVAL;
+        if (mode == 3u && pct < 20u && (req->flags & LS_ADMIN_FAN_ALLOW_LOW) == 0u) {
+            return EINVAL;
+        }
+
+        IOLockLock(gMailboxLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENXIO; }
+        if (sl.readOnly)         { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENOTSUP; }
+        if (sl.faulted)          { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENODEV; }
+        if (sl.suspended)        { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return EAGAIN; }
+        uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
+                      ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        IOLockUnlock(gLock);
+        if (!mmio) { IOLockUnlock(gMailboxLock); return ENXIO; }
+
+        int rc = ls_gf_set_hw_fan_mode(mmio, mode, pct);
+        if (rc == 0) {
+            gFanMode = (int)mode;
+            if (mode == 3u) gFanManualPct = pct;
+            lsdrm_holdoff_mcu_sensors_locked();
+            IOSleep(5);
+        }
+        IOLockUnlock(gMailboxLock);
+
+        req->hw_rc = rc;
+        IOLog("LsDRM: admin set_fan slot=%d mode=%u pct=%u rc=%d\n", s, mode, pct, rc);
+        if (rc == 0)  return 0;
+        if (rc == -2) return ENOTSUP;
+        return EIO;
+    }
+
+    case LS_ADMIN_OP_READ_PVT18: {
+        IOLockLock(gMailboxLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENXIO; }
+        if (sl.readOnly)         { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENOTSUP; }
+        if (sl.faulted)          { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENODEV; }
+        if (sl.suspended)        { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return EAGAIN; }
+        uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen)
+                      ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        IOLockUnlock(gLock);
+        if (!mmio) { IOLockUnlock(gMailboxLock); return ENXIO; }
+
+        uint32_t lvt[6], ulvt[6], svt[6];
+        int rc = ls_gf_query_hw_pvt18(mmio, lvt, ulvt, svt);
+        IOLockUnlock(gMailboxLock);
+
+        req->hw_rc = rc;
+        if (rc != 0) return (rc == -2) ? ENOTSUP : EIO;
+        for (uint32_t i = 0; i < 6u; i++) {
+            req->data[i]       = lvt[i];
+            req->data[6u + i]  = ulvt[i];
+            req->data[12u + i] = svt[i];
+        }
+        return 0;
+    }
+
+    case LS_ADMIN_OP_BAR2_READ: {
+        uint32_t addr = req->addr;
+        uint32_t len  = req->len;
+        if (req->user_ptr == 0ULL || len == 0u || len > LS_DRM_ADMIN_MAX_CHUNK_BYTES ||
+            (addr & 3u) != 0u || (len & 3u) != 0u) {
+            return EINVAL;
+        }
+        uint32_t *kbuf = (uint32_t *)IOMalloc(len);
+        if (!kbuf) return ENOMEM;
+
+        IOLockLock(gMailboxLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return ENXIO; }
+        if (sl.faulted)          { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return ENODEV; }
+        if (sl.suspended)        { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return EAGAIN; }
+        uint64_t bar2Len = sl.bar2Map ? (uint64_t)sl.bar2Map->getLength() : 0ULL;
+        const volatile uint8_t *mmio = (sl.bar2Map && lsdrm_bar2_ro_range_ok(addr, len, bar2Len))
+                                     ? (const volatile uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        IOLockUnlock(gLock);
+        if (!mmio) {
+            IOLockUnlock(gMailboxLock);
+            IOFree(kbuf, len);
+            return EINVAL;
+        }
+
+        uint32_t nwords = len / 4u;
+        for (uint32_t i = 0; i < nwords; i++) {
+            kbuf[i] = k_mmio_r32(mmio + addr + i * 4u);
+        }
+        IOLockUnlock(gMailboxLock);
+
+        int cerr = copyout(kbuf, (user_addr_t)req->user_ptr, len);
+        IOFree(kbuf, len);
+        return cerr;
+    }
+
+    case LS_ADMIN_OP_SPI_JEDEC_ID: {
+        IOLockLock(gMailboxLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENXIO; }
+        if (sl.readOnly)         { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENOTSUP; }
+        if (sl.faulted)          { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return ENODEV; }
+        if (sl.suspended)        { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); return EAGAIN; }
+        uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinSpiMmioLen)
+                      ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        IOLockUnlock(gLock);
+        if (!mmio) { IOLockUnlock(gMailboxLock); return ENOTSUP; }
+
+        uint32_t jid = 0u;
+        int rc = ls_gf_spi_read_jedec_id(mmio, &jid);
+        IOLockUnlock(gMailboxLock);
+
+        req->hw_rc   = rc;
+        req->data[0] = jid;
+        if (rc == 0)   return 0;
+        if (rc == -19) return ENODEV;
+        return ETIMEDOUT;
+    }
+
+    case LS_ADMIN_OP_SPI_READ: {
+        uint32_t addr = req->addr;
+        uint32_t len  = req->len;
+        if (req->user_ptr == 0ULL || len == 0u || len > LS_DRM_ADMIN_MAX_CHUNK_BYTES ||
+            (addr & 3u) != 0u || (len & 3u) != 0u ||
+            (uint64_t)addr + (uint64_t)len > 0x1000000ULL) {
+            return EINVAL;
+        }
+        uint32_t *kbuf = (uint32_t *)IOMalloc(len);
+        if (!kbuf) return ENOMEM;
+
+        IOLockLock(gMailboxLock);
+        IOLockLock(gLock);
+        LsDRMSlot &sl = gSlots[s];
+        if (!sl.used || sl.gone) { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return ENXIO; }
+        if (sl.readOnly)         { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return ENOTSUP; }
+        if (sl.faulted)          { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return ENODEV; }
+        if (sl.suspended)        { IOLockUnlock(gLock); IOLockUnlock(gMailboxLock); IOFree(kbuf, len); return EAGAIN; }
+        uint8_t *mmio = (sl.bar2Map && sl.bar2Map->getLength() >= kMinSpiMmioLen)
+                      ? (uint8_t *)sl.bar2Map->getVirtualAddress() : nullptr;
+        IOLockUnlock(gLock);
+        if (!mmio) {
+            IOLockUnlock(gMailboxLock);
+            IOFree(kbuf, len);
+            return ENOTSUP;
+        }
+
+        int rc = ls_gf_spi_read_words(mmio, addr, kbuf, len / 4u);
+        IOLockUnlock(gMailboxLock);
+
+        req->hw_rc = rc;
+        int err = 0;
+        if (rc == 0) {
+            err = copyout(kbuf, (user_addr_t)req->user_ptr, len);
+        } else {
+            err = (rc == -19) ? ENODEV : ETIMEDOUT;
+        }
+        IOFree(kbuf, len);
+        return err;
+    }
+
+    default:
+        return ENOTSUP;
+    }
+}
+
+static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *directAccel = nullptr, bool isCardNode = false) {
     if (s < 0 || s >= kMaxDevices) return ENXIO;
 
     const unsigned group = (unsigned)IOCGROUP(cmd);
     const unsigned nr    = (unsigned)(cmd & 0xffu);
     if (group != LS_DRM_IOCTL_BASE) return ENOTTY;
+
+    /* 1.3.70 M2 Root-only Admin Bridge (0x38): card node + euid==0 ONLY, runs OUTSIDE gLock */
+    if (nr == LS_DRM_ADMIN_IOCTL_NR) {
+        if (IOCPARM_LEN(cmd) < sizeof(ls_drm_admin_req)) return EINVAL;
+        return lsdrm_handle_admin_ioctl(s, (ls_drm_admin_req *)data, isCardNode);
+    }
 
     /* Standard DRM syncobj ioctls (0xbf/0xc0/0xc3/0xc4/0xc5/0xca/0xcb/0xcc):
      * copyin/copyout and fence waits run OUTSIDE gLock! */
@@ -2443,7 +2985,9 @@ static int lsdrm_dispatch_ioctl(int s, u_long cmd, caddr_t data, IOService *dire
 }
 
 static int lsdrm_ioctl(dev_t dev, u_long cmd, caddr_t data, int fflag, struct proc *p) {
-    return lsdrm_dispatch_ioctl(slotForMinor(minor((__uint32_t)dev)), cmd, data);
+    int m = minor((__uint32_t)dev);
+    bool isCardNode = (m >= 0 && m < kRenderMinorBase);
+    return lsdrm_dispatch_ioctl(slotForMinor(m), cmd, data, nullptr, isCardNode);
 }
 
 static struct cdevsw gCdevsw = {
@@ -2468,6 +3012,67 @@ static uint16_t pciProp16(IOPCIDevice *d, const char *key) {
     if (!data || data->getLength() < 2) return 0;
     const uint8_t *b = (const uint8_t *)data->getBytesNoCopy();
     return (uint16_t)(b[0] | (b[1] << 8));
+}
+
+static uint32_t pciPropClassBase(IOPCIDevice *d) {
+    auto *data = OSDynamicCast(OSData, d->getProperty("class-code"));
+    if (!data || data->getLength() < 3) return 0;
+    const uint8_t *b = (const uint8_t *)data->getBytesNoCopy();
+    return (uint32_t)b[2];
+}
+
+/* 1.3.69 Live pure-IORegistry (zero PCIe config MMIO, lock-free safe) detection of whether
+ * any non-Lisuan physical PCI Display Controller currently drives an active online monitor.
+ * Walking from registered IODisplay (AppleDisplay / AppleBacklightDisplay) up gIOServicePlane
+ * excludes: (1) OpenCore-disabled/driverless GPUs still seated in PCIe (bare IOPCIDevice, no
+ * IODisplay), (2) enabled secondary GPUs with no monitor attached, and (3) software virtual
+ * displays (CGVirtualDisplay / Sidecar, no PCI Display Controller ancestor). */
+static int lsdrm_detect_single_gpu() {
+    OSDictionary *match = IOService::serviceMatching("IODisplay");
+    if (!match) return 1;
+    OSIterator *it = IOService::getMatchingServices(match);
+    match->release();
+    if (!it) return 1;
+    uint32_t otherLiveDisplays = 0u;
+    while (OSObject *obj = it->getNextObject()) {
+        auto *entry = OSDynamicCast(IORegistryEntry, obj);
+        if (!entry) continue;
+        if (auto *svc = OSDynamicCast(IOService, entry)) {
+            if (svc->isInactive()) continue;
+        }
+        IORegistryEntry *cur = entry->copyParentEntry(gIOServicePlane);
+        bool isLisuan   = false;
+        bool isOtherPci = false;
+        for (int depth = 0; cur && depth < 12; depth++) {
+            if (cur->metaCast("LsGopFB") || cur->metaCast("LsAmdGopFB")) {
+                isLisuan = true;
+                cur->release();
+                cur = nullptr;
+                break;
+            }
+            if (auto *pci = OSDynamicCast(IOPCIDevice, cur)) {
+                uint16_t vid = pciProp16(pci, "vendor-id");
+                if (vid == 0x4c54u) {
+                    isLisuan = true;
+                } else if (vid != 0u && vid != 0xFFFFu && pciPropClassBase(pci) == 0x03u) {
+                    isOtherPci = true;
+                }
+                cur->release();
+                cur = nullptr;
+                break;
+            }
+            IORegistryEntry *next = cur->copyParentEntry(gIOServicePlane);
+            cur->release();
+            cur = next;
+        }
+        if (cur) cur->release();
+        if (!isLisuan && isOtherPci) {
+            otherLiveDisplays++;
+            break;
+        }
+    }
+    it->release();
+    return (otherLiveDisplays == 0u) ? 1 : 0;
 }
 
 static uint64_t alignUp64(uint64_t v, uint64_t a) {
@@ -2581,6 +3186,8 @@ class LsDRMDevice : public IOService {
     volatile uint64_t             fLastDpeTsAbs = 0ULL;
     IOLock                       *fDpeSinkLock = nullptr;
     IOService                    *fDpeSink = nullptr;
+    IOService                    *fAudioSink = nullptr;
+    volatile SInt32               fInFilterCount = 0; /* 1.3.66: Dekker-fenced in-flight MSI filter count drained before ls_gf_reset_hw */
     volatile SInt32               fStormLogPending = 0;
     volatile SInt32               fMiscStormLogPending = 0;
     volatile SInt32               fMhbLogPending = 0;
@@ -2626,6 +3233,7 @@ public:
     void syncAutoBoostTimer();
     void pauseAutoBoostTimer();
     void notifyDpeFaultOffline();
+    void notifyDpeResetQuiesce(bool enter);
     int slotIndex() const { return fSlot; }
     IOPCIDevice *pciDevice() const { return fPci; }
 };
@@ -2633,14 +3241,45 @@ public:
 void LsDRMDevice::notifyDpeFaultOffline() {
     pauseAutoBoostTimer();
     if (!fDpeSinkLock) return;
-    IOService *sink = nullptr;
+    IOService *dpeSink = nullptr;
+    IOService *audSink = nullptr;
     IOLockLock(fDpeSinkLock);
-    sink = fDpeSink;
-    if (sink) sink->retain();
+    dpeSink = fDpeSink;
+    audSink = fAudioSink;
+    if (dpeSink) dpeSink->retain();
+    if (audSink) audSink->retain();
     IOLockUnlock(fDpeSinkLock);
-    if (sink) {
-        sink->callPlatformFunction(LS_GOPFB_FAULT_OFFLINE_FN, false, nullptr, nullptr, nullptr, nullptr);
-        sink->release();
+    if (dpeSink) {
+        dpeSink->callPlatformFunction(LS_GOPFB_FAULT_OFFLINE_FN, false, nullptr, nullptr, nullptr, nullptr);
+        dpeSink->release();
+    }
+    if (audSink) {
+        audSink->callPlatformFunction(LS_AUDIO_FAULT_OFFLINE_FN, false, nullptr, nullptr, nullptr, nullptr);
+        audSink->release();
+    }
+}
+
+void LsDRMDevice::notifyDpeResetQuiesce(bool enter) {
+    if (!fDpeSinkLock) return;
+    IOService *dpeSink = nullptr;
+    IOService *audSink = nullptr;
+    IOLockLock(fDpeSinkLock);
+    dpeSink = fDpeSink;
+    audSink = fAudioSink;
+    if (dpeSink) dpeSink->retain();
+    if (audSink) audSink->retain();
+    IOLockUnlock(fDpeSinkLock);
+    if (dpeSink) {
+        dpeSink->callPlatformFunction(LS_GOPFB_RESET_QUIESCE_FN, false,
+                                      (void *)(uintptr_t)(enter ? 1u : 0u),
+                                      nullptr, nullptr, nullptr);
+        dpeSink->release();
+    }
+    if (audSink) {
+        audSink->callPlatformFunction(LS_AUDIO_RESET_QUIESCE_FN, false,
+                                      (void *)(uintptr_t)(enter ? 1u : 0u),
+                                      nullptr, nullptr, nullptr);
+        audSink->release();
     }
 }
 
@@ -2660,6 +3299,10 @@ static void lsdrm_release_device(LsDRMDevice *dev) {
 
 static void lsdrm_notify_device_fault_offline(LsDRMDevice *dev) {
     if (dev) dev->notifyDpeFaultOffline();
+}
+
+static void lsdrm_notify_device_reset_quiesce(LsDRMDevice *dev, bool enter) {
+    if (dev) dev->notifyDpeResetQuiesce(enter);
 }
 
 void LsDRMDevice::pauseAutoBoostTimer() {
@@ -2718,27 +3361,30 @@ void LsDRMDevice::onAutoBoostTimer(IOTimerEventSource *sender) {
         return;
     }
 
-    /* 1.3.62 Thermal guardrail: poll 0x80002 die max temp at 1 Hz ONLY while active, throttled, or busy */
+    /* 1.3.62/1.3.72 Thermal guardrail: sample die max temp at 1 Hz via unified MCU cache + zero-Mailbox SRAM sync */
     const uint32_t maxTempCap = gBoostMaxTempC;
     if (maxTempCap >= 50u && (fAutoBoostSt.active != 0u || fAutoBoostSt.therm_throttled != 0u || busy != 0u)) {
         if (fThermPollCountdown == 0u) {
             IOLockLock(gMailboxLock);
             uint8_t *tmmio = nullptr;
+            uint64_t tbar2Len = 0ULL;
             IOLockLock(gLock);
             {
                 LsDRMSlot &sl = gSlots[fSlot];
                 if (sl.used && !sl.gone && !sl.readOnly && !sl.suspended &&
                     sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                     tmmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                    tbar2Len = (uint64_t)sl.bar2Map->getLength();
                 }
             }
             IOLockUnlock(gLock);
             int thermRc = 0;
             if (tmmio) {
-                uint32_t tc = 0u;
-                thermRc = ls_gf_get_hw_max_temp_c(tmmio, &tc);
-                if (thermRc == 0 && tc > 0u) {
-                    fLastMaxTempC = tc;
+                lsdrm_refresh_mcu_sensors_locked(tmmio, tbar2Len, nullptr, true);
+                if (gMcuTelValidMask & LS_DRM_TEL_VALID_TEMP) {
+                    fLastMaxTempC = gMcuTelMaxTempC;
+                } else if (gMcuSensorCache.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) {
+                    thermRc = -1;
                 }
             }
             IOLockUnlock(gMailboxLock);
@@ -2851,9 +3497,32 @@ uint32_t LsDRMDevice::computeActiveIrqMaskLocked() const {
     return mask1;
 }
 
+struct LsIrqFilterGuard {
+    volatile SInt32 *cnt;
+    bool             active;
+    LsIrqFilterGuard(volatile SInt32 *c, const volatile SInt32 *armed) : cnt(c), active(false) {
+        if (!c || !armed || *armed == 0) return;
+        OSIncrementAtomic(c);
+        __sync_synchronize();
+        if (*armed == 0) {
+            OSDecrementAtomic(c);
+            return;
+        }
+        active = true;
+    }
+    ~LsIrqFilterGuard() {
+        if (active && cnt) {
+            __sync_synchronize();
+            OSDecrementAtomic(cnt);
+        }
+    }
+    explicit operator bool() const { return active; }
+};
+
 bool LsDRMDevice::interruptFilter(IOFilterInterruptEventSource *sender) {
     (void)sender;
-    if (fIrqArmed == 0) return false;
+    LsIrqFilterGuard fg(&fInFilterCount, &fIrqArmed);
+    if (!fg) return false;
     uint8_t *mmio = fMmioBase;
     if (!mmio) return false;
 
@@ -2931,7 +3600,8 @@ void LsDRMDevice::interruptOccurred(IOInterruptEventSource *sender, int count) {
 
 bool LsDRMDevice::miscInterruptFilter(IOFilterInterruptEventSource *sender) {
     (void)sender;
-    if (fMiscIrqArmed == 0) return false;
+    LsIrqFilterGuard fg(&fInFilterCount, &fMiscIrqArmed);
+    if (!fg) return false;
     uint8_t *mmio = fMmioBase;
     if (!mmio) return false;
 
@@ -3007,6 +3677,8 @@ bool LsDRMDevice::miscInterruptFilter(IOFilterInterruptEventSource *sender) {
         if (sum.cl_ill_count) OSAddAtomic((SInt32)sum.cl_ill_count, (volatile SInt32 *)&gMhbClIllCount);
         if (sum.pf_count || sum.cl_ill_count) {
             fLastMhbFault  = sum;
+            gLastMhbFault  = sum;
+            gLastMhbValid  = 1u;
             fMhbLogPending = 1;
             wakeWorkLoop   = true;
         }
@@ -3182,6 +3854,10 @@ void LsDRMDevice::disarmHwMsiIrqLocked(uint8_t *mmio, ls_render_dev *rdev) {
     fIrqArmed     = 0;
     fMiscIrqArmed = 0;
     __sync_synchronize();
+    /* 1.3.66: Drain any concurrent MSI Vec0/Vec1 interruptFilter() BAR2 reads before ls_gf_reset_hw(). */
+    for (int w = 0; w < 2000 && OSAddAtomic(0, &fInFilterCount) > 0; w++) {
+        IODelay(10);
+    }
     if (mmio) {
         ls_gf_interrupt_disable(mmio, 0u);
         if (fDpeHwArmed) {
@@ -3321,6 +3997,19 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                   newSink ? "registered" : "unregistered", gIrqDpeEnabled, fMsiVecNum);
         return kIOReturnSuccess;
     }
+    if (functionName && functionName->isEqualTo(LS_DRM_REG_AUDIO_SINK_FN)) {
+        if (!fDpeSinkLock) return kIOReturnNotReady;
+        auto *newSink = (IOService *)param1;
+        IOService *oldSink = nullptr;
+        IOLockLock(fDpeSinkLock);
+        oldSink    = fAudioSink;
+        fAudioSink = newSink;
+        if (fAudioSink) fAudioSink->retain();
+        IOLockUnlock(fDpeSinkLock);
+        if (oldSink) oldSink->release();
+        LSDRM_LOG("Audio reset-quiesce sink %s", newSink ? "registered" : "unregistered");
+        return kIOReturnSuccess;
+    }
     if (functionName && functionName->isEqualTo(LS_DRM_S3_WAIT_READY_FN)) {
         /* 1.3.41 Phase 1 S3 barrier: LsGopFB waits for LsDRM to complete PCI D0 + DMC 0xdeadbeef + MHB/Ring0/VPU */
         uint32_t timeoutMs = (uint32_t)(uintptr_t)param1;
@@ -3402,7 +4091,8 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
                     req->ring_busy       = ls_render_is_busy(sl.rdev) ? 1u : 0u;
                     req->valid_mask     |= LS_DRM_TEL_VALID_POOL;
                 }
-                if (!sl.readOnly && !sl.faulted && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                if (!sl.readOnly && (!sl.faulted || lsdrm_slot_pci_alive(sl)) &&
+                    sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                     canMailbox = true;
                 }
             }
@@ -3410,72 +4100,32 @@ IOReturn LsDRMDevice::callPlatformFunction(const OSSymbol *functionName, bool wa
         IOLockUnlock(gLock);
         if (!active) return kIOReturnNotReady;
 
-        /* Throttle MCU mailbox queries to once every 2 seconds (5 s backoff on timeout,
-         * never block 25 Hz callers). Lock ordering matches lsdrm_sysctl_sensors /
-         * lsdrm_do_soft_reset: gMailboxLock -> gLock. */
-        static uint64_t sTelMcuNextNs = 0;
-        static uint32_t sTelTempC     = 0;
-        static uint32_t sTelFanRpm    = 0;
-        static uint32_t sTelMcuMask   = 0;
-
+        /* 1.3.72 Unified global MCU telemetry cache (2100 ms min Mailbox interval + 4 Hz passive
+         * BAR2 SRAM sync, never blocking 25 Hz IOKit callers). Lock order: gMailboxLock -> gLock. */
         if (canMailbox && gMailboxLock) {
             const uint64_t nowNs = k_now_ns();
-            if ((sTelMcuNextNs == 0ULL || nowNs >= sTelMcuNextNs) &&
+            if ((nowNs >= gMcuSensorNextPollNs || nowNs >= gMcuSramNextSyncNs) &&
                 IOLockTryLock(gMailboxLock)) {
-                if (sTelMcuNextNs == 0ULL || nowNs >= sTelMcuNextNs) {
-                    uint8_t *mmio = nullptr;
-                    IOLockLock(gLock);
-                    LsDRMSlot &sl = gSlots[fSlot];
-                    if (sl.used && !sl.gone && !sl.suspended && !sl.readOnly &&
-                        sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
-                        mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
-                    }
-                    IOLockUnlock(gLock);
+                uint8_t *mmio = nullptr;
+                uint64_t bar2Len = 0ULL;
+                IOLockLock(gLock);
+                LsDRMSlot &sl = gSlots[fSlot];
+                if (sl.used && !sl.gone && !sl.suspended && !sl.readOnly &&
+                    (!sl.faulted || lsdrm_slot_pci_alive(sl)) &&
+                    sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                    mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                    bar2Len = (uint64_t)sl.bar2Map->getLength();
+                }
+                IOLockUnlock(gLock);
 
-                    if (mmio) {
-                        ls_gf_therm thr {};
-                        int rcThr = ls_gf_query_hw_therm(mmio, &thr);
-                        uint32_t newMask = 0u;
-                        uint32_t newTemp = 0u;
-                        uint32_t newFan  = 0u;
-                        if (rcThr == 0) {
-                            bool badDiode = false;
-                            uint32_t tSum = 0, tCnt = 0;
-                            for (int k = 0; k < 6; k++) {
-                                if (thr.therm[k] > 124u) {
-                                    badDiode = true;
-                                    break;
-                                }
-                                if (thr.therm[k] >= 1u) {
-                                    tSum += thr.therm[k];
-                                    tCnt++;
-                                }
-                            }
-                            if (!badDiode && tCnt > 0u) {
-                                newTemp = (tSum + tCnt / 2u) / tCnt;
-                                newMask |= LS_DRM_TEL_VALID_TEMP;
-                            }
-                        }
-
-                        if (rcThr != -1) {
-                            uint32_t rpm = 0;
-                            int rcFan = ls_gf_query_hw_therm_fan_speed(mmio, &rpm);
-                            if (rcFan == 0 && rpm <= 15000u) {
-                                newFan = rpm;
-                                newMask |= LS_DRM_TEL_VALID_FAN;
-                            }
-                        }
-                        sTelTempC     = newTemp;
-                        sTelFanRpm    = newFan;
-                        sTelMcuMask   = newMask;
-                        sTelMcuNextNs = k_now_ns() + ((rcThr == -1) ? 5000000000ULL : 2000000000ULL);
-                    }
+                if (mmio) {
+                    lsdrm_refresh_mcu_sensors_locked(mmio, bar2Len, nullptr, false);
                 }
                 IOLockUnlock(gMailboxLock);
             }
-            req->temp_c      = sTelTempC;
-            req->fan_rpm     = sTelFanRpm;
-            req->valid_mask |= sTelMcuMask;
+            req->temp_c      = gMcuTelAvgTempC;
+            req->fan_rpm     = gMcuTelFanRpm;
+            req->valid_mask |= gMcuTelValidMask;
         }
         return kIOReturnSuccess;
     }
@@ -3867,6 +4517,15 @@ bool LsDRMDevice::start(IOService *provider) {
     auto *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci || gMajor < 0) return false;
 
+    /* 1.3.71: Hard primary-ID + Display-class (0x03) guard before touching PCI command or slot 0
+     * so HDA Audio function 01:00.1 (4c54:5010, class 0x040300, subsys 4c54:5000) can NEVER attach. */
+    const uint16_t checkVid = pciProp16(pci, "vendor-id");
+    const uint16_t checkDid = pciProp16(pci, "device-id");
+    const uint32_t checkCls = pciPropClassBase(pci);
+    if (checkVid != 0x4c54u || checkDid < 0x5000u || checkDid > 0x500eu || checkCls != 0x03u) {
+        return false;
+    }
+
     if (PE_parse_boot_argn("-lsdrmoff", nullptr, 0)) {
         LSDRM_LOG("disabled by -lsdrmoff boot-arg");
         return false;
@@ -3974,6 +4633,11 @@ bool LsDRMDevice::start(IOService *provider) {
 
     pci->setMemoryEnable(true);
     pci->setBusMasterEnable(true);
+
+    gSingleGpu = lsdrm_detect_single_gpu();
+    LSDRM_LOG("GPU topology detected: %s (single_gpu=%d, fault_breaker=%d)",
+              gSingleGpu ? "single-GPU (7G100 sole display)" : "multi-GPU (secondary display GPU present)",
+              gSingleGpu, gFaultBreakerEnabled);
 
     ls_drm_pciinfo pinfo = {};
     pinfo.domain       = 0;
@@ -4299,13 +4963,44 @@ bool LsDRMDevice::start(IOService *provider) {
     changePowerStateTo(1);
 
     pci->setProperty("lsdrm-claimed", kOSBooleanTrue);
-    /* 1.3.60: Probe hardware Boost support once at attach (LSGKMD.sys 0x140010d68 & 0x140014e29):
-     * only PCI device_id == 0x5006 sends read-only MCU mailbox 0x00080241; word5 bit0 == 1 => supported. */
+    /* 1.3.68: Read-only MCU SRAM header metadata (zero mailbox writes, safe on all 0x5000..0x500E SKUs)
+     * plus one-shot read-only MCU mailbox 0x00080241 for FM / GDDR6 MR8 Real / ClusterMask / Boost cap.
+     * Boost Lock capability stays strictly gated on PCI device_id == 0x5006 && (word5 & 1) (LSGKMD.sys). */
+    char mcuFwVer[32] = {};
+    char mcuBuildTime[32] = {};
+    uint32_t mcuFmMemCode = 0u;
+    uint8_t fmMaj = 0u, fmMin = 0u, fmPat = 0u;
+    bool fmParsed = false;
+    {
+        uint8_t *sramMmio = nullptr;
+        IOLockLock(gLock);
+        if (gSlots[s].used && !gSlots[s].gone && !gSlots[s].suspended &&
+            gSlots[s].bar2Map && gSlots[s].bar2Map->getLength() >= kMinMmioLen) {
+            sramMmio = (uint8_t *)gSlots[s].bar2Map->getVirtualAddress();
+        }
+        IOLockUnlock(gLock);
+        if (sramMmio) {
+            char rawFw[32] = {};
+            ls_gf_get_hw_fm_version(sramMmio, rawFw);
+            size_t n = 0;
+            while (n < 31u && rawFw[n] >= 0x20 && rawFw[n] <= 0x7e) {
+                mcuFwVer[n] = rawFw[n];
+                n++;
+            }
+            mcuFwVer[n] = '\0';
+            ls_gf_get_hw_fm_build_time(sramMmio, mcuBuildTime);
+            mcuFmMemCode = ls_gf_get_hw_fm_mem_code(sramMmio);
+            fmParsed = (ls_gf_parse_fm_version(sramMmio, &fmMaj, &fmMin, &fmPat) == 0);
+        }
+    }
+
     bool slotBoostCap = false;
     uint32_t boostCapWords[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
     int boostCapRc = -99;
-    bool didBoostCapProbe = false;
-    if (!effectiveRO && pinfo.device_id == 0x5006u && gMailboxLock) {
+    bool didMcuMboxProbe = false;
+    const bool mcuMboxAllowed = (pinfo.device_id == 0x5006u) ||
+                                (fmParsed && (fmMaj > 2u || (fmMaj == 2u && fmMin >= 5u)));
+    if (!effectiveRO && mcuMboxAllowed && gMailboxLock) {
         IOLockLock(gMailboxLock);
         uint8_t *capMmio = nullptr;
         IOLockLock(gLock);
@@ -4315,14 +5010,20 @@ bool LsDRMDevice::start(IOService *provider) {
         }
         IOLockUnlock(gLock);
         if (capMmio) {
-            didBoostCapProbe = true;
+            didMcuMboxProbe = true;
             boostCapRc = ls_gf_query_boost_cap(capMmio, boostCapWords);
-            slotBoostCap = (boostCapRc == 1);
+            slotBoostCap = (pinfo.device_id == 0x5006u && boostCapRc == 1);
         }
         IOLockUnlock(gMailboxLock);
     }
     IOLockLock(gLock);
-    gSlots[s].boostCap = slotBoostCap;
+    strlcpy(gSlots[s].mcuFwVersion, mcuFwVer, sizeof(gSlots[s].mcuFwVersion));
+    strlcpy(gSlots[s].mcuBuildTime, mcuBuildTime, sizeof(gSlots[s].mcuBuildTime));
+    gSlots[s].mcuFmMemCode   = mcuFmMemCode;
+    memcpy(gSlots[s].mcuMboxWords, boostCapWords, sizeof(gSlots[s].mcuMboxWords));
+    gSlots[s].mcuMboxRc      = boostCapRc;
+    gSlots[s].mcuMboxQueried = didMcuMboxProbe;
+    gSlots[s].boostCap       = slotBoostCap;
     {
         int anyCap = 0;
         for (int i = 0; i < kMaxDevices; i++) {
@@ -4339,8 +5040,11 @@ bool LsDRMDevice::start(IOService *provider) {
         gAutoBoostEnabled = 0;
         gBoostHwActive    = 0;
     }
-    LSDRM_LOG("MCU boost capability probe dev=0x%04x rc=%d supported=%d words=[0x%x,0x%x,0x%x,0x%x,0x%x,0x%x]",
-              (unsigned)pinfo.device_id, boostCapRc, slotBoostCap ? 1 : 0,
+    LSDRM_LOG("MCU probe dev=0x%04x fw=%s build=%s sram_fm=0x%08x rc=%d boost_cap=%d words=[0x%x,0x%x,0x%x,0x%x,0x%x,0x%x]",
+              (unsigned)pinfo.device_id,
+              mcuFwVer[0] ? mcuFwVer : "-",
+              mcuBuildTime[0] ? mcuBuildTime : "-",
+              mcuFmMemCode, boostCapRc, slotBoostCap ? 1 : 0,
               boostCapWords[0], boostCapWords[1], boostCapWords[2],
               boostCapWords[3], boostCapWords[4], boostCapWords[5]);
 
@@ -4378,7 +5082,7 @@ bool LsDRMDevice::start(IOService *provider) {
               pinfo.vendor_id, pinfo.device_id, gSlots[s].unique, kRenderMinorBase + s,
               effectiveRO ? "RO" : "RENDER_LAZY", mhbFlag ? 1 : 0,
               slotBoostCap ? 1 : 0,
-              (didBoostCapProbe ? 3 : 0) + ((!effectiveRO && slotBoostCap && gBoostLockEnabled && !gBoostBootOff) ? 4 : 0));
+              (didMcuMboxProbe ? 3 : 0) + ((!effectiveRO && slotBoostCap && gBoostLockEnabled && !gBoostBootOff) ? 4 : 0));
     LSDRM_LOG("straps(mmio=%d): bar0=0x%llx (%llu MiB, GOP reserve %llu MiB) vf=%u/%u gpc=0x%08x fbCfg=0x%08x slc=0x%06x mhb=%u vram=%llu MiB",
               mmioOk ? 1 : 0, (unsigned long long)bar0Phys, (unsigned long long)(visualVram >> 20),
               (unsigned long long)(kGopReserveBytes >> 20),
@@ -5634,6 +6338,7 @@ IOReturn LsDRMDevice::setPowerState(unsigned long ordinal, IOService *whatDevice
         } else {
             gBoostHwActive = 0;
         }
+        gFanMode = 0; /* MCU resets to stock aggressive auto curve after S3 wake */
         IOLockUnlock(gMailboxLock);
         syncAutoBoostTimer();
 
@@ -5729,13 +6434,17 @@ void LsDRMDevice::stop(IOService *provider) {
         }
         if (fDpeSinkLock) {
             IOService *oldSink = nullptr;
+            IOService *oldAud  = nullptr;
             IOLockLock(fDpeSinkLock);
             oldSink          = fDpeSink;
             fDpeSink         = nullptr;
+            oldAud           = fAudioSink;
+            fAudioSink       = nullptr;
             fDpeSinkPresent  = 0;
             gIrqDpeSinkBound = 0;
             IOLockUnlock(fDpeSinkLock);
             if (oldSink) oldSink->release();
+            if (oldAud)  oldAud->release();
             IOLockFree(fDpeSinkLock);
             fDpeSinkLock = nullptr;
         }
@@ -5777,18 +6486,7 @@ static int lsdrm_sysctl_stat SYSCTL_HANDLER_ARGS {
     return sysctl_handle_int(oidp, &val, 0, req);
 }
 
-/* Physical-range check for 6 die thermal diodes (matches Linux lsdrm_hwmon.c 930d32d):
- * rejects stale MCU mailbox SRAM (e.g. 0x20112 >> 10 == 128 C) while allowing valid partial diodes. */
-static bool lsdrm_therm_is_valid(const ls_gf_therm &thr) {
-    uint32_t validCnt = 0u;
-    for (int k = 0; k < 6; k++) {
-        if (thr.therm[k] > 124u) return false;
-        if (thr.therm[k] >= 1u) validCnt++;
-    }
-    return validCnt > 0u;
-}
-
-/* MCU Mailbox + VRAM/Pool telemetry snapshot (gf_debugfs.c:638-751, misc.dis:0x7c0..0xed0) */
+/* MCU Mailbox + BAR2 SRAM + VRAM/Pool telemetry snapshot (gf_debugfs.c:638-751, misc.dis:0x7c0..0xed0) */
 static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
     (void)oidp; (void)arg1; (void)arg2;
     ls_drm_sensors_v1 s;
@@ -5799,6 +6497,7 @@ static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
         /* Hold gMailboxLock across BAR2 MMIO mailbox queries; hold gLock only briefly for slot snapshot */
         IOLockLock(gMailboxLock);
         uint8_t *mmio = nullptr;
+        uint64_t bar2Len = 0ULL;
         bool allowMailbox = false;
         IOLockLock(gLock);
         for (int i = 0; i < kMaxDevices; i++) {
@@ -5825,8 +6524,10 @@ static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
                 s.ring_busy             = ls_render_is_busy(sl.rdev);
                 s.valid_mask           |= LS_SENSOR_VALID_POOL;
             }
-            if (!sl.suspended && !sl.faulted && sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+            if (!sl.suspended && (!sl.faulted || lsdrm_slot_pci_alive(sl)) &&
+                sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
                 mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                bar2Len = (uint64_t)sl.bar2Map->getLength();
                 allowMailbox = !sl.readOnly;
             }
             break;
@@ -5839,128 +6540,42 @@ static int lsdrm_sysctl_sensors SYSCTL_HANDLER_ARGS {
             s.valid_mask |= LS_SENSOR_VALID_FM;
 
             if (allowMailbox) {
-                static ls_drm_sensors_v1 sCache {};
-                static bool sCacheInit = false;
-                static uint64_t sNextPollNs = 0ULL;
+                lsdrm_refresh_mcu_sensors_locked(mmio, bar2Len, s.fm_version, true);
 
-                const uint64_t nowNs = k_now_ns();
-                if (!sCacheInit || nowNs >= sNextPollNs) {
-                    ls_gf_therm thr {};
-                    ls_gf_voltage vol {};
-                    ls_gf_module_clk clk {};
-                    uint32_t rpm = 0u;
-                    int rcThr = ls_gf_query_hw_therm(mmio, &thr);
-                    int rcFan = -1, rcVol = -1, rcClk = -1;
-
-                    /* If the first MCU telemetry query timed out (rc == -1), short-circuit
-                     * remaining 0x*2 queries instead of blocking for 4x 350 ms under gMailboxLock. */
-                    if (rcThr != -1) {
-                        rcFan = ls_gf_query_hw_therm_fan_speed(mmio, &rpm);
-                        rcVol = ls_gf_query_hw_voltage(mmio, &vol);
-                        rcClk = ls_gf_query_hw_clk(mmio, &clk);
-                    }
-
-                    ls_drm_sensors_v1 nextCache {};
-                    bool anyOk = false;
-
-                    if (rcThr == 0 && lsdrm_therm_is_valid(thr)) {
-                        for (int k = 0; k < 6; k++) {
-                            nextCache.therm[k]     = thr.therm[k];
-                            nextCache.therm_max[k] = (thr.therm_max_recorded[k] <= 124u)
-                                                   ? thr.therm_max_recorded[k] : 0u;
-                        }
-                        nextCache.hit_high_temp = thr.hit_high_temp_range;
-                        nextCache.valid_mask   |= LS_SENSOR_VALID_THERM;
-                        anyOk = true;
-                    }
-
-                    if (rcFan == 0 && rpm <= 15000u) {
-                        nextCache.fan_rpm     = rpm;
-                        nextCache.valid_mask |= LS_SENSOR_VALID_FAN;
-                        anyOk = true;
-                    }
-
-                    const bool volOk = (rcVol == 0) &&
-                        vol.engine_voltage <= 2500u && vol.soc_voltage <= 2500u &&
-                        (vol.engine_voltage >= 100u || vol.soc_voltage >= 100u);
-                    const bool pwrOk = (rcVol == 0) &&
-                        vol.total_power <= 600u && vol.engine_power <= 600u && vol.mem_power <= 600u &&
-                        (vol.total_power > 0u || vol.engine_power > 0u || vol.mem_power > 0u);
-                    if (volOk) {
-                        nextCache.engine_voltage_mv = vol.engine_voltage;
-                        nextCache.soc_voltage_mv    = vol.soc_voltage;
-                        nextCache.valid_mask       |= LS_SENSOR_VALID_VOLTAGE;
-                        anyOk = true;
-                    }
-                    if (pwrOk) {
-                        nextCache.total_power_w  = vol.total_power;
-                        nextCache.engine_power_w = vol.engine_power;
-                        nextCache.mem_power_w    = vol.mem_power;
-                        nextCache.valid_mask    |= LS_SENSOR_VALID_POWER;
-                        anyOk = true;
-                    }
-
-                    const bool clkOk = (rcClk == 0) &&
-                        clk.cgm_clk <= 5000u && clk.gl2_clk <= 5000u &&
-                        clk.gpc_clk <= 5000u && clk.mhb_clk <= 5000u &&
-                        clk.vdd0_clk <= 5000u && clk.vdd1_clk <= 5000u &&
-                        clk.vem_clk <= 5000u &&
-                        (clk.gpc_clk > 0u || clk.cgm_clk > 0u || clk.mhb_clk > 0u);
-                    if (clkOk) {
-                        nextCache.cgm_clk_mhz  = clk.cgm_clk;
-                        nextCache.gl2_clk_mhz  = clk.gl2_clk;
-                        nextCache.gpc_clk_mhz  = clk.gpc_clk;
-                        nextCache.vdd0_clk_mhz = clk.vdd0_clk;
-                        nextCache.vdd1_clk_mhz = clk.vdd1_clk;
-                        nextCache.vem_clk_mhz  = clk.vem_clk;
-                        nextCache.mhb_clk_mhz  = clk.mhb_clk;
-                        nextCache.valid_mask  |= LS_SENSOR_VALID_CLK;
-                        anyOk = true;
-                    }
-
-                    const bool mcuStalled = (!anyOk && rcThr == -1);
-                    if (mcuStalled) {
-                        nextCache.valid_mask |= LS_SENSOR_FLAG_MCU_TIMEOUT;
-                    }
-                    sCache      = nextCache;
-                    sCacheInit  = true;
-                    sNextPollNs = k_now_ns() + (mcuStalled ? 5000000000ULL : 250000000ULL);
-                }
-
-                if (sCache.valid_mask & LS_SENSOR_VALID_THERM) {
+                if (gMcuSensorCache.valid_mask & LS_SENSOR_VALID_THERM) {
                     for (int k = 0; k < 6; k++) {
-                        s.therm[k]     = sCache.therm[k];
-                        s.therm_max[k] = sCache.therm_max[k];
+                        s.therm[k]     = gMcuSensorCache.therm[k];
+                        s.therm_max[k] = gMcuSensorCache.therm_max[k];
                     }
-                    s.hit_high_temp = sCache.hit_high_temp;
+                    s.hit_high_temp = gMcuSensorCache.hit_high_temp;
                     s.valid_mask   |= LS_SENSOR_VALID_THERM;
                 }
-                if (sCache.valid_mask & LS_SENSOR_VALID_FAN) {
-                    s.fan_rpm     = sCache.fan_rpm;
+                if (gMcuSensorCache.valid_mask & LS_SENSOR_VALID_FAN) {
+                    s.fan_rpm     = gMcuSensorCache.fan_rpm;
                     s.valid_mask |= LS_SENSOR_VALID_FAN;
                 }
-                if (sCache.valid_mask & LS_SENSOR_VALID_VOLTAGE) {
-                    s.engine_voltage_mv = sCache.engine_voltage_mv;
-                    s.soc_voltage_mv    = sCache.soc_voltage_mv;
+                if (gMcuSensorCache.valid_mask & LS_SENSOR_VALID_VOLTAGE) {
+                    s.engine_voltage_mv = gMcuSensorCache.engine_voltage_mv;
+                    s.soc_voltage_mv    = gMcuSensorCache.soc_voltage_mv;
                     s.valid_mask       |= LS_SENSOR_VALID_VOLTAGE;
                 }
-                if (sCache.valid_mask & LS_SENSOR_VALID_POWER) {
-                    s.total_power_w  = sCache.total_power_w;
-                    s.engine_power_w = sCache.engine_power_w;
-                    s.mem_power_w    = sCache.mem_power_w;
+                if (gMcuSensorCache.valid_mask & LS_SENSOR_VALID_POWER) {
+                    s.total_power_w  = gMcuSensorCache.total_power_w;
+                    s.engine_power_w = gMcuSensorCache.engine_power_w;
+                    s.mem_power_w    = gMcuSensorCache.mem_power_w;
                     s.valid_mask    |= LS_SENSOR_VALID_POWER;
                 }
-                if (sCache.valid_mask & LS_SENSOR_VALID_CLK) {
-                    s.cgm_clk_mhz  = sCache.cgm_clk_mhz;
-                    s.gl2_clk_mhz  = sCache.gl2_clk_mhz;
-                    s.gpc_clk_mhz  = sCache.gpc_clk_mhz;
-                    s.vdd0_clk_mhz = sCache.vdd0_clk_mhz;
-                    s.vdd1_clk_mhz = sCache.vdd1_clk_mhz;
-                    s.vem_clk_mhz  = sCache.vem_clk_mhz;
-                    s.mhb_clk_mhz  = sCache.mhb_clk_mhz;
+                if (gMcuSensorCache.valid_mask & LS_SENSOR_VALID_CLK) {
+                    s.cgm_clk_mhz  = gMcuSensorCache.cgm_clk_mhz;
+                    s.gl2_clk_mhz  = gMcuSensorCache.gl2_clk_mhz;
+                    s.gpc_clk_mhz  = gMcuSensorCache.gpc_clk_mhz;
+                    s.vdd0_clk_mhz = gMcuSensorCache.vdd0_clk_mhz;
+                    s.vdd1_clk_mhz = gMcuSensorCache.vdd1_clk_mhz;
+                    s.vem_clk_mhz  = gMcuSensorCache.vem_clk_mhz;
+                    s.mhb_clk_mhz  = gMcuSensorCache.mhb_clk_mhz;
                     s.valid_mask  |= LS_SENSOR_VALID_CLK;
                 }
-                if (sCache.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) {
+                if (gMcuSensorCache.valid_mask & LS_SENSOR_FLAG_MCU_TIMEOUT) {
                     s.valid_mask |= LS_SENSOR_FLAG_MCU_TIMEOUT;
                 }
             }
@@ -6511,6 +7126,39 @@ static int lsdrm_sysctl_last_guilty SYSCTL_HANDLER_ARGS {
     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 
+/* 1.3.68 Read-only cached MCU SRAM & Mailbox 0x00080241 diagnostics (zero runtime MMIO/mailbox traffic). */
+static int lsdrm_sysctl_mcu_info SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[256];
+    strlcpy(buf, "none", sizeof(buf));
+    if (gLock) {
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            if (gSlots[i].used && !gSlots[i].gone) {
+                const LsDRMSlot &sl = gSlots[i];
+                char buildTok[32];
+                strlcpy(buildTok, sl.mcuBuildTime[0] ? sl.mcuBuildTime : "-", sizeof(buildTok));
+                for (size_t k = 0; buildTok[k]; k++) {
+                    if (buildTok[k] == ' ') buildTok[k] = '_';
+                }
+                const uint32_t sramFm  = sl.mcuFmMemCode;
+                const uint32_t fmCode  = (sl.mcuMboxRc >= 0 && sl.mcuMboxWords[0] != 0u)
+                                       ? sl.mcuMboxWords[0] : sramFm;
+                const uint32_t mr8Code = (sl.mcuMboxRc >= 0) ? sl.mcuMboxWords[1] : 0u;
+                snprintf(buf, sizeof(buf),
+                         "fw=%s build=%s sram_fm=0x%08x fm=0x%08x mr8=0x%08x rc=%d w=0x%08x,0x%08x,0x%08x,0x%08x,0x%08x,0x%08x",
+                         sl.mcuFwVersion[0] ? sl.mcuFwVersion : "-",
+                         buildTok, sramFm, fmCode, mr8Code, sl.mcuMboxRc,
+                         sl.mcuMboxWords[0], sl.mcuMboxWords[1], sl.mcuMboxWords[2],
+                         sl.mcuMboxWords[3], sl.mcuMboxWords[4], sl.mcuMboxWords[5]);
+                break;
+            }
+        }
+        IOLockUnlock(gLock);
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
 /* 1.3.22 Read-only CF/DCC diagnostic probe:
  * Dumps all 6 DMC Reg_Bs_Mask_Reg_Base (0x31801c..0x3b801c), verified MHB/MMU/CL/RB registers,
  * last 4 CF BO alloc + L0/L1/L2 PTE records, and 512 B raw VRAM snapshot via Ring1 GCE bypass blit. */
@@ -6970,6 +7618,7 @@ SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_wait_ms,   CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_parallel,  CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuParallelHits,   0, "VPU VC9000D+VC9000E simultaneous parallel hardware executions");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_vpu_err_resets,CTLFLAG_RD | CTLFLAG_LOCKED, &gVpuErrResets,      0, "VPU VCMD timeout/BUSERR/CMDERR auto-resets");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sensors,     CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_sensors, "S,ls_drm_sensors_v1", "LsDRM hardware telemetry snapshot");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mcu_info,    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mcu_info, "A", "Cached 7G100 MCU firmware version, build time, and GDDR6 FM/MR8 codes");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost_cap,          CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost_cap, "I", "7G100 hardware MCU Boost support (0=unsupported/-lsboostoff, 1=supported per dev==0x5006 & MCU 0x00080241)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_boost,              CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_boost, "I", "7G100 MCU Boost Lock mode (0=normal 1836MHz, 1=boost 1998MHz; -lsboostoff locks OFF)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_auto_boost,         CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_auto_boost, "I", "7G100 Auto Dynamic MCU Boost (default 0=OFF; 1=auto 1998MHz on load >=50% 200ms / idle <25% 2.5s; lsautoboost=1 / -lsnoautoboost)");
@@ -7066,8 +7715,33 @@ static int lsdrm_sysctl_fault_breaker SYSCTL_HANDLER_ARGS {
     int err = sysctl_handle_int(oidp, &val, 0, req);
     if (err || !req->newptr) return err;
     if (gFaultBreakerBootOff != 0 && val != 0) return EPERM;
-    gFaultBreakerEnabled = (val != 0) ? 1 : 0;
+    if (val <= 0)      gFaultBreakerEnabled = 0;
+    else if (val >= 2) gFaultBreakerEnabled = 2;
+    else               gFaultBreakerEnabled = 1;
     return 0;
+}
+
+static int lsdrm_sysctl_single_gpu SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = lsdrm_detect_single_gpu();
+    gSingleGpu = val;
+    return sysctl_handle_int(oidp, &val, 0, req);
+}
+
+static int lsdrm_sysctl_mhb_last SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    char buf[128];
+    if (!gLastMhbValid) {
+        strlcpy(buf, "none", sizeof(buf));
+    } else {
+        ls_gf_mhb_fault_summary snap = gLastMhbFault;
+        snprintf(buf, sizeof(buf),
+                 "mhb=%u procid=%u inv=%u-%u-%u gpuva=0x%llx eng=0x%x cl=0x%x",
+                 snap.last_mhb, snap.last_procid,
+                 snap.last_inv_levels & 1u, (snap.last_inv_levels >> 1) & 1u, (snap.last_inv_levels >> 2) & 1u,
+                 (unsigned long long)snap.last_gpuva, snap.last_engine_id, snap.last_cl_addr);
+    }
+    return sysctl_handle_string(oidp, buf, sizeof(buf), req);
 }
 
 static int lsdrm_sysctl_fault_clear SYSCTL_HANDLER_ARGS {
@@ -7100,8 +7774,153 @@ static int lsdrm_sysctl_fault_reason SYSCTL_HANDLER_ARGS {
     return sysctl_handle_string(oidp, buf, sizeof(buf), req);
 }
 
+/* 1.3.70 M2 convenience sysctls (root-gated, -lsadminoff disables all writes & SPI/PVT) */
+static int lsdrm_sysctl_fan_mode SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = gFanMode;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gAdminBootOff != 0) return EPERM;
+    if (val < 0 || val > 3) return EINVAL;
+    if (!gMailboxLock || !gLock) return ENXIO;
+
+    IOLockLock(gMailboxLock);
+    uint8_t *mmios[kMaxDevices];
+    int nMmio = 0;
+    IOLockLock(gLock);
+    for (int i = 0; i < kMaxDevices; i++) {
+        LsDRMSlot &sl = gSlots[i];
+        if (sl.used && !sl.gone && !sl.readOnly && (!sl.faulted || lsdrm_slot_pci_alive(sl)) && !sl.suspended &&
+            sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+            mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
+        }
+    }
+    IOLockUnlock(gLock);
+    if (nMmio == 0) {
+        IOLockUnlock(gMailboxLock);
+        return ENXIO;
+    }
+    int lastRc = 0;
+    for (int i = 0; i < nMmio; i++) {
+        int rc = ls_gf_set_hw_fan_mode(mmios[i], (uint32_t)val, gFanManualPct);
+        if (rc != 0) lastRc = rc;
+    }
+    if (lastRc == 0) {
+        gFanMode = val;
+        lsdrm_holdoff_mcu_sensors_locked();
+        IOSleep(5);
+    }
+    IOLockUnlock(gMailboxLock);
+    IOLog("LsDRM: sysctl fan_mode=%d pct=%u rc=%d\n", val, gFanManualPct, lastRc);
+    return (lastRc == 0) ? 0 : ((lastRc == -2) ? ENOTSUP : EIO);
+}
+
+static int lsdrm_sysctl_fan_pct SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    int val = (int)gFanManualPct;
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (gAdminBootOff != 0) return EPERM;
+    if (val < 20 || val > 100) return EINVAL; /* safety floor 20% via sysctl; <20% requires ioctl ALLOW_LOW */
+    gFanManualPct = (uint32_t)val;
+    if (gFanMode == 3 && gMailboxLock && gLock) {
+        IOLockLock(gMailboxLock);
+        uint8_t *mmios[kMaxDevices];
+        int nMmio = 0;
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (sl.used && !sl.gone && !sl.readOnly && (!sl.faulted || lsdrm_slot_pci_alive(sl)) && !sl.suspended &&
+                sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                mmios[nMmio++] = (uint8_t *)sl.bar2Map->getVirtualAddress();
+            }
+        }
+        IOLockUnlock(gLock);
+        for (int i = 0; i < nMmio; i++) {
+            (void)ls_gf_set_hw_fan_mode(mmios[i], 3u, gFanManualPct);
+        }
+        if (nMmio > 0) {
+            lsdrm_holdoff_mcu_sensors_locked();
+            IOSleep(5);
+        }
+        IOLockUnlock(gMailboxLock);
+    }
+    return 0;
+}
+
+static int lsdrm_sysctl_pvt SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (!kauth_cred_issuser(kauth_cred_get()) || gAdminBootOff != 0) return EPERM;
+    char buf[256];
+    strlcpy(buf, "unavailable", sizeof(buf));
+    if (gMailboxLock && gLock) {
+        IOLockLock(gMailboxLock);
+        uint8_t *mmio = nullptr;
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (sl.used && !sl.gone && !sl.readOnly && !sl.faulted && !sl.suspended &&
+                sl.bar2Map && sl.bar2Map->getLength() >= kMinMmioLen) {
+                mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                break;
+            }
+        }
+        IOLockUnlock(gLock);
+        if (mmio) {
+            uint32_t lvt[6], ulvt[6], svt[6];
+            int rc = ls_gf_query_hw_pvt18(mmio, lvt, ulvt, svt);
+            if (rc == 0) {
+                snprintf(buf, sizeof(buf),
+                         "lvt=%u,%u,%u,%u,%u,%u ulvt=%u,%u,%u,%u,%u,%u svt=%u,%u,%u,%u,%u,%u",
+                         lvt[0], lvt[1], lvt[2], lvt[3], lvt[4], lvt[5],
+                         ulvt[0], ulvt[1], ulvt[2], ulvt[3], ulvt[4], ulvt[5],
+                         svt[0], svt[1], svt[2], svt[3], svt[4], svt[5]);
+            } else {
+                snprintf(buf, sizeof(buf), "error=%d", rc);
+            }
+        }
+        IOLockUnlock(gMailboxLock);
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
+static int lsdrm_sysctl_spi_id SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (!kauth_cred_issuser(kauth_cred_get()) || gAdminBootOff != 0) return EPERM;
+    char buf[64];
+    strlcpy(buf, "unavailable", sizeof(buf));
+    if (gMailboxLock && gLock) {
+        IOLockLock(gMailboxLock);
+        uint8_t *mmio = nullptr;
+        IOLockLock(gLock);
+        for (int i = 0; i < kMaxDevices; i++) {
+            LsDRMSlot &sl = gSlots[i];
+            if (sl.used && !sl.gone && !sl.readOnly && !sl.faulted && !sl.suspended &&
+                sl.bar2Map && sl.bar2Map->getLength() >= kMinSpiMmioLen) {
+                mmio = (uint8_t *)sl.bar2Map->getVirtualAddress();
+                break;
+            }
+        }
+        IOLockUnlock(gLock);
+        if (mmio) {
+            uint32_t jid = 0u;
+            int rc = ls_gf_spi_read_jedec_id(mmio, &jid);
+            if (rc == 0) {
+                snprintf(buf, sizeof(buf), "0x%08x", jid);
+            } else {
+                snprintf(buf, sizeof(buf), "error=%d", rc);
+            }
+        }
+        IOLockUnlock(gMailboxLock);
+    }
+    return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_disabled,      CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_disabled, "I", "Soft-disable 7G100 for new clients & drop clocks to idle (0=active, 1=disabled)");
-SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_breaker, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_breaker, "I", "Auto-quarantine 7G100 offline on fatal PCIe loss / reset failure / reset storm (1=default ON; -lsnofaultbreaker locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_breaker, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_breaker, "I", "7G100 fault circuit breaker mode (0=off, 1=auto single-GPU safe default, 2=strict offline on reset_storm; -lsnofaultbreaker locks OFF)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_single_gpu,    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_single_gpu, "I", "1 when no non-Lisuan PCI GPU drives an online IODisplay (live; reset_storm keeps display online & evicts storm VM)");
+SYSCTL_UINT(_debug, OID_AUTO, lsdrm_storm_evictions, CTLFLAG_RD | CTLFLAG_LOCKED, &gStormEvictions, 0, "Cumulative single-GPU reset_storm targeted VM evictions");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_mhb_last,      CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_mhb_last, "A", "Last MHB/PHB page-fault / Cl_illegal summary (gpuva, eng, procid)");
 SYSCTL_INT (_debug, OID_AUTO, lsdrm_faulted,       CTLFLAG_RD | CTLFLAG_LOCKED, &gGpuFaulted, 0, "1 when 7G100 fatal-fault circuit breaker has quarantined GPU offline");
 SYSCTL_UINT(_debug, OID_AUTO, lsdrm_fault_trips,   CTLFLAG_RD | CTLFLAG_LOCKED, &gFaultTrips, 0, "Cumulative 7G100 fatal-fault circuit breaker trips");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fault_reason,  CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_fault_reason, "A", "Reason for last 7G100 fatal-fault circuit breaker trip");
@@ -7114,12 +7933,17 @@ SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_active,         CTLTYPE_INT | CTLFLAG_RD 
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_sg_extents,        CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 40, lsdrm_sysctl_stat,         "IU", "LsDRM live physical High-VRAM extents owned by active 64K Scatter-Gather BOs");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_invis_max_free_mb, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 41, lsdrm_sysctl_stat,         "IU", "LsDRM largest single contiguous free span in High VRAM (MiB)");
 SYSCTL_PROC(_debug, OID_AUTO, lsdrm_epoch_stales,      CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 42, lsdrm_sysctl_stat,         "IU", "LsDRM 1.3.65 opt-in post-reset/S3 stale LS_GF_CS rejections (-ESTALE)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fan_mode,          CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_fan_mode,     "I",  "7G100 MCU fan policy (0=AggrAuto, 1=QuietAuto, 2=Full100, 3=Manual; -lsadminoff disables)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_fan_pct,           CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,  lsdrm_sysctl_fan_pct,      "I",  "7G100 MCU manual fan speed % (20..100, active when lsdrm_fan_mode=3)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_pvt,               CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_pvt,        "A",  "7G100 on-demand 18-ch PVT ring oscillators (root-only, MCU 0x00080302)");
+SYSCTL_PROC(_debug, OID_AUTO, lsdrm_spi_id,            CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0, lsdrm_sysctl_spi_id,     "A",  "7G100 read-only SPI NOR Flash JEDEC ID probe (root-only, BAR2+0x271000 opcode 0x9F)");
 
 static bool gSysctlRegistered = false;
 
 extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
     if (version_major != 24 && version_major != 25) return KERN_FAILURE;
     if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsDrmVerbose = 1;
+    if (PE_parse_boot_argn("-lsadminoff", nullptr, 0)) gAdminBootOff = 1;
     if (PE_parse_boot_argn("-lsnofaultbreaker", nullptr, 0)) {
         gFaultBreakerBootOff = 1;
         gFaultBreakerEnabled = 0;
@@ -7250,6 +8074,7 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_parallel);
         sysctl_register_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_register_oid(&sysctl__debug_lsdrm_sensors);
+        sysctl_register_oid(&sysctl__debug_lsdrm_mcu_info);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost_cap);
         sysctl_register_oid(&sysctl__debug_lsdrm_boost);
         sysctl_register_oid(&sysctl__debug_lsdrm_auto_boost);
@@ -7297,6 +8122,9 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_evict_fails);
         sysctl_register_oid(&sysctl__debug_lsdrm_disabled);
         sysctl_register_oid(&sysctl__debug_lsdrm_fault_breaker);
+        sysctl_register_oid(&sysctl__debug_lsdrm_single_gpu);
+        sysctl_register_oid(&sysctl__debug_lsdrm_storm_evictions);
+        sysctl_register_oid(&sysctl__debug_lsdrm_mhb_last);
         sysctl_register_oid(&sysctl__debug_lsdrm_faulted);
         sysctl_register_oid(&sysctl__debug_lsdrm_fault_trips);
         sysctl_register_oid(&sysctl__debug_lsdrm_fault_reason);
@@ -7309,10 +8137,14 @@ extern "C" kern_return_t lsdrm_kmod_start(kmod_info_t *, void *) {
         sysctl_register_oid(&sysctl__debug_lsdrm_sg_extents);
         sysctl_register_oid(&sysctl__debug_lsdrm_invis_max_free_mb);
         sysctl_register_oid(&sysctl__debug_lsdrm_epoch_stales);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fan_mode);
+        sysctl_register_oid(&sysctl__debug_lsdrm_fan_pct);
+        sysctl_register_oid(&sysctl__debug_lsdrm_pvt);
+        sysctl_register_oid(&sysctl__debug_lsdrm_spi_id);
         gSysctlRegistered = true;
     }
-    LSDRM_LOG("loaded (1.3.65 EpochStaleGate + ResetVBlankDPMS+Ring0Liveness(dpms=%d,-lsresetdpmsoff=%d) + VramBestFit=%d(-lsbestfitoff=%d)+VramSG64K=%d(-lsvramsgoff=%d)+WSScanoutContigGuard + ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
-              gResetDpmsEnabled, gResetDpmsBootOff, gVramBestFitEnabled, gVramBestFitBootOff, gVramSgEnabled, gVramSgBootOff, gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
+    LSDRM_LOG("loaded (1.3.72 UnifiedMcuCache2100ms+SramSync + SingleGPU-ResetFailed-DisplayKeepAlive+Ring0AdvGrace + AdminBar2Ro6Win + PrimaryPciClassGuard + M2-AdminBridge(card0+root+Fan+PVT18+SpiRO,-lsadminoff=%d) + LiveIODisplaySingleGPU + All15PciIDs+McuInfoMR8 + SingleGPU-ResetStorm-Evict+MhbLast + ResetDualQuiesce(FB+Audio+IrqFilter) + EpochStaleGate + ResetVBlankDPMS+Ring0Liveness(dpms=%d,-lsresetdpmsoff=%d) + VramBestFit=%d(-lsbestfitoff=%d)+VramSG64K=%d(-lsvramsgoff=%d)+WSScanoutContigGuard + ComputeWatchdog(tmo=%ums)+AutoBoostThermGuard(maxT=%uC) + FaultSyncSat+SyncobjFaultFastFail + BoostCapProbe + StatFastPath + OrphanReclaim-Watermark(hi=%uMB)+ScanoutGuard + DualGPU-Disable+FaultBreaker(en=%d,-lsnofaultbreaker=%d) + PT-Arena-64MiB+L2Hash+4KSysMemVA + Ring1-GCE-Eviction+CF evict_en=%d(res=%uMB,-lsevictoff=%d) + GPU-Mark-FastPath + Auto-MCU-Boost auto_boost=%d + VPU-MHBFlush+SysMem64K + LockFree-TiledScanout+WSAppCap ws_app_cap=%u + MSI-IrqSpinUs irq_spin_us=%u + Tiled-Shared-Scanout-Detile + S3-Pageable=%d + DPE-VSync/HPD-Default-ON + -lsverbose-silent + VPU-LockSplit+SubMsFastWait vpu_fastwait=%d + SurfShare-Default-ON surfshare=%d(tiled=%d,-lssurfshareoff=%d) + MSI-2Vec irq_wait=%d(-lsnoirq=%d,-lsnomiscirq=%d,dpe_en=%d,-lsnodpeirq=%d) + HW-CG cg=%d(-lscgoff=%d) + guilty-vm-ban=%d(thr=%u) + MCU-boost=%d + 64K-hugepage=%d + hw_limit=%u + CF cf_enable=%d + GCE gce_blit=%d + zerocopy=%d, sched_prio=%d, syncobj_wait=%d, cdev major=%d)",
+              gAdminBootOff, gResetDpmsEnabled, gResetDpmsBootOff, gVramBestFitEnabled, gVramBestFitBootOff, gVramSgEnabled, gVramSgBootOff, gComputeTimeoutMs, gBoostMaxTempC, gOrphanReclaimHiMb, gFaultBreakerEnabled, gFaultBreakerBootOff, gEvictEnabled, gEvictReserveMb, gEvictBootOff, gAutoBoostEnabled, gSchedWsAppCap, gIrqSpinUs, gS3PageableEnabled, gVpuFastWaitEnabled, gSurfShareEnabled, gSurfShareTiledEnabled, gSurfShareBootOff, gIrqWaitEnabled, gIrqBootOff, gIrqMiscBootOff, gIrqDpeEnabled, gIrqDpeBootOff, gCgEnabled, gCgBootOff, gBanEnabled, gBanThreshold, gBoostLockEnabled, gHugePageEnabled, gSchedHwLimit, gCfEnabled, gGceBlitEnabled, gZeroCopyEnabled, gSchedPrioEnabled, gSyncobjWaitEnabled, gMajor);
     return KERN_SUCCESS;
 }
 
@@ -7408,6 +8240,7 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_parallel);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_vpu_err_resets);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sensors);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_mcu_info);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost_cap);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_boost);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_auto_boost);
@@ -7455,6 +8288,9 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_evict_fails);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_disabled);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_breaker);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_single_gpu);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_storm_evictions);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_mhb_last);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_faulted);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_trips);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_fault_reason);
@@ -7467,6 +8303,10 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
         sysctl_unregister_oid(&sysctl__debug_lsdrm_sg_extents);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_invis_max_free_mb);
         sysctl_unregister_oid(&sysctl__debug_lsdrm_epoch_stales);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fan_mode);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_fan_pct);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_pvt);
+        sysctl_unregister_oid(&sysctl__debug_lsdrm_spi_id);
         gSysctlRegistered = false;
     }
     if (gMajor >= 0) cdevsw_remove(gMajor, &gCdevsw);
@@ -7479,4 +8319,4 @@ extern "C" kern_return_t lsdrm_kmod_stop(kmod_info_t *, void *) {
     return KERN_SUCCESS;
 }
 
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.65", lsdrm_kmod_start, lsdrm_kmod_stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.driver.LsDRM, "1.3.72", lsdrm_kmod_start, lsdrm_kmod_stop) }

@@ -167,6 +167,79 @@ int ls_ddm_set_audio(LsDdmCtx *ctx, uint32_t port, int enable);
  * Grounded in disp_dp_encoder.c:95,310,2090, disp_pipe.c:751-795, DP_register.h:1143-1148. */
 int ls_ddm_set_dp_range(LsDdmCtx *ctx, uint32_t port, int cea_limited);
 
+/* 1.2.33 Pure in-memory read-only DP link + DSC/FEC DPCD telemetry snapshot
+ * (ZERO hardware register writes, ZERO MMIO reads, ZERO extra DP AUX transactions).
+ * Grounded in disp_dp_connector.c:678-691,732,792-867,1021-1035,
+ *             disp_dp_encoder.c:897,1307-1334,1636-1715, disp_dsc.c:13,757-826. */
+#define LS_DDM_DSC_MIN_HBLANK 1056u /* 7G100 A0 silicon limit (disp_dsc.c:13,823) */
+
+typedef struct LsDdmLinkTelemetry {
+    uint8_t  port;                /* 0..3 = DP_A..DP_D */
+    uint8_t  connected;           /* 1 if DISP_CONNECTTED */
+    uint8_t  dpcd_get_failed;     /* conn->flag.info.dpcd_get_failed */
+    uint8_t  dpcd_get_dsc_failed; /* conn->flag.info.dpcd_get_dsc_failed */
+    uint8_t  dfp_branch;          /* enc->state.priv.dp.flag.bits.dfp_branch_device */
+
+    /* Raw DPCD snapshots already captured by DDM during detect */
+    uint8_t  dpcd[16];            /* DPCD 0x0000..0x000F */
+    uint8_t  fec_capable_raw;     /* DPCD 0x0090 raw byte */
+    uint8_t  dsc_dpcd[16];        /* DPCD 0x0060..0x006F */
+
+    /* Decoded sink DSC/FEC capabilities (conn->disp_info.dsc_sink_caps) */
+    uint8_t  sink_fec_cap;        /* dsc_sink_caps.flag.bits.fec_caps */
+    uint8_t  sink_dsc_cap;        /* dsc_sink_caps.flag.bits.dsc_caps */
+    uint8_t  sink_dsc_ver_minor;  /* 0=none, 1=v1.1, 2=v1.2 */
+    uint8_t  sink_linebuf_depth;  /* max_linebuf_depth */
+    uint8_t  sink_bpp_inc_code;   /* min_increment_of_bpp (0..4 -> 1/16..1) */
+    uint8_t  sink_block_pred;     /* block_prediction */
+    uint8_t  sink_fmt_mask;       /* bit0=RGB,1=Y444,2=S422,3=N422,4=N420 */
+    uint8_t  sink_bpc_mask;       /* bit0=8,1=10,2=12,3=16 */
+    uint16_t sink_slice_mask;     /* bit0..9 = 1,2,4,6,8,10,12,16,20,24 slices */
+    uint16_t sink_rc_buf_kb;      /* min_rc_buf_size_kb */
+    uint32_t sink_max_slice_w;    /* max_slice_width */
+    uint32_t sink_mps_mode0;      /* max_throughput_mode0_mps */
+    uint32_t sink_mps_mode1;      /* max_throughput_mode1_mps */
+
+    /* Negotiated & max DP link parameters */
+    uint8_t  max_link_rate;       /* DP_LINK_BW_* (0x06/0x0a/0x14/0x1e) */
+    uint8_t  max_lane_count;      /* 1/2/4 */
+    uint32_t max_bw_kbyte;        /* enc->policy.custom.dp.max_possible_bandwidth_kbyte */
+    uint8_t  policy_link_rate;    /* enc->policy.custom.dp.link_rate */
+    uint8_t  policy_lane_count;   /* enc->policy.custom.dp.lane_count */
+    uint8_t  active_link_rate;    /* enc->state.priv.dp.link_rate (trained) */
+    uint8_t  active_lane_count;   /* enc->state.priv.dp.lane_count (trained) */
+    uint8_t  tu_size;             /* enc->policy.custom.dp.TU_size */
+    uint8_t  enhanced_frame;      /* enc->policy.custom.dp.enhanced_frame_mode */
+
+    /* Active pixel pipeline & color output */
+    uint8_t  mode_active;         /* 1 if CRTC hw_mode populated by DDM modeset */
+    uint16_t mode_w;
+    uint16_t mode_h;
+    uint16_t mode_hz;
+    uint16_t mode_hblank;         /* htotal - hdisplay (compare vs LS_DDM_DSC_MIN_HBLANK) */
+    uint32_t mode_pclk_khz;
+    uint8_t  color_format;        /* DISP_COLOR_FORMAT_TYPE (0=RGB,1=Y444,2=Y422,3=Y420) */
+    uint8_t  bpc;                 /* enc->policy.bpc (6/8/10/12) */
+    uint8_t  colorimetry;         /* DISP_COLORIMETRY */
+    uint8_t  range_type;          /* DISP_RANGE_TYPE (0=VESA,1=CEA) */
+    uint8_t  hdr_on;              /* enc->policy.flag.bits.hdr_on */
+    uint8_t  vrr_on;              /* enc->state.flag.bits.free_sync_on */
+
+    /* FEC & DSC engine runtime state */
+    uint8_t  fec_policy;          /* enc->policy.flag.bits.fec_enable */
+    uint8_t  fec_on;              /* enc->state.flag.bits.fec_on */
+    int8_t   dsc_engine;          /* -1=unbound, 0=DSC_A, 1=DSC_B */
+    uint8_t  dsc_policy;          /* pdsc->policy.flag.bits.dsc_en */
+    uint8_t  dsc_on;              /* pdsc->state.flag.bits.dsc_on */
+    uint8_t  dsc_bpp;             /* pdsc->policy.bpp */
+    uint8_t  dsc_bpp_frac16;      /* pdsc->policy.bpp_fraction (unit 1/16) */
+    uint8_t  dsc_slice_h;         /* pdsc->policy.slice_num_hor */
+    uint8_t  dsc_slice_v;         /* pdsc->policy.slice_num_ver */
+} LsDdmLinkTelemetry;
+
+/* Copy pure in-memory DDM telemetry for ports[0..LS_DDM_MAX_PORTS-1] (0 MMIO/AUX ops). */
+int ls_ddm_get_link_telemetry(LsDdmCtx *ctx, LsDdmLinkTelemetry out_ports[LS_DDM_MAX_PORTS]);
+
 #ifdef __cplusplus
 }
 #endif

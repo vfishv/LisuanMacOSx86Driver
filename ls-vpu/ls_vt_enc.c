@@ -236,6 +236,149 @@ static void update_pixel_buffer_attributes(LsVTEncState *st) {
     for (int i = 0; i < nfmts; i++) CFRelease(fn[i]);
 }
 
+/* Optional backend hook: native pure-C shim overrides this to report VC9000E AV1 HW encode.
+ * Legacy elfhost/gf_drv_video.so does not expose AV1 encode, so weak default returns false. */
+__attribute__((weak))
+bool ls_va_enc_has_av1(void) {
+    return false;
+}
+
+/* ---- AV1 OBU parser + ISO-BMFF av1C FormatDescription builder ---- */
+static bool av1_read_uleb128(const uint8_t *buf, size_t len, size_t *pos, uint32_t *out) {
+    uint32_t val = 0;
+    for (int i = 0; i < 8; i++) {
+        if (*pos >= len) return false;
+        uint8_t b = buf[(*pos)++];
+        val |= (uint32_t)(b & 0x7fu) << (i * 7);
+        if (!(b & 0x80u)) {
+            *out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+static OSStatus build_av1_and_fmt(LsVTEncState *st,
+                                  const uint8_t *raw_obu, size_t len,
+                                  uint8_t **out_pkt, size_t *out_len) {
+    uint8_t *pkt = (uint8_t *)malloc(len + 16);
+    if (!pkt) return kVTVideoEncoderMalfunctionErr;
+    size_t wpos = 0;
+
+    const uint8_t *seq_obu = NULL;
+    size_t seq_obu_len = 0;
+    const uint8_t *seq_pl = NULL;
+    size_t seq_pl_len = 0;
+
+    size_t pos = 0;
+    while (pos < len) {
+        size_t obu_start = pos;
+        uint8_t hdr = raw_obu[pos++];
+        if (hdr & 0x80u) break; /* forbidden bit must be 0 */
+        uint8_t obu_type = (hdr >> 3) & 0x0fu;
+        bool has_ext  = (hdr & 0x04u) != 0;
+        bool has_size = (hdr & 0x02u) != 0;
+        if (has_ext) {
+            if (pos >= len) break;
+            pos++;
+        }
+        size_t pl_start = pos;
+        size_t pl_len = 0;
+        if (has_size) {
+            uint32_t sz = 0;
+            if (!av1_read_uleb128(raw_obu, len, &pos, &sz)) break;
+            pl_start = pos;
+            if (sz > len - pos) {
+                pl_len = len - pos;
+                pos = len;
+            } else {
+                pl_len = sz;
+                pos += sz;
+            }
+        } else {
+            pl_len = len - pos;
+            pos = len;
+        }
+        size_t obu_len = pos - obu_start;
+
+        if (obu_type == 1u && !seq_obu) { /* OBU_SEQUENCE_HEADER */
+            seq_obu     = raw_obu + obu_start;
+            seq_obu_len = obu_len;
+            seq_pl      = raw_obu + pl_start;
+            seq_pl_len  = pl_len;
+        }
+        /* ISO-BMFF AV1 §2.4: omit OBU_TEMPORAL_DELIMITER (type 2) inside MP4/CoreMedia samples */
+        if (obu_type == 2u) continue;
+
+        memcpy(pkt + wpos, raw_obu + obu_start, obu_len);
+        wpos += obu_len;
+    }
+
+    if (!st->fmt && seq_obu && seq_obu_len > 0) {
+        uint8_t seq_profile = 0u;
+        uint8_t seq_level   = ((uint64_t)st->width * (uint64_t)st->height > 1920ULL * 1088ULL) ? 12u :
+                              (((uint64_t)st->width * (uint64_t)st->height > 1280ULL * 720ULL) ? 8u : 4u);
+        uint8_t seq_tier    = (seq_level > 7u) ? 1u : 0u;
+        if (seq_pl && seq_pl_len >= 4) {
+            seq_profile = (seq_pl[0] >> 5) & 0x07u;
+            /* Fast parse when still_picture=0, reduced=0, timing=0, delay=0, op_cnt=0 (VC9000E layout) */
+            if ((seq_pl[0] & 0x1fu) == 0u && (seq_pl[1] & 0xf0u) == 0u) {
+                seq_level = (seq_pl[3] >> 3) & 0x1fu;
+                seq_tier  = (seq_level > 7u) ? ((seq_pl[3] >> 2) & 0x01u) : 0u;
+            }
+        }
+
+        size_t av1c_len = 4u + seq_obu_len;
+        uint8_t *av1c = (uint8_t *)malloc(av1c_len);
+        if (!av1c) {
+            free(pkt);
+            return kVTVideoEncoderMalfunctionErr;
+        }
+        av1c[0] = 0x81u; /* marker=1, version=1 */
+        av1c[1] = (uint8_t)((seq_profile << 5) | (seq_level & 0x1fu));
+        /* tier | high_bd=0 | twelve_bit=0 | mono=0 | sub_x=1 | sub_y=1 | csp=1 (CSP_VERTICAL) */
+        av1c[2] = (uint8_t)((seq_tier << 7) | 0x0du);
+        av1c[3] = 0x00u;
+        memcpy(av1c + 4u, seq_obu, seq_obu_len);
+
+        CFDataRef av1c_data = CFDataCreate(kCFAllocatorDefault, av1c, (CFIndex)av1c_len);
+        free(av1c);
+        if (!av1c_data) {
+            free(pkt);
+            return kVTVideoEncoderMalfunctionErr;
+        }
+        const void *ak = CFSTR("av1C"), *av = av1c_data;
+        CFDictionaryRef atoms = CFDictionaryCreate(
+            kCFAllocatorDefault, &ak, &av, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        const void *ek = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms, *ev = atoms;
+        CFDictionaryRef exts = CFDictionaryCreate(
+            kCFAllocatorDefault, &ek, &ev, 1,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+        OSStatus fst = CMVideoFormatDescriptionCreate(
+            kCFAllocatorDefault, kCMVideoCodecType_AV1,
+            st->width, st->height, exts, &st->fmt);
+
+        CFRelease(exts);
+        CFRelease(atoms);
+        CFRelease(av1c_data);
+        if (fst != noErr) {
+            free(pkt);
+            return fst;
+        }
+    }
+
+    if (!st->fmt || wpos == 0) {
+        free(pkt);
+        return kVTVideoEncoderMalfunctionErr;
+    }
+
+    *out_pkt = pkt;
+    *out_len = wpos;
+    return noErr;
+}
+
 /* ---- Annex-B -> AVCC/HVCC + H.264/HEVC FormatDescription builder ---- */
 static OSStatus build_avcc_and_fmt(LsVTEncState *st,
                                    const uint8_t *annexb, size_t len,
@@ -408,7 +551,10 @@ static OSStatus b_set_property(CMBaseObjectRef obj, CFStringRef key, CFTypeRef v
     } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
         if (val && CFGetTypeID(val) == CFStringGetTypeID()) {
             CFStringRef s = (CFStringRef)val;
-            if (st->codec == kCMVideoCodecType_HEVC) {
+            if (st->codec == kCMVideoCodecType_AV1) {
+                st->profile = 32; /* VAProfileAV1Profile0 (8-bit Main) */
+                st->bit_depth = 8;
+            } else if (st->codec == kCMVideoCodecType_HEVC) {
                 if (CFStringFind(s, CFSTR("Main10"), 0).location != kCFNotFound) {
                     st->profile = 18; /* VAProfileHEVCMain10 */
                     st->bit_depth = 10;
@@ -463,6 +609,9 @@ static OSStatus b_copy_property(CMBaseObjectRef obj, CFStringRef key,
         return noErr;
     }
     if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+        if (st->codec == kCMVideoCodecType_AV1) {
+            return kCMBaseObjectError_ValueNotAvailable;
+        }
         CFStringRef p = NULL;
         if (st->codec == kCMVideoCodecType_HEVC) {
             p = (st->profile == 18 || st->bit_depth > 8)
@@ -502,14 +651,15 @@ static OSStatus ensure_va_open(LsVTEncState *st) {
     if (st->va_open) return noErr;
     LsVaEncConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.codec     = (st->codec == kCMVideoCodecType_HEVC) ? LSVA_ENC_HEVC : LSVA_ENC_H264;
+    cfg.codec     = (st->codec == kCMVideoCodecType_HEVC) ? LSVA_ENC_HEVC :
+                    ((st->codec == kCMVideoCodecType_AV1) ? LSVA_ENC_AV1 : LSVA_ENC_H264);
     cfg.width     = (uint32_t)st->width;
     cfg.height    = (uint32_t)st->height;
     cfg.fps_num   = st->fps_num ? st->fps_num : 30;
     cfg.fps_den   = 1;
     cfg.bitrate   = st->bitrate ? st->bitrate : 4000000;
     cfg.gop_size  = st->gop_size ? st->gop_size : (cfg.fps_num * 2u);
-    cfg.init_qp   = 26;
+    cfg.init_qp   = (st->codec == kCMVideoCodecType_AV1) ? 28u : 26u;
     cfg.profile   = st->profile;
     cfg.bit_depth = st->bit_depth;
     cfg.verbose   = st->verbose;
@@ -698,7 +848,9 @@ static OSStatus e_encode_frame(VTVideoEncoderRef enc, VTEncoderFrameRef frame,
 
     uint8_t *avcc = NULL;
     size_t avcc_len = 0;
-    OSStatus bst = build_avcc_and_fmt(st, annexb, annexb_sz, &avcc, &avcc_len);
+    OSStatus bst = (st->codec == kCMVideoCodecType_AV1)
+                   ? build_av1_and_fmt(st, annexb, annexb_sz, &avcc, &avcc_len)
+                   : build_avcc_and_fmt(st, annexb, annexb_sz, &avcc, &avcc_len);
     free(annexb);
 
     if (bst != noErr) {
@@ -785,7 +937,11 @@ static const LsVTEncoderVTable g_vt_enc_vtable = {
 
 __attribute__((visibility("default")))
 OSStatus LsVTEnc_CreateInstance(FourCharCode codecType, CFAllocatorRef allocator, VTVideoEncoderRef *out) {
-    if (codecType != kCMVideoCodecType_H264 && codecType != kCMVideoCodecType_HEVC)
+    if (codecType != kCMVideoCodecType_H264 &&
+        codecType != kCMVideoCodecType_HEVC &&
+        codecType != kCMVideoCodecType_AV1)
+        return kVTCouldNotFindVideoEncoderErr;
+    if (codecType == kCMVideoCodecType_AV1 && !ls_va_enc_has_av1())
         return kVTCouldNotFindVideoEncoderErr;
     CMBaseObjectRef obj = NULL;
     OSStatus st = CMDerivedObjectCreate(allocator, &g_vt_enc_vtable.base, VTVideoEncoderGetClassID(), &obj);
@@ -916,6 +1072,55 @@ OSStatus LsVTEncHEVC_Register(void) {
     CFRelease(sel);
     CFRelease(llrc);
     CFRelease(prof_arr);
+    CFRelease(r);
+    return st;
+}
+
+__attribute__((visibility("default")))
+OSStatus LsVTEncAV1_Register(void) {
+    if (getenv("LS_NO_VPU_ENC")) return noErr;
+    if (!ls_va_enc_has_av1()) return kVTCouldNotFindVideoEncoderErr;
+
+    typedef OSStatus (*RegFn)(FourCharCode, CFDictionaryRef, void *);
+    RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+    if (!reg) return kVTCouldNotFindVideoEncoderErr;
+
+    int32_t rating = 1000;
+    CFNumberRef r = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &rating);
+
+    const void *llv[] = { kCFBooleanTrue, kCFBooleanFalse };
+    CFArrayRef llrc = CFArrayCreate(kCFAllocatorDefault, llv, 2, &kCFTypeArrayCallBacks);
+
+    const void *sk[] = {
+        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+    };
+    const void *sv[] = { llrc };
+    CFDictionaryRef sel = CFDictionaryCreate(kCFAllocatorDefault, sk, sv, 1,
+                                             &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+
+    const void *k[] = {
+        CFSTR("CMClassImplementationID"),
+        CFSTR("CMClassImplementationName"),
+        CFSTR("VTRating"),
+        CFSTR("VTIsHardwareAccelerated"),
+        kVTVideoEncoderList_SupportedSelectionProperties,
+    };
+    const void *v[] = {
+        CFSTR("com.lisuan.videoencoder.av1.vc9000e"),
+        CFSTR("Lisuan 7G100 VC9000E AV1"),
+        r,
+        kCFBooleanTrue,
+        sel,
+    };
+    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, k, v, 5,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+
+    OSStatus st = reg(kCMVideoCodecType_AV1, info, (void *)LsVTEnc_CreateInstance);
+    CFRelease(info);
+    CFRelease(sel);
+    CFRelease(llrc);
     CFRelease(r);
     return st;
 }

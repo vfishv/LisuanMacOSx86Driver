@@ -1,5 +1,5 @@
 /*
- * LsGopFB v1.2.29 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
+ * LsGopFB v1.2.30 - Multi-head macOS 15/26 IOFramebuffer for Lisuan 7G100 (4c54:5006).
  *
  * Adapted from NullMoth Systems NMGopFB (kexts/NMGopFB/gopfb.cpp, nm_gopfb.h)
  *   Copyright (c) 2026 NullMoth Systems.
@@ -49,6 +49,7 @@
 #include <mach/kmod.h>
 #include <sys/sysctl.h>
 #include "ls_ddm_glue.h"
+#include "ls_ddm_telemetry_fmt.h"
 
 static int gLsFbVerbose = 0;
 #define LSFB_ERR(fmt, ...) IOLog("LsGopFB: " fmt "\n", ##__VA_ARGS__)
@@ -99,6 +100,9 @@ static SInt64   gCntDhiUnderflow      = 0;
 static uint32_t gDhiUnderflowLatched  = 0u;
 static uint32_t gDhiUnderflowSeenMask = 0u;
 static uint32_t gDhiUnderflowLastRaw  = 0u;
+/* 1.2.30 GPU soft-reset quiesce & PCIe 0xFF/0xFFFFFFFF MMIO abort diagnostics */
+static SInt64   gCntResetQuiesces     = 0;
+static SInt64   gCntMmioAborts        = 0;
 
 static int lsgopfb_sysctl_vrr SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_gamma SYSCTL_HANDLER_ARGS;
@@ -110,6 +114,8 @@ static int lsgopfb_sysctl_underflow_raw SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_underflow_cnt SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_underflow_detail SYSCTL_HANDLER_ARGS;
 static int lsgopfb_sysctl_underflow_clear SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_dp_link SYSCTL_HANDLER_ARGS;
+static int lsgopfb_sysctl_dpcd_dsc SYSCTL_HANDLER_ARGS;
 
 SYSCTL_INT(_debug, OID_AUTO, lsgopfb_vsync_flip, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsGopVsyncFlip, 0, "1 = Enable hardware VSync-edge flip (SR_2F) + pre-blit wait + HW VBL lock");
@@ -201,15 +207,28 @@ SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_underflow_detail, CTLTYPE_STRING | CTLFLAG
             nullptr, 0, lsgopfb_sysctl_underflow_detail, "A", "Decoded read-only DHI_MMIO_12 display underflow and acklag status (0 MMIO writes)");
 SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_underflow_clear, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             nullptr, 0, lsgopfb_sysctl_underflow_clear, "I", "Write 1 for W1C clear of Reg_Dhi_Mmio_12 hardware latch; write 2 to also zero counters");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_reset_quiesces, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntResetQuiesces, "Number of GPU soft-reset BAR2 quiesce cycles coordinated with LsDRM");
+SYSCTL_QUAD(_debug, OID_AUTO, lsgopfb_mmio_aborts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gCntMmioAborts, "Number of BAR2 MMIO ops aborted safely on PCIe 0xFF/0xFFFFFFFF timeout reads");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_dp_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_dp_link, "A", "Read-only per-port DP link rate/lanes, mode/hblank, color/HDR, FEC & DSC runtime state (0 HW writes)");
+SYSCTL_PROC(_debug, OID_AUTO, lsgopfb_dpcd_dsc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            nullptr, 0, lsgopfb_sysctl_dpcd_dsc, "A", "Read-only per-port DPCD[0..3], FEC(0x90) & DSC(0x60..0x6F) sink capability telemetry (0 HW writes)");
 
 #define LS_DRM_REG_DPE_SINK_FN    "LsDRMRegisterDpeSink"
 #define LS_GOPFB_DPE_IRQ_FN       "LsGopFBDpeIrq"
 #define LS_GOPFB_FAULT_OFFLINE_FN "LsGopFBFaultOffline"
+#define LS_GOPFB_RESET_QUIESCE_FN "LsGopFBResetQuiesce"
 #define LS_DRM_S3_WAIT_READY_FN   "LsDRMS3WaitReady"
 #define LS_DRM_S3_FB_RESUMED_FN   "LsDRMS3FbResumed"
 
 static constexpr uint16_t kLisuanVendor    = 0x4c54u;
-static constexpr uint16_t kLisuan7G100     = 0x5006u;
+static constexpr uint16_t kLisuan7G100Min  = 0x5000u;
+static constexpr uint16_t kLisuan7G100Max  = 0x500eu;
+static inline bool isLisuan7G100DeviceId(uint16_t did) {
+    return did >= kLisuan7G100Min && did <= kLisuan7G100Max;
+}
 static constexpr uint64_t kLsDependentID   = 0x4C53473100000001ULL; /* "LSG1" */
 static constexpr uint64_t kGopReserveBytes = 128ULL * 1024ULL * 1024ULL;
 static constexpr uint32_t kMaxHeads        = 4u;
@@ -256,7 +275,7 @@ struct LsGopScanoutInfo {
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.29", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsGopFB, "1.2.33", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -327,7 +346,12 @@ class LsGopFB : public IOFramebuffer {
     uint64_t          fMmioLen = 0;
     LsDdmCtx         *fDdm = nullptr;   /* Owned by Head 0, borrowed by Heads 1..3 */
     IOLock           *fStateLock = nullptr;
-    IOSimpleLock     *fCursorLock = nullptr;
+    /* 1.2.30 Lock hierarchy: fS3ResumeLock > fStateLock > fHwMmioLock > fCursorStateLock.
+     * fHwMmioLock (IOLock, IF=1) serializes shared SR_2F + PLNS BAR2 MMIO (cursor/flip/reset)
+     * without ever disabling CPU interrupts; fCursorStateLock (IOSimpleLock) protects RAM state ONLY (zero MMIO). */
+    IOLock           *fHwMmioLock = nullptr;
+    IOSimpleLock     *fCursorStateLock = nullptr;
+    thread_call_t     fCursorCall = nullptr;
 
     struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
     Irq               fVbl, fConnect;
@@ -394,6 +418,8 @@ class LsGopFB : public IOFramebuffer {
     bool              fIsSecondary = false;
     bool              fFromUefiGop = false; /* true only when Head 0 adopted the UEFI GOP console on 7G100 */
     volatile bool     fFaultOffline = false; /* true after LsGopFBFaultOffline: skip all MMIO on faulted GPU */
+    volatile bool     fInReset = false;      /* 1.2.30: true during LsDRM GPU soft-reset (LsGopFBResetQuiesce) */
+    volatile SInt32   fActiveMmioOps = 0;    /* 1.2.30: Dekker-fenced count of unlocked/DDM BAR2 MMIO ops */
     LsGopHeadNub     *fHeadNubs[kMaxHeads] = {};
     LsGopFB          *fHeadFBs[kMaxHeads] = {};
     LsGopFB          *fPortToHead[LS_DDM_MAX_PORTS] = {};
@@ -413,8 +439,13 @@ class LsGopFB : public IOFramebuffer {
     bool              fHwCursorBootOff = false;
     bool              fCurReady = false;
     bool              fCurHaveImage = false;
-    bool              fCurHwEnabled = false;
+    volatile bool     fCurHwEnabled = false;
     bool              fCurVisible = false;
+    bool              fCurStateValid = false;
+    bool              fCurNeedVramReload = false;
+    bool              fCurSr2fSynced = false;
+    int8_t            fVsyncFlipCached = -1;
+    uint32_t          fCurStateSeq = 0u;
     uint32_t          fCurW = 0, fCurH = 0;
     uint32_t          fCurBufIdx = 0;
     SInt32            fCurX = 0, fCurY = 0;
@@ -803,22 +834,34 @@ public:
 
 private:
 
-    void applyVsyncOnFlipLocked(bool enable) const {
-        if (!fMmio || fPortIdx >= 4u) return;
+    bool applyVsyncOnFlipLocked(bool enable, bool force) {
+        if (!fMmio || fPortIdx >= 4u || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0) return false;
+        const int8_t wantVal = enable ? 1 : 0;
+        if (!force && fVsyncFlipCached == wantVal) return true;
         const uint32_t off = kSrOffTable[fPortIdx] + kRegSr2fOff;
-        uint8_t cur  = mmioR8(off);
+        uint8_t cur = mmioR8(off);
+        if (cur == 0xFFu) {
+            OSAddAtomic64(1, &gCntMmioAborts);
+            return false;
+        }
         uint8_t want = enable ? (uint8_t)(cur | 0x01u) : (uint8_t)(cur & ~0x01u);
         if (want != cur) mmioW8(off, want);
+        fVsyncFlipCached = wantVal;
+        return true;
     }
 
-    void applyVsyncOnFlip(bool enable) const {
+    void applyVsyncOnFlip(bool enable) {
         if (!fMmio || fPortIdx >= 4u) return;
-        if (fCursorLock) {
-            IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-            applyVsyncOnFlipLocked(enable);
-            IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        if (fHwMmioLock) {
+            IOLockLock(fHwMmioLock);
+            fCurSr2fSynced   = false;
+            fVsyncFlipCached = -1;
+            applyVsyncOnFlipLocked(enable, /*force=*/true);
+            IOLockUnlock(fHwMmioLock);
         } else {
-            applyVsyncOnFlipLocked(enable);
+            fCurSr2fSynced   = false;
+            fVsyncFlipCached = -1;
+            applyVsyncOnFlipLocked(enable, /*force=*/true);
         }
     }
 
@@ -862,70 +905,99 @@ private:
         }
     }
 
-    /* Hardware cursor register helpers (interrupt-safe, caller holds fCursorLock).
+    /* Hardware cursor register helpers (1.2.30: caller holds fHwMmioLock with IF=1; ZERO MMIO under spinlocks).
      * Basis: disp_plane.c:250-255,277-278,423-446; disp_crtc.c:500-505; disp_pipe.c:71,383-384;
-     *        PLNS_register.h:458-489,694-761,900-1016; SR_register.h:648-657; gf_kms.c:1094-1114. */
+     *        PLNS_register.h:458-489,694-761,900-1016; SR_register.h:648-657; gf_kms.c:1094-1114;
+     *        NVRMFB nvrm-fb.cpp:696-705,2953-2965. */
     void hwCursorDisableLocked() {
-        if (!fMmio || !fPlnsOff) {
+        if (!fMmio || !fPlnsOff || fInS3 || fInReset || fFaultOffline) {
             fCurHwEnabled = false;
             return;
         }
         uint32_t r0 = mmioR32(fPlnsOff + kRegPlnsMmio0);
+        if (r0 == 0xFFFFFFFFu) {
+            OSAddAtomic64(1, &gCntMmioAborts);
+            fCurHwEnabled = false;
+            return;
+        }
         mmioW32(fPlnsOff + kRegPlnsMmio0, r0 | (1u << 2)); /* Cs_Stop_Req = 1 */
         mmioW32(fPlnsOff + kRegPlnsMmio9, 0u);             /* Cs_En = 0 */
         /* Preserve pending low-16 trigger bits (e.g. bit 0 Epl0_Sw_Flip_Trig, bit 7 Gam_Sw_Flip_Trig)
          * matching Linux disp_pipe.c:383-384 crtc_write_field / disp_reg.h:47-53. */
         uint32_t r1 = mmioR32(fPlnsOff + kRegPlnsMmio1);
+        if (r1 == 0xFFFFFFFFu) {
+            OSAddAtomic64(1, &gCntMmioAborts);
+            fCurHwEnabled = false;
+            return;
+        }
         mmioW32(fPlnsOff + kRegPlnsMmio1, r1 | (1u << 18) | (1u << 2));
         fCurHwEnabled = false;
     }
 
     void hwCursorDisableSafe(bool dropImage) {
-        if (!fCursorLock) {
-            if (dropImage) fCurHaveImage = false;
-            return;
+        if (dropImage && fCursorStateLock) {
+            IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+            fCurHaveImage      = false;
+            fCurNeedVramReload = false;
+            fCurStateSeq++;
+            IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st);
+        } else if (dropImage) {
+            fCurHaveImage = false;
         }
-        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-        if (dropImage) fCurHaveImage = false;
+        if (!fHwMmioLock) return;
+        IOLockLock(fHwMmioLock);
         if (fCurHwEnabled) hwCursorDisableLocked();
-        IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        IOLockUnlock(fHwMmioLock);
     }
 
-    void hwCursorProgramLocked() {
-        if (!fCurReady || !fCurHaveImage || !fCurVisible || !fConnected || !fPoweredOn ||
-            fInS3 || fVblPaused || !fMmio || !fPlnsOff || gLsGopHwCursor == 0 || fHwCursorBootOff) {
-            if (fCurHwEnabled && !fInS3) hwCursorDisableLocked();
-            else if (fInS3) fCurHwEnabled = false;
+    void hwCursorProgramLocked(SInt32 cx, SInt32 cy, bool cvis, bool chav,
+                               uint32_t cwU, uint32_t chU, uint32_t cidx) {
+        if (!fCurReady || !chav || !cvis || !fConnected || !fPoweredOn ||
+            fInS3 || fInReset || fFaultOffline || fVblPaused || !fMmio || !fPlnsOff ||
+            gLsGopHwCursor == 0 || fHwCursorBootOff || gLsGopDisabled != 0) {
+            if (fCurHwEnabled && !fInS3 && !fInReset && !fFaultOffline) hwCursorDisableLocked();
+            else if (fInS3 || fInReset || fFaultOffline) fCurHwEnabled = false;
             return;
         }
-        const SInt32 cw = (SInt32)fCurW;
-        const SInt32 ch = (SInt32)fCurH;
+        const SInt32 cw = (SInt32)cwU;
+        const SInt32 ch = (SInt32)chU;
         if (cw <= 0 || ch <= 0 ||
-            fCurX >= (SInt32)fWidth || fCurY >= (SInt32)fHeight ||
-            fCurX + cw <= 0 || fCurY + ch <= 0) {
+            cx >= (SInt32)fWidth || cy >= (SInt32)fHeight ||
+            cx + cw <= 0 || cy + ch <= 0) {
             if (fCurHwEnabled) hwCursorDisableLocked();
             return;
         }
-        const uint32_t srcX  = (fCurX < 0) ? (uint32_t)(-fCurX) : 0u;
-        const uint32_t srcY  = (fCurY < 0) ? (uint32_t)(-fCurY) : 0u;
-        const uint32_t scrnX = (fCurX > 0) ? (uint32_t)fCurX : 0u;
-        const uint32_t scrnY = (fCurY > 0) ? (uint32_t)fCurY : 0u;
+        const uint32_t srcX  = (cx < 0) ? (uint32_t)(-cx) : 0u;
+        const uint32_t srcY  = (cy < 0) ? (uint32_t)(-cy) : 0u;
+        const uint32_t scrnX = (cx > 0) ? (uint32_t)cx : 0u;
+        const uint32_t scrnY = (cy > 0) ? (uint32_t)cy : 0u;
 
-        /* Immediate cursor flip (Cs_Vsync_On_Flip = 0, gf_kms.c:1114 / disp_crtc.c:503-504) */
-        if (fPortIdx < 4u) {
+        /* Immediate cursor flip (Cs_Vsync_On_Flip = 0, gf_kms.c:1114 / disp_crtc.c:503-504).
+         * Cached via fCurSr2fSynced to avoid uncached SR_2F reads on every mouse move;
+         * invalidated on modeset / DPMS / S3 / hotplug / GPU soft-reset. */
+        if (fPortIdx < 4u && !fCurSr2fSynced) {
             const uint32_t sr2fOff = kSrOffTable[fPortIdx] + kRegSr2fOff;
             uint8_t cur = mmioR8(sr2fOff);
+            if (cur == 0xFFu) {
+                OSAddAtomic64(1, &gCntMmioAborts);
+                return;
+            }
             if (cur & 0x04u) mmioW8(sr2fOff, (uint8_t)(cur & ~0x04u));
+            fCurSr2fSynced = true;
         }
         /* Clear Cs_Stop_Req before enabling (disp_plane.c:277-278) */
         uint32_t r0 = mmioR32(fPlnsOff + kRegPlnsMmio0);
+        if (r0 == 0xFFFFFFFFu) {
+            OSAddAtomic64(1, &gCntMmioAborts);
+            return;
+        }
         if (r0 & (1u << 2)) mmioW32(fPlnsOff + kRegPlnsMmio0, r0 & ~(1u << 2));
 
-        const uint32_t r9 = 1u | (4u << 1) | ((fCurH & 0x1FFu) << 4) |
-                            ((fCurW & 0x1FFu) << 16) | (0u << 28);
+        const uint32_t r9 = 1u | (4u << 1) | ((chU & 0x1FFu) << 4) |
+                            ((cwU & 0x1FFu) << 16) | (0u << 28);
         const uint32_t rA = (scrnY & 0x1FFFu) | ((scrnX & 0x3FFFu) << 16);
         const uint32_t rB = (srcY & 0xFFu) | ((srcX & 0xFFu) << 8) | (3u << 16);
-        const uint32_t rC = (uint32_t)((fCurOff[fCurBufIdx] >> 5) & 0x7FFFFFFFu);
+        const uint32_t rC = (uint32_t)((fCurOff[cidx & 1u] >> 5) & 0x7FFFFFFFu);
         const uint32_t rF = (1u << 2); /* Cs_Sec=0, Cs_Snoop=0, Cs_Fb=1 */
 
         mmioW32(fPlnsOff + kRegPlnsMmio9, r9);
@@ -939,8 +1011,59 @@ private:
          * crtc_write_field RMW. Masking with 0xFFFF0000u wiped Epl0_Sw_Flip_Trig on every cursor
          * move, causing waitFlipReady() to return early and overwrite the active frontbuffer. */
         uint32_t r1 = mmioR32(fPlnsOff + kRegPlnsMmio1);
+        if (r1 == 0xFFFFFFFFu) {
+            OSAddAtomic64(1, &gCntMmioAborts);
+            return;
+        }
         mmioW32(fPlnsOff + kRegPlnsMmio1, r1 | (1u << 18) | (1u << 2));
         fCurHwEnabled = true;
+    }
+
+    static void cursorFire(thread_call_param_t p0, thread_call_param_t) {
+        LsGopFB *me = (LsGopFB *)p0;
+        if (!me || me->fStopping) return;
+        me->cursorApply();
+    }
+
+    void cursorApply() {
+        if (!fHwMmioLock || !fCursorStateLock) return;
+        IOLockLock(fHwMmioLock);
+        for (int iter = 0; iter < 4; iter++) {
+            if (fStopping || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0) {
+                if (fInS3 || fInReset || fFaultOffline) fCurHwEnabled = false;
+                break;
+            }
+            IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+            const SInt32   cx      = fCurX;
+            const SInt32   cy      = fCurY;
+            const bool     cvis    = fCurVisible;
+            const bool     chav    = fCurHaveImage;
+            const uint32_t cwU     = fCurW;
+            const uint32_t chU     = fCurH;
+            const uint32_t cidx    = fCurBufIdx & 1u;
+            const uint32_t snapSeq = fCurStateSeq;
+            const bool     reload  = fCurNeedVramReload;
+            IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st);
+
+            if (reload && chav && fCurHostImg && fCurKva[cidx]) {
+                memcpy(fCurKva[cidx], fCurHostImg, (size_t)kCurBufBytes);
+                __asm__ __volatile__("sfence" ::: "memory");
+                IOInterruptState st2 = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+                if (fCurStateSeq == snapSeq) fCurNeedVramReload = false;
+                IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st2);
+            }
+
+            hwCursorProgramLocked(cx, cy, cvis, chav, cwU, chU, cidx);
+
+            IOInterruptState st3 = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+            const bool more = (fCurStateSeq != snapSeq);
+            IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st3);
+            if (!more) break;
+            if (iter == 3 && !fStopping && !fInS3 && !fInReset && fCursorCall) {
+                thread_call_enter(fCursorCall);
+            }
+        }
+        IOLockUnlock(fHwMmioLock);
     }
 
     /* Build fModes[0..fModeCount-1]: mode ID 1 is startup/GOP mode, 2..N are EDID modes from DDM */
@@ -1054,44 +1177,88 @@ private:
         if (fStateLock) IOLockUnlock(fStateLock);
     }
 
+    /* 1.2.30 Dekker-fenced in-flight BAR2 MMIO gate for unlocked/DDM readers (waitFlipReady, vblFire,
+     * hpdPollFire, DHI underflow) so handleResetQuiesce(true) drains EVERY BAR2 reader before ls_gf_reset_hw(). */
+    struct FbMmioGuard {
+        const LsGopFB *fb;
+        bool           active;
+        explicit FbMmioGuard(const LsGopFB *f) : fb(f), active(false) {
+            if (!f || !f->fMmio || f->fStopping || f->fInS3 || f->fInReset || f->fFaultOffline || gLsGopDisabled != 0)
+                return;
+            OSIncrementAtomic(const_cast<volatile SInt32 *>(&f->fActiveMmioOps));
+            __sync_synchronize();
+            if (f->fStopping || f->fInS3 || f->fInReset || f->fFaultOffline || gLsGopDisabled != 0) {
+                OSDecrementAtomic(const_cast<volatile SInt32 *>(&f->fActiveMmioOps));
+                return;
+            }
+            active = true;
+        }
+        ~FbMmioGuard() {
+            if (active && fb) {
+                __sync_synchronize();
+                OSDecrementAtomic(const_cast<volatile SInt32 *>(&fb->fActiveMmioOps));
+            }
+        }
+        explicit operator bool() const { return active; }
+    };
+
+    uint32_t readPlns1Guarded() const {
+        FbMmioGuard mg(this);
+        if (!mg || !fPlnsOff) return 0u;
+        uint32_t v = mmioR32(fPlnsOff + 0x04u);
+        if (v == 0xFFFFFFFFu) {
+            OSAddAtomic64(1, &gCntMmioAborts);
+            return 0u;
+        }
+        return v;
+    }
+
     IOReturn waitFlipReady() const {
-        if (fInS3 || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
+        if (fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn || !gLsGopVsyncFlip)
             return kIOReturnSuccess;
         /* Reg_Plns_Mmio_1 bit 0 (Epl0_Sw_Flip_Trig) stays 1 while pending and auto-clears to 0
          * when hardware latches the new buffer at the VSync rising edge (disp_crtc.c:552-562). */
-        if ((mmioR32(fPlnsOff + 0x04u) & 1u) == 0u) return kIOReturnSuccess;
+        if ((readPlns1Guarded() & 1u) == 0u) return kIOReturnSuccess;
         OSAddAtomic64(1, &gCntFlipWaits);
-        for (int i = 0; i < 4 && (mmioR32(fPlnsOff + 0x04u) & 1u); i++) {
+        for (int i = 0; i < 4; i++) {
+            if (fStopping || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0) return kIOReturnSuccess;
+            if ((readPlns1Guarded() & 1u) == 0u) return kIOReturnSuccess;
             IODelay(50);
         }
-        for (int ms = 0; ms < 25 && (mmioR32(fPlnsOff + 0x04u) & 1u); ms++) {
-            if (fStopping || fInS3 || fFaultOffline || gLsGopDisabled != 0 || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
+        for (int ms = 0; ms < 25; ms++) {
+            if (fStopping || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0 || !fPoweredOn || !gLsGopVsyncFlip) return kIOReturnSuccess;
+            if ((readPlns1Guarded() & 1u) == 0u) return kIOReturnSuccess;
             IOSleep(1);
         }
-        if (!fInS3 && !fFaultOffline && gLsGopDisabled == 0 && (mmioR32(fPlnsOff + 0x04u) & 1u)) {
+        if (!fInS3 && !fInReset && !fFaultOffline && gLsGopDisabled == 0 && (readPlns1Guarded() & 1u)) {
             OSAddAtomic64(1, &gCntFlipWaitTimeouts);
         }
         return kIOReturnSuccess;
     }
 
     IOReturn flipToOffset(uint64_t vramOff) {
-        if (fInS3 || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
+        if (fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) return kIOReturnUnsupported;
         if (vramOff != fBar0Off && vramOff != fBackOff) return kIOReturnBadArgument;
-        /* Serialize shared SR_2F + Reg_Plns_Mmio_1 RMW with interrupt-context hardware cursor updates. */
-        if (fCursorLock) {
-            IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-            applyVsyncOnFlipLocked(gLsGopVsyncFlip != 0);
-            mmioW32(fPlnsOff + 0x44u, (uint32_t)((vramOff >> 5) & 0x7fffffffu));
-            uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
-            mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
-            IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        /* 1.2.30: Serialize shared SR_2F + Reg_Plns_Mmio_1 RMW with open-interrupt IOLock fHwMmioLock
+         * (never disable CPU interrupts across PCIe BAR2 MMIO). */
+        if (fHwMmioLock) IOLockLock(fHwMmioLock);
+        IOReturn ret = kIOReturnSuccess;
+        if (fStopping || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0 || !fFlipReady || !fMmio || !fPlnsOff || !fPoweredOn) {
+            ret = kIOReturnNotReady;
+        } else if (!applyVsyncOnFlipLocked(gLsGopVsyncFlip != 0, /*force=*/false)) {
+            ret = kIOReturnNotReady;
         } else {
-            applyVsyncOnFlipLocked(gLsGopVsyncFlip != 0);
             mmioW32(fPlnsOff + 0x44u, (uint32_t)((vramOff >> 5) & 0x7fffffffu));
             uint32_t r1 = mmioR32(fPlnsOff + 0x04u);
-            mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
+            if (r1 == 0xFFFFFFFFu) {
+                OSAddAtomic64(1, &gCntMmioAborts);
+                ret = kIOReturnNotReady;
+            } else {
+                mmioW32(fPlnsOff + 0x04u, r1 | (1u << 16) | 1u);
+            }
         }
-        return kIOReturnSuccess;
+        if (fHwMmioLock) IOLockUnlock(fHwMmioLock);
+        return ret;
     }
 
     void discoverActivePlns() {
@@ -1505,9 +1672,70 @@ private:
         }
     }
 
+    /* 1.2.30 GPU soft-reset BAR2 quiesce (aligned with Linux lisuan_ring.c:230-243 console_lock).
+     * Called by LsDRM before/after ls_render_recover_gpu_v2():
+     *   enter=true : mark fInReset on all heads and drain every head's fHwMmioLock (leaf IOLock)
+     *                so no cursor/flip BAR2 MMIO overlaps ls_crtc_dpms_set / ls_gf_reset_hw.
+     *   enter=false: clear fInReset on all heads and asynchronously re-apply hardware cursor state. */
+    void handleResetQuiesce(bool enter) {
+        if (fIsSecondary) {
+            if (gHead0Fb) gHead0Fb->handleResetQuiesce(enter);
+            return;
+        }
+        if (enter) {
+            OSAddAtomic64(1, &gCntResetQuiesces);
+            for (uint32_t h = 0; h < kMaxHeads; h++) {
+                LsGopFB *head = (h == 0u) ? this : fHeadFBs[h];
+                if (head) head->fInReset = true;
+            }
+            __sync_synchronize();
+            for (uint32_t h = 0; h < kMaxHeads; h++) {
+                LsGopFB *head = (h == 0u) ? this : fHeadFBs[h];
+                if (!head || head->fStopping) continue;
+                if (head->fHwMmioLock) {
+                    IOLockLock(head->fHwMmioLock);
+                    head->fCurSr2fSynced   = false;
+                    head->fVsyncFlipCached = -1;
+                    head->fCurHwEnabled    = false;
+                    IOLockUnlock(head->fHwMmioLock);
+                } else {
+                    head->fCurSr2fSynced   = false;
+                    head->fVsyncFlipCached = -1;
+                    head->fCurHwEnabled    = false;
+                }
+                /* Also drain every unlocked/DDM BAR2 reader (waitFlipReady, vblFire, hpdPollFire, DHI) */
+                for (int w = 0; w < 2000 && OSAddAtomic(0, &head->fActiveMmioOps) > 0; w++) {
+                    IODelay(50);
+                }
+            }
+        } else {
+            for (uint32_t h = 0; h < kMaxHeads; h++) {
+                LsGopFB *head = (h == 0u) ? this : fHeadFBs[h];
+                if (head) head->fInReset = false;
+            }
+            __sync_synchronize();
+            for (uint32_t h = 0; h < kMaxHeads; h++) {
+                LsGopFB *head = (h == 0u) ? this : fHeadFBs[h];
+                if (!head || head->fStopping || head->fInS3 || head->fFaultOffline || gLsGopDisabled != 0) continue;
+                if (head->fCurReady && head->fCursorCall) {
+                    thread_call_enter(head->fCursorCall);
+                }
+            }
+        }
+    }
+
     static void hpdPollFire(thread_call_param_t p0, thread_call_param_t) {
         LsGopFB *me = (LsGopFB *)p0;
         if (!me || me->fStopping || me->fInS3 || !me->fDdm) return;
+
+        if (me->fInReset) {
+            if (!me->fStopping && !me->fInS3 && me->fHpdTimer) {
+                uint64_t d = 0;
+                clock_interval_to_deadline(200u, kMillisecondScale, &d);
+                thread_call_enter_delayed(me->fHpdTimer, d);
+            }
+            return;
+        }
 
         if (!me->fDrmService && me->fS3ResumeLock) {
             IOLockLock(me->fS3ResumeLock);
@@ -1549,9 +1777,22 @@ private:
 
         const uint32_t pendingIrqMask = __sync_lock_test_and_set(&me->fPendingHpdIrqMask, 0u);
         uint8_t states[LS_DDM_MAX_PORTS] = {};
-        uint8_t mask = ls_ddm_poll_hpd(me->fDdm, states);
+        uint8_t mask = 0u;
+        {
+            FbMmioGuard mg(me);
+            if (!mg) {
+                if (!me->fStopping && !me->fInS3 && me->fHpdTimer) {
+                    uint64_t d = 0;
+                    clock_interval_to_deadline(200u, kMillisecondScale, &d);
+                    thread_call_enter_delayed(me->fHpdTimer, d);
+                }
+                return;
+            }
+            mask = ls_ddm_poll_hpd(me->fDdm, states);
+        }
 
         for (uint32_t p = 0; p < LS_DDM_MAX_PORTS; p++) {
+            if (me->fInReset || me->fFaultOffline || gLsGopDisabled != 0) break;
             const bool nowConn = (states[p] == 1u || states[p] == 2u);
             const bool wasConn = ((me->fLastHpdMask & (1u << p)) != 0);
             const uint8_t prevState = me->fLastHpdState[p];
@@ -1564,7 +1805,8 @@ private:
             const bool hpdEventEdge = ((pendingIrqMask & (1u << p)) != 0u) || (prevState != 2u);
             if (states[p] == 2u && wasConn && hpdEventEdge && me->fPortToHead[p] && me->fPortToHead[p]->fPoweredOn) {
                 /* Short-pulse IRQ_HPD: DP sink link maintenance */
-                ls_ddm_irq_hpd(me->fDdm, p);
+                FbMmioGuard mgIrq(me);
+                if (mgIrq) ls_ddm_irq_hpd(me->fDdm, p);
             }
             if (nowConn == wasConn) continue;
 
@@ -1674,7 +1916,7 @@ private:
     }
 
     void handleDpeIrq(uint32_t vsyncMask, uint32_t hpdMask) {
-        if (fIsSecondary || fStopping || fInS3 || fFaultOffline || gLsGopDisabled != 0) return;
+        if (fIsSecondary || fStopping || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0) return;
         if (vsyncMask && gLsGopHwVsync != 0) {
             const uint64_t nowNs = nowUptimeNs();
             for (uint32_t p = 0; p < LS_DDM_MAX_PORTS; p++) {
@@ -2038,23 +2280,31 @@ private:
     }
 
     void restoreHwCursorAfterDpms() {
-        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorLock) return;
-        if (!fCurHaveImage || fInS3) return;
-        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-        hwCursorProgramLocked();
-        IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fHwMmioLock) return;
+        if (fInS3 || fInReset || fFaultOffline) return;
+        IOLockLock(fHwMmioLock);
+        fCurSr2fSynced   = false;
+        fVsyncFlipCached = -1;
+        IOLockUnlock(fHwMmioLock);
+        cursorApply();
     }
 
     void restoreHwCursorAfterS3() {
-        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorLock) return;
-        if (!fCurHostImg || !fCurHaveImage || fInS3) return;
-        uint32_t *dst = fCurKva[fCurBufIdx];
-        if (!dst) return;
-        memcpy(dst, fCurHostImg, (size_t)kCurBufBytes);
-        __asm__ __volatile__("sfence" ::: "memory");
-        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-        hwCursorProgramLocked();
-        IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fHwMmioLock || !fCursorStateLock) return;
+        if (!fCurHostImg || fInS3 || fInReset || fFaultOffline) return;
+        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+        const bool haveImg = fCurHaveImage;
+        if (haveImg) {
+            fCurNeedVramReload = true;
+            fCurStateSeq++;
+        }
+        IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st);
+        if (!haveImg) return;
+        IOLockLock(fHwMmioLock);
+        fCurSr2fSynced   = false;
+        fVsyncFlipCached = -1;
+        IOLockUnlock(fHwMmioLock);
+        cursorApply();
     }
 
     /* ---- Stage 5: Sleep / Wake DPMS & Phase 1 S3 ---- */
@@ -2193,12 +2443,16 @@ private:
         }
         uint64_t nextDelayNs = frameNs;
         if (gLsGopVsyncFlip != 0 && !me->fVrrOn && !me->fVblPaused && me->fPoweredOn &&
-            !me->fFaultOffline && gLsGopDisabled == 0 &&
+            !me->fInReset && !me->fFaultOffline && gLsGopDisabled == 0 &&
             me->fMmio && me->fPlnsOff && me->fVtotal > me->fVdisplay && me->fVdisplay > 0u) {
             /* Phase-lock VBL timer to live hardware vertical scanline Rback_Vcounter (PLNS+0xb0,
              * gf_kms.c:1611: [0..vdisplay-1] active, [vdisplay..vtotal-1] VBlank). */
-            const uint32_t r2c   = me->mmioR32(me->fPlnsOff + kRegPlnsMmio2c);
-            const uint32_t vcnt  = r2c & 0x1fffu;
+            uint32_t r2c = 0xFFFFFFFFu;
+            {
+                FbMmioGuard mg(me);
+                if (mg) r2c = me->mmioR32(me->fPlnsOff + kRegPlnsMmio2c);
+            }
+            const uint32_t vcnt  = (r2c == 0xFFFFFFFFu) ? me->fVtotal : (r2c & 0x1fffu);
             const uint32_t vdisp = me->fVdisplay;
             const uint32_t vtot  = me->fVtotal;
             if (vcnt < vtot) {
@@ -2354,7 +2608,7 @@ public:
         if (PE_parse_boot_argn("lsgopfb", &on, sizeof on) && !on) return nullptr;
         uint16_t vid = pci->configRead16(kIOPCIConfigVendorID);
         uint16_t did = pci->configRead16(kIOPCIConfigDeviceID);
-        if (vid != kLisuanVendor || did != kLisuan7G100) return nullptr;
+        if (vid != kLisuanVendor || !isLisuan7G100DeviceId(did)) return nullptr;
         return IOFramebuffer::probe(provider, score);
     }
 
@@ -2397,8 +2651,10 @@ public:
     bool start(IOService *provider) override {
         if (PE_parse_boot_argn("-lsverbose", nullptr, 0)) gLsFbVerbose = 1;
         ls_ddm_set_verbose(gLsFbVerbose);
-        fStateLock  = IOLockAlloc();
-        fCursorLock = IOSimpleLockAlloc();
+        fStateLock       = IOLockAlloc();
+        fHwMmioLock      = IOLockAlloc();
+        fCursorStateLock = IOSimpleLockAlloc();
+        fCursorCall      = thread_call_allocate(cursorFire, this);
         if (fIsSecondary) {
             setProperty("IOFBDependentID", kLsDependentID, 64);
             setProperty("IOFBDependentIndex", (UInt64)fHeadIndex, 32);
@@ -2407,7 +2663,9 @@ public:
                 OSSafeReleaseNULL(fMmioMap);
                 fMmio = nullptr;
                 OSSafeReleaseNULL(fSurfMap);
-                if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+                if (fCursorCall) { thread_call_free(fCursorCall); fCursorCall = nullptr; }
+                if (fCursorStateLock) { IOSimpleLockFree(fCursorStateLock); fCursorStateLock = nullptr; }
+                if (fHwMmioLock) { IOLockFree(fHwMmioLock); fHwMmioLock = nullptr; }
                 if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
                 return false;
             }
@@ -2415,7 +2673,7 @@ public:
             armVbl();
             fS3WakeCall = thread_call_allocate(s3WakeFire, this);
             registerPowerDriver(this, kPowerStates, 2);
-            LSFB_LOG("v1.2.29 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
+            LSFB_LOG("v1.2.30 head %u (DP_%c) started %ux%u (conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync_flip=%d vrr_cap=%d hdr_cap=%d)",
                      fHeadIndex, portChar(fPortIdx), fWidth, fHeight, fConnected ? 1 : 0,
                      fEdidBlocks, fModeCount, fFlipReady ? 1 : 0, fCurReady ? 1 : 0, gLsGopVsyncFlip,
                      vrrCapable() ? 1 : 0, hdrCapable() ? 1 : 0);
@@ -2423,8 +2681,10 @@ public:
         }
 
         IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-        if (!pci) {
-            if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+        if (!pci || (pci->configRead32(kIOPCIConfigRevisionID) >> 24) != 0x03u) {
+            if (fCursorCall) { thread_call_free(fCursorCall); fCursorCall = nullptr; }
+            if (fCursorStateLock) { IOSimpleLockFree(fCursorStateLock); fCursorStateLock = nullptr; }
+            if (fHwMmioLock) { IOLockFree(fHwMmioLock); fHwMmioLock = nullptr; }
             if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
             return false;
         }
@@ -2467,7 +2727,9 @@ public:
         uint64_t uefiBar0Phys = 0ULL;
         const bool hasUefiGop = probeFirmwareGop(pci, &uefiGeom, &uefiBar0Phys);
         if (!hasUefiGop && PE_parse_boot_argn("-lsnogopoff", nullptr, 0)) {
-            if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+            if (fCursorCall) { thread_call_free(fCursorCall); fCursorCall = nullptr; }
+            if (fCursorStateLock) { IOSimpleLockFree(fCursorStateLock); fCursorStateLock = nullptr; }
+            if (fHwMmioLock) { IOLockFree(fHwMmioLock); fHwMmioLock = nullptr; }
             if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
             if (fS3ResumeLock) { IOLockFree(fS3ResumeLock); fS3ResumeLock = nullptr; }
             return false;
@@ -2528,7 +2790,9 @@ public:
         if (!mapped) {
             if (fDdm) { ls_ddm_destroy(fDdm); fDdm = nullptr; }
             OSSafeReleaseNULL(fMmioMap); fMmio = nullptr;
-            if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+            if (fCursorCall) { thread_call_free(fCursorCall); fCursorCall = nullptr; }
+            if (fCursorStateLock) { IOSimpleLockFree(fCursorStateLock); fCursorStateLock = nullptr; }
+            if (fHwMmioLock) { IOLockFree(fHwMmioLock); fHwMmioLock = nullptr; }
             if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
             if (fS3ResumeLock) { IOLockFree(fS3ResumeLock); fS3ResumeLock = nullptr; }
             return false;
@@ -2576,7 +2840,7 @@ public:
         if (fMmio && fConnected && fPortIdx < 4u) {
             gLsGopSr2fBoot = (int)mmioR8(kSrOffTable[fPortIdx] + kRegSr2fOff);
             if (gLsGopVsyncFlip != 0) applyVsyncOnFlip(true);
-            LSFB_LOG("v1.2.29 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
+            LSFB_LOG("v1.2.30 head 0 (DP_%c) boot SR_2F=0x%02x -> vsync_flip=%d | VRR cap=%d(dpcd=%d range=%u..%uHz boot_off=%d) | HDR cap=%d(eotf=0x%02x edid_nits=%u boot_off=%d, default=SDR) | audio_off=%d | dp_range=VESA | s3ddm=%d",
                   portChar(fPortIdx), gLsGopSr2fBoot, gLsGopVsyncFlip,
                   vrrCapable() ? 1 : 0, fVrrDpcd ? 1 : 0, fVrrMinHz, fVrrMaxHz, fVrrBootOff ? 1 : 0,
                   hdrCapable() ? 1 : 0, (unsigned)fHdrEotfMask, (unsigned)fHdrEdidMaxNits, fHdrBootOff ? 1 : 0,
@@ -2598,7 +2862,7 @@ public:
                 applyVsyncOnFlip(gLsGopVsyncFlip != 0);
                 updateTimingLocked(fModes[0]);
             }
-            IOLog("LsGopFB: v1.2.29 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
+            IOLog("LsGopFB: v1.2.30 non-GOP head 0 (DP_%c) initial modeset %ux%u@%uHz -> rc=%d\n",
                   portChar(fPortIdx), fModes[0].hdisplay, fModes[0].vdisplay, fModes[0].vrefresh, rc);
         }
 
@@ -2610,7 +2874,9 @@ public:
             if (fDdm) { ls_ddm_destroy(fDdm); fDdm = nullptr; }
             OSSafeReleaseNULL(fMmioMap); fMmio = nullptr;
             OSSafeReleaseNULL(fSurfMap);
-            if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+            if (fCursorCall) { thread_call_free(fCursorCall); fCursorCall = nullptr; }
+            if (fCursorStateLock) { IOSimpleLockFree(fCursorStateLock); fCursorStateLock = nullptr; }
+            if (fHwMmioLock) { IOLockFree(fHwMmioLock); fHwMmioLock = nullptr; }
             if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
             if (fS3ResumeLock) { IOLockFree(fS3ResumeLock); fS3ResumeLock = nullptr; }
             return false;
@@ -2663,6 +2929,10 @@ public:
             sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_cnt);
             sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_detail);
             sysctl_register_oid(&sysctl__debug_lsgopfb_underflow_clear);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_reset_quiesces);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_mmio_aborts);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_dp_link);
+            sysctl_register_oid(&sysctl__debug_lsgopfb_dpcd_dsc);
             fSysctlInstalled = true;
         }
         armVbl();
@@ -2672,7 +2942,7 @@ public:
         if (fDdm && fConnected && fPortIdx < LS_DDM_MAX_PORTS) {
             ls_ddm_set_dp_range(fDdm, fPortIdx, gLsGopDpRange != 0 ? 1 : 0);
         }
-        LSFB_LOG("v1.2.29 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
+        LSFB_LOG("v1.2.30 head 0 (DP_%c) started %ux%u slot=%lluMiB vram=%lluMiB(fbCfg=0x%08x,mhb=%u) (uefi=%d conn=%d edid=%u modes=%u flip=%d hwcur=%d vsync=%d hw_vsync=%d hw_hpd=%d vrr_cap=%d hdr_cap=%d frameNs=%llu active_plns=%u modeset=%d dpms=%d 10bit=%d)",
                  portChar(fPortIdx), fWidth, fHeight, (unsigned long long)(fSlotBytes >> 20),
                  (unsigned long long)(hwVramBytes >> 20), hwFbCfg, hwMhbNum,
                  fFromUefiGop ? 1 : 0, fConnected ? 1 : 0,
@@ -2756,6 +3026,11 @@ public:
             while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); }
             fVblTimer = nullptr;
         }
+        if (fCursorCall) {
+            thread_call_cancel(fCursorCall);
+            while (!thread_call_free(fCursorCall)) { thread_call_cancel(fCursorCall); IOSleep(5); }
+            fCursorCall = nullptr;
+        }
         if (!fIsSecondary && fSysctlInstalled) {
             if (gHead0Fb == this) gHead0Fb = nullptr;
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_vsync_flip);
@@ -2803,6 +3078,10 @@ public:
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_cnt);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_detail);
             sysctl_unregister_oid(&sysctl__debug_lsgopfb_underflow_clear);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_reset_quiesces);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_mmio_aborts);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_dp_link);
+            sysctl_unregister_oid(&sysctl__debug_lsgopfb_dpcd_dsc);
             fSysctlInstalled = false;
         }
         if (!fIsSecondary && fPci) {
@@ -2835,7 +3114,8 @@ public:
         fMmioLen = 0;
         OSSafeReleaseNULL(fMmioMap);
         OSSafeReleaseNULL(fSurfMap);
-        if (fCursorLock) { IOSimpleLockFree(fCursorLock); fCursorLock = nullptr; }
+        if (fCursorStateLock) { IOSimpleLockFree(fCursorStateLock); fCursorStateLock = nullptr; }
+        if (fHwMmioLock) { IOLockFree(fHwMmioLock); fHwMmioLock = nullptr; }
         if (fStateLock) { IOLockFree(fStateLock); fStateLock = nullptr; }
         IOFramebuffer::stop(provider);
     }
@@ -3129,18 +3409,28 @@ public:
         uint32_t seen = 0u;
         SInt64 cnt = 0;
         if (fStateLock) IOLockLock(fStateLock);
-        if (!fStopping && !fInS3 && !fFaultOffline && gLsGopDisabled == 0 &&
+        if (!fStopping && !fInS3 && !fInReset && !fFaultOffline && gLsGopDisabled == 0 &&
             fMmio && fMmioLen >= (uint64_t)(kRegDhiMmio12 + 4u)) {
-            raw = mmioR32(kRegDhiMmio12);
-            gDhiUnderflowLastRaw = raw;
-            uint32_t uf = raw & 0xFFFFu;
-            uint32_t newlySet = uf & ~gDhiUnderflowLatched;
-            if (newlySet != 0u) {
-                gCntDhiUnderflow += (SInt64)__builtin_popcount(newlySet);
-                gDhiUnderflowLatched |= uf;
-                gDhiUnderflowSeenMask |= uf;
+            FbMmioGuard mg(this);
+            if (!mg) {
+                raw = gDhiUnderflowLastRaw;
+            } else {
+                raw = mmioR32(kRegDhiMmio12);
+                if (raw == 0xFFFFFFFFu) {
+                    OSAddAtomic64(1, &gCntMmioAborts);
+                    raw = gDhiUnderflowLastRaw;
+                } else {
+                    gDhiUnderflowLastRaw = raw;
+                    uint32_t uf = raw & 0xFFFFu;
+                    uint32_t newlySet = uf & ~gDhiUnderflowLatched;
+                    if (newlySet != 0u) {
+                        gCntDhiUnderflow += (SInt64)__builtin_popcount(newlySet);
+                        gDhiUnderflowLatched |= uf;
+                        gDhiUnderflowSeenMask |= uf;
+                    }
+                    hwOk = true;
+                }
             }
-            hwOk = true;
         } else {
             raw = gDhiUnderflowLastRaw;
         }
@@ -3153,31 +3443,54 @@ public:
         return hwOk;
     }
 
+    /* 1.2.33 Pure in-memory read-only DP link & DSC/FEC DPCD telemetry (0 MMIO/AUX ops). */
+    bool readLinkTelemetry(LsDdmLinkTelemetry out[LS_DDM_MAX_PORTS]) {
+        if (!out) return false;
+        bool ok = false;
+        if (fStateLock) IOLockLock(fStateLock);
+        if (!fStopping && !fInS3 && !fInReset && fDdm) {
+            ok = (ls_ddm_get_link_telemetry(fDdm, out) == 0);
+        }
+        if (fStateLock) IOLockUnlock(fStateLock);
+        return ok;
+    }
+
     /* 1.2.26 Explicit admin-only W1C clear of Reg_Dhi_Mmio_12 (disp_dhi.c:144).
      * mode=1: W1C clear hardware latch only; mode=2: W1C clear latch + reset software counters. */
     int clearDhiUnderflow(int mode) {
         if (mode != 1 && mode != 2) return EINVAL;
         int rc = 0;
         if (fStateLock) IOLockLock(fStateLock);
-        if (!fStopping && !fInS3 && !fFaultOffline && gLsGopDisabled == 0 &&
+        if (!fStopping && !fInS3 && !fInReset && !fFaultOffline && gLsGopDisabled == 0 &&
             fMmio && fMmioLen >= (uint64_t)(kRegDhiMmio12 + 4u)) {
-            uint32_t raw = mmioR32(kRegDhiMmio12);
-            if (mode == 1) {
-                uint32_t uf = raw & 0xFFFFu;
-                uint32_t newlySet = uf & ~gDhiUnderflowLatched;
-                if (newlySet != 0u) {
-                    gCntDhiUnderflow += (SInt64)__builtin_popcount(newlySet);
-                    gDhiUnderflowSeenMask |= uf;
+            FbMmioGuard mg(this);
+            if (!mg) {
+                rc = EAGAIN;
+            } else {
+                uint32_t raw = mmioR32(kRegDhiMmio12);
+                if (raw == 0xFFFFFFFFu) {
+                    OSAddAtomic64(1, &gCntMmioAborts);
+                    rc = EIO;
+                } else {
+                    if (mode == 1) {
+                        uint32_t uf = raw & 0xFFFFu;
+                        uint32_t newlySet = uf & ~gDhiUnderflowLatched;
+                        if (newlySet != 0u) {
+                            gCntDhiUnderflow += (SInt64)__builtin_popcount(newlySet);
+                            gDhiUnderflowSeenMask |= uf;
+                        }
+                    }
+                    if (raw != 0u) {
+                        mmioW32(kRegDhiMmio12, raw);
+                    }
+                    uint32_t after = mmioR32(kRegDhiMmio12);
+                    if (after != 0xFFFFFFFFu) gDhiUnderflowLastRaw = after;
+                    gDhiUnderflowLatched = 0u;
+                    if (mode == 2) {
+                        gCntDhiUnderflow      = 0;
+                        gDhiUnderflowSeenMask = 0u;
+                    }
                 }
-            }
-            if (raw != 0u) {
-                mmioW32(kRegDhiMmio12, raw);
-            }
-            gDhiUnderflowLastRaw = mmioR32(kRegDhiMmio12);
-            gDhiUnderflowLatched = 0u;
-            if (mode == 2) {
-                gCntDhiUnderflow      = 0;
-                gDhiUnderflowSeenMask = 0u;
             }
         } else {
             rc = ENODEV;
@@ -3313,7 +3626,7 @@ public:
     }
     IOReturn setCursorImage(void *cursorImage) override {
         if (fInS3 || fFaultOffline || gLsGopDisabled != 0) return kIOReturnUnsupported;
-        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorLock ||
+        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorStateLock || !fHwMmioLock ||
             !fConnected || !fPoweredOn || fVblPaused) {
             hwCursorDisableSafe(true);
             OSAddAtomic64(1, &gCntHwCursorFallbacks);
@@ -3355,42 +3668,74 @@ public:
 
         /* Pad cursor width to 8-pixel (32-byte) row boundary for DMA burst alignment; right pad is transparent (0). */
         const uint32_t hwW = (w + 7u) & ~7u;
-        const uint32_t nextIdx = fCurBufIdx ^ 1u;
-        uint32_t *dst = fCurKva[nextIdx];
-        if (!dst) {
+        if (!fCurKva[0] || !fCurKva[1]) {
             IOFree(staging, (vm_size_t)kCurBufBytes);
             hwCursorDisableSafe(true);
             OSAddAtomic64(1, &gCntHwCursorFallbacks);
             return kIOReturnUnsupported;
         }
 
+        uint32_t *newHostImg = nullptr;
         if (!fCurHostImg) {
-            fCurHostImg = (uint32_t *)IOMalloc((vm_size_t)kCurBufBytes);
+            newHostImg = (uint32_t *)IOMalloc((vm_size_t)kCurBufBytes);
+        }
+
+        /* Serialize fCurHostImg + BAR0 cursor VRAM upload against cursorApply() and handleResetQuiesce()
+         * under open-interrupt fHwMmioLock (IF=1), preventing BAR0 writes during GPU MHB soft-reset. */
+        IOLockLock(fHwMmioLock);
+        if (!fCurHostImg && newHostImg) {
+            fCurHostImg = newHostImg;
+            newHostImg  = nullptr;
+        }
+        const uint32_t nextIdx = (fCurBufIdx ^ 1u) & 1u;
+        uint32_t *dst = fCurKva[nextIdx];
+        const bool skipBar0Now = fStopping || fInS3 || fInReset || fFaultOffline || gLsGopDisabled != 0;
+        if (skipBar0Now && !fCurHostImg) {
+            IOLockUnlock(fHwMmioLock);
+            if (newHostImg) IOFree(newHostImg, (vm_size_t)kCurBufBytes);
+            IOFree(staging, (vm_size_t)kCurBufBytes);
+            OSAddAtomic64(1, &gCntHwCursorFallbacks);
+            return kIOReturnUnsupported;
         }
         if (fCurHostImg) {
             bzero(fCurHostImg, (size_t)kCurBufBytes);
         }
         for (uint32_t y = 0; y < h; y++) {
-            uint32_t *dstRow = dst + (size_t)y * hwW;
             const UInt32 *srcRow = staging + (size_t)y * w;
-            memcpy(dstRow, srcRow, (size_t)w * sizeof(uint32_t));
-            if (hwW > w) {
-                bzero(dstRow + w, (size_t)(hwW - w) * sizeof(uint32_t));
+            if (!skipBar0Now && dst) {
+                uint32_t *dstRow = dst + (size_t)y * hwW;
+                memcpy(dstRow, srcRow, (size_t)w * sizeof(uint32_t));
+                if (hwW > w) {
+                    bzero(dstRow + w, (size_t)(hwW - w) * sizeof(uint32_t));
+                }
             }
             if (fCurHostImg) {
                 memcpy(fCurHostImg + (size_t)y * hwW, srcRow, (size_t)w * sizeof(uint32_t));
             }
         }
-        __asm__ __volatile__("sfence" ::: "memory");
-        IOFree(staging, (vm_size_t)kCurBufBytes);
+        if (!skipBar0Now) {
+            __asm__ __volatile__("sfence" ::: "memory");
+        }
 
-        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-        fCurBufIdx    = nextIdx;
-        fCurW         = hwW;
-        fCurH         = h;
-        fCurHaveImage = true;
-        hwCursorProgramLocked();
-        IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+        fCurBufIdx         = nextIdx;
+        fCurW              = hwW;
+        fCurH              = h;
+        fCurHaveImage      = true;
+        fCurNeedVramReload = skipBar0Now;
+        fCurStateSeq++;
+        const SInt32 cx   = fCurX;
+        const SInt32 cy   = fCurY;
+        const bool   cvis = fCurVisible;
+        IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st);
+
+        if (!skipBar0Now) {
+            hwCursorProgramLocked(cx, cy, cvis, true, hwW, h, nextIdx);
+        }
+        IOLockUnlock(fHwMmioLock);
+
+        if (newHostImg) IOFree(newHostImg, (vm_size_t)kCurBufBytes);
+        IOFree(staging, (vm_size_t)kCurBufBytes);
 
         OSAddAtomic64(1, &gCntHwCursorImgs);
         return kIOReturnSuccess;
@@ -3398,17 +3743,30 @@ public:
 
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
         if (fFaultOffline || gLsGopDisabled != 0) return kIOReturnUnsupported;
-        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorLock) {
-            if (fCurHwEnabled) hwCursorDisableSafe(false);
+        if (gLsGopHwCursor == 0 || fHwCursorBootOff || !fCurReady || !fCursorStateLock || !fCursorCall) {
+            if (fCurHwEnabled && fCursorCall && !fStopping && !fInS3 && !fInReset) {
+                thread_call_enter(fCursorCall);
+            }
             return kIOReturnUnsupported;
         }
 
-        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorLock);
-        fCurX       = x;
-        fCurY       = y;
-        fCurVisible = visible;
-        hwCursorProgramLocked();
-        IOSimpleLockUnlockEnableInterrupt(fCursorLock, st);
+        /* 1.2.30: NEVER perform PCIe BAR2 MMIO inside IOSimpleLockLockDisableInterrupt (IF=0).
+         * Record target cursor state in RAM (~10ns) and offload register writes to fCursorCall (IF=1,
+         * fHwMmioLock), matching NVRMFB (nvrm-fb.cpp:696-705,2953-2965) so a slow BAR2 transaction can
+         * never stall pmap_flush_tlbs IPIs or trigger an NMIPI timeout panic. */
+        IOInterruptState st = IOSimpleLockLockDisableInterrupt(fCursorStateLock);
+        const bool changed = (!fCurStateValid || x != fCurX || y != fCurY || visible != fCurVisible);
+        fCurX          = x;
+        fCurY          = y;
+        fCurVisible    = visible;
+        fCurStateValid = true;
+        if (changed) fCurStateSeq++;
+        IOSimpleLockUnlockEnableInterrupt(fCursorStateLock, st);
+
+        const bool needApply = changed || (visible && !fCurHwEnabled) || (!visible && fCurHwEnabled);
+        if (!fStopping && !fInS3 && !fInReset && needApply) {
+            thread_call_enter(fCursorCall);
+        }
 
         OSAddAtomic64(1, &gCntHwCursorMoves);
         return kIOReturnSuccess;
@@ -3653,6 +4011,10 @@ public:
             handleFaultOffline();
             return kIOReturnSuccess;
         }
+        if (fn && fn->isEqualTo(LS_GOPFB_RESET_QUIESCE_FN)) {
+            handleResetQuiesce(p1 != nullptr);
+            return kIOReturnSuccess;
+        }
         return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
     }
 };
@@ -3889,4 +4251,26 @@ static int lsgopfb_sysctl_underflow_clear SYSCTL_HANDLER_ARGS {
     LsGopFB *root = gHead0Fb;
     if (!root) return ENODEV;
     return root->clearDhiUnderflow(val);
+}
+
+static int lsgopfb_sysctl_dp_link SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    LsDdmLinkTelemetry ports[LS_DDM_MAX_PORTS];
+    LsGopFB *root = gHead0Fb;
+    bool ok = (root != nullptr) && root->readLinkTelemetry(ports);
+    char buf[1024];
+    size_t len = ls_ddm_format_dp_link(ok ? ports : nullptr, buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, len + 1u);
+}
+
+static int lsgopfb_sysctl_dpcd_dsc SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    LsDdmLinkTelemetry ports[LS_DDM_MAX_PORTS];
+    LsGopFB *root = gHead0Fb;
+    bool ok = (root != nullptr) && root->readLinkTelemetry(ports);
+    char buf[1536];
+    size_t len = ls_ddm_format_dpcd_dsc(ok ? ports : nullptr, buf, sizeof(buf));
+    return SYSCTL_OUT(req, buf, len + 1u);
 }

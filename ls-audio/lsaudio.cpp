@@ -1,5 +1,5 @@
 /*
- * LsAudio v1.0.4 - Native macOS 15 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
+ * LsAudio v1.0.7 - Native macOS 15/26 Intel HDA Audio Driver for Lisuan 7G100 (PCI 4c54:5010).
  *
  * Architecture:
  *   - Pure standalone IOAudioDevice + IOAudioEngine kext linking ONLY Apple public KPIs
@@ -51,6 +51,7 @@
 #include <libkern/version.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/kmod.h>
 #include <sys/sysctl.h>
 
@@ -59,7 +60,7 @@
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.5", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAudio, "1.0.7", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -75,8 +76,11 @@ static int    gLsAudioMsi      = -1;
 static int    gLsAudioLpib     = 0;
 static SInt64 gLsAudioIrqCnt   = 0;
 static SInt64 gLsAudioTimerCnt   = 0;
-static SInt64 gLsAudioStarts     = 0;
-static SInt64 gLsAudioRecoveries = 0;
+static SInt64 gLsAudioStarts        = 0;
+static SInt64 gLsAudioRecoveries    = 0;
+static int    gLsAudioDrmBound      = 0;
+static SInt64 gLsAudioResetQuiesces = 0;
+static SInt64 gLsAudioMmioAborts    = 0;
 
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_gcap, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAudioGcap, 0, "Lisuan 7G100 HDA GCAP register (0x00)");
@@ -104,6 +108,12 @@ SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_starts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLF
             &gLsAudioStarts, "Total LsAudioEngine playback start count");
 SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_recoveries, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
             &gLsAudioRecoveries, "Total LsAudio runtime MSI/DMA stall self-recoveries");
+SYSCTL_INT(_debug, OID_AUTO, lsaudio_drm_bound, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+           &gLsAudioDrmBound, 0, "1 when LsAudioDevice is bound to LsDRMDevice GPU soft-reset quiesce sink");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_reset_quiesces, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAudioResetQuiesces, "Number of GPU soft-reset HDA MMIO quiesce cycles coordinated with LsDRM");
+SYSCTL_QUAD(_debug, OID_AUTO, lsaudio_mmio_aborts, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            &gLsAudioMmioAborts, "Number of HDA MMIO reads aborted safely on PCIe 0xFFFF/0xFFFFFFFF timeout values");
 SYSCTL_INT(_debug, OID_AUTO, lsaudio_verbose, CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
            &gLsAudioVerbose, 0, "LsAudio verbose kernel logging (0=errors/warnings only default, 1=full; -lsverbose sets 1 at boot)");
 
@@ -168,6 +178,7 @@ class LsAudioEngine : public IOAudioEngine {
     volatile SInt32           fMuted       = 0;
     volatile bool             fRunning     = false;
     uint32_t                  fLastPollFrame = 0u;
+    volatile uint32_t         fLastSampleFrame = 0u; /* 1.0.6: cached frame returned during GPU soft-reset (zero MMIO) */
     uint64_t                  fIrqCountAtStart = 0u;
     bool                      fIrqSeenWhileRunning = false;
     bool                      fWdArmed = false;
@@ -300,6 +311,7 @@ class LsAudioDevice : public IOAudioDevice {
     LsAudioEngine                *fEngines[kMaxPins]    = {};
     uint32_t                      fRouteCount           = 0;
     uint32_t                      fBootPollTicks        = 0;
+    uint32_t                      fHotplugVerbFails     = 0; /* 1.0.7 consecutive GET_PIN_SENSE verb timeouts */
     bool                          fExposeAllPins        = false;
     volatile uint32_t             fPendingIrqMask       = 0;
     AbsoluteTime                  fPendingIrqTs[kMaxPins] = {};
@@ -308,6 +320,14 @@ class LsAudioDevice : public IOAudioDevice {
     volatile bool                 fStopping        = false;
     volatile bool                 fInS3            = false;
     volatile bool                 fNeedsWakeReinit = false;
+    /* 1.0.6 GPU soft-reset / fault-offline HDA MMIO quiesce & Dekker in-flight drain barrier */
+    volatile bool                 fInReset         = false;
+    volatile bool                 fFaultOffline    = false;
+    volatile SInt32               fActiveMmioOps   = 0;
+    volatile SInt32               fResetRestartPending = 0;
+    IOLock                       *fDrmBindLock     = nullptr;
+    IOService                    *fDrmService      = nullptr;
+    thread_call_t                 fResetRecoverCall = nullptr;
     bool                          fIntDisabledForS3 = false;
     uint32_t                      fWakeRetryTicks  = 0;
     IOReturn                      fLastWakeDrmRc   = kIOReturnSuccess;
@@ -317,6 +337,34 @@ class LsAudioDevice : public IOAudioDevice {
     uint32_t                      fS3PmOff         = 0;
     uint32_t                      fS3Bar0Lo        = 0;
     uint32_t                      fS3Bar0Hi        = 0;
+
+    bool mmioBlocked() const {
+        return !fMmio || fStopping || fInS3 || fInReset || fFaultOffline;
+    }
+
+    /* 1.0.6 Dekker-fenced in-flight MMIO gate: safe from primary HW IRQ (interruptFilter),
+     * CoreAudio RT (getCurrentSampleFrame), IOWorkLoop timers, and sendVerb. */
+    struct MmioGuard {
+        LsAudioDevice *dev;
+        bool           active;
+        explicit MmioGuard(LsAudioDevice *d) : dev(d), active(false) {
+            if (!d || d->mmioBlocked()) return;
+            OSIncrementAtomic(&d->fActiveMmioOps);
+            __sync_synchronize();
+            if (d->mmioBlocked()) {
+                OSDecrementAtomic(&d->fActiveMmioOps);
+                return;
+            }
+            active = true;
+        }
+        ~MmioGuard() {
+            if (active && dev) {
+                __sync_synchronize();
+                OSDecrementAtomic(&dev->fActiveMmioOps);
+            }
+        }
+        explicit operator bool() const { return active; }
+    };
 
     uint8_t mmioR8(uint32_t off) const {
         return *(volatile const uint8_t *)(fMmio + off);
@@ -340,16 +388,21 @@ class LsAudioDevice : public IOAudioDevice {
     bool sendVerbImmediateLocked(uint32_t cmd, uint32_t *respOut) {
         /* Clear any stale IRV and wait for ICB == 0 */
         for (int i = 0; i < 1000; i++) {
+            if (mmioBlocked()) return false;
             uint16_t ics = mmioR16(HDA_REG_ICS);
+            if (ics == 0xFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
             if (!(ics & HDA_ICS_ICB)) break;
             IODelay(10);
         }
+        if (mmioBlocked()) return false;
         mmioW16(HDA_REG_ICS, HDA_ICS_IRV);
         mmioW32(HDA_REG_ICW, cmd);
         mmioW16(HDA_REG_ICS, HDA_ICS_ICB);
 
         for (int i = 0; i < 2000; i++) {
+            if (mmioBlocked()) return false;
             uint16_t ics = mmioR16(HDA_REG_ICS);
+            if (ics == 0xFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
             if (!(ics & HDA_ICS_ICB) && (ics & HDA_ICS_IRV)) {
                 uint32_t r = mmioR32(HDA_REG_IRR);
                 mmioW16(HDA_REG_ICS, HDA_ICS_IRV);
@@ -362,11 +415,13 @@ class LsAudioDevice : public IOAudioDevice {
     }
 
     bool sendVerbCorbLocked(uint32_t cmd, uint32_t *respOut) {
-        if (!fUseCorbRirb || !fCorb || !fRirb || fCorbEntries == 0u || fRirbEntries == 0u) {
+        if (mmioBlocked() || !fUseCorbRirb || !fCorb || !fRirb || fCorbEntries == 0u || fRirbEntries == 0u) {
             return false;
         }
         /* Sync RIRB RP before issuing verb to drain any unsolicited events */
-        uint16_t wp0 = mmioR16(HDA_REG_RIRBWP) & 0xFFu;
+        uint16_t wpRaw0 = mmioR16(HDA_REG_RIRBWP);
+        if (wpRaw0 == 0xFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
+        uint16_t wp0 = wpRaw0 & 0xFFu;
         fRirbRp = (uint16_t)(wp0 % fRirbEntries);
 
         fCorbWp = (uint16_t)((fCorbWp + 1u) % fCorbEntries);
@@ -375,7 +430,10 @@ class LsAudioDevice : public IOAudioDevice {
         mmioW16(HDA_REG_CORBWP, fCorbWp);
 
         for (int i = 0; i < 500; i++) {
-            uint16_t wp = (uint16_t)((mmioR16(HDA_REG_RIRBWP) & 0xFFu) % fRirbEntries);
+            if (mmioBlocked()) return false;
+            uint16_t wpRaw = mmioR16(HDA_REG_RIRBWP);
+            if (wpRaw == 0xFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
+            uint16_t wp = (uint16_t)((wpRaw & 0xFFu) % fRirbEntries);
             while (fRirbRp != wp) {
                 fRirbRp = (uint16_t)((fRirbRp + 1u) % fRirbEntries);
                 __asm__ __volatile__("lfence" ::: "memory");
@@ -394,14 +452,19 @@ class LsAudioDevice : public IOAudioDevice {
 
 public:
     bool sendVerb(uint32_t cmd, uint32_t *respOut = nullptr) {
-        if (!fMmio || !fVerbLock) return false;
+        if (!fMmio || !fVerbLock || mmioBlocked()) return false;
         IOLockLock(fVerbLock);
         bool ok = false;
-        if (fUseCorbRirb) {
-            ok = sendVerbCorbLocked(cmd, respOut);
-        }
-        if (!ok) {
-            ok = sendVerbImmediateLocked(cmd, respOut);
+        {
+            MmioGuard mg(this);
+            if (mg) {
+                if (fUseCorbRirb) {
+                    ok = sendVerbCorbLocked(cmd, respOut);
+                }
+                if (!ok && !mmioBlocked()) {
+                    ok = sendVerbImmediateLocked(cmd, respOut);
+                }
+            }
         }
         IOLockUnlock(fVerbLock);
         return ok;
@@ -814,7 +877,7 @@ private:
      * (matching AppleGFXHDA behavior; -lsaudioallpins forces all 4 pins permanently published).
      * Returns true if a monitor name changed and needs a fast 500ms re-publish after async terminate. */
     bool syncHotplugEngines() {
-        if (fStopping) return false;
+        if (fStopping || mmioBlocked()) return false;
 
         bool newPresent[kMaxPins] = {};
         uint8_t newIsDp[kMaxPins] = {};
@@ -822,9 +885,24 @@ private:
         int eldMask = 0;
 
         for (uint32_t i = 0u; i < fRouteCount; i++) {
+            if (mmioBlocked()) return false;
             LsPinRoute &r = fRoutes[i];
             uint32_t sense = 0u;
-            if (!sendVerb12(r.cad, r.pinNid, HDA_VERB_GET_PIN_SENSE, 0u, &sense)) continue;
+            if (!sendVerb12(r.cad, r.pinNid, HDA_VERB_GET_PIN_SENSE, 0u, &sense)) {
+                if (mmioBlocked()) return false;
+                /* 1.0.7 Transient CORB/codec timeout (e.g. immediately after GPU soft-reset):
+                 * keep prior monitor presence untouched so DP/HDMI audio devices are never
+                 * spuriously unpublished; escalate to recoverControllerRuntime() after 3 misses. */
+                if (lsaudio_hotplug_on_verb_timeout(&fHotplugVerbFails, 3u)) {
+                    LSAUD_LOG("hotplug GET_PIN_SENSE timed out 3x on pin[%u] -> recovering HDA controller",
+                              (unsigned)i);
+                    recoverControllerRuntime();
+                } else {
+                    LSAUD_DBG("hotplug GET_PIN_SENSE timeout on pin[%u] (miss=%u) -> preserving published state",
+                              (unsigned)i, (unsigned)fHotplugVerbFails);
+                }
+                return true; /* fast 500ms retry */
+            }
             const bool pd   = ((sense & (1u << 31)) != 0u);
             const bool eldv = ((sense & (1u << 30)) != 0u);
             if (!pd || !eldv) continue;
@@ -837,8 +915,14 @@ private:
             if (readPinEld(r.cad, r.pinNid, &eld) && eld.valid) {
                 newIsDp[i] = (eld.conn_type == 1u) ? 1u : 0u;
                 strlcpy(newEldName[i], eld.monitor_name, sizeof(newEldName[i]));
+            } else if (mmioBlocked()) {
+                return false;
+            } else if (r.eldPresent && r.eldName[0]) {
+                strlcpy(newEldName[i], r.eldName, sizeof(newEldName[i]));
             }
         }
+        if (mmioBlocked()) return false;
+        fHotplugVerbFails = 0u;
         gLsAudioEldMask = eldMask;
 
         /* Update route metadata first so duplicate-name disambiguation sees all connected monitors */
@@ -887,25 +971,32 @@ private:
     static bool interruptFilter(OSObject *owner, IOFilterInterruptEventSource *src) {
         (void)src;
         LsAudioDevice *me = (LsAudioDevice *)owner;
-        if (!me || me->fStopping || me->fInS3 || me->fNeedsWakeReinit || !me->fMmio) return false;
+        if (!me || me->fNeedsWakeReinit) return false;
+        MmioGuard mg(me);
+        if (!mg) return false;
 
-        /* 1.0.5 Edge-triggered MSI drain loop (HDA Spec §4.5.2): loop up to 4 passes until INTSTS.GIS
+        /* 1.0.5/1.0.6 Edge-triggered MSI drain loop (HDA Spec §4.5.2): loop up to 4 passes until INTSTS.GIS
          * reads 0 (which also flushes posted MMIO W1C writes) so a concurrent status bit can never
-         * leave GIS latched at 1 and silence future PCIe MSI rising edges. */
+         * leave GIS latched at 1 and silence future PCIe MSI rising edges. Bail on 0xFFFFFFFF or fInReset. */
         bool wakeWorkLoop = false;
         for (int pass = 0; pass < 4; pass++) {
+            if (me->mmioBlocked()) break;
             uint32_t intsts = me->mmioR32(HDA_REG_INTSTS);
+            if (intsts == 0xFFFFFFFFu) {
+                OSAddAtomic64(1, &gLsAudioMmioAborts);
+                break;
+            }
             if ((intsts & HDA_INTSTS_GIS) == 0u) break;
 
             bool clearedAny = false;
             if (intsts & HDA_INTSTS_CIS) {
                 uint8_t rsts = me->mmioR8(HDA_REG_RIRBSTS);
-                if (rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS)) {
+                if (rsts != 0xFFu && (rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS))) {
                     me->mmioW8(HDA_REG_RIRBSTS, rsts & (HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS));
                     clearedAny = true;
                 }
                 uint16_t ssts = me->mmioR16(HDA_REG_STATESTS);
-                if (ssts) {
+                if (ssts != 0xFFFFu && ssts) {
                     me->mmioW16(HDA_REG_STATESTS, ssts);
                     clearedAny = true;
                 }
@@ -916,6 +1007,10 @@ private:
                 if ((intsts & (1u << sdIdx)) == 0u) continue;
                 const uint32_t base = HDA_SD_BASE(sdIdx);
                 uint8_t sdsts = me->mmioR8(base + HDA_SD_STS);
+                if (sdsts == 0xFFu) {
+                    OSAddAtomic64(1, &gLsAudioMmioAborts);
+                    break;
+                }
                 if (sdsts & HDA_SD_STS_W1C_MASK) {
                     me->mmioW8(base + HDA_SD_STS, sdsts & HDA_SD_STS_W1C_MASK);
                     clearedAny = true;
@@ -1017,8 +1112,9 @@ private:
         }
 
         __atomic_store_n(&fPendingIrqMask, 0u, __ATOMIC_RELEASE);
-        fNeedsWakeReinit = false;
-        fBootPollTicks   = 0u;
+        fNeedsWakeReinit  = false;
+        fBootPollTicks    = 0u;
+        fHotplugVerbFails = 0u;
 
         /* 5. Re-enable OS MSI interrupt source so IOPCIFamily reprograms HDAU PCIe MSI cap */
         if (fIntSrc && fIntDisabledForS3) {
@@ -1031,25 +1127,32 @@ private:
         return true;
     }
 
-    /* 1.0.5 Runtime controller recovery (invoked on IOWorkLoop by LsAudioEngine watchdog when a running
-     * stream's HDA DMA LPIB remains frozen after a GPU soft-reset or controller fault). */
+    /* 1.0.5/1.0.6 Runtime controller recovery (invoked on IOWorkLoop by LsAudioEngine watchdog or
+     * post-GPU-soft-reset worker when HDA DMA LPIB freezes after a GPU soft-reset). */
     bool recoverControllerRuntime() {
-        if (fStopping || fInS3 || fNeedsWakeReinit || !fPci || !fMmio) return false;
+        if (mmioBlocked() || fNeedsWakeReinit || !fPci) return false;
         fPci->setMemoryEnable(true);
         fPci->setBusMasterEnable(true);
         if (fIntSrc) fIntSrc->disable();
-        bool ok = resetController();
-        if (ok && fRouteCount > 0u && fCodecAddr != 0xFFu) {
+        bool ok = false;
+        {
+            MmioGuard mg(this);
+            if (mg) {
+                ok = resetController();
+            }
+        }
+        if (ok && !mmioBlocked() && fRouteCount > 0u && fCodecAddr != 0xFFu) {
             sendVerb12(fCodecAddr, fRoutes[0].afgNid, HDA_VERB_SET_POWER_STATE, 0x00u);
             IODelay(500);
         }
         __atomic_store_n(&fPendingIrqMask, 0u, __ATOMIC_RELEASE);
-        if (fIntSrc) fIntSrc->enable();
+        if (fIntSrc && !fStopping && !fInS3 && !fFaultOffline) fIntSrc->enable();
         if (!ok) {
             LSAUD_LOG("WARNING: runtime HDA controller recovery failed (gcap=0x%04x)", (unsigned)fGcap);
             return false;
         }
         for (uint32_t i = 0u; i < fRouteCount; i++) {
+            if (mmioBlocked()) break;
             if (fEngines[i] && fEngines[i]->fRunning) {
                 fEngines[i]->programAndStartHw(false);
                 fEngines[i]->takeTimeStamp(false);
@@ -1060,11 +1163,134 @@ private:
         return true;
     }
 
+    /* 1.0.6 Bind to LsDRMDevice to receive GPU soft-reset quiesce & fault-offline notifications. */
+    void tryBindDrmAudioSink() {
+        if (fStopping || fDrmService || !fDrmBindLock) return;
+        OSDictionary *match = IOService::serviceMatching("LsDRMDevice");
+        if (!match) return;
+        IOService *drm = IOService::copyMatchingService(match);
+        match->release();
+        if (!drm) return;
+        IOReturn r = drm->callPlatformFunction(LS_DRM_REG_AUDIO_SINK_FN, false, (void *)this, nullptr, nullptr, nullptr);
+        if (r == kIOReturnSuccess) {
+            IOLockLock(fDrmBindLock);
+            if (!fStopping && !fDrmService) {
+                fDrmService      = drm;
+                gLsAudioDrmBound = 1;
+                drm              = nullptr;
+            }
+            IOLockUnlock(fDrmBindLock);
+            if (!drm) {
+                LSAUD_DBG("bound GPU soft-reset quiesce sink to LsDRMDevice");
+                return;
+            }
+            /* Lost race with stop() or concurrent bind: unregister before releasing */
+            drm->callPlatformFunction(LS_DRM_REG_AUDIO_SINK_FN, false, nullptr, nullptr, nullptr, nullptr);
+        }
+        drm->release();
+    }
+
+    void unbindDrmAudioSink() {
+        IOService *drm = nullptr;
+        if (fDrmBindLock) {
+            IOLockLock(fDrmBindLock);
+            drm         = fDrmService;
+            fDrmService = nullptr;
+            IOLockUnlock(fDrmBindLock);
+        } else {
+            drm         = fDrmService;
+            fDrmService = nullptr;
+        }
+        gLsAudioDrmBound = 0;
+        if (!drm) return;
+        drm->callPlatformFunction(LS_DRM_REG_AUDIO_SINK_FN, false, nullptr, nullptr, nullptr, nullptr);
+        drm->release();
+    }
+
+    static IOReturn resetRecoverWorkLoopAction(OSObject *owner, void *, void *, void *, void *) {
+        LsAudioDevice *me = OSDynamicCast(LsAudioDevice, owner);
+        if (!me || me->mmioBlocked() || me->fNeedsWakeReinit) return kIOReturnSuccess;
+        if (!OSCompareAndSwap(1, 0, &me->fResetRestartPending)) return kIOReturnSuccess;
+
+        /* Re-arm active HDA streams immediately after GPU soft-reset so playback resumes in <5ms
+         * instead of waiting ~600ms for the L2A watchdog to detect frozen LPIB. */
+        bool anyRunning = false;
+        for (uint32_t i = 0u; i < me->fRouteCount; i++) {
+            if (me->fEngines[i] && me->fEngines[i]->fRunning) {
+                anyRunning = true;
+                me->fEngines[i]->programAndStartHw(false);
+                me->fEngines[i]->takeTimeStamp(false);
+                me->fEngines[i]->fWdStallTicks = 0u;
+                me->fEngines[i]->fWdLastIrqCnt = (uint64_t)gLsAudioIrqCnt;
+            }
+        }
+        if (anyRunning) {
+            OSAddAtomic64(1, &gLsAudioRecoveries);
+            LSAUD_DBG("post-GPU-reset fast audio stream restart complete");
+        }
+        return kIOReturnSuccess;
+    }
+
+    static void resetRecoverFire(thread_call_param_t p0, thread_call_param_t) {
+        LsAudioDevice *me = (LsAudioDevice *)p0;
+        if (!me || me->fStopping || me->fInS3 || me->fInReset || me->fFaultOffline) return;
+        if (IOWorkLoop *wl = me->getWorkLoop()) {
+            wl->runAction(&LsAudioDevice::resetRecoverWorkLoopAction, me);
+        }
+    }
+
+    void handleResetQuiesce(bool enter) {
+        if (enter) {
+            OSAddAtomic64(1, &gLsAudioResetQuiesces);
+            fInReset = true;
+            __sync_synchronize();
+            /* Drain every in-flight 01:00.1 HDA MMIO read (backupTimer, getCurrentSampleFrame,
+             * interruptFilter, sendVerb, eldRefresh) before LsDRM pulses ls_gf_reset_hw(). */
+            for (int w = 0; w < 2000 && OSAddAtomic(0, &fActiveMmioOps) > 0; w++) {
+                IODelay(50);
+            }
+        } else {
+            fInReset = false;
+            __sync_synchronize();
+            if (fStopping || fInS3 || fFaultOffline || fNeedsWakeReinit) return;
+            bool anyRunning = false;
+            for (uint32_t i = 0u; i < fRouteCount; i++) {
+                if (fEngines[i] && fEngines[i]->fRunning) {
+                    anyRunning = true;
+                    break;
+                }
+            }
+            if (anyRunning && fResetRecoverCall) {
+                OSCompareAndSwap(0, 1, &fResetRestartPending);
+                thread_call_enter(fResetRecoverCall);
+            }
+        }
+    }
+
+    void handleFaultOffline() {
+        LSAUD_LOG("received LsAudioFaultOffline from LsDRM -> halting all HDA MMIO");
+        fFaultOffline = true;
+        __sync_synchronize();
+        for (int w = 0; w < 2000 && OSAddAtomic(0, &fActiveMmioOps) > 0; w++) {
+            IODelay(50);
+        }
+    }
+
     /* Periodic hotplug poller: 1 Hz during first 20s after boot/wake (catches LsGopFB ELD writes),
      * then 2s steady-state to publish newly plugged monitors and unpublish unplugged ones. */
     static void eldRefreshFired(OSObject *owner, IOTimerEventSource *sender) {
         LsAudioDevice *me = OSDynamicCast(LsAudioDevice, owner);
-        if (!me || me->fStopping || me->fInS3) return;
+        if (!me || me->fStopping || me->fInS3 || me->fFaultOffline) return;
+
+        if (!me->fDrmService) {
+            me->tryBindDrmAudioSink();
+        }
+        if (me->fInReset) {
+            if (!me->fStopping && !me->fInS3 && !me->fFaultOffline && sender) {
+                sender->setTimeoutMS(200u);
+            }
+            return;
+        }
 
         if (me->fNeedsWakeReinit) {
             if (!me->performDeferredWakeReinit()) {
@@ -1137,6 +1363,9 @@ private:
         sysctl_register_oid(&sysctl__debug_lsaudio_timer_cnt);
         sysctl_register_oid(&sysctl__debug_lsaudio_starts);
         sysctl_register_oid(&sysctl__debug_lsaudio_recoveries);
+        sysctl_register_oid(&sysctl__debug_lsaudio_drm_bound);
+        sysctl_register_oid(&sysctl__debug_lsaudio_reset_quiesces);
+        sysctl_register_oid(&sysctl__debug_lsaudio_mmio_aborts);
         sysctl_register_oid(&sysctl__debug_lsaudio_verbose);
         fSysctlInstalled = true;
     }
@@ -1156,6 +1385,9 @@ private:
         sysctl_unregister_oid(&sysctl__debug_lsaudio_timer_cnt);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_starts);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_recoveries);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_drm_bound);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_reset_quiesces);
+        sysctl_unregister_oid(&sysctl__debug_lsaudio_mmio_aborts);
         sysctl_unregister_oid(&sysctl__debug_lsaudio_verbose);
         fSysctlInstalled = false;
     }
@@ -1183,8 +1415,10 @@ public:
         fPci = OSDynamicCast(IOPCIDevice, provider);
         if (!fPci) return false;
 
-        fVerbLock = IOLockAlloc();
-        if (!fVerbLock) return false;
+        fVerbLock    = IOLockAlloc();
+        fDrmBindLock = IOLockAlloc();
+        fResetRecoverCall = thread_call_allocate(resetRecoverFire, this);
+        if (!fVerbLock || !fDrmBindLock) return false;
 
         fPci->setMemoryEnable(true);
         fPci->setBusMasterEnable(true);
@@ -1242,10 +1476,23 @@ public:
         }
 
         registerSysctls();
-        LSAUD_DBG("v1.0.5 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d)",
+        tryBindDrmAudioSink();
+        LSAUD_DBG("v1.0.7 ready: %u hardware DP pin(s), published=0x%x eld=0x%x (codec=0x%08x msi=%d allpins=%d drm_bound=%d)",
                   fRouteCount, (unsigned)gLsAudioPublished, (unsigned)gLsAudioEldMask,
-                  fCodecVendorId, gLsAudioMsi, fExposeAllPins ? 1 : 0);
+                  fCodecVendorId, gLsAudioMsi, fExposeAllPins ? 1 : 0, gLsAudioDrmBound);
         return true;
+    }
+
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+        if (fn && fn->isEqualTo(LS_AUDIO_RESET_QUIESCE_FN)) {
+            handleResetQuiesce(p1 != nullptr);
+            return kIOReturnSuccess;
+        }
+        if (fn && fn->isEqualTo(LS_AUDIO_FAULT_OFFLINE_FN)) {
+            handleFaultOffline();
+            return kIOReturnSuccess;
+        }
+        return IOAudioDevice::callPlatformFunction(fn, wait, p1, p2, p3, p4);
     }
 
     IOReturn performPowerStateChange(IOAudioDevicePowerState oldPowerState,
@@ -1293,6 +1540,13 @@ public:
 
     void stop(IOService *provider) override {
         fStopping = true;
+        __sync_synchronize();
+        unbindDrmAudioSink();
+        if (fResetRecoverCall) {
+            thread_call_cancel(fResetRecoverCall);
+            while (!thread_call_free(fResetRecoverCall)) { thread_call_cancel(fResetRecoverCall); IOSleep(5); }
+            fResetRecoverCall = nullptr;
+        }
         unregisterSysctls();
 
         IOWorkLoop *wl = getWorkLoop();
@@ -1306,7 +1560,7 @@ public:
             if (wl) wl->removeEventSource(fIntSrc);
             OSSafeReleaseNULL(fIntSrc);
         }
-        if (fMmio) {
+        if (fMmio && !fInReset && !fFaultOffline) {
             mmioW32(HDA_REG_INTCTL, 0u);
             mmioW8(HDA_REG_CORBCTL, 0u);
             mmioW8(HDA_REG_RIRBCTL, 0u);
@@ -1318,6 +1572,11 @@ public:
     }
 
     void free() override {
+        if (fResetRecoverCall) {
+            thread_call_cancel(fResetRecoverCall);
+            while (!thread_call_free(fResetRecoverCall)) { thread_call_cancel(fResetRecoverCall); IOSleep(5); }
+            fResetRecoverCall = nullptr;
+        }
         if (fRingDesc) {
             fRingDesc->complete();
             OSSafeReleaseNULL(fRingDesc);
@@ -1328,6 +1587,10 @@ public:
         fRirb     = nullptr;
         fMmio     = nullptr;
         OSSafeReleaseNULL(fMmioMap);
+        if (fDrmBindLock) {
+            IOLockFree(fDrmBindLock);
+            fDrmBindLock = nullptr;
+        }
         if (fVerbLock) {
             IOLockFree(fVerbLock);
             fVerbLock = nullptr;
@@ -1520,7 +1783,7 @@ IOReturn LsAudioEngine::performFormatChange(IOAudioStream *audioStream,
 }
 
 bool LsAudioEngine::programAndStartHw(bool zeroBuffer) {
-    if (!fDev || !fDev->fMmio || fDev->fInS3 || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return false;
+    if (!fDev || fDev->mmioBlocked() || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return false;
 
     const uint16_t sdFmt = lsaudio_encode_fmt(fSampleRate, fBitDepth, 2u);
     if (sdFmt == 0u) {
@@ -1534,24 +1797,38 @@ bool LsAudioEngine::programAndStartHw(bool zeroBuffer) {
 
     /* 1. Reset Output Stream Descriptor OSD[k] */
     const uint32_t sdBase = HDA_SD_BASE(fRoute.sdIdx);
-    fDev->mmioW32(sdBase + HDA_SD_CTL, 0u);
-    for (int i = 0; i < 200; i++) {
-        if (!(fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_RUN)) break;
-        IODelay(20);
+    {
+        LsAudioDevice::MmioGuard mg(fDev);
+        if (!mg) return false;
+        fDev->mmioW32(sdBase + HDA_SD_CTL, 0u);
+        for (int i = 0; i < 200; i++) {
+            if (fDev->mmioBlocked()) return false;
+            uint32_t v = fDev->mmioR32(sdBase + HDA_SD_CTL);
+            if (v == 0xFFFFFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
+            if (!(v & HDA_SD_CTL_RUN)) break;
+            IODelay(20);
+        }
+        fDev->mmioW32(sdBase + HDA_SD_CTL, HDA_SD_CTL_SRST);
+        for (int i = 0; i < 200; i++) {
+            if (fDev->mmioBlocked()) return false;
+            uint32_t v = fDev->mmioR32(sdBase + HDA_SD_CTL);
+            if (v == 0xFFFFFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
+            if (v & HDA_SD_CTL_SRST) break;
+            IODelay(20);
+        }
+        fDev->mmioW32(sdBase + HDA_SD_CTL, 0u);
+        for (int i = 0; i < 200; i++) {
+            if (fDev->mmioBlocked()) return false;
+            uint32_t v = fDev->mmioR32(sdBase + HDA_SD_CTL);
+            if (v == 0xFFFFFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
+            if (!(v & HDA_SD_CTL_SRST)) break;
+            IODelay(20);
+        }
+        fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
     }
-    fDev->mmioW32(sdBase + HDA_SD_CTL, HDA_SD_CTL_SRST);
-    for (int i = 0; i < 200; i++) {
-        if (fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_SRST) break;
-        IODelay(20);
-    }
-    fDev->mmioW32(sdBase + HDA_SD_CTL, 0u);
-    for (int i = 0; i < 200; i++) {
-        if (!(fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_SRST)) break;
-        IODelay(20);
-    }
-    fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
 
     /* 2. Program HDA Codec widgets: AFG/Converter/Pin power, routing, amp, format, ASP 8-slot map, Audio InfoFrame DIP */
+    if (fDev->mmioBlocked()) return false;
     const uint8_t cad = fRoute.cad;
     const uint8_t cvt = fRoute.cvtNid;
     const uint8_t pin = fRoute.pinNid;
@@ -1574,6 +1851,7 @@ bool LsAudioEngine::programAndStartHw(bool zeroBuffer) {
     /* Program all 8 ASP slots -> {ch0, ch1, ch0, ch1, ch0, ch1, ch0, ch1} = 0x01010101 in HAU_REG65
      * (satisfies standard HDA stereo + Lisuan 7G100 hau_asp_8ch quirk in disp_codec.c:242-249). */
     for (uint8_t slot = 0u; slot < 8u; slot++) {
+        if (fDev->mmioBlocked()) return false;
         uint8_t ch = slot & 1u;
         fDev->sendVerb12(cad, pin, HDA_VERB_SET_ASP_CHAN_MAP, (uint8_t)((ch << 4) | slot));
     }
@@ -1589,29 +1867,36 @@ bool LsAudioEngine::programAndStartHw(bool zeroBuffer) {
     fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_DISABLE);
     fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_INDEX, 0x00u);
     for (uint32_t i = 0u; i < dipLen; i++) {
+        if (fDev->mmioBlocked()) return false;
         fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_DATA, dip[i]);
     }
     fDev->sendVerb12(cad, pin, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_BEST);
 
     /* 3. Program OSD registers, clear stray status bits, re-arm GIE 0->1 (NO CIE — RIRB is polled!), and start DMA */
-    fDev->mmioW32(sdBase + HDA_SD_CBL, cbl);
-    fDev->mmioW16(sdBase + HDA_SD_LVI, (uint16_t)(kBdlCount - 1u));
-    fDev->mmioW16(sdBase + HDA_SD_FMT, sdFmt);
-    fDev->mmioW32(sdBase + HDA_SD_BDPL, (uint32_t)(fBdlPhys & 0xFFFFFFFFULL));
-    fDev->mmioW32(sdBase + HDA_SD_BDPU, (uint32_t)(fBdlPhys >> 32));
-    fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
-    fDev->mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
-    uint16_t ssts = fDev->mmioR16(HDA_REG_STATESTS);
-    if (ssts) fDev->mmioW16(HDA_REG_STATESTS, ssts);
+    {
+        LsAudioDevice::MmioGuard mg(fDev);
+        if (!mg) return false;
+        fDev->mmioW32(sdBase + HDA_SD_CBL, cbl);
+        fDev->mmioW16(sdBase + HDA_SD_LVI, (uint16_t)(kBdlCount - 1u));
+        fDev->mmioW16(sdBase + HDA_SD_FMT, sdFmt);
+        fDev->mmioW32(sdBase + HDA_SD_BDPL, (uint32_t)(fBdlPhys & 0xFFFFFFFFULL));
+        fDev->mmioW32(sdBase + HDA_SD_BDPU, (uint32_t)(fBdlPhys >> 32));
+        fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+        fDev->mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
+        uint16_t ssts = fDev->mmioR16(HDA_REG_STATESTS);
+        if (ssts != 0xFFFFu && ssts) fDev->mmioW16(HDA_REG_STATESTS, ssts);
 
-    uint32_t intctl = (fDev->mmioR32(HDA_REG_INTCTL) & ~HDA_INTCTL_CIE) | (1u << fRoute.sdIdx);
-    fDev->mmioW32(HDA_REG_INTCTL, intctl & ~HDA_INTCTL_GIE);
-    (void)fDev->mmioR32(HDA_REG_INTCTL);
-    fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE);
+        uint32_t rawIntctl = fDev->mmioR32(HDA_REG_INTCTL);
+        if (rawIntctl == 0xFFFFFFFFu) { OSAddAtomic64(1, &gLsAudioMmioAborts); return false; }
+        uint32_t intctl = (rawIntctl & ~HDA_INTCTL_CIE) | (1u << fRoute.sdIdx);
+        fDev->mmioW32(HDA_REG_INTCTL, intctl & ~HDA_INTCTL_GIE);
+        (void)fDev->mmioR32(HDA_REG_INTCTL);
+        fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE);
 
-    const uint32_t ctl = ((uint32_t)fRoute.streamTag << HDA_SD_CTL_STRM_SHIFT) |
-                         HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN;
-    fDev->mmioW32(sdBase + HDA_SD_CTL, ctl);
+        const uint32_t ctl = ((uint32_t)fRoute.streamTag << HDA_SD_CTL_STRM_SHIFT) |
+                             HDA_SD_CTL_IOCE | HDA_SD_CTL_RUN;
+        fDev->mmioW32(sdBase + HDA_SD_CTL, ctl);
+    }
 
     LSAUD_DBG("START route[%u] \"%s\": %uHz/%ubit/2ch fmt=0x%04x OSD=%u tag=%u cbl=%u dip=%s(%uB)",
               (unsigned)fRoute.pinIdx, fRoute.label, fSampleRate, fBitDepth,
@@ -1623,7 +1908,12 @@ bool LsAudioEngine::programAndStartHw(bool zeroBuffer) {
 void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender) {
     LsAudioEngine *me = OSDynamicCast(LsAudioEngine, owner);
     if (!me || !me->fRunning || !me->fDev || !me->fDev->fMmio ||
-        me->fDev->fStopping || me->fDev->fInS3 || me->fDev->fNeedsWakeReinit) {
+        me->fDev->fStopping || me->fDev->fInS3 || me->fDev->fNeedsWakeReinit || me->fDev->fFaultOffline) {
+        return;
+    }
+
+    if (me->fDev->fInReset) {
+        if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
         return;
     }
 
@@ -1641,11 +1931,27 @@ void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender
         return;
     }
 
-    /* Phase 2 (1.0.5): low-overhead 250 ms runtime watchdog while streaming (0 wakeups when idle).
-     * Detects lost MSI edges (LPIB advancing, IRQ stopped) or wedged HDA DMA (LPIB frozen, e.g. after GPU reset). */
+    /* Phase 2 (1.0.5/1.0.6): low-overhead 250 ms runtime watchdog while streaming (0 wakeups when idle).
+     * Wrapped in MmioGuard so LsDRM GPU soft-reset quiesces this timer before touching ls_gf_reset_hw(). */
     const uint32_t sdBase = HDA_SD_BASE(me->fRoute.sdIdx);
-    const uint32_t lpib   = me->fDev->mmioR32(sdBase + HDA_SD_LPIB);
+    uint32_t lpib = 0xFFFFFFFFu;
+    {
+        LsAudioDevice::MmioGuard mg(me->fDev);
+        if (!mg) {
+            if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+            return;
+        }
+        lpib = me->fDev->mmioR32(sdBase + HDA_SD_LPIB);
+    }
+    if (lpib == 0xFFFFFFFFu) {
+        OSAddAtomic64(1, &gLsAudioMmioAborts);
+        if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+        return;
+    }
     gLsAudioLpib = (int)lpib;
+    if (me->fFrameBytes > 0u) {
+        me->fLastSampleFrame = (uint32_t)((lpib / me->fFrameBytes) % kNumFrames);
+    }
 
     if (!me->fWdArmed) {
         me->fWdArmed        = true;
@@ -1672,17 +1978,34 @@ void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender
     /* Zero wrap IRQs in 250 ms (expected ~3 wraps/250 ms @ 48 kHz) */
     if (lpib != me->fWdLastLpib) {
         /* Level 1 recovery: DMA is running, only edge-triggered MSI stopped firing -> re-arm GIE 0->1 */
-        const uint8_t sdsts = me->fDev->mmioR8(sdBase + HDA_SD_STS);
-        const uint32_t intsts = me->fDev->mmioR32(HDA_REG_INTSTS);
-        me->fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
-        me->fDev->mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
-        uint16_t ssts = me->fDev->mmioR16(HDA_REG_STATESTS);
-        if (ssts) me->fDev->mmioW16(HDA_REG_STATESTS, ssts);
+        uint8_t sdsts = 0u;
+        uint32_t intsts = 0u;
+        {
+            LsAudioDevice::MmioGuard mg(me->fDev);
+            if (!mg) {
+                if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+                return;
+            }
+            sdsts  = me->fDev->mmioR8(sdBase + HDA_SD_STS);
+            intsts = me->fDev->mmioR32(HDA_REG_INTSTS);
+            if (intsts == 0xFFFFFFFFu) {
+                OSAddAtomic64(1, &gLsAudioMmioAborts);
+                if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+                return;
+            }
+            me->fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+            me->fDev->mmioW8(HDA_REG_RIRBSTS, HDA_RIRBSTS_INTFL | HDA_RIRBSTS_OIS);
+            uint16_t ssts = me->fDev->mmioR16(HDA_REG_STATESTS);
+            if (ssts != 0xFFFFu && ssts) me->fDev->mmioW16(HDA_REG_STATESTS, ssts);
 
-        uint32_t intctl = (me->fDev->mmioR32(HDA_REG_INTCTL) & ~HDA_INTCTL_CIE) | (1u << me->fRoute.sdIdx);
-        me->fDev->mmioW32(HDA_REG_INTCTL, intctl & ~HDA_INTCTL_GIE);
-        (void)me->fDev->mmioR32(HDA_REG_INTCTL);
-        me->fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE);
+            uint32_t rawIntctl = me->fDev->mmioR32(HDA_REG_INTCTL);
+            if (rawIntctl != 0xFFFFFFFFu) {
+                uint32_t intctl = (rawIntctl & ~HDA_INTCTL_CIE) | (1u << me->fRoute.sdIdx);
+                me->fDev->mmioW32(HDA_REG_INTCTL, intctl & ~HDA_INTCTL_GIE);
+                (void)me->fDev->mmioR32(HDA_REG_INTCTL);
+                me->fDev->mmioW32(HDA_REG_INTCTL, intctl | HDA_INTCTL_GIE);
+            }
+        }
 
         me->takeTimeStamp(true, nullptr);
         me->fWdLastLpib   = lpib;
@@ -1698,9 +2021,23 @@ void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender
     me->fWdStallTicks++;
     if (me->fWdStallTicks >= 2u) {
         me->fWdStallTicks = 0u;
-        const uint32_t sdctl  = me->fDev->mmioR32(sdBase + HDA_SD_CTL);
-        const uint8_t  sdsts  = me->fDev->mmioR8(sdBase + HDA_SD_STS);
-        const uint32_t intsts = me->fDev->mmioR32(HDA_REG_INTSTS);
+        uint32_t sdctl = 0u, intsts = 0u;
+        uint8_t sdsts = 0u;
+        {
+            LsAudioDevice::MmioGuard mg(me->fDev);
+            if (!mg) {
+                if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+                return;
+            }
+            sdctl  = me->fDev->mmioR32(sdBase + HDA_SD_CTL);
+            sdsts  = me->fDev->mmioR8(sdBase + HDA_SD_STS);
+            intsts = me->fDev->mmioR32(HDA_REG_INTSTS);
+        }
+        if (sdctl == 0xFFFFFFFFu || intsts == 0xFFFFFFFFu) {
+            OSAddAtomic64(1, &gLsAudioMmioAborts);
+            if (me->fRunning && sender) sender->setTimeoutMS(kWatchdogPollMs);
+            return;
+        }
         if (me->fWdStreamResets == 0u) {
             me->fWdStreamResets = 1u;
             OSAddAtomic64(1, &gLsAudioRecoveries);
@@ -1722,7 +2059,13 @@ void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender
             return;
         }
         me->fWdLastIrqCnt = (uint64_t)gLsAudioIrqCnt;
-        me->fWdLastLpib   = me->fDev->mmioR32(sdBase + HDA_SD_LPIB);
+        {
+            LsAudioDevice::MmioGuard mg(me->fDev);
+            if (mg) {
+                uint32_t afterLpib = me->fDev->mmioR32(sdBase + HDA_SD_LPIB);
+                if (afterLpib != 0xFFFFFFFFu) me->fWdLastLpib = afterLpib;
+            }
+        }
     }
 
     if (me->fRunning && sender) {
@@ -1731,10 +2074,11 @@ void LsAudioEngine::backupTimerFired(OSObject *owner, IOTimerEventSource *sender
 }
 
 IOReturn LsAudioEngine::performAudioEngineStart() {
-    if (!fDev || !fDev->fMmio || fDev->fInS3 || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
+    if (!fDev || fDev->mmioBlocked() || fDev->fNeedsWakeReinit || !fPcmVirt || !fBdlVirt) return kIOReturnNotReady;
 
     fRunning             = true;
     fLastPollFrame       = 0u;
+    fLastSampleFrame     = 0u;
     fIrqCountAtStart     = (uint64_t)gLsAudioIrqCnt;
     fIrqSeenWhileRunning = false;
     fWdArmed             = false;
@@ -1767,19 +2111,28 @@ IOReturn LsAudioEngine::performAudioEngineStop() {
     }
     gLsAudioActive &= ~(1 << fRoute.pinIdx);
 
-    if (fDev && fDev->fMmio) {
+    if (fDev && !fDev->mmioBlocked()) {
         const uint32_t sdBase = HDA_SD_BASE(fRoute.sdIdx);
-        uint32_t ctl = fDev->mmioR32(sdBase + HDA_SD_CTL);
-        fDev->mmioW32(sdBase + HDA_SD_CTL, ctl & ~(HDA_SD_CTL_RUN | HDA_SD_CTL_IOCE));
-        for (int i = 0; i < 200; i++) {
-            if (!(fDev->mmioR32(sdBase + HDA_SD_CTL) & HDA_SD_CTL_RUN)) break;
-            IODelay(20);
+        {
+            LsAudioDevice::MmioGuard mg(fDev);
+            if (mg) {
+                uint32_t ctl = fDev->mmioR32(sdBase + HDA_SD_CTL);
+                if (ctl != 0xFFFFFFFFu) {
+                    fDev->mmioW32(sdBase + HDA_SD_CTL, ctl & ~(HDA_SD_CTL_RUN | HDA_SD_CTL_IOCE));
+                    for (int i = 0; i < 200; i++) {
+                        if (fDev->mmioBlocked()) break;
+                        uint32_t v = fDev->mmioR32(sdBase + HDA_SD_CTL);
+                        if (v == 0xFFFFFFFFu || !(v & HDA_SD_CTL_RUN)) break;
+                        IODelay(20);
+                    }
+                    fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
+                }
+                uint32_t intctl = fDev->mmioR32(HDA_REG_INTCTL);
+                if (intctl != 0xFFFFFFFFu) {
+                    fDev->mmioW32(HDA_REG_INTCTL, intctl & ~(1u << fRoute.sdIdx));
+                }
+            }
         }
-        fDev->mmioW8(sdBase + HDA_SD_STS, HDA_SD_STS_W1C_MASK);
-
-        uint32_t intctl = fDev->mmioR32(HDA_REG_INTCTL);
-        fDev->mmioW32(HDA_REG_INTCTL, intctl & ~(1u << fRoute.sdIdx));
-
         fDev->sendVerb12(fRoute.cad, fRoute.cvtNid, HDA_VERB_SET_CHAN_STREAMID, 0x00u);
         fDev->sendVerb12(fRoute.cad, fRoute.pinNid, HDA_VERB_SET_DIP_XMIT, HDA_DIP_XMIT_DISABLE);
     }
@@ -1788,10 +2141,21 @@ IOReturn LsAudioEngine::performAudioEngineStop() {
 }
 
 UInt32 LsAudioEngine::getCurrentSampleFrame() {
-    if (!fDev || !fDev->fMmio || fFrameBytes == 0u) return 0u;
-    const uint32_t lpib = fDev->mmioR32(HDA_SD_BASE(fRoute.sdIdx) + HDA_SD_LPIB);
+    if (!fDev || fFrameBytes == 0u) return fLastSampleFrame;
+    uint32_t lpib = 0xFFFFFFFFu;
+    {
+        LsAudioDevice::MmioGuard mg(fDev);
+        if (!mg) return fLastSampleFrame;
+        lpib = fDev->mmioR32(HDA_SD_BASE(fRoute.sdIdx) + HDA_SD_LPIB);
+    }
+    if (lpib == 0xFFFFFFFFu) {
+        OSAddAtomic64(1, &gLsAudioMmioAborts);
+        return fLastSampleFrame;
+    }
     gLsAudioLpib = (int)lpib;
-    return (UInt32)((lpib / fFrameBytes) % kNumFrames);
+    const uint32_t frame = (uint32_t)((lpib / fFrameBytes) % kNumFrames);
+    fLastSampleFrame = frame;
+    return (UInt32)frame;
 }
 
 IOReturn LsAudioEngine::clipOutputSamples(const void *mixBuf, void *sampleBuf,

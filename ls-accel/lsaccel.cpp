@@ -109,8 +109,12 @@ static bool lsAccelLogGate(uint32_t *dropped) {
     } \
 } while (0)
 
-static constexpr uint16_t kLisuanVendor = 0x4c54u;
-static constexpr uint16_t kLisuan7G100  = 0x5006u;
+static constexpr uint16_t kLisuanVendor   = 0x4c54u;
+static constexpr uint16_t kLisuan7G100Min = 0x5000u;
+static constexpr uint16_t kLisuan7G100Max = 0x500eu;
+static inline bool isLisuan7G100DeviceId(uint16_t did) {
+    return did >= kLisuan7G100Min && did <= kLisuan7G100Max;
+}
 
 /* Shared scanout query & hardware flip ABI with LsGopFB.kext */
 #define LS_GOPFB_FN_SCANOUT   "LsGopFBScanout"
@@ -518,7 +522,7 @@ SYSCTL_INT(_debug, OID_AUTO, lsaccel_surface_gpu_wait_max_us, CTLFLAG_RD | CTLFL
 
 extern "C" kern_return_t _start(kmod_info_t *, void *);
 extern "C" kern_return_t _stop(kmod_info_t *, void *);
-extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.22", _start, _stop) }
+extern "C" { KMOD_EXPLICIT_DECL(com.lisuan.LsAccel, "1.1.23", _start, _stop) }
 extern "C" kern_return_t _start(kmod_info_t *, void *) { return KERN_SUCCESS; }
 extern "C" kern_return_t _stop(kmod_info_t *, void *)  { return KERN_SUCCESS; }
 
@@ -1689,7 +1693,7 @@ public:
         if (PE_parse_boot_argn("lsaccel", &on, sizeof on) && !on) return nullptr;
         uint16_t vid = pci->configRead16(kIOPCIConfigVendorID);
         uint16_t did = pci->configRead16(kIOPCIConfigDeviceID);
-        if (vid != kLisuanVendor || did != kLisuan7G100) return nullptr;
+        if (vid != kLisuanVendor || !isLisuan7G100DeviceId(did)) return nullptr;
         return IOGraphicsAccelerator2::probe(provider, score);
     }
 

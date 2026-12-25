@@ -1480,7 +1480,7 @@ static ls_vm *vm_get_or_alloc(ls_render_dev *d, uint64_t owner_id, uint8_t *idx_
             if (owner_id == d->cur_owner_id && d->cur_bsd_pid > 0) {
                 vm->bsd_pid = d->cur_bsd_pid;
                 copy_proc_name(vm->proc_name, d->cur_proc_name);
-                if (is_windowserver_name(vm->proc_name)) d->ws_owner_id = owner_id;
+                if (is_windowserver_name(vm->proc_name) && vm->banned < 2u) d->ws_owner_id = owner_id;
             }
             vm->pt_l0_vram_off = l0_off;
             vm->va_spans       = va_sp;
@@ -3986,7 +3986,7 @@ void ls_render_set_owner_proc(ls_render_dev *d, uint64_t owner_id, int32_t bsd_p
             if (!vm->proc_name[0] && proc_name && proc_name[0]) {
                 copy_proc_name(vm->proc_name, proc_name);
             }
-            if (is_windowserver_name(vm->proc_name)) d->ws_owner_id = owner_id;
+            if (is_windowserver_name(vm->proc_name) && vm->banned < 2u) d->ws_owner_id = owner_id;
         }
     }
 }
@@ -4437,11 +4437,30 @@ void ls_render_set_ban_config(ls_render_dev *d, int enabled, uint32_t threshold)
 }
 
 int ls_render_is_owner_banned(const ls_render_dev *d, uint64_t owner_id) {
-    if (!d || !d->ban_enabled || owner_id == 0ULL || owner_id == LS_BLIT_OWNER_ID) return 0;
-    if (d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) return 0;
+    if (!d || owner_id == 0ULL || owner_id == LS_BLIT_OWNER_ID) return 0;
     const ls_vm *vm = vm_find_const(d, owner_id, NULL);
     if (!vm || !vm->banned) return 0;
+    /* 1.3.67 Single-GPU reset-storm session eviction (banned >= 2): unconditionally reject this
+     * corrupted session (even WindowServer / when ban_enabled==0) with -EIO so it drops its broken
+     * VkDevice and respawns with a brand-new owner_id onto the still-online GPU & displays. */
+    if (vm->banned >= 2u) return 1;
+    if (!d->ban_enabled) return 0;
+    if (d->ws_owner_id != 0ULL && owner_id == d->ws_owner_id) return 0;
     if (is_windowserver_name(vm->proc_name)) return 0;
+    return 1;
+}
+
+int ls_render_force_ban_owner(ls_render_dev *d, uint64_t owner_id) {
+    if (!d || owner_id == 0ULL || owner_id == LS_BLIT_OWNER_ID) return 0;
+    ls_vm *vm = find_vm_by_owner(d, owner_id);
+    if (!vm) return 0;
+    if (vm->banned == 0u) {
+        d->banned_vms_total++;
+    }
+    vm->banned = 2u;
+    if (d->ws_owner_id == owner_id) {
+        d->ws_owner_id = 0ULL;
+    }
     return 1;
 }
 
@@ -5372,6 +5391,20 @@ int ls_render_recover_gpu_v2(ls_render_dev *d, int do_hw_reset, int ban_guilty,
                 head = g_core_ops.mmio_r32(d->ring0_mmio_head);
                 if (head == 0xffffffffu) break;
                 if (head >= expect_tail && head < LS_RING_SIZE) { alive = 1u; break; }
+            }
+            /* 1.3.72 Advancing-head grace window: if Ring0 head made forward progress (> 0)
+             * into init_buf [1..expect_tail-1] during the initial max_ms window (e.g. live
+             * 128/192 B while MHB/GL2 finishes post-fault drain), grant one extra max_ms window
+             * rather than cutting off an actively-recovering Ring0 and causing a cascading reset. */
+            if (!alive && head != 0xffffffffu && head > 0u && head < expect_tail) {
+                for (uint32_t ms = 0u; !alive && head != 0xffffffffu && ms < max_ms; ms++) {
+                    if (g_core_ops.msleep) g_core_ops.msleep(1u);
+                    else ls_reset_udelay(d, 1000u);
+                    elapsed_us += 1000u;
+                    head = g_core_ops.mmio_r32(d->ring0_mmio_head);
+                    if (head == 0xffffffffu) break;
+                    if (head >= expect_tail && head < LS_RING_SIZE) { alive = 1u; break; }
+                }
             }
         }
         diag.liveness_checked = 1u;

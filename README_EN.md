@@ -2,7 +2,7 @@
 
 **English** | [中文](README.md)
 
-> Full-stack open-source macOS 15 Sequoia / macOS 26 Tahoe (`x86_64`) GPU driver, Metal 3 / Metal 4 / Vulkan 1.3 rendering pipeline, VideoToolbox hardware video decode/encode engine, and native hardware monitor app for the **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`).
+> Full-stack open-source macOS 15 Sequoia / macOS 26 Tahoe (`x86_64`) GPU driver, Metal 3 / Metal 4 / Vulkan rendering pipeline, VideoToolbox hardware video decode/encode engine, and native hardware monitor app for the **Lisuan Tech LX 7G100 Series** (PCI `4c54:5000..500E`, verified on Founders Edition `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`).
 >
 > **Community Group (QQ)**: `1125744009`
 
@@ -12,7 +12,7 @@
 
 | Item | Verified Version |
 |---|---|
-| **GPU Model** | **Lisuan Tech LX 7G100 Founders Edition** (PCI `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`) |
+| **GPU Model** | **Lisuan Tech LX 7G100 Series** (15 SKUs `4c54:5000..500E` supported; verified on Founders Edition `4c54:5006`, 48 CU / 12 GiB GDDR6, FW `v2.7.2_80a8b7`) |
 | **Operating System** | **macOS 15.7.9 Sequoia** (Build `24G830`, `x86_64`) · **macOS 26.7.3 Tahoe** (Build `25G342`, `x86_64`) |
 | **Bootloader** | **OpenCore `1.0.8`** (`REL-108-2026-09-27`) |
 | **Xcode / SDK / KDK** | **Xcode `26.6`** (`17F113`) · **macOS SDK `26.5`** (`25F70`) · **Apple Clang `21.0.0`** · **`KDK_15.7.9_24G830.kdk`** / **`KDK_26.7.3_25G342.kdk`** (also builds on Xcode 16.4 / macOS 15.5 SDK in CI) |
@@ -26,9 +26,9 @@
 > Concise capability overview; for full engineering details, silicon benchmarks, and troubleshooting notes, see [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) and [macOS 26优化待办.md](macOS%2026优化待办.md) (Chinese).
 
 ### Display Output
-- ✅ **Single/Dual-GPU Mixed-Refresh Displays & Non-GOP Hot-Plug / Flicker-Free DPMS** (`LsGopFB 1.2.29` / `LsAccel 1.1.22`): Standalone single-GPU boot as well as dual-GPU cold DPE bringup when booting on another GPU (e.g. AMD) and later moving a monitor onto 7G100 (`-lsnogopoff`); supports extended **4K@120Hz (HBR3 + DSC) + 2K@60Hz**, idle Head 0/1 hot-plug, Display Sleep HPD wake, and `1.2.27` separation of plain Display Sleep DPMS from System S3 (`34 ms` flicker-free dual-display DPMS wake with zero spurious S3 cold reinit or underflow).
-- ✅ **DP VRR, HDR10 & VESA Full Range Color** (`LsGopFB 1.2.16+`): Supports **DP Adaptive-Sync / FreeSync VRR** (48–120 Hz twin modes, `-lsvrroff`), **DP HDR10 static metadata** (native System Settings HDR switch, `-lshdroff`), 10-bit hardware scanout (`X2R10G10B10`), **DP VESA Full Range** (fixes washed-out blacks, live `debug.lsgopfb_dp_range=0/1`), and 256×30-bit hardware Gamma LUT with lossless identity/HDR bypass.
-- ✅ **Hardware Cursor, Real DPE IRQs & Tear-Free Flip** (`LsGopFB 1.2.29` / `LsDRM 1.3.40+`): Native hardware cursor plane (`DISP_CURSOR_PLANE`), 100% hardware DMA Blit + VSync-edge atomic flip (`1.2.22` preserves pending flip triggers during cursor updates and serializes flip/cursor RMW), and default-ON **Vector 1 hardware DPE VSync / HPD interrupts** (`-lsnodpeirq`, with `1.2.27` edge-triggered `IRQ_HPD` dispatch eliminating the post-wake 5-second `CP irq unhandles` polling loop).
+- ✅ **Full 15-SKU Support, Single/Dual-GPU Mixed-Refresh Displays & Non-GOP Hot-Plug / Flicker-Free DPMS** (`LsGopFB 1.2.33` / `LsAccel 1.1.23`): Matches all 15 Lisuan 7G100 SKUs (`4c54:5000..500E`) with `IOPCIPrimaryMatch` + Display-class (`0x03`) entry guards so HDA `0x5010` never attaches as `card0`; supports standalone single-GPU boot as well as dual-GPU cold DPE bringup (`-lsnogopoff`), extended **4K@120Hz (HBR3) + 2K@60Hz**, idle Head 0/1 hot-plug, Display Sleep HPD wake, `1.2.27` separation of plain Display Sleep DPMS from System S3 (`34 ms` flicker-free dual-display DPMS wake), and `1.2.30` dual-sink GPU soft-reset MMIO quiesce (eliminating NMIPI panics).
+- ✅ **DP VRR, Live 4K@60Hz True 10-bit HDR10, DSC 1.2b, Read-Only Link Telemetry & VESA Full Range Color** (`LsGopFB 1.2.33`): Supports **DP Adaptive-Sync / FreeSync VRR** (48–120 Hz twin modes, `-lsvrroff`), **DP HDR10 static metadata** (**verified live at 4K@60Hz true 10-bit RGB 4:4:4 + HDR10 630 nits**, native System Settings HDR switch, `-lshdroff`), built-in **DP 1.4a DSC 1.2b + FEC**, zero-AUX in-memory read-only DP link & DSC/FEC DPCD telemetry (`debug.lsgopfb_dp_link` / `debug.lsgopfb_dpcd_dsc`), 10-bit hardware scanout (`X2R10G10B10`), **DP VESA Full Range** (`debug.lsgopfb_dp_range=0/1`), and 256×30-bit hardware Gamma LUT with lossless identity/HDR bypass.
+- ✅ **Hardware Cursor, Real DPE IRQs & Tear-Free Flip** (`LsGopFB 1.2.33` / `LsDRM 1.3.40+`): Native hardware cursor plane (`DISP_CURSOR_PLANE`), 100% hardware DMA Blit + VSync-edge atomic flip (`1.2.22` preserves pending flip triggers during cursor updates and serializes flip/cursor RMW), and default-ON **Vector 1 hardware DPE VSync / HPD interrupts** (`-lsnodpeirq`, with `1.2.27` edge-triggered `IRQ_HPD` dispatch eliminating the post-wake 5-second `CP irq unhandles` polling loop).
 
 ### Rendering & Performance
 - ✅ **Metal 3 / Metal 4 / Vulkan 1.3 / OpenCL & MetalFX** (`NVMTLDriver` + `libnvmtl_translate v3.2` + `libvulkan_lisuan`): Full hardware acceleration (**Geekbench 7 Metal `12010`** / OpenCL pass); **Metal 4** hot-path optimizations (Compute argument push `3.8–4.1×`, Render push `14.5–16.1×`, `Suspending/Resuming`, `test_metal4` 20/20 PASS) and native Apple **MetalFX** (`MTLFXSpatialScaler` / `MTLFXTemporalScaler` / `MTL4FXSpatialScaler`); zero-exclusion allowlist (`nvmtl-allow.txt` = `*`) with read-only shared shader cache prewarming.
@@ -41,26 +41,26 @@
 - ✅ **Local AI Inference (Vulkan LLM)**: Includes [lisuan_ai.md](lisuan_ai.md) and a native Vulkan backend patch for `llama.cpp` / Ollama (fixes `Q8_0` and `mul_mm` spills, `~9.7 GiB` usable VRAM, verified `100% GPU` inference).
 
 ### VRAM, Stability, IRQ & Power Saving
-- ✅ **12 GiB GDDR6 Zero-Leak Management, 64 MiB PT Arena & VRAM Eviction** (`LsDRM 1.3.62`): 128 concurrent VMs, 65,536 BOs/process, 262K O(1) umap table, 100% zero-leak exit; `1.3.54` adds **Ring1 GCE inter-VM cold-BO eviction & on-submit swap-in** (including compressed targets, `-lsevictoff`), bit-exact across 14 GiB oversubscribed workloads; `1.3.55` expands to a **64 MiB PT arena + O(1) L2 hash + 4K SysMem VA packing**, eliminating L2 page-table exhaustion under heavy multi-app loads; `1.3.62` adds a **16 MiB `WindowServer`-reserved BAR0 pool**, an **independent compute watchdog**, and **thermal-guarded dynamic Auto-Boost**.
-- ✅ **Sandbox Direct Access, Dual-GPU Crash Isolation & Fault Circuit Breaker** (`LsDRM 1.3.62` + `LsGopFB 1.2.29` + `LsAccel 1.1.22` + `libvulkan_lisuan`): `IOAccelerator` sandbox proxy, log rate cap, and lockless display-pipe `pageoff`; Ring0 flow control, real `drm_syncobj`, `os_wait_from_cpu` hang hook, 92-step GPU soft-reset + VPU rebuild, and **Guilty-VM isolation**; `1.3.56` adds a **kernel fatal-fault circuit breaker** (auto-quarantining PCIe link loss / consecutive reset failure / 30s reset storms offline and detaching 7G100 displays without MMIO, `-lsnofaultbreaker`) and clears `libvulkan_gf.so` runtime assert traps (`g_pil_runtime_assert_enabled=0`), preventing `WindowServer` `SIGABRT` crashes back to login — **verified live across >12 GiB VRAM oversubscription, `2.36s` infinite-loop soft-reset, and 5× hang storm seamless failover to AMD without freezing macOS**.
+- ✅ **12 GiB GDDR6 Zero-Leak Management, 64 MiB PT Arena & VRAM Eviction** (`LsDRM 1.3.72`): 128 concurrent VMs, 65,536 BOs/process, 262K O(1) umap table, 100% zero-leak exit; `1.3.54` adds **Ring1 GCE inter-VM cold-BO eviction & on-submit swap-in** (including compressed targets, `-lsevictoff`), bit-exact across 14 GiB oversubscribed workloads; `1.3.55` expands to a **64 MiB PT arena + O(1) L2 hash + 4K SysMem VA packing**; `1.3.62` adds a **16 MiB `WindowServer`-reserved BAR0 pool**, an **independent compute watchdog**, and **thermal-guarded dynamic Auto-Boost**; `1.3.68` expands support to all 15 7G100 SKUs (`4c54:5000..500E`) and exposes `debug.lsdrm_mcu_info` (MCU build date and GDDR6 MR8 Real/FM diagnostics).
+- ✅ **Sandbox Direct Access, Dual-GPU Crash Isolation & Single-GPU Display Keep-Alive** (`LsDRM 1.3.72` + `LsGopFB 1.2.33` + `LsAccel 1.1.23` + `libvulkan_lisuan`): `IOAccelerator` sandbox proxy, log rate cap, and lockless display-pipe `pageoff`; Ring0 flow control, real `drm_syncobj`, `os_wait_from_cpu` hang hook, 92-step GPU soft-reset + VPU rebuild, and **Guilty-VM isolation**; `1.3.56` adds a **kernel fatal-fault circuit breaker** (`-lsnofaultbreaker`) and disables `libvulkan_gf.so` runtime assert traps; `1.3.66/1.3.67` add dual-sink GPU soft-reset MMIO quiesce (eliminating NMIPI panics), single-GPU `reset_storm` session eviction, and MHB last-fault sysctl; `1.3.69` switches single-GPU topology detection to a live online non-Lisuan PCI `IODisplay` walk; `1.3.71` uses `IOPCIPrimaryMatch` + Display-class guards to prevent HDA `0x5010` from hijacking `card0`; `1.3.72` unifies MCU telemetry behind a 2100 ms cache with passive zero-Mailbox temp/power sync and **keeps sole display scanout alive on single-GPU `reset_failed`** when PCIe remains live; `1.3.70` adds a root-only `/dev/dri/cardN` admin bridge (manual fan control with 20% safety floor, 18-Ch PVT, whitelisted BAR2 RO & read-only SPI, `-lsadminoff`).
 - ✅ **Dual-Vector PCIe MSI, A1 Clock Gating & Silent Logs** (`LsDRM 1.3.32+` / all 4 kexts): Vector 0 fence fast path + Vector 1 MHB fault/thermal/DPE interrupts (`-lsnomiscirq`), default-ON **A1 hardware clock gating** (`-lscgoff`), and silent routine kernel logs by default (`-lsverbose` / `debug.ls*_verbose=0/1`).
 
 ### Hardware Video Decode & Encode (VideoToolbox)
-- ✅ **Hardware Video Decode (VC9000D, `liblsvt_h264.dylib` + `LsDRM 1.3.50`)**: Auto-registered into VideoToolbox for **H.264** (4K `60.4 FPS`), **HEVC 8/10-bit** (4K Main10 `75.7 FPS`), and **AV1 8/10-bit** (4K 10-bit `53.7 FPS`) with 4-way AVX2 non-temporal copies and cached SysMem decoder routing; bit-exact NV12/P010 output (**`max_diff=0`** vs FFmpeg). *(Note: 7G100 silicon and official UMD do not support hardware VP8/VP9 decode.)*
-- ✅ **Hardware Video Encode (VC9000E, `liblsvt_h264.dylib` + `LsDRM 1.3.50`)**: Supports **H.264** (1080p BGRA `224.6 FPS`), **HEVC Main** (4K NV12 `86.7 FPS` / 4K BGRA `77.9 FPS`), and **HEVC Main10 10-bit P010** (4K10 `80.3 FPS`, `x420`/`l10r`/`BGRA` inputs, opt-out via `LS_NO_VPU_ENC=1`); split `gVpuDecLock`/`gVpuEncLock` + 200 µs sub-ms wait enables stall-free **simultaneous 4K10 decode + 4K encode + 3D compositing**. *(Note: official `gf_drv_video.so` does not expose AV1 encode.)*
+- ✅ **Hardware Video Decode (VC9000D, `liblsvt_h264.dylib` + `LsDRM 1.3.50+`)**: Auto-registered into VideoToolbox for **H.264** (including interlaced MBAFF, 4K `60.4 FPS`), **HEVC 8/10-bit** (4K Main10 `75.7 FPS`), and **AV1 8/10-bit** (including dynamic Superres, 4K 10-bit `53.7–79 FPS`) with 4-way AVX2 non-temporal copies and cached SysMem decoder routing; bit-exact NV12/P010 output (**`max_diff=0`** vs FFmpeg). *(Note: 7G100 silicon does not support hardware VP8/VP9 decode.)*
+- ✅ **Hardware Video Encode (VC9000E, `liblsvt_h264.dylib` + `LsDRM 1.3.50+`)**: Supports **H.264** (1080p BGRA `224.6 FPS`), **HEVC Main** (4K NV12 `86.7 FPS` / 4K BGRA `77.9 FPS`), **HEVC Main10 10-bit P010** (4K10 `80.3–124.5 FPS`, `x420`/`l10r`/`BGRA` inputs, opt-out via `LS_NO_VPU_ENC=1`), and capability-gated **4K AV1 (`'av01'`)** hardware encoding registration; split `gVpuDecLock`/`gVpuEncLock` + 200 µs sub-ms wait enables stall-free **simultaneous 4K10 decode + 4K encode + 3D compositing**. *(Note: official `gf_drv_video.so` does not expose AV1 encode and is cleanly bypassed via weak symbol gating.)*
 
 ### Native Hardware Audio
-- ✅ **Native DP / HDMI Hardware Audio (PCI `4c54:5010`, `LsAudio 1.0.5` + `LsGopFB 1.2.16+`)**: Standalone `IOAudioFamily` kext (zero Lilu / `AppleALC`, coexists with onboard audio) with dynamic per-port hot-plug publishing (hides empty DP ports, `-lsaudioallpins` / `-lsaudiooff`), 44.1–192 kHz 16/24-bit LPCM, native Volume/Mute, pure MSI interrupts, plus `1.0.5` edge-MSI drain loop and 2-stage runtime DMA/IRQ stall watchdog.
+- ✅ **Native DP / HDMI Hardware Audio (PCI `4c54:5010`, `LsAudio 1.0.7` + `LsGopFB 1.2.16+`)**: Standalone `IOAudioFamily` kext (zero Lilu / `AppleALC`, coexists with onboard audio) with dynamic per-port hot-plug publishing (hides empty DP ports, `-lsaudioallpins` / `-lsaudiooff`), 44.1–192 kHz 16/24-bit LPCM, native Volume/Mute, pure MSI interrupts, `1.0.5` edge-MSI drain loop and 2-stage stall watchdog, `1.0.6` dual-sink GPU soft-reset MMIO quiesce coordination, and `1.0.7` HDA hotplug timeout guard.
 
 ### Power Management & Monitoring
-- ✅ **Full-Stack ACPI S3 Sleep / Wake** (`LsDRM 1.3.62` + `LsGopFB 1.2.29` + `LsAudio 1.0.5`): Ring1 GCE DMA backs up the 80 MiB CF table and live VRAM with default VM-compressible pageable storage (`debug.lsdrm_s3_pageable=1` for 16/32/64 GiB hosts; `-lss3wired` for wired direct DMA); `LsGopFB 1.2.28/1.2.29` offloads real S3 wake off `gIOPMWorkLoop` and returns `kIOPMAckImplied` immediately from `setPowerState(1)` (with `fS3WakeEpoch` generation tracking and `fInS3` MMIO guards), resolving the 20 s `IOPMStrictTreeOrder` sibling `LsDRM` wake deadlock and dark-screen wake issue; restores ReBAR / BAR0..5, artifact-free 4K@120 + 2K@60 dual displays, and DP audio on both macOS 15 and macOS 26.
-- ✅ **Activity Monitor Per-Process GPU, `LisuanMonitor.app` & Dual-GPU Toggle / Dynamic Boost** (`LsDRM 1.3.62` + `LsGopFB 1.2.29` + `LsAccel 1.1.22` + `LisuanMonitor 1.0.11`): Native Activity Monitor GPU tab with card-wide and **per-process `% GPU` / `GPU Time`** (`-lsprocstatsoff`); `LisuanMonitor.app` reports 6 thermal sensors, power, voltage, 7 clock domains, BAR0 reserve, and utilization (with Dark/Light/System theme switching), manual Boost Lock, hysteresis **Auto Dynamic MCU Boost** (1836 ↔ 1998 MHz, default OFF; `lsautoboost=1` / `-lsboostoff`), and a **dual-GPU-only "Disable / Enable 7G100" switch with anti-blackout display protection** (`< 1 ms` display detach, idle clocks, Metal/Vulkan/VPU fallback to the other GPU, and instant re-enable).
+- ✅ **Full-Stack ACPI S3 Sleep / Wake** (`LsDRM 1.3.72` + `LsGopFB 1.2.33` + `LsAudio 1.0.7`): Ring1 GCE DMA backs up the 80 MiB CF table and live VRAM with default VM-compressible pageable storage (`debug.lsdrm_s3_pageable=1` for 16/32/64 GiB hosts; `-lss3wired` for wired direct DMA); `LsGopFB 1.2.28/1.2.29+` offloads real S3 wake off `gIOPMWorkLoop` and returns `kIOPMAckImplied` immediately from `setPowerState(1)` (with `fS3WakeEpoch` generation tracking and `fInS3` MMIO guards), resolving the 20 s `IOPMStrictTreeOrder` sibling `LsDRM` wake deadlock and dark-screen wake issue; restores ReBAR / BAR0..5, artifact-free 4K@120 + 2K@60 dual displays, and DP audio on both macOS 15 and macOS 26.
+- ✅ **Activity Monitor Per-Process GPU, `LisuanMonitor.app` & Dual-GPU Toggle / Dynamic Boost** (`LsDRM 1.3.72` + `LsGopFB 1.2.33` + `LsAccel 1.1.23` + `LisuanMonitor 1.0.11`): Native Activity Monitor GPU tab with card-wide and **per-process `% GPU` / `GPU Time`** (`-lsprocstatsoff`); `LisuanMonitor.app` reports 6 thermal sensors, power, voltage, 7 clock domains, BAR0 reserve, and utilization (with Dark/Light/System theme switching), manual Boost Lock, hysteresis **Auto Dynamic MCU Boost** (1836 ↔ 1998 MHz, default OFF; `lsautoboost=1` / `-lsboostoff`), and a **dual-GPU-only "Disable / Enable 7G100" switch with anti-blackout display protection** (`< 1 ms` display detach, idle clocks, Metal/Vulkan/VPU fallback to the other GPU, and instant re-enable).
 
 ### Roadmap
-- ⏳ **Userspace Ring1 GCE Async Transfer Queue (`QF[1]`)**: Offload large texture uploads and Metal 3/4 Blits to the independent hardware copy ring in parallel with 3D Ring0.
+- ⏳ **Advanced DPE Direct Scanout**: Staged bringup for `Linear+DCC` compressed scanout, native `FP16` zero-shader HDR scanout, and independent hardware `Overlay (Epl1)`.
+- ⏳ **Userspace Ring1 GCE Async Transfer Queue (`QF[1]`) & Ring 2 `VEM` Expansion**: Offload bulk transfers and 2D video scaling/CSC off 3D Ring0 for multi-engine concurrency.
 - ⏳ **MMU Sparse Resources (`LS_GF_UPDATE_GPUVA`)**: Implement dynamic L2 PTE bind/unbind to unlock `MTLSparseTexture` and Metal 4 Placement Sparse.
-- ⏳ **Advanced VPU Features**: VPU ↔ GPU zero-copy handoff, native VPU MSI wakeup interrupts, and exploring the 3rd hardware ring VEM (`RB_INDEX_VEM`).
-- ⏳ **Display & Polish**: Investigate intermittent Dell resolution-switch flicker, silence CLI `fopen("/etc/os-release")` stderr noise, and complete macOS 26 VRR / HDR10 verification.
+- ⏳ **Display & Polish**: Four-port DSC 1.2b dynamic routing, intermittent Dell resolution-switch flicker investigation, and macOS 26 VRR re-verification.
 
 ---
 
@@ -76,14 +76,14 @@
 |  libvulkan_lisuan.dylib (ls-vk-bridge)           |                |
 |  -> ELF Host: libvulkan_gf.so + libSC.so         | sysctl / IOKit |
 +---------------------------------+----------------+                |
-|   LsAccel.kext (1.1.22)         |   LsAudio.kext (1.0.5)          |
+|   LsAccel.kext (1.1.23)         |   LsAudio.kext (1.0.7)          |
 |   IOAccelerator proxy/surf sync |   Hot-Plug + S3 + Watchdog Audio|
 +----------------+----------------+----------------+----------------+
-| LsGopFB.kext   |         LsDRM.kext (1.3.62)                      |
-| (1.2.29)       |  MMU/PT(64M) · DCC/CF · Ring0+1(GCE) · MSI2      |
-| VRR/HDR/HAU/S3 |  Clock Gating · Boost · Evict · FaultBreaker · S3|
+| LsGopFB.kext   |         LsDRM.kext (1.3.72)                      |
+| (1.2.33)       |  MMU/PT(64M) · DCC/CF · Ring0+1(GCE) · MSI2      |
+| VRR/HDR/DSC/S3 |  Clock Gating · Boost · Evict · FaultBreaker · S3|
 +----------------+--------------------------------------------------+
-|   Lisuan LX 7G100 Founders Edition Hardware (4c54:5006 & 5010)    |
+|   Lisuan LX 7G100 Hardware (PCI 4c54:5000..500E & 4c54:5010)      |
 +-------------------------------------------------------------------+
 ```
 
@@ -105,6 +105,7 @@
 | [LICENSE](LICENSE) | Full text of PolyForm Noncommercial License 1.0.0 |
 | [how2Build.md](how2Build.md) | Complete environment setup, AMFI boot-args, build instructions, installation, and troubleshooting guide |
 | [lisuan_ai.md](lisuan_ai.md) | Local AI inference guide for Ollama / `llama.cpp` native Vulkan backend (Chinese) |
+| [Lisuan-7G100-性能总览.md](Lisuan-7G100-性能总览.md) | Verified graphics, compute, AI, ReBAR, and multi-engine performance overview (Chinese) |
 | [Lisuan-待办与优化清单.md](Lisuan-待办与优化清单.md) | Detailed macOS 15 baseline snapshot, completed milestones, benchmarks, and optimization backlog (Chinese) |
 | [macOS 26优化待办.md](macOS%2026优化待办.md) | macOS 26 Tahoe (Metal 4 / Liquid Glass / MetalFX) optimization and verification log (Chinese) |
 | [Lisuan-路线图与进度总览.md](Lisuan-路线图与进度总览.md) | Architecture evolution and staged hardware test records (Chinese) |

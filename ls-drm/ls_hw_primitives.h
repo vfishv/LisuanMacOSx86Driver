@@ -130,8 +130,10 @@ void ls_gf_get_time_stamp(uint8_t *mmio, uint32_t *hi, uint32_t *low);
 void ls_gf_map_cf_buffer(uint8_t *mmio);
 
 /* ---- From gf_hw_misc.o (MCU Mailbox Telemetry / Sensors: misc.dis:0x7c0..0xed0) ---- */
-void ls_gf_get_hw_fm_version(uint8_t *mmio, char buf[32]);
-int  ls_gf_parse_fm_version(uint8_t *mmio, uint8_t *major, uint8_t *minor, uint8_t *patch);
+void     ls_gf_get_hw_fm_version(uint8_t *mmio, char buf[32]);
+int      ls_gf_parse_fm_version(uint8_t *mmio, uint8_t *major, uint8_t *minor, uint8_t *patch);
+uint32_t ls_gf_get_hw_fm_mem_code(uint8_t *mmio);
+void     ls_gf_get_hw_fm_build_time(uint8_t *mmio, char buf[32]);
 int  ls_gf_query_hw_clk(uint8_t *mmio, ls_gf_module_clk *out);
 int  ls_gf_query_hw_voltage(uint8_t *mmio, ls_gf_voltage *out);
 int  ls_gf_query_hw_therm_fan_speed(uint8_t *mmio, uint32_t *speed_out);
@@ -143,6 +145,12 @@ void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out);
 int  ls_gf_get_hw_max_temp_c(uint8_t *mmio, uint32_t *max_temp_c_out);
 int  ls_gf_query_boost_cap(uint8_t *mmio, uint32_t out_words6[6]);
 void ls_gf_set_boost_lock(uint8_t *mmio, uint32_t enable);
+/* 1.3.70 M2 Admin primitives (fan control, 18-channel PVT telemetry, read-only SPI probe) */
+int      ls_gf_set_hw_fan_mode(uint8_t *mmio, uint32_t mode, uint32_t speed_pct);
+uint32_t ls_gf_get_hw_fan_mode_raw(uint8_t *mmio);
+int      ls_gf_query_hw_pvt18(uint8_t *mmio, uint32_t lvt[6], uint32_t ulvt[6], uint32_t svt[6]);
+int      ls_gf_spi_read_jedec_id(uint8_t *mmio, uint32_t *jedec_out);
+int      ls_gf_spi_read_words(uint8_t *mmio, uint32_t addr24, uint32_t *dst_words, uint32_t nwords);
 void ls_gf_reset_hw(uint8_t *mmio, uint32_t is_virtfn, uint32_t virtfn_id, uint8_t crtc_index);
 
 /* ---- From gf_hw_cmds.o (RingBuffer command packet emitters) ---- */

@@ -5,16 +5,17 @@
   <key>CFBundleName</key><string>LsDRM</string>
   <key>CFBundleExecutable</key><string>LsDRM</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
-  <key>CFBundleVersion</key><string>1.3.65</string>
-  <key>CFBundleShortVersionString</key><string>1.3.65</string>
+  <key>CFBundleVersion</key><string>1.3.72</string>
+  <key>CFBundleShortVersionString</key><string>1.3.72</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>IOKitPersonalities</key><dict>
     <key>LsDRMDevice</key><dict>
       <key>CFBundleIdentifier</key><string>com.lisuan.driver.LsDRM</string>
       <key>IOClass</key><string>LsDRMDevice</string>
       <key>IOProviderClass</key><string>IOPCIDevice</string>
-      <!-- Exact match for Lisuan 7G100 (vendor 0x4c54, device 0x5006) -->
-      <key>IOPCIMatch</key><string>0x50064c54</string>
+      <!-- Primary Device/Vendor ID + Display Class match ONLY (prevents HDA 0x5010 subsys 0x50004c54 false match) -->
+      <key>IOPCIPrimaryMatch</key><string>0x50004c54 0x50014c54 0x50024c54 0x50034c54 0x50044c54 0x50054c54 0x50064c54 0x50074c54 0x50084c54 0x50094c54 0x500a4c54 0x500b4c54 0x500c4c54 0x500d4c54 0x500e4c54</string>
+      <key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
       <!-- Own match category: attaches beside IONDRVFramebuffer / LsGpu without competing -->
       <key>IOMatchCategory</key><string>LsDRM</string>
     </dict>

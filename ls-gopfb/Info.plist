@@ -13,9 +13,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.29</string>
+	<string>1.2.33</string>
 	<key>CFBundleVersion</key>
-	<string>1.2.29</string>
+	<string>1.2.33</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>LsGopFB-7G100</key>
@@ -26,8 +26,10 @@
 			<string>LsAmdGopFB</string>
 			<key>IOMatchCategory</key>
 			<string>IOFramebuffer</string>
-			<key>IOPCIMatch</key>
-			<string>0x50064c54</string>
+			<key>IOPCIPrimaryMatch</key>
+			<string>0x50004c54 0x50014c54 0x50024c54 0x50034c54 0x50044c54 0x50054c54 0x50064c54 0x50074c54 0x50084c54 0x50094c54 0x500a4c54 0x500b4c54 0x500c4c54 0x500d4c54 0x500e4c54</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x03000000&amp;0xff000000</string>
 			<key>IOProbeScore</key>
 			<integer>60000</integer>
 			<key>IOProviderClass</key>

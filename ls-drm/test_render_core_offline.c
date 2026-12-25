@@ -526,7 +526,7 @@ static size_t  g_ak_nev = 0;
 static uint8_t g_ak_tick_mask = 0;
 static int     g_ak_in_reset_vbl = 0;
 static int     g_ak_vbl_phase = 0;
-static int     g_ak_r0_mode = 0; /* 0=consume 192B on 2nd poll, 1=wedged 0, 2=PCIe 0xffffffff */
+static int     g_ak_r0_mode = 0; /* 0=consume 192B on 2nd poll, 1=wedged 0, 2=PCIe 0xffffffff, 3=128->192 in grace, 4=wedged at 128 */
 static int     g_ak_r0_polls = 0;
 static int     g_ak_post_mhb_ok = 0;
 
@@ -549,8 +549,17 @@ static uint32_t ak_r32(const volatile uint8_t *addr) {
         } else {
             uint32_t tail = 0;
             memcpy(&tail, g_mmio_base + 0x10008u, 4);
-            if (g_ak_r0_mode == 0 && tail >= 192u && ++g_ak_r0_polls >= 2) {
-                memcpy(g_mmio_base + 0x10004u, &tail, 4);
+            if (tail >= 192u) {
+                int p = ++g_ak_r0_polls;
+                if (g_ak_r0_mode == 0 && p >= 2) {
+                    memcpy(g_mmio_base + 0x10004u, &tail, 4);
+                } else if (g_ak_r0_mode == 3) {
+                    uint32_t hsim = (p >= 46) ? tail : ((p >= 10) ? 128u : 0u);
+                    memcpy(g_mmio_base + 0x10004u, &hsim, 4);
+                } else if (g_ak_r0_mode == 4 && p >= 10) {
+                    uint32_t hsim = 128u;
+                    memcpy(g_mmio_base + 0x10004u, &hsim, 4);
+                }
             }
             memcpy(&v, g_mmio_base + off, 4);
         }
@@ -4962,6 +4971,192 @@ int main(void) {
         printf("  [CHECK AL] 1.3.65 Atomic Opt-In Post-Reset/S3 Epoch -ESTALE Gate (stales=%u/7): %s\n",
                al_stales, okal ? "PASS" : "FAIL");
         if (!okal) fails++;
+    }
+
+    /* CHECK AM: 1.3.67 Single-GPU reset_storm force-ban session eviction (breaks WS death loop without faulting GPU) */
+    {
+        int okam = 1;
+        ls_render_env envAM = env;
+        envAM.vram_reserve_low  = 32ULL << 20;
+        envAM.visual_vram_size  = 256ULL << 20;
+        envAM.total_vram_size   = 512ULL << 20;
+        envAM.now_ns_fn         = sim_ab_now_ns;
+        envAM.udelay_fn         = NULL;
+        envAM.sysmem_alloc_fn   = sim_ab_sys_alloc;
+        envAM.sysmem_free_fn    = sim_ab_sys_free;
+        envAM.sysmem_page_pa_fn = sim_sys_page_pa;
+
+        ls_render_dev *rAM = ls_render_create(&envAM);
+        if (!rAM || ls_render_hw_init(rAM) != 0) {
+            okam = 0;
+        } else {
+            const uint64_t owWS1 = 0xAA001001ULL;
+            const uint64_t owWS2 = 0xAA001002ULL;
+            const uint64_t owApp = 0xAA002001ULL;
+
+            uint32_t shWS1 = 0u, shWS2 = 0u, shApp = 0u;
+            ls_render_set_owner_proc(rAM, owWS1, 227, "WindowServer");
+            if (ls_render_syncobj_create(rAM, 0u, &shWS1) != 0) okam = 0;
+            ls_gem_create_uapi gc = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi mv = { 0 };
+            if (ls_render_gf_ioctl(rAM, LS_GF_GEM_CREATE, &gc) != 0) okam = 0;
+            mv.buffer = gc.buffer;
+            if (ls_render_gf_ioctl(rAM, LS_GF_GEM_MAP_VA, &mv) != 0) okam = 0;
+            ls_dma_info_uapi dm = { .dma_gpu_va = mv.gpu_va, .dma_size_in_byte = 16, .idb_type = 0, .idb1_index = (uint32_t)-1 };
+            uint64_t pt0 = 0ULL;
+            ls_submit_cmd_uapi cs = {
+                .context = 1, .dma_count = 1, .dma_flag = 0,
+                .dma_info = (uint64_t)(uintptr_t)&dm,
+                .signal_objects = { .syncobj_count = 1, .syncobj = (uint64_t)(uintptr_t)&shWS1, .points = (uint64_t)(uintptr_t)&pt0 },
+            };
+            if (ls_render_gf_ioctl(rAM, LS_GF_CS, &cs) != 0) okam = 0;
+
+            /* 1. Normal hang soft-reset keeps WindowServer exempt (banned==0) */
+            ls_guilty_info gi = {0};
+            if (ls_render_recover_gpu_ex(rAM, 1, 1, &gi) != 0) okam = 0;
+            if (!gi.found || !gi.exempt_ws || gi.banned != 0u || ls_render_is_owner_banned(rAM, owWS1) != 0) {
+                printf("    [AM part1] WS should remain exempt on normal reset (found=%u exempt=%u banned=%u)\n",
+                       gi.found, gi.exempt_ws, gi.banned);
+                okam = 0;
+            }
+
+            /* 2. Single-GPU reset_storm force-ban evicts ONLY corrupt owWS1 (even with ban_enabled==0!) */
+            ls_render_set_ban_config(rAM, 0, 1u);
+            if (ls_render_force_ban_owner(rAM, owWS1) != 1) okam = 0;
+            if (ls_render_is_owner_banned(rAM, owWS1) != 1) {
+                printf("    [AM part2a] force-banned owWS1 not reported banned\n");
+                okam = 0;
+            }
+            /* Both LS_GF_CS and ls_render_syncobj_eval_wait MUST immediately reject evicted owWS1 with -EIO */
+            ls_render_set_owner_proc(rAM, owWS1, 227, "WindowServer");
+            if (ls_render_gf_ioctl(rAM, LS_GF_CS, &cs) != -EIO) {
+                printf("    [AM part2b] evicted owWS1 LS_GF_CS did not return -EIO\n");
+                okam = 0;
+            }
+            uint64_t wf = 0ULL; uint32_t fsig = 0u;
+            if (ls_render_syncobj_eval_wait(rAM, &shWS1, NULL, 1u, 0u, &wf, &fsig) != -EIO) {
+                printf("    [AM part2c] evicted owWS1 syncobj_eval_wait did not return -EIO\n");
+                okam = 0;
+            }
+
+            /* 3. Brand-new respawned WindowServer (owWS2) AND healthy app (owApp) MUST succeed on still-live GPU */
+            ls_render_set_owner_proc(rAM, owWS2, 999, "WindowServer");
+            if (ls_render_is_owner_banned(rAM, owWS2) != 0) okam = 0;
+            if (ls_render_syncobj_create(rAM, 0u, &shWS2) != 0) okam = 0;
+            ls_gem_create_uapi gc2 = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi mv2 = { 0 };
+            if (ls_render_gf_ioctl(rAM, LS_GF_GEM_CREATE, &gc2) != 0) okam = 0;
+            mv2.buffer = gc2.buffer;
+            if (ls_render_gf_ioctl(rAM, LS_GF_GEM_MAP_VA, &mv2) != 0) okam = 0;
+            /* Ensure a late ioctl from dying owWS1 cannot steal ws_owner_id back from owWS2 */
+            ls_render_set_owner_proc(rAM, owWS1, 227, "WindowServer");
+            if (!ls_render_is_ws_owner(rAM, owWS2) || ls_render_is_ws_owner(rAM, owWS1)) {
+                printf("    [AM part3-ws] dying owWS1 stole ws_owner_id back from owWS2\n");
+                okam = 0;
+            }
+            ls_render_set_owner_proc(rAM, owWS2, 999, "WindowServer");
+            dm.dma_gpu_va = mv2.gpu_va;
+            cs.signal_objects.syncobj = (uint64_t)(uintptr_t)&shWS2;
+            if (ls_render_gf_ioctl(rAM, LS_GF_CS, &cs) != 0) {
+                printf("    [AM part3a] respawned WindowServer owWS2 submit failed\n");
+                okam = 0;
+            }
+
+            ls_render_set_owner_proc(rAM, owApp, 500, "Safari");
+            if (ls_render_is_owner_banned(rAM, owApp) != 0) okam = 0;
+            if (ls_render_syncobj_create(rAM, 0u, &shApp) != 0) okam = 0;
+            ls_gem_create_uapi gc3 = { .sizeInByte = 4096, .align = 4096, .preferredDomain = 1 };
+            ls_gem_map_gpuva_uapi mv3 = { 0 };
+            if (ls_render_gf_ioctl(rAM, LS_GF_GEM_CREATE, &gc3) != 0) okam = 0;
+            mv3.buffer = gc3.buffer;
+            if (ls_render_gf_ioctl(rAM, LS_GF_GEM_MAP_VA, &mv3) != 0) okam = 0;
+            dm.dma_gpu_va = mv3.gpu_va;
+            cs.signal_objects.syncobj = (uint64_t)(uintptr_t)&shApp;
+            if (ls_render_gf_ioctl(rAM, LS_GF_CS, &cs) != 0) {
+                printf("    [AM part3b] healthy app owApp submit failed\n");
+                okam = 0;
+            }
+            /* Force-banning kernel blit owner ("LSBLIT") or 0 must always be refused */
+            if (ls_render_force_ban_owner(rAM, 0ULL) != 0 ||
+                ls_render_force_ban_owner(rAM, 0x4C53424C4954ULL) != 0) okam = 0;
+
+            ls_render_release_owner(rAM, owWS1);
+            ls_render_release_owner(rAM, owWS2);
+            ls_render_release_owner(rAM, owApp);
+            ls_render_destroy(rAM);
+        }
+        printf("  [CHECK AM] 1.3.67 Single-GPU Reset-Storm Session Eviction (WS respawn + live GPU): %s\n",
+               okam ? "PASS" : "FAIL");
+        if (!okam) fails++;
+    }
+
+    /* CHECK AN: 1.3.72 Ring0 advancing-head grace recovery (live 128/192 -> 192/192 vs wedged 128/192 vs wedged 0/192) */
+    {
+        int okan = 1;
+        uint32_t us_grace_ok = 0u, us_grace_fail = 0u, us_zero_fail = 0u;
+        ls_hw_ops an_ops = { ak_r32, ak_w32, sim_zalloc, sim_zfree, ak_msleep, ak_udelay };
+        ls_render_bind_ops(&an_ops);
+
+        ls_render_env envAN = env;
+        envAN.udelay_fn = ak_udelay;
+        ls_render_dev *rAN = ls_render_create(&envAN);
+        if (!rAN || ls_render_hw_init(rAN) != 0) {
+            printf("    [AN] create/hw_init failed\n");
+            okan = 0;
+        } else {
+            g_ak_tick_mask = 0u;
+            g_mmio_base[0x5038u] = 0x06u;
+            g_mmio_base[0x5638u] = 0x06u;
+
+            ls_reset_opts ro;
+            memset(&ro, 0, sizeof ro);
+            ro.verify_ring0_liveness = 1u;
+            ro.liveness_timeout_ms   = 5u;
+
+            /* 1) Advancing Ring0 (128/192 at 5 ms -> 192/192 in grace window) MUST recover cleanly (rc=0) */
+            g_ak_nev = 0; g_ak_in_reset_vbl = 0; g_ak_r0_mode = 3; g_ak_r0_polls = 0;
+            ls_reset_diag rdg1;
+            int rc1 = ls_render_recover_gpu_v2(rAN, 1, 0, &ro, NULL, &rdg1);
+            us_grace_ok = rdg1.liveness_us;
+            if (rc1 != 0 || !rdg1.liveness_checked || rdg1.liveness_ok != 1u ||
+                rdg1.ring0_head_after != 192u || rdg1.ring0_tail_after != 192u ||
+                rdg1.liveness_us != 7000u) {
+                printf("    [AN part1] advancing 128->192 grace failed: rc=%d ok=%u head=%u/%u us=%u\n",
+                       rc1, rdg1.liveness_ok, rdg1.ring0_head_after, rdg1.ring0_tail_after, rdg1.liveness_us);
+                okan = 0;
+            }
+
+            /* 2) Ring0 advancing to 128/192 then stalling past 2*max_ms MUST return -EIO at 10000 us */
+            g_ak_nev = 0; g_ak_in_reset_vbl = 0; g_ak_r0_mode = 4; g_ak_r0_polls = 0;
+            ls_reset_diag rdg2;
+            int rc2 = ls_render_recover_gpu_v2(rAN, 1, 0, &ro, NULL, &rdg2);
+            us_grace_fail = rdg2.liveness_us;
+            if (rc2 != -EIO || !rdg2.liveness_checked || rdg2.liveness_ok != 0u ||
+                rdg2.ring0_head_after != 128u || rdg2.ring0_tail_after != 192u ||
+                rdg2.liveness_us != 10000u) {
+                printf("    [AN part2] stalled 128/192 grace timeout bad: rc=%d ok=%u head=%u/%u us=%u\n",
+                       rc2, rdg2.liveness_ok, rdg2.ring0_head_after, rdg2.ring0_tail_after, rdg2.liveness_us);
+                okan = 0;
+            }
+
+            /* 3) Zero-progress Ring0 (0/192) MUST fail at 1*max_ms (5000 us) without entering grace loop */
+            g_ak_nev = 0; g_ak_in_reset_vbl = 0; g_ak_r0_mode = 1; g_ak_r0_polls = 0;
+            ls_reset_diag rdg3;
+            int rc3 = ls_render_recover_gpu_v2(rAN, 1, 0, &ro, NULL, &rdg3);
+            us_zero_fail = rdg3.liveness_us;
+            if (rc3 != -EIO || !rdg3.liveness_checked || rdg3.liveness_ok != 0u ||
+                rdg3.ring0_head_after != 0u || rdg3.liveness_us != 5000u) {
+                printf("    [AN part3] zero-progress 0/192 fast-fail bad: rc=%d ok=%u head=%u us=%u\n",
+                       rc3, rdg3.liveness_ok, rdg3.ring0_head_after, rdg3.liveness_us);
+                okan = 0;
+            }
+
+            ls_render_destroy(rAN);
+        }
+        ls_render_bind_ops(&ops);
+        printf("  [CHECK AN] 1.3.72 Ring0 Advancing-Head Grace Recovery (ok=%uus stall128=%uus zero=%uus): %s\n",
+               us_grace_ok, us_grace_fail, us_zero_fail, okan ? "PASS" : "FAIL");
+        if (!okan) fails++;
     }
 
     printf("\n=== Stage 1B/4A Render Core Diagnostics ===\n");

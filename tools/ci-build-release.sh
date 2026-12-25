@@ -28,10 +28,12 @@
 #   LISUAN_DRIVER_URL     Override download URL for official LisuanTechDriver archive
 #   LISUAN_DRIVER_SHA256  Expected SHA-256 of downloaded LisuanTechDriver archive
 #   PREBUILT_XLATE_DYLIB  Optional prebuilt x86_64 libnvmtl_translate.dylib (for fast local checks)
+#   RELEASE_HARDEN        1 (default for public release CI): prefix-map + strip local symbols; 0: keep dev symbols
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${DIST_DIR:-$ROOT/dist}"
+RELEASE_HARDEN="${RELEASE_HARDEN:-1}"
 NV_MACOS_TAG="${NV_MACOS_TAG:-v3.2}"
 LISUAN_DRIVER_URL="${LISUAN_DRIVER_URL:-https://lisuantech.oss-cn-shanghai.aliyuncs.com/Public/Uploads/uploadfile/files/20261118/LisuanTechDriver-v262-5896.tar.gz}"
 LISUAN_DRIVER_SHA256="${LISUAN_DRIVER_SHA256:-d6c6102df94e0e1a455864ea262f7129a8ef32fcc1bcf1b768d4c690c0e27869}"
@@ -205,7 +207,12 @@ plutil -lint "$NVMTL_BUNDLE/Contents/Info.plist"
 
 (
     cd "$ROOT/ls-metal-plugin"
+    HARDEN_FLAGS=()
+    if [ "$RELEASE_HARDEN" = "1" ]; then
+        HARDEN_FLAGS=(-ffile-prefix-map="$PWD"=ls-metal-plugin -ffile-prefix-map="$ROOT"=..)
+    fi
     xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g0 -bundle -fobjc-arc \
+        "${HARDEN_FLAGS[@]}" \
         -Isrc -Isrc/dlss -I"$VK_INC" \
         -Wno-protocol -Wno-deprecated-declarations -Wno-unused-function \
         -o "$NVMTL_BUNDLE/Contents/MacOS/NVMTLDriver" \
@@ -213,8 +220,13 @@ plutil -lint "$NVMTL_BUNDLE/Contents/Info.plist"
         -framework Foundation -framework Metal -framework IOSurface \
         -framework MetalFX -framework IOKit -liconv
     xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g0 -Wall -Wextra -Werror \
+        "${HARDEN_FLAGS[@]}" \
         -o "$NVMTL_BUNDLE/Contents/MacOS/nvmtl-air-dis" \
         src/air_dis.c
+    if [ "$RELEASE_HARDEN" = "1" ]; then
+        /usr/bin/strip -x "$NVMTL_BUNDLE/Contents/MacOS/NVMTLDriver"
+        /usr/bin/strip -x "$NVMTL_BUNDLE/Contents/MacOS/nvmtl-air-dis"
+    fi
     codesign -f -s - "$NVMTL_BUNDLE/Contents/MacOS/nvmtl-air-dis"
     codesign -f -s - "$NVMTL_BUNDLE/Contents/MacOS/NVMTLDriver"
 )

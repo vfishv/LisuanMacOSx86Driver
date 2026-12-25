@@ -425,6 +425,20 @@ static inline void lsaudio_clip_f32_to_s24_32msb(const uint32_t *src_bits, int32
     }
 }
 
+/* 1.0.7 Hotplug GET_PIN_SENSE transient verb-timeout state machine:
+ * Never unpublish monitor audio engines on a single post-reset CORB/codec timeout;
+ * return 1 to trigger recoverControllerRuntime() only after `threshold` consecutive failed polls. */
+static inline int lsaudio_hotplug_on_verb_timeout(uint32_t *consec_fails, uint32_t threshold) {
+    if (!consec_fails) return 0;
+    if (threshold == 0u) threshold = 1u;
+    (*consec_fails)++;
+    if (*consec_fails >= threshold) {
+        *consec_fails = 0u;
+        return 1;
+    }
+    return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

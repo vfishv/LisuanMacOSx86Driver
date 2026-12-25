@@ -726,8 +726,100 @@ static void patch_libsc_dp4a_x2_nullcheck(void *fn_addr, size_t fn_size, void *f
     }
 }
 
+/*
+ * Opt-in libSC.so gScConfig runtime overrides (100% disabled by default):
+ *   libSC.so populates PossibleConfigsSet (_Z18PossibleConfigsSetB5cxx11, 0x38B std::unordered_map)
+ *   during DT_INIT_ARRAY, then copies it into gScConfig (_ZL9gScConfig, +0x08 map, +0x00 init flag)
+ *   on first SCConfigInit() (0x197321). Because lnxlibc.c stubs std::ifstream with failbit,
+ *   /var/sc_config.txt is ignored.
+ *
+ *   Supported opt-in env vars (verified offline + live on 7G100 4c54:5006, zero resets):
+ *     - LS_VK_SC_MAX_CRF=<64..222>: overrides "MaxCrf" (default 190). 129..256 CRFs share 1-warp
+ *       occupancy and r0..r223 are physical CRFs; 222 eliminates heavy spill cliffs (2.15x-6.65x)
+ *       with zero effect on shaders <= 190 CRFs.
+ *     - LS_VK_SC_OPT_ALLOCA_SM=<0|1>: overrides "EnableOptAllocaBySM" (default 0). Promotes
+ *       dynamically indexed private local arrays to bank-conflict-free SOA shared memory (~22.7x
+ *       on hot dynamic arrays). Kept opt-in because G100PostIRProcess::optAllocaBySM (0x6131d0)
+ *       budgets from a 128 KiB (0x20000) CU pool, which can exceed Vulkan's 32 KiB limit for
+ *       large workgroups (e.g. local_size >= 128).
+ *
+ *   Safety: touches zero memory when env vars are unset; requires exact ABI fingerprint
+ *   (node count == _M_element_count, "MaxCrf" == 190, "EnableOptAllocaBySM" == 0) before writing.
+ */
+static int sc_parse_u32_env(const char *name, uint32_t min_v, uint32_t max_v, uint32_t *out_v) {
+    const char *s = getenv(name);
+    if (!s || !s[0]) return 0;
+    char *end = NULL;
+    unsigned long v = strtoul(s, &end, 10);
+    if (!end || *end != '\0') return 0;
+    if (v < (unsigned long)min_v || v > (unsigned long)max_v) return 0;
+    *out_v = (uint32_t)v;
+    return 1;
+}
+
+static void patch_libsc_sc_config(void *possible_cfg, size_t possible_sz,
+                                  void *g_cfg, size_t g_cfg_sz) {
+    uint32_t want_max_crf = 0u, want_opt_alloca = 0u;
+    int set_max_crf    = sc_parse_u32_env("LS_VK_SC_MAX_CRF", 64u, 222u, &want_max_crf);
+    int set_opt_alloca = sc_parse_u32_env("LS_VK_SC_OPT_ALLOCA_SM", 0u, 1u, &want_opt_alloca);
+    if (!set_max_crf && !set_opt_alloca) return;
+
+    if (!possible_cfg || possible_sz != 0x38u || !g_cfg || g_cfg_sz != 0x40u) return;
+
+    /* Walk PossibleConfigsSet (and gScConfig+0x08 only if already initialized). */
+    void *maps[2] = { possible_cfg, NULL };
+    int nmaps = 1;
+    if (*(const uint8_t *)g_cfg != 0u) {
+        maps[nmaps++] = (uint8_t *)g_cfg + 0x08u;
+    }
+
+    for (int m = 0; m < nmaps; m++) {
+        uint8_t *ht = (uint8_t *)maps[m];
+        uint8_t *node = *(uint8_t **)(ht + 0x10u);        /* _M_before_begin._M_nxt */
+        size_t   nelem = *(const size_t *)(ht + 0x18u);   /* _M_element_count       */
+        if (!node || nelem < 64u || nelem > 1024u) return;
+
+        uint32_t *slot_max_crf    = NULL;
+        uint32_t *slot_opt_alloca = NULL;
+        size_t walked = 0u;
+
+        while (node && walked <= nelem) {
+            const char *kptr = *(const char *const *)(node + 0x08u);
+            size_t      klen = *(const size_t *)(node + 0x10u);
+            uint32_t   *vptr = (uint32_t *)(node + 0x28u);
+            if (!kptr || klen == 0u || klen > 128u) return;
+
+            if (klen == 6u && memcmp(kptr, "MaxCrf", 6u) == 0) {
+                slot_max_crf = vptr;
+            } else if (klen == 19u && memcmp(kptr, "EnableOptAllocaBySM", 19u) == 0) {
+                slot_opt_alloca = vptr;
+            }
+            node = *(uint8_t **)(node + 0x00u);
+            walked++;
+        }
+
+        /* Strict ABI & sentinel check before mutating anything. */
+        if (walked != nelem || !slot_max_crf || !slot_opt_alloca) return;
+        if (*slot_max_crf != 190u || *slot_opt_alloca != 0u) return;
+
+        if (set_max_crf) {
+            __atomic_store_n(slot_max_crf, want_max_crf, __ATOMIC_RELEASE);
+        }
+        if (set_opt_alloca) {
+            __atomic_store_n(slot_opt_alloca, want_opt_alloca, __ATOMIC_RELEASE);
+        }
+    }
+
+    if (getenv("LS_VK_TRACE")) {
+        fprintf(stderr, "[ls-vk-icd] libSC gScConfig override applied:");
+        if (set_max_crf)    fprintf(stderr, " MaxCrf=%u", want_max_crf);
+        if (set_opt_alloca) fprintf(stderr, " EnableOptAllocaBySM=%u", want_opt_alloca);
+        fprintf(stderr, "\n");
+    }
+}
+
 static void patch_libsc_all(elfhost_module *sc) {
-    static const char *const kNames[11] = {
+    static const char *const kNames[13] = {
         "_ZTVN4llvm18G100TargetLoweringE",
         "_ZNK4llvm14TargetLowering20isTypeDesirableForOpEjNS_3EVTE",
         "_ZTV17G100PreRATrivials",
@@ -739,14 +831,17 @@ static void patch_libsc_all(elfhost_module *sc) {
         "_ZN4llvm12MachineInstr15eraseFromParentEv",
         "_ZN21G100MapDxilIntrinsics23tryMapDp4aX2Rpt3PatternERN4llvm8DenseMapIPNS0_8CallInstEbNS0_12DenseMapInfoIS3_vEENS0_6detail12DenseMapPairIS3_bEEEE",
         "_fini",
+        "_Z18PossibleConfigsSetB5cxx11",
+        "_ZL9gScConfig",
     };
-    void *addrs[11];
-    size_t sizes[11];
-    elfhost_symtab_syms(sc, kNames, addrs, sizes, 11);
+    void *addrs[13];
+    size_t sizes[13];
+    elfhost_symtab_syms(sc, kNames, addrs, sizes, 13);
     patch_libsc_i8_desirable(addrs[0], sizes[0], addrs[1]);
     patch_libsc_h2f_subreg(addrs[2], sizes[2], addrs[3], sizes[3],
                            addrs[4], sizes[4], addrs[5], addrs[6], addrs[7], addrs[8]);
     patch_libsc_dp4a_x2_nullcheck(addrs[9], sizes[9], addrs[10]);
+    patch_libsc_sc_config(addrs[11], sizes[11], addrs[12], sizes[12]);
 }
 
 /*

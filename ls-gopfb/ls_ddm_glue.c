@@ -25,7 +25,9 @@
 #include "disp_crtc.h"
 #include "disp_encoder.h"
 #include "disp_dp_aux.h"
+#include "disp_dp_connector.h"
 #include "disp_dp_encoder.h"
+#include "disp_dsc.h"
 #include "disp_hdmi_encoder.h"
 #include "disp_dhi.h"
 #include "disp_codec.h"
@@ -1052,6 +1054,125 @@ int ls_ddm_set_dp_range(LsDdmCtx *ctx, uint32_t port, int cea_limited) {
           'A' + (int)port, cea_limited ? "CEA-Limited(16-235)" : "VESA-Full(0-255)",
           (unsigned)(old_misc0 & 0xFFu), (unsigned)(new_misc0 & 0xFFu));
 
+    IOLockUnlock(ctx->lock);
+    return 0;
+}
+
+/* 1.2.33 Pure in-memory read-only DP link + DSC/FEC DPCD telemetry snapshot.
+ * Copies only DDM state already cached in kernel RAM during detect/modeset
+ * (ZERO MMIO reads/writes, ZERO DP AUX transactions, safe during any display state).
+ * Grounded in disp_dp_connector.c:678-691,732,792-867,1021-1035,
+ *             disp_dp_encoder.c:897,1307-1334,1636-1715, disp_dsc.c:13,757-826. */
+int ls_ddm_get_link_telemetry(LsDdmCtx *ctx, LsDdmLinkTelemetry out_ports[LS_DDM_MAX_PORTS]) {
+    if (!ctx || !ctx->dd || !out_ports) return -1;
+    memset(out_ports, 0, sizeof(LsDdmLinkTelemetry) * LS_DDM_MAX_PORTS);
+
+    IOLockLock(ctx->lock);
+    pdisp_device_t pdd = ctx->dd;
+    for (uint32_t i = 0; i < LS_DDM_MAX_PORTS && i < DISP_CONNECTOR_NUM; i++) {
+        LsDdmLinkTelemetry *t  = &out_ports[i];
+        pdisp_connector_t conn = &pdd->disp_connector[i];
+        pdisp_encoder_t   enc  = (i < DISP_ENCODER_NUM) ? &pdd->disp_encoder[i] : DISP_NULL;
+        pdisp_crtc_t      crtc = (i < DISP_CRTC_NUM)    ? &pdd->disp_crtc[i]    : DISP_NULL;
+
+        t->port                = (uint8_t)i;
+        t->connected           = (conn->state.connected == DISP_CONNECTTED) ? 1u : 0u;
+        t->dpcd_get_failed     = conn->flag.info.dpcd_get_failed ? 1u : 0u;
+        t->dpcd_get_dsc_failed = conn->flag.info.dpcd_get_dsc_failed ? 1u : 0u;
+        t->dsc_engine          = -1;
+
+        if (conn->disp_info.dp_sink_caps) {
+            const disp_dp_sink_caps_t *sc = (const disp_dp_sink_caps_t *)conn->disp_info.dp_sink_caps;
+            size_t dpcd_n = sizeof(sc->dpcd) < sizeof(t->dpcd) ? sizeof(sc->dpcd) : sizeof(t->dpcd);
+            size_t dsc_n  = sizeof(sc->dsc_dpcd) < sizeof(t->dsc_dpcd) ? sizeof(sc->dsc_dpcd) : sizeof(t->dsc_dpcd);
+            memcpy(t->dpcd, sc->dpcd, dpcd_n);
+            t->fec_capable_raw = sc->fec_capable;
+            memcpy(t->dsc_dpcd, sc->dsc_dpcd, dsc_n);
+        }
+
+        const disp_dsc_caps_t *dc = &conn->disp_info.dsc_sink_caps;
+        t->sink_fec_cap       = dc->flag.bits.fec_caps ? 1u : 0u;
+        t->sink_dsc_cap       = dc->flag.bits.dsc_caps ? 1u : 0u;
+        t->sink_dsc_ver_minor = dc->flag.bits.dsc_ver_1_2 ? 2u : (dc->flag.bits.dsc_ver_1_1 ? 1u : 0u);
+        t->sink_linebuf_depth = dc->max_linebuf_depth;
+        t->sink_bpp_inc_code  = dc->min_increment_of_bpp;
+        t->sink_block_pred    = dc->flag.bits.block_prediction ? 1u : 0u;
+        t->sink_fmt_mask      = (uint8_t)((dc->flag.bits.rgb           ? (1u << 0) : 0u) |
+                                          (dc->flag.bits.yuv_444       ? (1u << 1) : 0u) |
+                                          (dc->flag.bits.yuv_simple422 ? (1u << 2) : 0u) |
+                                          (dc->flag.bits.yuv_native422 ? (1u << 3) : 0u) |
+                                          (dc->flag.bits.yuv_native420 ? (1u << 4) : 0u));
+        t->sink_bpc_mask      = (uint8_t)((dc->flag.bits.bpc8  ? (1u << 0) : 0u) |
+                                          (dc->flag.bits.bpc10 ? (1u << 1) : 0u) |
+                                          (dc->flag.bits.bpc12 ? (1u << 2) : 0u) |
+                                          (dc->flag.bits.bpc16 ? (1u << 3) : 0u));
+        t->sink_slice_mask    = (uint16_t)((dc->flag.bits.slice_num_1  ? (1u << 0) : 0u) |
+                                           (dc->flag.bits.slice_num_2  ? (1u << 1) : 0u) |
+                                           (dc->flag.bits.slice_num_4  ? (1u << 2) : 0u) |
+                                           (dc->flag.bits.slice_num_6  ? (1u << 3) : 0u) |
+                                           (dc->flag.bits.slice_num_8  ? (1u << 4) : 0u) |
+                                           (dc->flag.bits.slice_num_10 ? (1u << 5) : 0u) |
+                                           (dc->flag.bits.slice_num_12 ? (1u << 6) : 0u) |
+                                           (dc->flag.bits.slice_num_16 ? (1u << 7) : 0u) |
+                                           (dc->flag.bits.slice_num_20 ? (1u << 8) : 0u) |
+                                           (dc->flag.bits.slice_num_24 ? (1u << 9) : 0u));
+        t->sink_rc_buf_kb     = dc->min_rc_buf_size_kb;
+        t->sink_max_slice_w   = dc->max_slice_width;
+        t->sink_mps_mode0     = dc->max_throughput_mode0_mps;
+        t->sink_mps_mode1     = dc->max_throughput_mode1_mps;
+
+        if (enc) {
+            t->dfp_branch        = enc->state.priv.dp.flag.bits.dfp_branch_device ? 1u : 0u;
+            t->max_link_rate     = enc->policy.custom.dp.max_possible_link_rate;
+            t->max_lane_count    = enc->policy.custom.dp.max_possible_lane_count;
+            t->max_bw_kbyte      = enc->policy.custom.dp.max_possible_bandwidth_kbyte;
+            t->policy_link_rate  = enc->policy.custom.dp.link_rate;
+            t->policy_lane_count = enc->policy.custom.dp.lane_count;
+            t->active_link_rate  = enc->state.priv.dp.link_rate;
+            t->active_lane_count = enc->state.priv.dp.lane_count;
+            t->tu_size           = (uint8_t)enc->policy.custom.dp.TU_size;
+            t->enhanced_frame    = (uint8_t)enc->policy.custom.dp.enhanced_frame_mode;
+            t->color_format      = (uint8_t)enc->policy.color_format;
+            t->bpc               = (uint8_t)enc->policy.bpc;
+            t->colorimetry       = (uint8_t)enc->policy.colorimetry;
+            t->range_type        = (uint8_t)enc->policy.custom.dp.range_type;
+            t->hdr_on            = enc->policy.flag.bits.hdr_on ? 1u : 0u;
+            t->vrr_on            = enc->state.flag.bits.free_sync_on ? 1u : 0u;
+            t->fec_policy        = enc->policy.flag.bits.fec_enable ? 1u : 0u;
+            t->fec_on            = enc->state.flag.bits.fec_on ? 1u : 0u;
+
+            if (enc->pdsc) {
+                const disp_dsc_t *pdsc = (const disp_dsc_t *)enc->pdsc;
+                if (pdsc->state.flag.bits.already_bound && pdsc->index >= 0 && pdsc->index < 8) {
+                    t->dsc_engine = (int8_t)pdsc->index;
+                }
+                t->dsc_policy     = pdsc->policy.flag.bits.dsc_en ? 1u : 0u;
+                t->dsc_on         = pdsc->state.flag.bits.dsc_on ? 1u : 0u;
+                t->dsc_bpp        = pdsc->policy.bpp;
+                t->dsc_bpp_frac16 = pdsc->policy.bpp_fraction;
+                t->dsc_slice_h    = pdsc->policy.slice_num_hor;
+                t->dsc_slice_v    = pdsc->policy.slice_num_ver;
+            }
+        }
+
+        if (crtc && crtc->property.hw_mode.hdisplay > 0 && crtc->property.hw_mode.vdisplay > 0) {
+            disp_display_mode_t hm = crtc->property.hw_mode;
+            t->mode_active   = 1u;
+            t->mode_w        = hm.hdisplay;
+            t->mode_h        = hm.vdisplay;
+            t->mode_hz       = (uint16_t)disp_mode_vrefresh(&hm);
+            t->mode_hblank   = (hm.htotal > hm.hdisplay) ? (uint16_t)(hm.htotal - hm.hdisplay) : 0u;
+            t->mode_pclk_khz = (hm.clock > 0) ? (uint32_t)hm.clock : 0u;
+        } else if (conn->native_mode && conn->native_mode->hdisplay > 0 && conn->native_mode->vdisplay > 0) {
+            disp_display_mode_t nm = *conn->native_mode;
+            t->mode_active   = 0u;
+            t->mode_w        = nm.hdisplay;
+            t->mode_h        = nm.vdisplay;
+            t->mode_hz       = (uint16_t)disp_mode_vrefresh(&nm);
+            t->mode_hblank   = (nm.htotal > nm.hdisplay) ? (uint16_t)(nm.htotal - nm.hdisplay) : 0u;
+            t->mode_pclk_khz = (nm.clock > 0) ? (uint32_t)nm.clock : 0u;
+        }
+    }
     IOLockUnlock(ctx->lock);
     return 0;
 }

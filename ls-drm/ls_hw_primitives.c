@@ -389,7 +389,7 @@ static int mbox_query_wait(uint8_t *mmio, uint32_t cmd) {
     for (;;) {
         uint32_t st = r32(mmio, 0x22e004u) & 0xffu;
         if (st == 0u) return 0;
-        if (st == 1u) return -2; /* fast-fail on MCU reject (status == 1) */
+        if (st == 1u) return -2; /* LSGKMD.sys 0x14000fc33: fast-fail on MCU reject */
         if (g_ops.msleep) g_ops.msleep(1u);
         if (--tries == 0u) return -1;
     }
@@ -429,6 +429,37 @@ int ls_gf_parse_fm_version(uint8_t *mmio, uint8_t *major, uint8_t *minor, uint8_
     *minor = (uint8_t)vals[1];
     *patch = (uint8_t)vals[2];
     return 0;
+}
+
+/* BAR2+0x070028: static MCU compile-time FM memory code (e.g. 0x00020112) */
+uint32_t ls_gf_get_hw_fm_mem_code(uint8_t *mmio) {
+    if (!mmio) return 0u;
+    uint32_t v = *(const volatile uint32_t *)(mmio + 0x70028u);
+    return (v == 0xffffffffu) ? 0u : v;
+}
+
+/* BAR2+0x07003E: ASCII MCU build timestamp (e.g. "2026-04-20 16:49:41").
+ * Uses 32-bit aligned reads starting at 0x07003C (7 dwords) to avoid unaligned BAR2 MMIO reads. */
+void ls_gf_get_hw_fm_build_time(uint8_t *mmio, char buf[32]) {
+    if (!buf) return;
+    memset(buf, 0, 32);
+    if (!mmio) return;
+    uint8_t raw[28];
+    for (uint32_t i = 0; i < 7u; i++) {
+        uint32_t w = *(const volatile uint32_t *)(mmio + 0x7003cu + i * 4u);
+        memcpy(raw + i * 4u, &w, 4u);
+    }
+    const uint8_t *s = raw + 2u; /* BAR2 + 0x07003E */
+    size_t n = 0;
+    while (n < 24u && s[n] != 0u) {
+        uint8_t c = s[n];
+        if (c < 0x20u || c > 0x7eu) break;
+        buf[n++] = (char)c;
+    }
+    buf[n] = '\0';
+    if (n < 8u || buf[0] < '0' || buf[0] > '9') {
+        buf[0] = '\0';
+    }
 }
 
 /* misc.dis:0x07c0 */
@@ -528,7 +559,7 @@ void ls_gf_get_hw_therm(uint8_t *mmio, ls_gf_therm *out) {
     (void)ls_gf_query_hw_therm(mmio, out);
 }
 
-/* Lightweight single-mailbox current max die temperature (deg C) across 6 sensors */
+/* misc.dis:0x0c80 - lightweight single-mailbox current max die temperature (deg C) across 6 sensors */
 int ls_gf_get_hw_max_temp_c(uint8_t *mmio, uint32_t *max_temp_c_out) {
     if (!mmio || !max_temp_c_out) return -22;
     int rc = mbox_query_wait(mmio, 0x80002u);
@@ -590,6 +621,108 @@ void ls_gf_set_boost_lock(uint8_t *mmio, uint32_t enable) {
     w32(mmio, 0x22e004u, 0x000000ffu);
     w32(mmio, 0x22e008u, enable ? 3u : 0u);
     w32(mmio, 0x22e080u, 0x1u);
+}
+
+/* ---- 1.3.70 M2 Admin Primitives ---- */
+
+/* Thermal / fan control mailbox RPC (unit=0x02, func=0x02).
+ * mode: 0=Aggressive Auto (35..100%), 1=Quiet Auto (5..70..100%), 2=Full 100%, 3=Manual speed_pct (0..100).
+ * Caller MUST hold gMailboxLock (NEVER hold gLock). Returns 0=OK, -2=MCU reject, -1=timeout, -22=bad arg. */
+int ls_gf_set_hw_fan_mode(uint8_t *mmio, uint32_t mode, uint32_t speed_pct) {
+    if (!mmio || mode > 3u) return -22;
+    uint32_t pct = (speed_pct > 100u) ? 100u : speed_pct;
+    w32(mmio, 0x22e008u, mode);
+    w32(mmio, 0x22e00cu, pct);
+    return mbox_query_wait(mmio, 0x00100202u);
+}
+
+/* Read-only MCU fan mode state (@ BAR2+0x08EFA4, 4B aligned):
+ * byte0: 0x00=Aggressive Auto, 0xFF=Quiet Auto, 0x01=Full/Manual. Returns 0xFE on NULL. */
+uint32_t ls_gf_get_hw_fan_mode_raw(uint8_t *mmio) {
+    if (!mmio) return 0xfeu;
+    return r32(mmio, 0x08efa4u) & 0xffu;
+}
+
+/* On-demand 18-channel PVT ring-oscillator mailbox RPC (unit=0x02, func=0x03).
+ * Samples 6 GPC x 3 threshold flavors = 18 PVT ring oscillators (~75-100 ms on MCU: 18 x 4 ms).
+ * Caller MUST hold gMailboxLock (NEVER hold gLock) and only call on-demand. */
+int ls_gf_query_hw_pvt18(uint8_t *mmio, uint32_t lvt[6], uint32_t ulvt[6], uint32_t svt[6]) {
+    if (!mmio || !lvt || !ulvt || !svt) return -22;
+    memset(lvt,  0, 6u * sizeof(uint32_t));
+    memset(ulvt, 0, 6u * sizeof(uint32_t));
+    memset(svt,  0, 6u * sizeof(uint32_t));
+    int rc = mbox_query_wait(mmio, 0x00080302u);
+    if (rc != 0) return rc;
+    for (uint32_t i = 0; i < 6u; i++) {
+        lvt[i]  = r32(mmio, 0x22e008u + i * 4u);
+        ulvt[i] = r32(mmio, 0x22e020u + i * 4u);
+        svt[i]  = r32(mmio, 0x22e038u + i * 4u);
+    }
+    return 0;
+}
+
+/* SPI NOR Flash Master Controller @ BAR2 + 0x271000.
+ * Strictly READ-ONLY in M2 (Opcodes 0x9F Read JEDEC ID and 0x03 Read Data ONLY; zero erase/write).
+ * Caller MUST verify bar2_len >= 0x272000 and hold gMailboxLock (NEVER hold gLock). */
+#define LS_GF_SPI_CMD_OPCODE   0x271000u
+#define LS_GF_SPI_DATA_LEN     0x271004u
+#define LS_GF_SPI_DIRECTION    0x271008u
+#define LS_GF_SPI_FLASH_ADDR24 0x27100cu
+#define LS_GF_SPI_ADDR_ENABLE  0x271010u
+#define LS_GF_SPI_CTRL_BUSY    0x271014u
+#define LS_GF_SPI_RX_DATA      0x27101cu
+
+static int spi_wait_idle(uint8_t *mmio) {
+    for (uint32_t tries = 0; tries < 1000u; tries++) {
+        uint32_t st = r32(mmio, LS_GF_SPI_CTRL_BUSY);
+        if (st == 0xffffffffu) return -19; /* -ENODEV: unmapped / bus-gated / GPU offline */
+        if ((st & 1u) == 0u) return 0;
+        if (g_ops.udelay) g_ops.udelay(10u);
+    }
+    return -1; /* timeout (~10 ms) */
+}
+
+/* Opcode 0x9F Read JEDEC ID (4 bytes raw rx_data, read-only) */
+int ls_gf_spi_read_jedec_id(uint8_t *mmio, uint32_t *jedec_out) {
+    if (!mmio || !jedec_out) return -22;
+    *jedec_out = 0u;
+    int rc = spi_wait_idle(mmio);
+    if (rc != 0) return rc;
+
+    w32(mmio, LS_GF_SPI_CMD_OPCODE,  (r32(mmio, LS_GF_SPI_CMD_OPCODE)  & ~0xffu) | 0x9fu);
+    w32(mmio, LS_GF_SPI_DATA_LEN,    (r32(mmio, LS_GF_SPI_DATA_LEN)    & ~0x7u)  | 4u);
+    w32(mmio, LS_GF_SPI_ADDR_ENABLE,  r32(mmio, LS_GF_SPI_ADDR_ENABLE) & ~1u);
+    w32(mmio, LS_GF_SPI_DIRECTION,    r32(mmio, LS_GF_SPI_DIRECTION)   & ~1u);
+    w32(mmio, LS_GF_SPI_CTRL_BUSY,    r32(mmio, LS_GF_SPI_CTRL_BUSY)   | 1u);
+
+    rc = spi_wait_idle(mmio);
+    if (rc != 0) return rc;
+    *jedec_out = r32(mmio, LS_GF_SPI_RX_DATA);
+    return 0;
+}
+
+/* Opcode 0x03 Read 4-byte words from 24-bit SPI Flash address (read-only) */
+int ls_gf_spi_read_words(uint8_t *mmio, uint32_t addr24, uint32_t *dst_words, uint32_t nwords) {
+    if (!mmio || !dst_words || nwords == 0u) return -22;
+    if ((uint64_t)addr24 + (uint64_t)nwords * 4ULL > 0x1000000ULL) return -22;
+
+    int rc = spi_wait_idle(mmio);
+    if (rc != 0) return rc;
+
+    for (uint32_t i = 0; i < nwords; i++) {
+        uint32_t cur_addr = (addr24 + i * 4u) & 0x00ffffffu;
+        w32(mmio, LS_GF_SPI_CMD_OPCODE,   (r32(mmio, LS_GF_SPI_CMD_OPCODE)   & ~0xffu) | 0x03u);
+        w32(mmio, LS_GF_SPI_FLASH_ADDR24, (r32(mmio, LS_GF_SPI_FLASH_ADDR24) & 0xff000000u) | cur_addr);
+        w32(mmio, LS_GF_SPI_DATA_LEN,     (r32(mmio, LS_GF_SPI_DATA_LEN)     & ~0x7u) | 4u);
+        w32(mmio, LS_GF_SPI_ADDR_ENABLE,   r32(mmio, LS_GF_SPI_ADDR_ENABLE)  | 1u);
+        w32(mmio, LS_GF_SPI_DIRECTION,     r32(mmio, LS_GF_SPI_DIRECTION)    & ~1u);
+        w32(mmio, LS_GF_SPI_CTRL_BUSY,     r32(mmio, LS_GF_SPI_CTRL_BUSY)    | 1u);
+
+        rc = spi_wait_idle(mmio);
+        if (rc != 0) return rc;
+        dst_words[i] = r32(mmio, LS_GF_SPI_RX_DATA);
+    }
+    return 0;
 }
 
 /* misc.dis:0x1240..0x15ab - GPU hardware soft reset (preserving display CRTC via crtc_index=0xff or vblank sync) */

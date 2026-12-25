@@ -186,12 +186,22 @@ static void test_gain_and_clipper(void) {
            maxErr16, maxErr24);
 }
 
+static void test_hotplug_verb_timeout_guard(void) {
+    uint32_t fails = 0u;
+    CHECK(lsaudio_hotplug_on_verb_timeout(&fails, 3u) == 0 && fails == 1u, "timeout #1 preserves state");
+    CHECK(lsaudio_hotplug_on_verb_timeout(&fails, 3u) == 0 && fails == 2u, "timeout #2 preserves state");
+    CHECK(lsaudio_hotplug_on_verb_timeout(&fails, 3u) == 1 && fails == 0u, "timeout #3 escalates and resets");
+    CHECK(lsaudio_hotplug_on_verb_timeout(&fails, 3u) == 0 && fails == 1u, "post-reset cycle #1");
+    CHECK(lsaudio_hotplug_on_verb_timeout(NULL, 3u) == 0, "NULL safe");
+}
+
 int main(void) {
     test_structs_and_verbs();
     test_fmt_encoding();
     test_audio_infoframe();
     test_eld_parser();
     test_gain_and_clipper();
+    test_hotplug_verb_timeout_guard();
     if (gFails != 0) {
         fprintf(stderr, "FAILED: %d check(s)\n", gFails);
         return 1;

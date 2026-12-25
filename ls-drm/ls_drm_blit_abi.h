@@ -28,6 +28,11 @@
 #define LS_ACCEL_SURF_PIN_FN_NAME    "LsAccelSurfPin"
 #define LS_DRM_REG_DPE_SINK_FN       "LsDRMRegisterDpeSink"
 #define LS_GOPFB_DPE_IRQ_FN          "LsGopFBDpeIrq"
+#define LS_GOPFB_FAULT_OFFLINE_FN    "LsGopFBFaultOffline"
+#define LS_GOPFB_RESET_QUIESCE_FN    "LsGopFBResetQuiesce"
+#define LS_DRM_REG_AUDIO_SINK_FN     "LsDRMRegisterAudioSink"
+#define LS_AUDIO_FAULT_OFFLINE_FN    "LsAudioFaultOffline"
+#define LS_AUDIO_RESET_QUIESCE_FN    "LsAudioResetQuiesce"
 #define LS_DRM_S3_WAIT_READY_FN      "LsDRMS3WaitReady"
 #define LS_DRM_S3_FB_RESUMED_FN      "LsDRMS3FbResumed"
 

@@ -390,6 +390,7 @@ typedef struct ls_guilty_info {
 
 void ls_render_set_ban_config(ls_render_dev *dev, int enabled, uint32_t threshold);
 int  ls_render_is_owner_banned(const ls_render_dev *dev, uint64_t owner_id);
+int  ls_render_force_ban_owner(ls_render_dev *dev, uint64_t owner_id);
 void ls_render_note_banned_reject(ls_render_dev *dev);
 void ls_render_get_last_guilty(const ls_render_dev *dev, ls_guilty_info *out);
 
@@ -445,7 +446,7 @@ uint32_t ls_render_read_stat(const ls_render_dev *dev, int stat_id);
 uint32_t ls_render_is_busy(const ls_render_dev *dev);
 /* 1.3.64 GPU soft-reset options & post-reset diagnostics
  * Grounded in Linux gf.ko lisuan_ring.c:216-264, disp_crtc.c:169-203,
- * lsdrm_sched.c:296-355, lsdrm_drv.c:115-135. */
+ * lsdrm_sched.c:296-355, lsdrm_drv.c:115-135, and misc.dis:0x1240..0x17e3. */
 typedef struct ls_reset_opts {
     uint8_t  active_crtc_hint_mask; /* optional bitmask (bits 0..3) from DPE VSync counters */
     uint8_t  allow_dpms_quiesce;    /* 1 = briefly SR_32/SR_38 DPMS-off secondary active CRTCs */

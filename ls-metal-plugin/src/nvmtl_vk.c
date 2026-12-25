@@ -10785,8 +10785,8 @@ static void nvmtl_copy_surface_2d_strided(uint8_t *dst, size_t dst_stride, const
 static inline size_t nvmtl_stage_row_stride(const nvk_image *img, size_t tight, size_t bpp)
 {
     /* Lisuan 7G100 PRU direct 2D tile upload/download requires 256B-aligned linear row pitch.
-     * Padding staging rows here lets the Vulkan ICD hit direct 2D copy on every non-256B width,
-     * eliminating temporary SysMem BO alloc/page-faults, double memcpy, and wait-idle stalls. */
+     * Padding staging rows here lets g100_vk_icd hit can_direct=1 on every non-256B width,
+     * eliminating temporary SysMem BO alloc/page-faults, double memcpy, and icd_wait_idle stalls. */
     if (nvmtl_vk_vendor() == 0x4c54 && img->bw <= 1 && img->bh <= 1 && bpp > 0 && (256u % bpp) == 0u) {
         return (tight + 255u) & ~(size_t)255u;
     }

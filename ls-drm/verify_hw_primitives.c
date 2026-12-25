@@ -46,10 +46,20 @@ static uint8_t *g_mmio_base = (uint8_t *)0x10000000ULL;
 static uint32_t g_fake_read_seq = 0;
 static uint32_t g_fake_read_or_mask = 0;
 static uint32_t g_fake_mbox_status = 0;
+static int      g_fake_spi_mode = 0; /* 0=normal, 1=idle(0)+rx=0x001540ef, 2=bus-dead(0xffffffff), 3=stuck-busy(1) */
 
 static uint32_t rec_r32(const volatile uint8_t *addr) {
     uint32_t off = (uint32_t)((const uint8_t *)addr - g_mmio_base);
-    uint32_t val = (off == 0x22e004u) ? g_fake_mbox_status : ((0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8)) | g_fake_read_or_mask);
+    uint32_t val;
+    if (off == 0x22e004u) {
+        val = g_fake_mbox_status;
+    } else if (g_fake_spi_mode != 0 && off >= 0x271000u && off <= 0x27101cu) {
+        if (g_fake_spi_mode == 2)      val = 0xffffffffu;
+        else if (g_fake_spi_mode == 3) val = (off == 0x271014u) ? 1u : 0u;
+        else                           val = (off == 0x27101cu) ? (0x001540efu ^ (g_fake_read_seq++)) : 0u;
+    } else {
+        val = ((0x12340000u ^ (off & 0xffffu) ^ ((g_fake_read_seq++) << 8)) | g_fake_read_or_mask);
+    }
     if (g_rec_c) {
         if (g_nlog_c < MAX_LOG) g_log_c[g_nlog_c++] = (mmio_ev){ 0, off, val };
     } else {
@@ -537,12 +547,35 @@ int main(void) {
         memcpy(fake_mmio + 0x70030, "v2.7.2_80a8b7", 14);
         g_mmio_base = fake_mmio;
 
-        /* 1. gf_get_hw_FM_version */
+        /* 1. gf_get_hw_FM_version + static FM mem code (0x70028) & build timestamp (0x7003E) */
         void (*r_fm)(uint8_t *, char *) = obj_sym(misc, "gf_get_hw_FM_version");
         char rfm[32] = {0}, cfm[32] = {0};
         r_fm(fake_mmio, rfm);
         ls_gf_get_hw_fm_version(fake_mmio, cfm);
         check_bytes("gf_get_hw_FM_version", rfm, 32, cfm, 32);
+
+        {
+            uint32_t fm_code = 0x00020112u;
+            memcpy(fake_mmio + 0x70028u, &fm_code, 4);
+            uint32_t got_code = ls_gf_get_hw_fm_mem_code(fake_mmio);
+            check_bytes("ls_gf_get_hw_fm_mem_code (0x00020112)", &fm_code, 4, &got_code, 4);
+            uint32_t dead = 0xffffffffu, exp_zero = 0u;
+            memcpy(fake_mmio + 0x70028u, &dead, 4);
+            uint32_t got_dead = ls_gf_get_hw_fm_mem_code(fake_mmio);
+            check_bytes("ls_gf_get_hw_fm_mem_code (0xffffffff -> 0)", &exp_zero, 4, &got_dead, 4);
+            memcpy(fake_mmio + 0x70028u, &fm_code, 4);
+
+            const char exp_bt[32] = "2026-04-20 16:49:41";
+            memcpy(fake_mmio + 0x7003eu, exp_bt, 20);
+            char got_bt[32] = {0};
+            ls_gf_get_hw_fm_build_time(fake_mmio, got_bt);
+            check_bytes("ls_gf_get_hw_fm_build_time (0x7003E aligned)", exp_bt, 32, got_bt, 32);
+
+            memset(fake_mmio + 0x7003cu, 0xff, 28);
+            char empty_bt[32] = {0}, got_bad_bt[32] = {0};
+            ls_gf_get_hw_fm_build_time(fake_mmio, got_bad_bt);
+            check_bytes("ls_gf_get_hw_fm_build_time (0xff -> empty)", empty_bt, 32, got_bad_bt, 32);
+        }
 
         /* 2. gf_get_hw_clk */
         void (*r_clk)(uint8_t *, ls_gf_module_clk *) = obj_sym(misc, "gf_get_hw_clk");
@@ -1097,6 +1130,82 @@ int main(void) {
             g_fake_mbox_status = 0u;
             int exp_rej4[4] = { -2, -2, -2, -2 };
             check_bytes("ls_gf_query_hw_{voltage,clk,fan,max_temp} (status=1 -> -2)", exp_rej4, sizeof exp_rej4, rej_rcs, sizeof rej_rcs);
+        }
+
+        /* 1.3.70 M2 Admin primitives: Fan Control (0x00100202), 18-Ch PVT (0x00080302), SPI RO (0x271000) */
+        {
+            /* 1) Fan mode 3 (Manual 65%) exact MMIO trace + speed clamp >100 -> 100 + bad mode rejection */
+            static const mmio_ev exp_fan_ok[6] = {
+                { 1, 0x22e008u, 3u },
+                { 1, 0x22e00cu, 65u },
+                { 1, 0x22e000u, 0x00100202u },
+                { 1, 0x22e004u, 0x000000ffu },
+                { 1, 0x22e080u, 0x00000001u },
+                { 0, 0x22e004u, 0x00000000u },
+            };
+            g_fake_mbox_status = 0u; g_nlog_ref = 6; memcpy(g_log_ref, exp_fan_ok, sizeof exp_fan_ok);
+            g_nlog_c = 0; g_rec_c = 1;
+            int rc_fan = ls_gf_set_hw_fan_mode(fake_mmio, 3u, 65u);
+            check_mmio("ls_gf_set_hw_fan_mode (manual 65% MMIO trace)");
+            int exp0 = 0, exp22 = -22, exp_rej = -2;
+            check_bytes("ls_gf_set_hw_fan_mode (rc==0)", &exp0, sizeof exp0, &rc_fan, sizeof rc_fan);
+
+            /* Speed > 100 clamps to 100; mode > 3 rejects with -22; status=1 fast-rejects with -2 */
+            g_nlog_c = 0; g_rec_c = 1;
+            int rc_clamp = ls_gf_set_hw_fan_mode(fake_mmio, 3u, 250u);
+            uint32_t clamped_val = (g_nlog_c >= 2) ? g_log_c[1].val : 0u;
+            uint32_t exp100 = 100u;
+            check_bytes("ls_gf_set_hw_fan_mode (pct>100 clamped to 100)", &exp100, sizeof exp100, &clamped_val, sizeof clamped_val);
+            check_bytes("ls_gf_set_hw_fan_mode (clamped rc==0)", &exp0, sizeof exp0, &rc_clamp, sizeof rc_clamp);
+            int rc_badm = ls_gf_set_hw_fan_mode(fake_mmio, 4u, 50u);
+            check_bytes("ls_gf_set_hw_fan_mode (mode=4 -> -22)", &exp22, sizeof exp22, &rc_badm, sizeof rc_badm);
+            g_fake_mbox_status = 1u;
+            int rc_frej = ls_gf_set_hw_fan_mode(fake_mmio, 1u, 0u);
+            g_fake_mbox_status = 0u;
+            check_bytes("ls_gf_set_hw_fan_mode (status=1 -> -2)", &exp_rej, sizeof exp_rej, &rc_frej, sizeof rc_frej);
+
+            /* 2) 18-Ch PVT query (0x00080302): reads 0x22e008..0x22e04c (6x LVT, 6x ULVT, 6x SVT) */
+            uint32_t lvt[6], ulvt[6], svt[6];
+            g_fake_read_seq = 1u; g_nlog_c = 0; g_rec_c = 1;
+            int rc_pvt = ls_gf_query_hw_pvt18(fake_mmio, lvt, ulvt, svt);
+            check_bytes("ls_gf_query_hw_pvt18 (rc==0)", &exp0, sizeof exp0, &rc_pvt, sizeof rc_pvt);
+            int pvt_trace_ok = (g_nlog_c == 22 &&
+                                g_log_c[0].is_write == 1 && g_log_c[0].off == 0x22e000u && g_log_c[0].val == 0x00080302u &&
+                                g_log_c[4].is_write == 0 && g_log_c[4].off == 0x22e008u &&
+                                g_log_c[5].is_write == 0 && g_log_c[5].off == 0x22e020u &&
+                                g_log_c[6].is_write == 0 && g_log_c[6].off == 0x22e038u &&
+                                g_log_c[21].is_write == 0 && g_log_c[21].off == 0x22e04cu);
+            int exp_yes = 1;
+            check_bytes("ls_gf_query_hw_pvt18 (cmd=0x00080302 + 18-ch offsets)", &exp_yes, sizeof exp_yes, &pvt_trace_ok, sizeof pvt_trace_ok);
+
+            /* 3) SPI Read-Only JEDEC ID (0x9F) & Read Words (0x03) + bus-dead (0xFFFFFFFF) & stuck-busy guards */
+            uint32_t jid = 0u, spi_w[2] = {0u, 0u};
+            g_fake_spi_mode = 1; g_fake_read_seq = 0u; g_nlog_c = 0; g_rec_c = 1;
+            int rc_jid = ls_gf_spi_read_jedec_id(fake_mmio, &jid);
+            uint32_t exp_jid = 0x001540efu;
+            check_bytes("ls_gf_spi_read_jedec_id (rc==0)", &exp0, sizeof exp0, &rc_jid, sizeof rc_jid);
+            check_bytes("ls_gf_spi_read_jedec_id (rx_data=0x001540ef)", &exp_jid, sizeof exp_jid, &jid, sizeof jid);
+
+            g_fake_read_seq = 0u; g_nlog_c = 0; g_rec_c = 1;
+            int rc_srd = ls_gf_spi_read_words(fake_mmio, 0x010000u, spi_w, 2u);
+            check_bytes("ls_gf_spi_read_words (2 words rc==0)", &exp0, sizeof exp0, &rc_srd, sizeof rc_srd);
+            uint32_t exp_sw[2] = { 0x001540efu, 0x001540eeu };
+            check_bytes("ls_gf_spi_read_words (2 words rx_data)", exp_sw, sizeof exp_sw, spi_w, sizeof spi_w);
+
+            /* Bus-dead 0xFFFFFFFF guard: MUST fail with -19 BEFORE issuing any SPI write! */
+            g_fake_spi_mode = 2; g_nlog_c = 0; g_rec_c = 1;
+            int rc_dead = ls_gf_spi_read_jedec_id(fake_mmio, &jid);
+            int exp_dead = -19;
+            int zero_writes = (g_nlog_c == 1 && g_log_c[0].is_write == 0 && g_log_c[0].off == 0x271014u);
+            check_bytes("ls_gf_spi_read_jedec_id (0xFFFFFFFF -> -19)", &exp_dead, sizeof exp_dead, &rc_dead, sizeof rc_dead);
+            check_bytes("ls_gf_spi_read_jedec_id (0xFFFFFFFF -> zero writes)", &exp_yes, sizeof exp_yes, &zero_writes, sizeof zero_writes);
+
+            /* Stuck-busy guard: MUST time out cleanly (-1) */
+            g_fake_spi_mode = 3; g_nlog_c = 0; g_rec_c = 1;
+            int rc_tmo = ls_gf_spi_read_words(fake_mmio, 0x0u, spi_w, 1u);
+            int exp_tmo = -1;
+            check_bytes("ls_gf_spi_read_words (stuck busy -> -1 timeout)", &exp_tmo, sizeof exp_tmo, &rc_tmo, sizeof rc_tmo);
+            g_fake_spi_mode = 0;
         }
 
         free(fake_mmio);
